@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 use rune::Waker;
 use starsync_core::{ResolvedMedia, yt_dlp_error_text};
 
-use super::{MediaOpener, ResolveOutcome};
+use super::source::{ByteSource, HttpRangeSource};
+use super::{MediaOpener, ProbeOutcome, ProbedLink, ProbedTrack, ResolveOutcome};
 
 /// Subprocess timeout: Dart `YtDlp.resolve`'s default
 /// (yt_dlp.dart:696) — killed past this, with its error text.
@@ -35,6 +36,12 @@ enum ResolveCmd {
         exe: PathBuf,
         cookies: Option<PathBuf>,
     },
+    Probe {
+        generation: u64,
+        url: String,
+        exe: PathBuf,
+        cookies: Option<PathBuf>,
+    },
 }
 
 /// The app's media opener: every page URL goes to the worker thread
@@ -43,7 +50,9 @@ enum ResolveCmd {
 pub struct YtDlpResolver {
     cmd_tx: Option<mpsc::Sender<ResolveCmd>>,
     event_rx: mpsc::Receiver<(u64, ResolveOutcome)>,
+    probe_rx: mpsc::Receiver<(u64, ProbeOutcome)>,
     ready: VecDeque<(u64, ResolveOutcome)>,
+    ready_probes: VecDeque<(u64, ProbeOutcome)>,
     exe: Option<Option<PathBuf>>,
     cookies: Option<PathBuf>,
     resolved: Option<ResolvedMedia>,
@@ -63,16 +72,19 @@ impl YtDlpResolver {
     fn with_exe(exe: Option<PathBuf>, cookies: Option<PathBuf>, waker: Waker) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<ResolveCmd>();
         let (event_tx, event_rx) = mpsc::channel::<(u64, ResolveOutcome)>();
+        let (probe_tx, probe_rx) = mpsc::channel::<(u64, ProbeOutcome)>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
         let join = std::thread::Builder::new()
             .name("starsync-ytdlp".to_owned())
-            .spawn(move || worker_loop(cmd_rx, event_tx, waker, thread_shutdown))
+            .spawn(move || worker_loop(cmd_rx, event_tx, probe_tx, waker, thread_shutdown))
             .ok();
         Self {
             cmd_tx: (join.is_some()).then_some(cmd_tx),
             event_rx,
+            probe_rx,
             ready: VecDeque::new(),
+            ready_probes: VecDeque::new(),
             exe: exe.map(Some),
             cookies,
             resolved: None,
@@ -99,6 +111,11 @@ impl YtDlpResolver {
 
     fn fail_now(&mut self, generation: u64, text: String) {
         self.ready.push_back((generation, ResolveOutcome::Failed(text)));
+    }
+
+    fn fail_probe_now(&mut self, generation: u64, text: String) {
+        self.ready_probes
+            .push_back((generation, ProbeOutcome::Failed(text)));
     }
 }
 
@@ -139,6 +156,35 @@ impl MediaOpener for YtDlpResolver {
 
     fn resolved(&self) -> Option<&ResolvedMedia> {
         self.resolved.as_ref()
+    }
+
+    fn start_probe(&mut self, url: &str, generation: u64) {
+        let Some(exe) = self.binary() else {
+            self.fail_probe_now(generation, NOT_FOUND_TEXT.to_owned());
+            return;
+        };
+        let sent = match &self.cmd_tx {
+            Some(tx) => tx
+                .send(ResolveCmd::Probe {
+                    generation,
+                    url: url.to_owned(),
+                    exe,
+                    cookies: self.cookies.clone(),
+                })
+                .is_ok(),
+            None => false,
+        };
+        if !sent {
+            self.fail_probe_now(generation, NOT_FOUND_TEXT.to_owned());
+        }
+    }
+
+    fn poll_probes(&mut self) -> Vec<(u64, ProbeOutcome)> {
+        let mut out: Vec<(u64, ProbeOutcome)> = self.ready_probes.drain(..).collect();
+        while let Ok(item) = self.probe_rx.try_recv() {
+            out.push(item);
+        }
+        out
     }
 }
 
@@ -206,6 +252,7 @@ pub fn resolve_args(url: &str, cookies: Option<&std::path::Path>) -> Vec<String>
 fn worker_loop(
     cmd_rx: mpsc::Receiver<ResolveCmd>,
     event_tx: mpsc::Sender<(u64, ResolveOutcome)>,
+    probe_tx: mpsc::Sender<(u64, ProbeOutcome)>,
     waker: Waker,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -223,6 +270,35 @@ fn worker_loop(
                 }
                 let outcome = plain_outcome(outcome, cookies.as_deref().is_some());
                 if event_tx.send((generation, outcome)).is_ok() {
+                    waker();
+                }
+            }
+            Ok(ResolveCmd::Probe {
+                generation,
+                url,
+                exe,
+                cookies,
+            }) => {
+                let outcome = match run_probe(&exe, &url, cookies.as_deref(), &shutdown) {
+                    Ok(link) => ProbeOutcome::Probed(link),
+                    Err(text) => {
+                        let plain = starsync_core::play_error_text(&text);
+                        let note = if starsync_core::may_need_sign_in(&text) {
+                            Some(if cookies.is_some() {
+                                "used the cookies file"
+                            } else {
+                                "no cookies were used"
+                            })
+                        } else {
+                            None
+                        };
+                        ProbeOutcome::Failed(starsync_core::with_cookie_note(&plain, note))
+                    }
+                };
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                if probe_tx.send((generation, outcome)).is_ok() {
                     waker();
                 }
             }
@@ -261,6 +337,84 @@ fn plain_outcome(raw: Result<ResolvedMedia, String>, has_cookies: bool) -> Resol
 }
 
 fn run_resolve(exe: &std::path::Path, url: &str, cookies: Option<&std::path::Path>, shutdown: &AtomicBool) -> Result<ResolvedMedia, String> {
+    let parsed = run_dump(exe, url, cookies, shutdown)?;
+    ResolvedMedia::from_dump(&parsed)
+}
+
+/// Probe a link for a through-me swap (Dart `probeLink` +
+/// `LinkRelayMedia.open`, link_probe.dart:207-268,502-523): a
+/// media-file URL is one track read as-is (its size probed by a
+/// range GET here on the worker); a page goes through yt-dlp's
+/// info and its picked relay tracks, each size from the format's
+/// `filesize` when given, else the same range probe. Pieces
+/// tracks are reported (the swapper refuses them this slice).
+fn run_probe(exe: &std::path::Path, url: &str, cookies: Option<&std::path::Path>, shutdown: &AtomicBool) -> Result<ProbedLink, String> {
+    if !starsync_core::is_page_url(url) {
+        // A media file: its size is the range probe's answer
+        // (Dart's LinkProbe.file size, link_probe.dart:234-236).
+        let src = HttpRangeSource::new(url.to_owned(), Vec::new());
+        let size = src.len();
+        return Ok(ProbedLink {
+            title: String::new(),
+            duration: None,
+            is_live: false,
+            tracks: vec![ProbedTrack {
+                kind: String::new(),
+                url: url.to_owned(),
+                headers: Vec::new(),
+                chunk_size: None,
+                size,
+                is_pieces: false,
+            }],
+        });
+    }
+    let parsed = run_dump(exe, url, cookies, shutdown)?;
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| "unreadable yt-dlp output: not an object".to_owned())?;
+    let info = starsync_core::YtDlpInfo::parse(obj)?;
+    let mut tracks = Vec::with_capacity(info.tracks.len());
+    for track in &info.tracks {
+        let format = &track.format;
+        let chunk = format.chunk_size.filter(|n| *n > 0).map(|n| n as u64);
+        // The authoritative size is the range probe's (Dart reads
+        // sizes at the swap check, session_coordinator.dart:1705);
+        // yt-dlp's exact `filesize` is only the fallback metadata
+        // when the probe cannot tell — never `filesize_approx`,
+        // and serving re-probes regardless (HttpRangeSource.len).
+        let size = if format.is_pieces() {
+            None
+        } else {
+            let src = HttpRangeSource::with_chunk(
+                format.url.clone(),
+                format.headers.clone(),
+                chunk,
+            );
+            src.len().or_else(|| {
+                format
+                    .filesize
+                    .filter(|n| *n > 0)
+                    .map(|n| n as u64)
+            })
+        };
+        tracks.push(ProbedTrack {
+            kind: track.kind.clone(),
+            url: format.url.clone(),
+            headers: format.headers.clone(),
+            chunk_size: chunk,
+            size,
+            is_pieces: format.is_pieces(),
+        });
+    }
+    Ok(ProbedLink {
+        title: info.title.clone(),
+        duration: info.duration,
+        is_live: info.is_live,
+        tracks,
+    })
+}
+
+fn run_dump(exe: &std::path::Path, url: &str, cookies: Option<&std::path::Path>, shutdown: &AtomicBool) -> Result<serde_json::Value, String> {
     let args = resolve_args(url, cookies);
     let mut child: Child = Command::new(exe)
         .args(&args)
@@ -304,7 +458,7 @@ fn run_resolve(exe: &std::path::Path, url: &str, cookies: Option<&std::path::Pat
     }
     let parsed: serde_json::Value =
         serde_json::from_slice(&out).map_err(|e| format!("unreadable yt-dlp output: {e}"))?;
-    ResolvedMedia::from_dump(&parsed)
+    Ok(parsed)
 }
 
 fn read_all<R: Read>(mut pipe: R) -> Vec<u8> {

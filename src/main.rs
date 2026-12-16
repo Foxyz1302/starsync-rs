@@ -150,6 +150,11 @@ fn setup(s: &mut State, waker: Waker) {
     s.waker = Some(waker.clone());
     s.audio_flag = audio;
     s.settings = state::ConnectSettings::load_default();
+    // Spike wiring (like the env auto-join): put this file up
+    // relayed once online, for the two-process relay-source check.
+    s.put_up_pending = std::env::var("STARSYNC_PUT_UP_FILE")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
     s.prefill_from_settings();
     s.identity = Some(IdentityStore::load_default());
     if let Some(source) = plan.clip.clone() {
@@ -321,6 +326,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         s.session = session_slot;
         s.sync_chat_seen();
+        // Relay-source side: the env put-up fires once online; the
+        // coordinator's serve/stop actions drive the source
+        // channel; its events ride the status note.
+        s.put_up_file_if_ready();
+        s.poll_link_probes();
+        s.drain_source_actions();
+        s.poll_source_events();
         tx.wake_after(Duration::from_millis(250));
         if drain_changed || !out_msgs.is_empty() {
             changed = true;
@@ -1116,21 +1128,168 @@ mod tests {
     }
 
     #[test]
-    fn change_video_sends_swap_with_the_url() {
+    fn open_file_button_mounts_and_file_swap_sends_relay_shape() {
         use starsync_core::ClientMsg;
         let rec = RecordingLink::default();
         let mut rt = online_runtime(&rec);
         tap(&mut rt, "change-video");
         assert!(rt.find("swap-url").is_some());
+        assert!(rt.find("open-file").is_some(), "the sanctioned Open file button in the swap row");
+        tap(&mut rt, "open-file");
+        let (_, options) = rt.file_dialog().expect("the press asked for a file dialog");
+        assert_eq!(options.title, "Open file");
+        rt.resolve_file_dialog(None).unwrap();
+        frames(&mut rt, 2);
+
+        let path = std::env::temp_dir().join(format!("starsync-open-file-test-{}", std::process::id()));
+        std::fs::write(&path, b"clip-bytes").unwrap();
+        rt.state.swap_file_path(&path);
+        frames(&mut rt, 4);
+        let _ = std::fs::remove_file(&path);
+        let sent = rec.sent();
+        let swap = sent.iter().find_map(|m| match m {
+            ClientMsg::Swap(s) if s.media.name == format!("starsync-open-file-test-{}", std::process::id()) => Some(s),
+            _ => None,
+        });
+        let swap = swap.expect("file swap sent");
+        assert_eq!(swap.media.size, 10);
+        assert_eq!(
+            serde_json::to_value(swap.media.relay.as_ref().unwrap()).unwrap(),
+            serde_json::json!({})
+        );
+        assert!(swap.media.url.is_none(), "a relayed file swap carries no url");
+    }
+
+    #[test]
+    fn env_put_up_file_fires_once_online() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        // Not online/tokenless: nothing fires (a fresh State).
+        let mut bare = State::default();
+        bare.put_up_pending = Some("/media/clip.mp4".to_owned());
+        bare.swap_file_path(std::path::Path::new("/media/clip.mp4"));
+        assert!(bare.put_up_pending.is_some(), "still pending without a session");
+        bare.put_up_file_if_ready();
+        assert!(bare.put_up_pending.is_some(), "not fired before welcome");
+
+        let path = std::env::temp_dir().join(format!("starsync-putup-test-{}", std::process::id()));
+        std::fs::write(&path, b"putup").unwrap();
+        rt.state.put_up_pending = Some(path.to_string_lossy().into_owned());
+        rt.state.put_up_file_if_ready();
+        assert!(rt.state.put_up_pending.is_none(), "fired once");
+        frames(&mut rt, 4);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Swap(s) if s.media.relay.is_some() && s.media.url.is_none()
+            )),
+            "relayed put-up swap sent: {:?}",
+            rec.sent()
+        );
+    }
+
+    #[test]
+    fn change_video_with_others_present_probes_and_swaps_relayed() {
+        // Others are present in online_runtime, so Dart's picker
+        // default applies: through me. The link is probed first
+        // (scripted here), then goes up relayed with no url.
+        use media::{ProbedLink, ProbedTrack};
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.state.sync.as_mut().unwrap().opener = Box::new(media::FakeOpener::new().outcome_probed(
+            "https://example.org/new-ep.mkv",
+            ProbedLink {
+                title: "new-ep.mkv".to_owned(),
+                duration: None,
+                is_live: false,
+                tracks: vec![ProbedTrack {
+                    kind: String::new(),
+                    url: "https://example.org/new-ep.mkv".to_owned(),
+                    headers: vec![],
+                    chunk_size: None,
+                    size: Some(10),
+                    is_pieces: false,
+                }],
+            },
+        ));
+        tap(&mut rt, "change-video");
+        assert!(rt.find("swap-url").is_some());
         rt.state.swap_url_text = rune::TextEdit::new("https://example.org/new-ep.mkv");
         tap(&mut rt, "swap-open");
+        frames(&mut rt, 6);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Swap(s)
+                    if s.media.url.is_none()
+                        && s.media.relay.is_some()
+                        && s.media.name == "new-ep.mkv"
+                        && s.media.size == 10
+            )),
+            "relayed swap sent after the probe: {:?}",
+            rec.sent()
+        );
+    }
+
+    #[test]
+    fn probe_failure_sends_no_swap_and_live_goes_direct() {
+        use media::{ProbedLink, ProbedTrack};
+        use starsync_core::ClientMsg;
+        // Failure: no swap, plain-words note (Dart returns the error).
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.state.sync.as_mut().unwrap().opener = Box::new(
+            media::FakeOpener::new()
+                .outcome_probe_failed("https://site/watch", "Not a video page yt-dlp knows"),
+        );
+        rt.state.swap_url_text = rune::TextEdit::new("https://site/watch");
+        rt.state.submit_swap();
+        frames(&mut rt, 4);
+        assert!(
+            !rec.sent().iter().any(|m| matches!(m, ClientMsg::Swap(_))),
+            "no swap on probe failure: {:?}",
+            rec.sent()
+        );
+        assert!(
+            rt.state
+                .source_note
+                .as_deref()
+                .is_some_and(|n| n.contains("cannot pass this on")),
+            "note: {:?}",
+            rt.state.source_note
+        );
+
+        // Live: direct swap with the URL, never relayed.
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.state.sync.as_mut().unwrap().opener = Box::new(media::FakeOpener::new().outcome_probed(
+            "https://site/live",
+            ProbedLink {
+                title: "Live".to_owned(),
+                duration: None,
+                is_live: true,
+                tracks: vec![ProbedTrack {
+                    kind: "video".to_owned(),
+                    url: "https://cdn/live".to_owned(),
+                    headers: vec![],
+                    chunk_size: None,
+                    size: None,
+                    is_pieces: false,
+                }],
+            },
+        ));
+        rt.state.swap_url_text = rune::TextEdit::new("https://site/live");
+        rt.state.submit_swap();
         frames(&mut rt, 4);
         assert!(
             rec.sent().iter().any(|m| matches!(
                 m,
-                ClientMsg::Swap(s) if s.media.url.as_deref() == Some("https://example.org/new-ep.mkv")
+                ClientMsg::Swap(s) if s.media.url.as_deref() == Some("https://site/live")
             )),
-            "swap sent: {:?}",
+            "live went direct: {:?}",
             rec.sent()
         );
     }

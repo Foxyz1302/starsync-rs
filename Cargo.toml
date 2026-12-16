@@ -17,6 +17,9 @@ mpv-session = { path = "shared/mpv-session" }
 starsync-core = { path = "core" }
 serde_json = "1"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+# Blocking HTTP for relay-source range reads (docs/notes/2026-12-16-rust-libs-net.md):
+# rustls + webpki-roots only (no platform-verifier, no gzip/json extras).
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 which = "8.0.7"
 
 [profile.dev]

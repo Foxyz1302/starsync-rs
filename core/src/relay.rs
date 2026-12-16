@@ -15,7 +15,10 @@
 //! host raw, media_plan.dart:49): a bare IPv6 host is bracketed so the
 //! URL parses at all. A host already bracketed stays as written.
 
-use crate::protocol::RelayTrackSpec;
+use serde_json::{Map as JsonMap, Value};
+
+use crate::constants::CloseCodes;
+use crate::protocol::{MediaRelay, RelayTrackSpec};
 use crate::yt_dlp::mpv_edl;
 
 /// The one server session id clients use (see the module docs).
@@ -161,6 +164,413 @@ pub fn relay_url(
         token
     );
     relay_viewer_url(&base, name, tracks)
+}
+
+// ---------------------------------------------------------------------------
+// The source channel (`ws://<host>/r/<sid>/<token>/source`): this member
+// serving its media's bytes to the server's buffer. Frames mirror Dart
+// `RelaySource` (relay.dart:20-31, 336-560) and the server's expectations
+// (`relay_routes.dart` `_infoTracks` :357-377, `_matches` :148-154,
+// close codes 4001/4002/4003, `relayStopCodes` relay.dart:343):
+//
+//   source -> server  {"t":"info","size":N}                 one track
+//                     {"t":"info","tracks":[{"kind":"video","size":N},...]}
+//                     binary [u32 BE pull id][bytes]        in order per pull
+//                     {"t":"end","id":1} / {"t":"fail","id":1,"reason":"..."}
+//   server -> source  {"t":"pull","id":1,"track":0,"start":0,"end":N}
+//                                                         bytes start..end
+//                       {"t":"pull","id":2,"track":0,"piece":17}  (pieces:
+//                                                         deferred, parsed
+//                                                         but not served)
+//                     {"t":"ack","id":1,"n":65536}          n bytes arrived
+//                     {"t":"cancel","id":1}                 stop this pull
+//
+// The `info` also carries the optional `name` and `duration` (Dart
+// `RelaySource.start`, relay.dart:399-404: name only when non-empty,
+// duration only when > 0 and finite) so the server recognises a re-dial
+// after a drop — with the identical `info` — as the same media.
+// Pieces tracks (`"as":"pieces"` + a piece list) are deferred to a later
+// slice; this module validates and frames byte tracks only.
+
+/// Close codes after which a source stops for good (Dart
+/// `relayStopCodes`, relay.dart:343): not the source (4001), another
+/// media than the relay's (4002), replaced by a newer channel (4003).
+pub const RELAY_STOP_CODES: [i64; 3] = [
+    CloseCodes::RELAY_NOT_SOURCE,
+    CloseCodes::RELAY_OTHER_MEDIA,
+    CloseCodes::RELAY_REPLACED,
+];
+
+/// Whether [code] ends a source for good instead of a reconnect
+/// (relay.dart:427-432).
+pub fn is_relay_stop_code(code: i64) -> bool {
+    RELAY_STOP_CODES.contains(&code)
+}
+
+/// One byte track as a source describes it in `info` (relay_routes.dart
+/// `_TrackInfo` / `_infoTracks`): its `kind` (`"video"`/`"audio"`, empty
+/// for the single-file form) and its byte `size`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceTrackInfo {
+    pub kind: String,
+    pub size: u64,
+}
+
+impl SourceTrackInfo {
+    pub fn new(kind: &str, size: u64) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            size,
+        }
+    }
+}
+
+/// A source's `info` frame: its byte tracks plus the optional `name` /
+/// `duration` (seconds; 0 = unknown). One track goes out in the single
+/// form `{"t":"info","size":N}` (relay.dart:401).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceInfo {
+    pub tracks: Vec<SourceTrackInfo>,
+    pub name: String,
+    pub duration: f64,
+}
+
+impl SourceInfo {
+    /// One file of [size] bytes.
+    pub fn single(size: u64, name: &str, duration: f64) -> Self {
+        Self {
+            tracks: vec![SourceTrackInfo::new("", size)],
+            name: name.to_owned(),
+            duration,
+        }
+    }
+
+    /// Several tracks ([SourceTrackInfo] each with a `video`/`audio`
+    /// kind and size).
+    pub fn tracks(tracks: Vec<SourceTrackInfo>, name: &str, duration: f64) -> Self {
+        Self {
+            tracks,
+            name: name.to_owned(),
+            duration,
+        }
+    }
+
+    /// The server's `_infoTracks` rules (relay_routes.dart:357-377):
+    /// every size > 0; the tracks form holds 1..=[`MediaRelay::MAX_TRACKS`]
+    /// entries whose kinds are `video`/`audio`. The single form carries
+    /// no kind. Pieces tracks are deferred, so no `as` here.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.tracks.is_empty() {
+            return Err("info names no tracks".to_owned());
+        }
+        if self.tracks.iter().any(|t| t.size == 0) {
+            return Err("info track size must be > 0".to_owned());
+        }
+        if self.tracks.len() == 1 {
+            return Ok(());
+        }
+        if self.tracks.len() > MediaRelay::MAX_TRACKS {
+            return Err("info has too many tracks".to_owned());
+        }
+        if self.tracks.iter().any(|t| !MediaRelay::TRACK_KINDS.contains(&t.kind.as_str())) {
+            return Err("info track kind must be video or audio".to_owned());
+        }
+        Ok(())
+    }
+
+    /// The `info` frame as JSON (relay.dart:399-404; `name`/`duration`
+    /// only when Dart would send them).
+    pub fn to_frame_json(&self) -> Result<Value, String> {
+        self.validate()?;
+        let mut map = JsonMap::new();
+        map.insert("t".to_owned(), Value::String("info".to_owned()));
+        if self.tracks.len() == 1 {
+            map.insert("size".to_owned(), Value::from(self.tracks[0].size));
+        } else {
+            let tracks: Vec<Value> = self
+                .tracks
+                .iter()
+                .map(|t| {
+                    let mut m = JsonMap::new();
+                    m.insert("kind".to_owned(), Value::String(t.kind.clone()));
+                    m.insert("size".to_owned(), Value::from(t.size));
+                    Value::Object(m)
+                })
+                .collect();
+            map.insert("tracks".to_owned(), Value::Array(tracks));
+        }
+        if !self.name.is_empty() {
+            map.insert("name".to_owned(), Value::String(self.name.clone()));
+        }
+        if self.duration > 0.0 && self.duration.is_finite() {
+            map.insert(
+                "duration".to_owned(),
+                serde_json::Number::from_f64(self.duration)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null),
+            );
+        }
+        Ok(Value::Object(map))
+    }
+
+    /// The `info` frame as wire text.
+    pub fn to_json_text(&self) -> Result<String, String> {
+        let value = self.to_frame_json()?;
+        serde_json::to_string(&value).map_err(|e| e.to_string())
+    }
+
+    /// Parses an `info` frame the server's way (`_infoTracks` +
+    /// `_sourceInfo`, relay_routes.dart:345-377): `size` > 0 for the
+    /// single form, else `tracks[]` with valid kinds and sizes > 0;
+    /// `name` a string, `duration` a finite positive number, else
+    /// dropped. `None` when malformed (pieces forms included: deferred).
+    pub fn from_frame_json(map: &JsonMap<String, Value>) -> Option<SourceInfo> {
+        if map.get("t").and_then(Value::as_str) != Some("info") {
+            return None;
+        }
+        let tracks = if let Some(size) = map.get("size").and_then(Value::as_u64) {
+            if size == 0 {
+                return None;
+            }
+            vec![SourceTrackInfo::new("", size)]
+        } else {
+            let list = map.get("tracks")?.as_array()?;
+            if list.is_empty() || list.len() > MediaRelay::MAX_TRACKS {
+                return None;
+            }
+            let mut out = Vec::with_capacity(list.len());
+            for entry in list {
+                let m = entry.as_object()?;
+                let kind = m.get("kind").and_then(Value::as_str)?;
+                if !MediaRelay::TRACK_KINDS.contains(&kind) {
+                    return None;
+                }
+                if m.get("as").is_some() && m.get("as") != Some(&Value::String("bytes".to_owned())) {
+                    return None; // pieces: deferred
+                }
+                let size = m.get("size")?.as_u64()?;
+                if size == 0 {
+                    return None;
+                }
+                out.push(SourceTrackInfo::new(kind, size));
+            }
+            out
+        };
+        let info = SourceInfo {
+            tracks,
+            name: map
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            duration: map
+                .get("duration")
+                .and_then(Value::as_f64)
+                .filter(|d| *d > 0.0 && d.is_finite())
+                .unwrap_or(0.0),
+        };
+        info.validate().ok()?;
+        Some(info)
+    }
+
+    /// Whether these tracks are the ones a swap named (`_matches`,
+    /// relay_routes.dart:148-154, byte tracks only): the buffer count
+    /// the swap's `tracks` imply (one for a single file) and byte
+    /// buffers throughout. A mismatch is why the server closes a
+    /// source with 4001 — the `info` must match the swap.
+    pub fn matches_swap_tracks(&self, swap_tracks: &[RelayTrackSpec]) -> bool {
+        let buffers = if MediaRelay::valid_tracks(swap_tracks) {
+            swap_tracks.len()
+        } else {
+            1
+        };
+        self.tracks.len() == buffers && swap_tracks.iter().all(|t| !t.pieces)
+    }
+
+    /// The swap `tracks` these infos imply (relay_routes.dart
+    /// `_specsOf` :141-144, byte tracks): empty for one file.
+    pub fn swap_track_specs(&self) -> Vec<RelayTrackSpec> {
+        if self.tracks.len() == 1 {
+            return Vec::new();
+        }
+        self.tracks
+            .iter()
+            .map(|t| RelayTrackSpec::new(if t.kind == "audio" { "audio" } else { "video" }, false))
+            .collect()
+    }
+}
+
+/// One text frame of the source channel (relay.dart:20-31). `Info` is
+/// what this client sends; `Pull`/`Ack`/`Cancel` come from the server;
+/// `End`/`Fail` close a pull.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SourceFrame {
+    Info(SourceInfo),
+    /// Bytes `start..=end` of `track`, or one whole `piece` of it
+    /// (pieces serving deferred; the frame still parses).
+    Pull {
+        id: u32,
+        track: usize,
+        start: u64,
+        end: u64,
+        piece: Option<i64>,
+    },
+    /// `n` bytes of pull `id` arrived at the server (flow control).
+    Ack { id: u32, n: u64 },
+    /// Stop serving pull `id`.
+    Cancel { id: u32 },
+    /// Pull `id` complete.
+    End { id: u32 },
+    /// Pull `id` cannot be read, with the reason in plain words.
+    Fail { id: u32, reason: String },
+}
+
+fn frame_id(map: &JsonMap<String, Value>) -> Option<u32> {
+    // Dart reads `j['id'] is int`; ids are the server's counter (≥ 1).
+    map.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
+}
+
+/// Parses one source-channel text frame as Dart's `_onText` does
+/// (relay.dart:458-495): unparseable frames, a missing/non-integer
+/// `id`, an out-of-range `track`, or a malformed range read as `None`
+/// and are ignored. Byte-range validation against a track's size is
+/// the serving side's, not the parser's.
+pub fn parse_source_frame(text: &str) -> Option<SourceFrame> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let map = value.as_object()?;
+    let id = frame_id(map);
+    match map.get("t").and_then(Value::as_str)? {
+        "info" => SourceInfo::from_frame_json(map).map(SourceFrame::Info),
+        "pull" => {
+            let id = id?;
+            let track = match map.get("track") {
+                None | Some(Value::Null) => 0usize,
+                Some(v) => usize::try_from(v.as_u64()?).ok()?,
+            };
+            let piece = match map.get("piece") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_i64()?),
+            };
+            if piece.is_some() {
+                let piece = piece.unwrap();
+                if piece < 0 {
+                    return None;
+                }
+                return Some(SourceFrame::Pull {
+                    id,
+                    track,
+                    start: 0,
+                    end: 0,
+                    piece: Some(piece),
+                });
+            }
+            let start = map.get("start")?.as_u64()?;
+            let end = map.get("end")?.as_u64()?;
+            if end < start {
+                return None;
+            }
+            Some(SourceFrame::Pull {
+                id,
+                track,
+                start,
+                end,
+                piece: None,
+            })
+        }
+        "ack" => {
+            let id = id?;
+            let n = map.get("n")?.as_u64()?;
+            Some(SourceFrame::Ack { id, n })
+        }
+        "cancel" => Some(SourceFrame::Cancel { id: id? }),
+        "end" => Some(SourceFrame::End { id: id? }),
+        "fail" => Some(SourceFrame::Fail {
+            id: id?,
+            reason: map
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        }),
+        _ => None,
+    }
+}
+
+/// The wire JSON of [frame] (pulls are built by the server; a `Pull`
+/// built here is for tests/tools). `Err` when an `Info` is invalid.
+pub fn source_frame_json(frame: &SourceFrame) -> Result<Value, String> {
+    let mut map = JsonMap::new();
+    let put_id = |map: &mut JsonMap<String, Value>, id: u32| {
+        map.insert("id".to_owned(), Value::from(id));
+    };
+    match frame {
+        SourceFrame::Info(info) => return info.to_frame_json(),
+        SourceFrame::Pull {
+            id,
+            track,
+            start,
+            end,
+            piece,
+        } => {
+            map.insert("t".to_owned(), Value::String("pull".to_owned()));
+            put_id(&mut map, *id);
+            if *track != 0 || piece.is_some() {
+                map.insert("track".to_owned(), Value::from(*track as u64));
+            }
+            match piece {
+                Some(piece) => {
+                    map.insert("piece".to_owned(), Value::from(*piece));
+                }
+                None => {
+                    map.insert("start".to_owned(), Value::from(*start));
+                    map.insert("end".to_owned(), Value::from(*end));
+                }
+            }
+        }
+        SourceFrame::Ack { id, n } => {
+            map.insert("t".to_owned(), Value::String("ack".to_owned()));
+            put_id(&mut map, *id);
+            map.insert("n".to_owned(), Value::from(*n));
+        }
+        SourceFrame::Cancel { id } => {
+            map.insert("t".to_owned(), Value::String("cancel".to_owned()));
+            put_id(&mut map, *id);
+        }
+        SourceFrame::End { id } => {
+            map.insert("t".to_owned(), Value::String("end".to_owned()));
+            put_id(&mut map, *id);
+        }
+        SourceFrame::Fail { id, reason } => {
+            map.insert("t".to_owned(), Value::String("fail".to_owned()));
+            put_id(&mut map, *id);
+            map.insert("reason".to_owned(), Value::String(reason.clone()));
+        }
+    }
+    Ok(Value::Object(map))
+}
+
+/// [frame] as wire text.
+pub fn source_frame_text(frame: &SourceFrame) -> Result<String, String> {
+    serde_json::to_string(&source_frame_json(frame)?).map_err(|e| e.to_string())
+}
+
+/// One binary relay frame: 4-byte big-endian pull id, then payload
+/// (Dart `encodeRelayFrame`, relay.dart:65-70).
+pub fn encode_binary_frame(id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Splits one binary relay frame (Dart `decodeRelayFrame`,
+/// relay.dart:72-75): the pull id and the payload view.
+pub fn decode_binary_frame(frame: &[u8]) -> Result<(u32, &[u8]), String> {
+    if frame.len() < 4 {
+        return Err("short relay frame".to_owned());
+    }
+    let id = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    Ok((id, &frame[4..]))
 }
 
 #[cfg(test)]
@@ -332,5 +742,200 @@ mod tests {
             hosted_file_url(HOST, PORT, "other", TOK, "f"),
             "http://srv.example:8080/m/other/tok1/f"
         );
+    }
+
+    #[test]
+    fn info_single_form_matches_dart_and_the_server() {
+        // Dart RelaySource.start (relay.dart:399-404): one track is
+        // {"t":"info","size":N}; name/duration only when given.
+        let info = SourceInfo::single(1234, "Ep 06.mkv", 95.5);
+        assert_eq!(
+            info.to_frame_json().unwrap(),
+            json!({"t":"info","size":1234,"name":"Ep 06.mkv","duration":95.5})
+        );
+        let bare = SourceInfo::single(7, "", 0.0);
+        assert_eq!(bare.to_frame_json().unwrap(), json!({"t":"info","size":7}));
+        let infinite = SourceInfo::single(7, "x", f64::INFINITY);
+        assert_eq!(
+            infinite.to_frame_json().unwrap(),
+            json!({"t":"info","size":7,"name":"x"}),
+            "a non-finite duration is dropped, as Dart's isFinite check"
+        );
+        // The server's parse (relay_routes _infoTracks): same shape back.
+        assert_eq!(
+            SourceInfo::from_frame_json(json!({"t":"info","size":1234,"name":"Ep 06.mkv","duration":95.5}).as_object().unwrap()),
+            Some(info)
+        );
+        assert_eq!(
+            parse_source_frame(r#"{"t":"info","size":7}"#),
+            Some(SourceFrame::Info(SourceInfo::single(7, "", 0.0)))
+        );
+    }
+
+    #[test]
+    fn info_tracks_form_and_swap_matching() {
+        // {"t":"info","tracks":[{"kind":"video","size":N},...]}.
+        let info = SourceInfo::tracks(
+            vec![SourceTrackInfo::new("video", 100), SourceTrackInfo::new("audio", 25)],
+            "Page",
+            0.0,
+        );
+        assert_eq!(
+            info.to_frame_json().unwrap(),
+            json!({"t":"info","tracks":[{"kind":"video","size":100},{"kind":"audio","size":25}],"name":"Page"})
+        );
+        // _specsOf: several -> their specs; one file -> [] (one buffer).
+        assert_eq!(
+            info.swap_track_specs(),
+            vec![RelayTrackSpec::new("video", false), RelayTrackSpec::new("audio", false)]
+        );
+        assert!(SourceInfo::single(9, "", 0.0).swap_track_specs().is_empty());
+        // _matches against the swap's tracks: a mismatch is the 4001 case.
+        let specs = vec![RelayTrackSpec::new("video", false), RelayTrackSpec::new("audio", false)];
+        assert!(info.matches_swap_tracks(&specs));
+        assert!(!info.matches_swap_tracks(&[]), "two tracks cannot match a one-file swap");
+        assert!(SourceInfo::single(9, "", 0.0).matches_swap_tracks(&[]));
+        assert!(!SourceInfo::single(9, "", 0.0).matches_swap_tracks(&specs));
+        assert_eq!(
+            SourceInfo::from_frame_json(
+                json!({"t":"info","tracks":[{"kind":"video","size":100},{"kind":"audio","size":25}]})
+                    .as_object()
+                    .unwrap()
+            ),
+            Some(SourceInfo::tracks(
+                vec![SourceTrackInfo::new("video", 100), SourceTrackInfo::new("audio", 25)],
+                "",
+                0.0
+            ))
+        );
+    }
+
+    #[test]
+    fn info_validation_rejects_what_the_server_rejects() {
+        // _infoTracks (relay_routes.dart:357-377): size <= 0, empty or
+        // over-long tracks, unknown kinds are malformed -> 4001.
+        for bad in [
+            SourceInfo::single(0, "", 0.0),
+            SourceInfo::tracks(vec![], "", 0.0),
+            SourceInfo::tracks(vec![SourceTrackInfo::new("video", 0), SourceTrackInfo::new("audio", 1)], "", 0.0),
+            SourceInfo::tracks(vec![SourceTrackInfo::new("subs", 1), SourceTrackInfo::new("audio", 1)], "", 0.0),
+            SourceInfo::tracks(
+                (0..5).map(|_| SourceTrackInfo::new("video", 1)).collect(),
+                "",
+                0.0,
+            ),
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+            assert!(bad.to_frame_json().is_err(), "{bad:?}");
+        }
+        for text in [
+            r#"{"t":"info","size":0}"#,
+            r#"{"t":"info","size":-1}"#,
+            r#"{"t":"info"}"#,
+            r#"{"t":"info","tracks":[]}"#,
+            r#"{"t":"info","tracks":[{"kind":"subs","size":1}]}"#,
+            r#"{"t":"info","tracks":[{"kind":"video","size":0}]}"#,
+            r#"{"t":"info","tracks":[{"kind":"video","as":"pieces","pieces":[{"d":1.0}]}]}"#,
+        ] {
+            assert_eq!(parse_source_frame(text), None, "{text}");
+        }
+        // Four tracks is the server's cap, still fine.
+        let four = SourceInfo::tracks(
+            (0..4).map(|_| SourceTrackInfo::new("audio", 1)).collect(),
+            "",
+            0.0,
+        );
+        assert!(four.validate().is_ok());
+    }
+
+    #[test]
+    fn binary_frame_is_u32_big_endian_pull_id_then_bytes() {
+        // Dart encodeRelayFrame/decodeRelayFrame (relay.dart:64-75).
+        assert_eq!(encode_binary_frame(0x0102_0304, b"ab"), vec![1, 2, 3, 4, b'a', b'b']);
+        assert_eq!(encode_binary_frame(0, &[]), vec![0, 0, 0, 0]);
+        let frame = encode_binary_frame(258, &[9, 8, 7]);
+        assert_eq!(decode_binary_frame(&frame), Ok((258, &[9, 8, 7][..])));
+        assert_eq!(decode_binary_frame(&frame[..3]), Err("short relay frame".to_owned()));
+        assert_eq!(decode_binary_frame(&[]), Err("short relay frame".to_owned()));
+    }
+
+    #[test]
+    fn source_frames_parse_and_build_like_the_wire() {
+        // Server -> source (relay.dart:27-31; relay_buffer.dart pull/ack).
+        assert_eq!(
+            parse_source_frame(r#"{"t":"pull","id":1,"start":0,"end":99}"#),
+            Some(SourceFrame::Pull {
+                id: 1,
+                track: 0,
+                start: 0,
+                end: 99,
+                piece: None
+            })
+        );
+        assert_eq!(
+            parse_source_frame(r#"{"t":"pull","id":2,"track":1,"start":5,"end":6}"#),
+            Some(SourceFrame::Pull {
+                id: 2,
+                track: 1,
+                start: 5,
+                end: 6,
+                piece: None
+            })
+        );
+        assert_eq!(
+            parse_source_frame(r#"{"t":"pull","id":3,"track":0,"piece":17}"#),
+            Some(SourceFrame::Pull {
+                id: 3,
+                track: 0,
+                start: 0,
+                end: 0,
+                piece: Some(17)
+            }),
+            "a piece pull parses (serving pieces is deferred)"
+        );
+        assert_eq!(parse_source_frame(r#"{"t":"ack","id":1,"n":65536}"#), Some(SourceFrame::Ack { id: 1, n: 65536 }));
+        assert_eq!(parse_source_frame(r#"{"t":"cancel","id":1}"#), Some(SourceFrame::Cancel { id: 1 }));
+        // Source -> server closers.
+        assert_eq!(
+            source_frame_json(&SourceFrame::End { id: 1 }).unwrap(),
+            json!({"t":"end","id":1})
+        );
+        assert_eq!(
+            source_frame_json(&SourceFrame::Fail {
+                id: 1,
+                reason: "nope".to_owned()
+            })
+            .unwrap(),
+            json!({"t":"fail","id":1,"reason":"nope"})
+        );
+        assert_eq!(
+            parse_source_frame(r#"{"t":"end","id":1}"#),
+            Some(SourceFrame::End { id: 1 })
+        );
+        // Dart _onText ignores: no/invalid id, bad ranges, unknown t.
+        for text in [
+            r#"{"t":"pull","start":0,"end":1}"#,
+            r#"{"t":"pull","id":"1","start":0,"end":1}"#,
+            r#"{"t":"pull","id":1,"start":5,"end":4}"#,
+            r#"{"t":"pull","id":1,"track":-1,"start":0,"end":1}"#,
+            r#"{"t":"pull","id":1,"piece":-1}"#,
+            r#"{"t":"ack","id":1}"#,
+            r#"{"t":"bogus","id":1}"#,
+            "not json",
+            r#"{"id":1}"#,
+        ] {
+            assert_eq!(parse_source_frame(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn relay_stop_codes_are_4001_4002_4003() {
+        assert_eq!(RELAY_STOP_CODES, [4001, 4002, 4003]);
+        for code in RELAY_STOP_CODES {
+            assert!(is_relay_stop_code(code));
+        }
+        for code in [1000, 1006, 4010, 0] {
+            assert!(!is_relay_stop_code(code), "{code} reconnects");
+        }
     }
 }

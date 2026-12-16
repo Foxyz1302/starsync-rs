@@ -20,18 +20,27 @@
 //! connection each drain; the member token arrives with `welcome` and
 //! rotates with it, so URLs are built at open time from both.
 //!
-//! Remainders (documented, next slices): the source side of the media
-//! pipeline (this member serving its file/link/Jellyfin item, own
-//! accounts), live-stream follow (`_applyLive`), relay recovery
-//! (`media.recover` beyond the source-gone note), server-restart media
-//! restore (`_beginRestore`), out-member unload (`_holdForOut`),
-//! watch/Jellyfin progress reporters, AFK watching.
+//! The source side: this member's file/link swaps go up relayed
+//! (the swap names no URL/path), the state claiming this member as
+//! the relay's source activates its origin (own playback reads the
+//! file/link itself), and serve/stop actions are drained for the
+//! app's source channel (`media::relay_source`). Jellyfin origins
+//! and server-restart restore (`resumeAs`) are later slices.
+//!
+//! Remainders (documented, next slices): Jellyfin own accounts,
+//! live-stream follow (`_applyLive`), relay recovery
+//! (`media.recover` beyond the source-gone note), server-restart
+//! media restore (`_beginRestore`), out-member unload
+//! (`_holdForOut`), watch/Jellyfin progress reporters, AFK watching.
 //!
 //! All clocks are injected local epoch ms; server-clock math goes
 //! through core `ClockSync`/`server_position_at`.
 
 use starsync_core::constants::MAX_MEMBER_ERROR_LENGTH;
-use starsync_core::media_plan::{ServerEndpoint, ViewerPlanInput, ViewerSource, plan_viewer_media};
+use starsync_core::media_plan::{
+    MediaOrigin, ServerEndpoint, ViewerPlanInput, ViewerSource, alone_in, file_swap_decision,
+    link_swap_decision, plan_viewer_media,
+};
 use starsync_core::state_diff::{local_play_allowed, server_position_at};
 use starsync_core::user_seek::flush_position;
 use starsync_core::{
@@ -41,6 +50,24 @@ use starsync_core::{
 };
 
 use super::link::LinkEvent;
+
+/// What this member must do about serving its media through the
+/// server's relay buffer (Dart `RelayFeeder.serve/stop` in
+/// `switchTo`, media_pipeline.dart:429-450): started when a state
+/// claims this member's own file/link origin for a new media id,
+/// stopped when the media changes, goes away, or this member swaps
+/// something else. The app drains these after each coordinator
+/// drain and drives the source channel (`media::relay_source`)
+/// from them — the coordinator itself holds no sockets.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SourceAction {
+    Start {
+        origin: MediaOrigin,
+        name: String,
+        duration: f64,
+    },
+    Stop,
+}
 
 /// The player, as the coordinator needs it (Dart `playback`).
 /// `is_playing` mirrors Dart's `playback.playing` (used by the
@@ -129,6 +156,15 @@ pub struct Coordinator {
     feed_after: i64,
     last_ping_at: Option<i64>,
     last_report_at: Option<i64>,
+    /// This member's swap origin, set at its relayed swap, claimed
+    /// by the state that names it as the relay's source (Dart
+    /// `_pendingOrigin`/`_activeOrigin`, media_pipeline.dart:385-418).
+    pending_origin: Option<MediaOrigin>,
+    active_origin: Option<(i64, MediaOrigin)>,
+    /// Media id this member is serving (a Start was emitted for it
+    /// and no Stop since).
+    serving_media_id: Option<i64>,
+    source_actions: Vec<SourceAction>,
 }
 
 impl Default for Coordinator {
@@ -161,6 +197,10 @@ impl Coordinator {
             feed_after: 0,
             last_ping_at: None,
             last_report_at: None,
+            pending_origin: None,
+            active_origin: None,
+            serving_media_id: None,
+            source_actions: Vec::new(),
         }
     }
 
@@ -440,12 +480,28 @@ impl Coordinator {
         // media stops what plays.
         match &state.media {
             Some(media) => {
+                // Claim a pending origin when the state names this
+                // member as the relay's source (media_pipeline.dart
+                // plan(), :400-405); the claimed (media id, origin)
+                // pair then feeds this and later states of that media.
+                if let Some(relay) = media.relay.as_ref() {
+                    if !relay.source.is_empty() && relay.source == self.own_member_id {
+                        if let Some(pending) = self.pending_origin.take() {
+                            self.active_origin = Some((state.media_id, pending));
+                        }
+                    }
+                }
                 let endpoint = ServerEndpoint {
                     host: self.server_host.clone(),
                     port: self.server_port,
                     token: self.own_token.clone(),
                 };
                 let self_id = self.own_member_id.clone();
+                let claimed_origin: Option<MediaOrigin> = self
+                    .active_origin
+                    .as_ref()
+                    .filter(|(id, _)| *id == state.media_id)
+                    .map(|(_, origin)| origin.clone());
                 let plan = plan_viewer_media(&ViewerPlanInput {
                     media: Some(media),
                     media_id: state.media_id,
@@ -456,12 +512,40 @@ impl Coordinator {
                     can_resolve_pages: self.can_resolve_pages,
                     // Own-account Jellyfin is the Jellyfin slice's.
                     own_jellyfin: &|_| false,
+                    origin: claimed_origin.as_ref(),
                 });
+                // Serving follows the plan (media_pipeline.dart
+                // switchTo :439-450): own file/link starts this
+                // member's relay source for a new media id; any other
+                // plan for a media we serve stops it.
+                match &plan {
+                    ViewerSource::OwnFile { .. } | ViewerSource::OwnLink { .. } => {
+                        if self.serving_media_id != Some(state.media_id) {
+                            if let Some(origin) = claimed_origin.clone() {
+                                self.source_actions.push(SourceAction::Start {
+                                    origin,
+                                    name: media.name.clone(),
+                                    duration: media.duration,
+                                });
+                                self.serving_media_id = Some(state.media_id);
+                            }
+                        }
+                    }
+                    _ => {
+                        if self.serving_media_id.take().is_some() {
+                            self.source_actions.push(SourceAction::Stop);
+                        }
+                    }
+                }
                 let is_opened = self.opened_media_id == Some(state.media_id);
                 let open_url: Option<String> = match &plan {
-                    ViewerSource::Direct { url, .. } | ViewerSource::ServerFile { url } => {
-                        Some(url.clone())
-                    }
+                    // Own file/link: played direct here (the file
+                    // itself; the link through the sink's resolver),
+                    // served to everyone else through the relay.
+                    ViewerSource::Direct { url, .. }
+                    | ViewerSource::ServerFile { url }
+                    | ViewerSource::OwnLink { url } => Some(url.clone()),
+                    ViewerSource::OwnFile { path } => Some(path.clone()),
                     ViewerSource::Relayed { url, waiting, .. } if !waiting => Some(url.clone()),
                     ViewerSource::Relayed { fetch, .. } => {
                         if !is_opened {
@@ -530,6 +614,9 @@ impl Coordinator {
                 }
             }
             None => {
+                if self.serving_media_id.take().is_some() {
+                    self.source_actions.push(SourceAction::Stop);
+                }
                 if self.opened_media_id.is_some() {
                     sink.stop();
                     self.opened_media_id = None;
@@ -857,15 +944,123 @@ impl Coordinator {
         })]
     }
 
+    /// Drain pending serve/stop actions for the source channel
+    /// (the app applies them after each coordinator drain; see
+    /// [`SourceAction`]).
+    pub fn take_source_actions(&mut self) -> Vec<SourceAction> {
+        std::mem::take(&mut self.source_actions)
+    }
+
+    /// Whether this member is alone in the room (Dart `alone`,
+    /// session_coordinator.dart:334-337): no state yet, or every
+    /// other member gone.
+    pub fn is_alone(&self) -> bool {
+        match &self.last_state {
+            Some(state) => alone_in(&state.members, &self.own_member_id),
+            None => true,
+        }
+    }
+
+    /// Whether links go up direct here: alone (core's link decision,
+    /// `link_swap_decision`): the through-me probe path is the app's
+    /// (it owns the resolver); this is the decision it reads.
+    pub fn link_goes_direct(&self, is_live: bool) -> bool {
+        link_swap_decision(self.is_alone(), is_live) == starsync_core::SwapDecision::Direct
+    }
+
+    fn supersede_serving(&mut self) {
+        self.pending_origin = None;
+        if self.serving_media_id.take().is_some() {
+            self.source_actions.push(SourceAction::Stop);
+        }
+    }
+
+    /// Put a file on this computer up, relayed (Dart `swapFile`,
+    /// session_coordinator.dart:1767-1779): the swap names only
+    /// `{name, size, relay:{}}` — never a URL or path — and this
+    /// member serves the bytes; its own playback opens the file
+    /// itself once the state claims the origin. A file decision is
+    /// always Relay (core `file_swap_decision`).
+    pub fn swap_file(
+        &mut self,
+        path: &str,
+        name: &str,
+        size: i64,
+    ) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        debug_assert_eq!(file_swap_decision(), starsync_core::SwapDecision::Relay);
+        self.supersede_serving();
+        self.pending_origin = Some(MediaOrigin::File {
+            path: path.to_owned(),
+        });
+        vec![ClientMsg::Swap(starsync_core::SwapIntent {
+            media: starsync_core::Media {
+                name: name.to_owned(),
+                size,
+                duration: 0.0,
+                url: None,
+                relay: Some(starsync_core::MediaRelay::default()),
+                ..starsync_core::Media::default()
+            },
+            queue_id: None,
+            restore: None,
+            extra: Default::default(),
+        })]
+    }
+
+    /// Put a link up through this member ("through me", Dart
+    /// `swapLink` relay-me branch, session_coordinator.dart:
+    /// 1674-1717): the swap carries the tracks' specs and summed
+    /// size, never the URL (the server drops `url` beside a relay
+    /// anyway); this member serves the tracks' bytes and plays the
+    /// link itself once the state claims the origin. The app probes
+    /// the link first (`media::MediaOpener::start_probe`) and calls
+    /// this with what the probe learned.
+    pub fn swap_link_relayed(
+        &mut self,
+        url: &str,
+        name: &str,
+        size: i64,
+        tracks: &[starsync_core::LinkTrackSource],
+    ) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        self.supersede_serving();
+        self.pending_origin = Some(MediaOrigin::Link {
+            url: url.to_owned(),
+            tracks: tracks.to_vec(),
+        });
+        let kinds: Vec<String> = tracks.iter().map(|t| t.kind.clone()).collect();
+        let specs = MediaOrigin::swap_track_specs_for_kinds(&kinds);
+        vec![ClientMsg::Swap(starsync_core::SwapIntent {
+            media: starsync_core::Media {
+                name: name.to_owned(),
+                size,
+                duration: 0.0,
+                url: None,
+                relay: Some(starsync_core::MediaRelay {
+                    tracks: specs,
+                    ..starsync_core::MediaRelay::default()
+                }),
+                ..starsync_core::Media::default()
+            },
+            queue_id: None,
+            restore: None,
+            extra: Default::default(),
+        })]
+    }
+
     /// Put a direct-link media up ("Change video": the URL goes up
     /// as-is; each app's sink resolves page URLs through its own
-    /// yt-dlp when the state comes back).
+    /// yt-dlp when the state comes back). The through-me path (when
+    /// not alone) is `swap_link_relayed`; the app routes by
+    /// [`Self::link_goes_direct`].
     pub fn swap_url(&mut self, url: &str) -> Vec<starsync_core::ClientMsg> {
         use starsync_core::ClientMsg;
         let url = url.trim();
         if url.is_empty() {
             return Vec::new();
         }
+        self.supersede_serving();
         let tail = url
             .split(['?', '#'])
             .next()
@@ -890,6 +1085,8 @@ impl Coordinator {
     /// frame; the connection drops the socket after it.
     pub fn leave(&mut self) -> Vec<starsync_core::ClientMsg> {
         use starsync_core::ClientMsg;
+        self.supersede_serving();
+        self.active_origin = None;
         vec![ClientMsg::Bye]
     }
 
@@ -981,6 +1178,7 @@ impl PlayerSink for FakePlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use starsync_core::{
         ClientMsg, Media, Member, PingMessage, PongMessage, PresenceIntent, ReportMessage,
         SeekIntent, StateBroadcast, WelcomeMessage,
@@ -1709,5 +1907,171 @@ mod tests {
         ));
         let cont = c.apply_space_action(SpaceAction::ContinueWithout);
         assert!(matches!(cont[0], ClientMsg::Continue(_)));
+    }
+
+    #[test]
+    fn file_swap_emits_relay_shape_and_claim_starts_serving() {
+        // Dart swapFile (session_coordinator.dart:1770-1776): the swap
+        // is {name, size, relay:{}} — no url, no path — and the state
+        // naming m1 as the source claims the origin: own playback
+        // opens the file itself and serving starts.
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let out = c.swap_file("/media/clip.mp4", "clip.mp4", 1234);
+        assert_eq!(out.len(), 1);
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(json["t"], json!("swap"));
+        assert_eq!(json["media"]["name"], json!("clip.mp4"));
+        assert_eq!(json["media"]["size"], json!(1234));
+        assert_eq!(json["media"]["relay"], json!({}));
+        assert!(json["media"].get("url").is_none(), "no url on a relayed swap");
+
+        let mut sink = FakePlayer::default();
+        let st = relay_state(1, 7, relay("m1", true), "clip.mp4");
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(sink.opened, vec!["/media/clip.mp4"], "own file played direct");
+        assert_eq!(
+            c.take_source_actions(),
+            vec![SourceAction::Start {
+                origin: MediaOrigin::File {
+                    path: "/media/clip.mp4".to_owned()
+                },
+                name: "clip.mp4".to_owned(),
+                duration: 0.0,
+            }]
+        );
+        // Same media again: serving continues, no second Start.
+        let st = relay_state(2, 7, relay("m1", true), "clip.mp4");
+        c.on_server_msg(&ServerMsg::State(st), t0() + 1_000, &mut sink);
+        assert!(c.take_source_actions().is_empty());
+        assert_eq!(sink.opened.len(), 1);
+    }
+
+    #[test]
+    fn serving_stops_on_change_removal_and_new_swap() {
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        c.swap_file("/media/a.mkv", "a.mkv", 10);
+        let st = relay_state(1, 7, relay("m1", true), "a.mkv");
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(c.take_source_actions().len(), 1, "started");
+
+        // Another media (someone else's direct link): serving stops.
+        let mut st = state(2, "held", 0.0, 8);
+        st.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(st), t0() + 1_000, &mut sink);
+        assert_eq!(c.take_source_actions(), vec![SourceAction::Stop]);
+
+        // Media gone while serving: stops too.
+        c.swap_file("/media/b.mkv", "b.mkv", 20);
+        let st = relay_state(3, 9, relay("m1", true), "b.mkv");
+        c.on_server_msg(&ServerMsg::State(st), t0() + 2_000, &mut sink);
+        assert_eq!(c.take_source_actions().len(), 1, "started again");
+        let mut st = state(4, "held", 0.0, 0);
+        st.media = None;
+        c.on_server_msg(&ServerMsg::State(st), t0() + 3_000, &mut sink);
+        assert_eq!(c.take_source_actions(), vec![SourceAction::Stop]);
+
+        // A fresh swap supersedes serving at once.
+        c.swap_file("/media/c.mkv", "c.mkv", 30);
+        let st = relay_state(5, 10, relay("m1", true), "c.mkv");
+        c.on_server_msg(&ServerMsg::State(st), t0() + 4_000, &mut sink);
+        assert_eq!(c.take_source_actions().len(), 1);
+        let _ = c.swap_url("https://example.org/d.mkv");
+        assert_eq!(c.take_source_actions(), vec![SourceAction::Stop]);
+        // Leave also queues the stop (when serving).
+        c.swap_file("/media/e.mkv", "e.mkv", 40);
+        let st = relay_state(6, 11, relay("m1", true), "e.mkv");
+        c.on_server_msg(&ServerMsg::State(st), t0() + 5_000, &mut sink);
+        assert_eq!(c.take_source_actions().len(), 1);
+        let _ = c.leave();
+        assert_eq!(c.take_source_actions(), vec![SourceAction::Stop]);
+    }
+
+    #[test]
+    fn unclaimed_origin_never_serves_and_own_relay_without_one_reads_buffer() {
+        // A relay naming m1 with no pending origin (a restart): the
+        // viewer plan reads the server buffer, nothing is served.
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        let st = relay_state(1, 7, relay("m1", true), "clip.mp4");
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(
+            sink.opened,
+            vec!["http://127.0.0.1:18084/r/default/tok1/7/clip.mp4"]
+        );
+        assert!(c.take_source_actions().is_empty());
+    }
+
+    #[test]
+    fn link_swap_relayed_emits_tracks_shape_and_claim_starts_serving() {
+        // Dart swapLink through-me (session_coordinator.dart:1714-1716):
+        // {name, size=sum, relay:{tracks:[video,audio]}} and no url;
+        // the claim opens the link itself and starts serving tracks.
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let track = |kind: &str, url: &str| starsync_core::LinkTrackSource {
+            kind: kind.to_owned(),
+            url: url.to_owned(),
+            headers: vec![("User-Agent".to_owned(), "UA".to_owned())],
+            chunk_size: None,
+            known_size: Some(50),
+        };
+        let tracks = vec![
+            track("video", "https://cdn/v.m4s"),
+            track("audio", "https://cdn/a.m4s"),
+        ];
+        let out = c.swap_link_relayed("https://site/watch?v=1", "Page", 100, &tracks);
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(json["media"]["name"], json!("Page"));
+        assert_eq!(json["media"]["size"], json!(100));
+        assert_eq!(
+            json["media"]["relay"],
+            json!({"tracks":[{"kind":"video"},{"kind":"audio"}]})
+        );
+        assert!(json["media"].get("url").is_none(), "url dropped beside a relay");
+
+        let mut sink = FakePlayer::default();
+        let mut r = relay("m1", true);
+        r.tracks = vec![
+            starsync_core::RelayTrackSpec::new("video", false),
+            starsync_core::RelayTrackSpec::new("audio", false),
+        ];
+        let st = relay_state(1, 7, r, "Page");
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(sink.opened, vec!["https://site/watch?v=1"], "own link played (sink resolves it)");
+        assert_eq!(
+            c.take_source_actions(),
+            vec![SourceAction::Start {
+                origin: MediaOrigin::Link {
+                    url: "https://site/watch?v=1".to_owned(),
+                    tracks: tracks.clone(),
+                },
+                name: "Page".to_owned(),
+                duration: 0.0,
+            }]
+        );
+
+        // One track: the swap relay is the single-file {} form.
+        let mut c = welcomed();
+        let out = c.swap_link_relayed("https://cdn/v.mp4", "v.mp4", 50, &tracks[..1]);
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(json["media"]["relay"], json!({}));
+    }
+
+    #[test]
+    fn alone_tracks_others_present_for_the_link_decision() {
+        let mut c = welcomed();
+        assert!(c.is_alone(), "no state yet is alone");
+        assert!(c.link_goes_direct(false));
+        let mut sink = FakePlayer::default();
+        let mut st = state(1, "held", 0.0, 1);
+        st.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert!(!c.is_alone(), "m2 present in the fixture state");
+        assert!(!c.link_goes_direct(false), "others: through me");
+        assert!(c.link_goes_direct(true), "live always direct");
     }
 }

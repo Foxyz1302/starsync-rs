@@ -5,11 +5,22 @@
 //! helpers (`relayWaitsForSource` :170-175, `linkResolvers` :177-180,
 //! `ServerAddress` :41-64); the table is Dart's `media_plan_test.dart`.
 //!
-//! Deliberately absent (the source slice): the *origin* branches —
-//! this member's file/link it passes on (`OwnFile`/`OwnLink`,
-//! media_plan.dart:203-210). A viewer plan here has no origin, so this
-//! member's own relay without one falls through to the relay branch,
-//! exactly Dart's forgotten-origin row (`media_plan_test.dart:86-88`).
+//! The origin branches (mediaplan.dart:190,203-210): what this member
+//! itself put up and passes on — its file (`OwnFile`) or its link
+//! (`OwnLink`) — claimed from the swap that names this member as the
+//! relay's source. Without an origin (a restarted app) this member's
+//! own relay falls through to the relay branch below, exactly Dart's
+//! forgotten-origin row (`media_plan_test.dart:86-88`).
+//!
+//! The swapper side is also here: when a member's own swap goes
+//! relayed (this member reads it and serves it) vs direct — a file
+//! always relays (session_coordinator.dart `swapFile` :1756-1780; the
+//! host's own file is the embedded-host's, not this client's), a link
+//! relays "through me" unless the member is alone (`aloneIn`,
+//! party.dart:19-20 over `isAlone`, presence.dart:103), Dart's picker
+//! default being through-me with alone forcing direct
+//! (library_link.dart:518, queue_controller.dart:233). Jellyfin
+//! origins are the Jellyfin slice's.
 
 use crate::link_probe::{has_media_extension, scheme_of};
 use crate::protocol::{JellyfinRef, Media, MediaRelay, Member, RelayTrackSpec};
@@ -53,8 +64,99 @@ impl ServerEndpoint {
     }
 }
 
+/// One resolved stream of a link this member passes on ("through
+/// me"): where to read its bytes from (the serving side fetches them
+/// per pull; the headers never leave this machine — Dart
+/// `HttpRelayBytes`, relay.dart:122-130). A page's relay tracks
+/// (core `YtDlpTrack`) become these; `kind` is `video`/`audio`, empty
+/// for a single file holding both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkTrackSource {
+    pub kind: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    /// yt-dlp's `http_chunk_size` for this track's format, bounding
+    /// each upstream GET (Dart `HttpRelayBytes.chunkSize`).
+    pub chunk_size: Option<u64>,
+    /// The track's byte size as the swap-time probe learned it
+    /// (range probe, else exact yt-dlp `filesize`): swap-size
+    /// metadata only — serving re-probes the authoritative length
+    /// for its `info` (Dart `HttpRelayBytes.size`).
+    pub known_size: Option<u64>,
+}
+
+/// What this member serves for the media it put up (Dart
+/// `MediaOrigin`, media_plan.dart:14-39, file/link subset; the
+/// Jellyfin origin is the Jellyfin slice's). Set at its swap, claimed
+/// by the state that names this member as the relay's source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaOrigin {
+    /// A file on this computer, passed on through the relay.
+    File { path: String },
+    /// A link this computer reads and passes on ("through me"), with
+    /// the byte streams its relay reads (`tracks` empty only before a
+    /// probe has landed; a serving link always carries them).
+    Link {
+        url: String,
+        tracks: Vec<LinkTrackSource>,
+    },
+}
+
+impl MediaOrigin {
+    /// The swap `relay.tracks` for a link origin's byte tracks
+    /// (Dart `relayTrackSpecs`, relay.dart:295-296): empty for one
+    /// file, else each track's kind (empty reads `video`).
+    pub fn swap_track_specs_for_kinds(kinds: &[String]) -> Vec<RelayTrackSpec> {
+        if kinds.len() <= 1 {
+            return Vec::new();
+        }
+        kinds
+            .iter()
+            .map(|k| RelayTrackSpec::new(if k == "audio" { "audio" } else { "video" }, false))
+            .collect()
+    }
+}
+
+/// Nobody but [self_id] is connected in [members] (Dart `aloneIn`,
+/// party.dart:19-20: every other member is `gone`; also true with no
+/// members at all, as before the first state).
+pub fn alone_in(members: &[Member], self_id: &str) -> bool {
+    members.iter().filter(|m| m.id != self_id).all(|m| m.gone())
+}
+
+/// Where a member's own swap goes (the swapper-side decision):
+/// `Direct` — the media goes up as a plain link everyone opens;
+/// `Relay` — this member reads it and serves it through the server's
+/// buffer (a file: always; a link: when not alone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapDecision {
+    Direct,
+    Relay,
+}
+
+/// A file on this computer always goes through the relay
+/// (session_coordinator.dart `swapFile`, :1767-1779; this client
+/// never hosts its own file). Even alone: the relay is also how its
+/// own playback source is claimed, and Dart asks no picker here.
+pub fn file_swap_decision() -> SwapDecision {
+    SwapDecision::Relay
+}
+
+/// A link: through me when others are present, direct when alone
+/// (Dart's picker default is through-me — media_picker.dart:31 —
+/// with `alone` forcing direct: library_link.dart:518,
+/// queue_controller.dart:233; a live stream routes direct in every
+/// mode, session_coordinator.dart:1669).
+pub fn link_swap_decision(alone: bool, is_live: bool) -> SwapDecision {
+    if alone || is_live {
+        SwapDecision::Direct
+    } else {
+        SwapDecision::Relay
+    }
+}
+
 /// Where this app reads the current media from (Dart `SourcePlan`,
-/// viewer subset; `OwnFile`/`OwnLink` are the source slice's).
+/// viewer subset plus the file/link origins).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ViewerSource {
     /// No media, or nothing this app can open (yet).
@@ -65,6 +167,14 @@ pub enum ViewerSource {
     /// A page link this app cannot resolve (no yt-dlp here):
     /// [reason] names who can pass it on (media_plan.dart:138-146,222-225).
     Unresolvable { reason: String },
+    /// This member passes its file on: the player plays the file
+    /// itself, the relay source feeds the server
+    /// (media_plan.dart:79-86,204-205).
+    OwnFile { path: String },
+    /// This member passes a link on: it plays the link itself (a page
+    /// through its yt-dlp), the relay source reads it for the server
+    /// (media_plan.dart:88-95,206-207).
+    OwnLink { url: String },
     /// The server's relay (`/r/…`): another member's relay or the
     /// server's fetch. `waiting`: nobody feeds it yet, so it opens
     /// once `relay.live` (media_pipeline.dart:451-462) — never open a
@@ -90,7 +200,7 @@ pub enum ViewerSource {
     ServerFile { url: String },
 }
 
-/// What [`plan_viewer_media`] reads (Dart `PlanInput` without origins).
+/// What [`plan_viewer_media`] reads (Dart `PlanInput`).
 pub struct ViewerPlanInput<'a> {
     /// `state.media` (null: nothing up).
     pub media: Option<&'a Media>,
@@ -111,6 +221,11 @@ pub struct ViewerPlanInput<'a> {
     /// (`ownJellyfin`, media_plan.dart:159) — always false until the
     /// Jellyfin slice lands accounts.
     pub own_jellyfin: &'a dyn Fn(&str) -> bool,
+    /// What this member serves for this media (`PlanInput.origin`),
+    /// already claimed for this media id by the caller; honoured
+    /// only when the relay names this member as its source
+    /// (media_plan.dart:190).
+    pub origin: Option<&'a MediaOrigin>,
 }
 
 /// A relay nobody feeds yet: the server's fetch before it is read, or a
@@ -167,8 +282,23 @@ pub fn plan_viewer_media(input: &ViewerPlanInput<'_>) -> ViewerSource {
         };
     }
 
+    // This member's own file/link it passes on (media_plan.dart:203-210):
+    // claimed origins only — mine, as Dart reads `origin` (line 190).
+    if mine {
+        match input.origin {
+            Some(MediaOrigin::File { path }) => {
+                return ViewerSource::OwnFile { path: path.clone() };
+            }
+            Some(MediaOrigin::Link { url, .. }) => {
+                return ViewerSource::OwnLink { url: url.clone() };
+            }
+            None => {}
+        }
+    }
+
     // Another member's relay or the server's fetch; this member's own
-    // relay reads the server's buffer here (no origin in this slice).
+    // relay without its origin (a restarted app) reads the server's
+    // buffer here.
     if let Some(relay) = relay {
         return ViewerSource::Relayed {
             url: server.relay_url(name, &key, &relay.tracks),
@@ -266,12 +396,15 @@ mod tests {
             server: &server(),
             can_resolve_pages: can_resolve,
             own_jellyfin: &|id: &str| accounts.contains(&id),
+            origin: None,
         })
     }
 
     fn described(source: &ViewerSource) -> String {
         match source {
             ViewerSource::None => "NoSource".to_owned(),
+            ViewerSource::OwnFile { path } => format!("OwnFile {path}"),
+            ViewerSource::OwnLink { url } => format!("OwnLink {url}"),
             ViewerSource::ServerFile { url } => format!("ServerFile {url}"),
             ViewerSource::Direct { url, page } => format!("DirectLink {url} page={page}"),
             ViewerSource::Unresolvable { reason } => format!("Unresolvable {reason}"),
@@ -601,6 +734,7 @@ mod tests {
             server: &endpoint,
             can_resolve_pages: true,
             own_jellyfin: &no_resolve,
+            origin: None,
         });
         assert_eq!(
             described(&got),
@@ -620,6 +754,7 @@ mod tests {
             server: &endpoint,
             can_resolve_pages: true,
             own_jellyfin: &no_resolve,
+            origin: None,
         });
         assert_eq!(got, ViewerSource::None);
     }
@@ -641,6 +776,112 @@ mod tests {
         assert_eq!(
             described(&got),
             "Unresolvable This device can't open web pages; ask someone to pass it on (Through me)"
+        );
+    }
+
+    fn plan_with_origin(media: Media, members: &[Member], origin: &MediaOrigin) -> ViewerSource {
+        plan_viewer_media(&ViewerPlanInput {
+            media: Some(&media),
+            media_id: 7,
+            state_relay: false,
+            members,
+            self_id: "m1",
+            server: &server(),
+            can_resolve_pages: true,
+            own_jellyfin: &|_| false,
+            origin: Some(origin),
+        })
+    }
+
+    #[test]
+    fn own_file_and_link_origins_plan_to_themselves_when_mine() {
+        // Dart media_plan.dart:203-210: mine + origin -> OwnFile/OwnLink,
+        // ahead of the relay branch (the player reads the origin, the
+        // relay source feeds the server).
+        let members = [member("m1"), member("m2")];
+        let mine = relay_media(MediaRelay {
+            source: "m1".to_owned(),
+            live: true,
+            ..MediaRelay::default()
+        });
+        assert_eq!(
+            described(&plan_with_origin(
+                mine.clone(),
+                &members,
+                &MediaOrigin::File {
+                    path: "/shows/Ep 06.mkv".to_owned()
+                }
+            )),
+            "OwnFile /shows/Ep 06.mkv"
+        );
+        assert_eq!(
+            described(&plan_with_origin(
+                mine.clone(),
+                &members,
+                &MediaOrigin::Link {
+                    url: "https://site/watch?v=1".to_owned(),
+                    tracks: vec![LinkTrackSource {
+                        kind: "video".to_owned(),
+                        url: "https://cdn/v".to_owned(),
+                        headers: vec![],
+                        chunk_size: None,
+                        known_size: Some(42),
+                    }],
+                }
+            )),
+            "OwnLink https://site/watch?v=1"
+        );
+        // Not mine: the origin is ignored (media_plan.dart:190).
+        let theirs = relay_media(MediaRelay {
+            source: "m2".to_owned(),
+            live: true,
+            ..MediaRelay::default()
+        });
+        assert_eq!(
+            described(&plan_with_origin(
+                theirs,
+                &members,
+                &MediaOrigin::File {
+                    path: "/shows/Ep 06.mkv".to_owned()
+                }
+            )),
+            "RelayedSource http://h:9/r/default/TOK/7/f.mkv waiting=false"
+        );
+        // Mine but the origin belongs to another media (the caller
+        // passes None then): the forgotten-origin row reads the buffer.
+        assert_eq!(
+            described(&plan(Some(mine), &members, false, true, &[])),
+            "RelayedSource http://h:9/r/default/TOK/7/f.mkv waiting=false"
+        );
+    }
+
+    #[test]
+    fn swap_decision_table_alone_and_others_by_file_and_link() {
+        // The swapper rows: a file always relays; a link relays through
+        // me with others present, direct alone or live.
+        assert_eq!(file_swap_decision(), SwapDecision::Relay);
+        assert_eq!(link_swap_decision(true, false), SwapDecision::Direct, "link, alone");
+        assert_eq!(link_swap_decision(false, false), SwapDecision::Relay, "link, others");
+        assert_eq!(link_swap_decision(false, true), SwapDecision::Direct, "live never relays");
+        assert_eq!(link_swap_decision(true, true), SwapDecision::Direct);
+
+        // aloneIn: only self connected (every other gone) — including
+        // no state yet (empty list) and a gone-only room.
+        let mut gone2 = member("m2");
+        gone2.gone_since = Some("2026-01-01T00:00:00Z".to_owned());
+        assert!(alone_in(&[], "m1"));
+        assert!(alone_in(&[member("m1")], "m1"));
+        assert!(alone_in(&[member("m1"), gone2.clone()], "m1"), "a gone other is alone");
+        assert!(!alone_in(&[member("m1"), member("m2")], "m1"));
+        gone2.presence = "out".to_owned();
+        assert!(alone_in(&[member("m1"), gone2], "m1"), "out but gone still alone (gone is the test)");
+
+        // Swap track specs from a link's tracks (relayTrackSpecs).
+        assert!(MediaOrigin::swap_track_specs_for_kinds(&[]).is_empty());
+        assert!(MediaOrigin::swap_track_specs_for_kinds(&["".to_owned()]).is_empty(), "one file");
+        assert_eq!(
+            MediaOrigin::swap_track_specs_for_kinds(&["video".to_owned(), "audio".to_owned()]),
+            vec![RelayTrackSpec::new("video", false), RelayTrackSpec::new("audio", false)]
         );
     }
 }

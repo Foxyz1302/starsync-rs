@@ -3,6 +3,8 @@
 //! stream URLs + headers. The player sink owns the pending state;
 //! this module owns classification and resolution.
 
+pub mod relay_source;
+pub mod source;
 pub mod ytdlp;
 
 pub use ytdlp::YtDlpResolver;
@@ -22,6 +24,43 @@ pub enum OpenPlan {
 pub enum ResolveOutcome {
     Resolved(ResolvedMedia),
     /// Plain words, ready for the status line / report.
+    Failed(String),
+}
+
+/// One relayable stream of a probed link (Dart's `RelayTrack` over
+/// `HttpRelayBytes`): where its bytes live, its headers (never
+/// leaving this machine beyond requests to that URL), and its size
+/// as learned on the worker — a `bytes=0-0` range probe first
+/// (authoritative, as Dart's swap check reads sizes), the exact
+/// yt-dlp `filesize` only as fallback metadata when the probe
+/// cannot tell (`filesize_approx` never). Serving re-probes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProbedTrack {
+    pub kind: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub chunk_size: Option<u64>,
+    pub size: Option<u64>,
+    pub is_pieces: bool,
+}
+
+/// What a link probe learned (Dart `LinkProbe` + the swap check's
+/// track sizes, session_coordinator.dart:1692-1708): title,
+/// duration, live-ness, and the byte tracks a relay would read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProbedLink {
+    pub title: String,
+    pub duration: Option<f64>,
+    pub is_live: bool,
+    pub tracks: Vec<ProbedTrack>,
+}
+
+/// A finished probe (through-me swap check), addressed by the
+/// generation the swapper asked with.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProbeOutcome {
+    Probed(ProbedLink),
+    /// Plain words, ready for the status line.
     Failed(String),
 }
 
@@ -50,6 +89,18 @@ pub trait MediaOpener {
     /// The media most recently resolved here, when its open landed
     /// (the live slice reads `is_live`/duration from this).
     fn resolved(&self) -> Option<&ResolvedMedia>;
+
+    /// Start probing [url] for a through-me swap (generation is the
+    /// swapper's own counter, distinct from open generations).
+    /// Never blocks the caller.
+    fn start_probe(&mut self, url: &str, generation: u64);
+
+    /// Drain finished probes (generation, outcome). Default: none
+    /// (an opener with no probe support never answers; the swapper
+    /// treats a probe it started through its own impls only).
+    fn poll_probes(&mut self) -> Vec<(u64, ProbeOutcome)> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -65,6 +116,9 @@ pub struct FakeOpener {
     queued: VecDeque<(u64, String)>,
     ready: Vec<(u64, ResolveOutcome)>,
     resolved: Option<ResolvedMedia>,
+    probe_outcomes: HashMap<String, ProbeOutcome>,
+    probed: Vec<String>,
+    ready_probes: Vec<(u64, ProbeOutcome)>,
 }
 
 #[cfg(test)]
@@ -76,6 +130,9 @@ impl FakeOpener {
             queued: VecDeque::new(),
             ready: Vec::new(),
             resolved: None,
+            probe_outcomes: HashMap::new(),
+            probed: Vec::new(),
+            ready_probes: Vec::new(),
         }
     }
 
@@ -97,6 +154,18 @@ impl FakeOpener {
     /// URLs `start` was called with, in order.
     pub fn started(&self) -> Vec<&str> {
         self.queued.iter().map(|(_, u)| u.as_str()).collect()
+    }
+
+    pub fn outcome_probed(mut self, url: &str, link: ProbedLink) -> Self {
+        self.probe_outcomes
+            .insert(url.to_owned(), ProbeOutcome::Probed(link));
+        self
+    }
+
+    pub fn outcome_probe_failed(mut self, url: &str, text: &str) -> Self {
+        self.probe_outcomes
+            .insert(url.to_owned(), ProbeOutcome::Failed(text.to_owned()));
+        self
     }
 }
 
@@ -128,5 +197,17 @@ impl MediaOpener for FakeOpener {
 
     fn resolved(&self) -> Option<&ResolvedMedia> {
         self.resolved.as_ref()
+    }
+
+    fn start_probe(&mut self, url: &str, generation: u64) {
+        self.probed.push(url.to_owned());
+        let outcome = self.probe_outcomes.get(url).cloned().unwrap_or_else(|| {
+            ProbeOutcome::Failed("no scripted probe".to_owned())
+        });
+        self.ready_probes.push((generation, outcome));
+    }
+
+    fn poll_probes(&mut self) -> Vec<(u64, ProbeOutcome)> {
+        std::mem::take(&mut self.ready_probes)
     }
 }
