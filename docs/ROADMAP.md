@@ -78,8 +78,15 @@ being re-told.
 
 ## Research follow-ups (adopt at consuming slice)
 
-From `docs/notes/2026-12-16-rust-libs-net.md` (+ media when landed):
+From `docs/notes/2026-12-16-rust-libs-net.md` and
+`docs/notes/2026-12-16-rust-libs-media.md` (both 2026-12-16):
 ureq for HTTP/Jellyfin, fastrand for IDs/jitter, `dirs` when settings
 paths land, `tracing`+appender when logging lands, std
 `File::try_lock` for single-instance, `url` crate if parsing
-outgrows invite links. Chrono is deprecated — do not adopt.
+outgrows invite links, `which` for the yt-dlp binary, `notify` for
+library watching, upstream `rune-notify` (same rev as the pin) for
+desktop notifications, `fast_image_resize` for downscales.
+Hand-roll: Jellyfin client, yt-dlp subprocess management.
+Stay: vendored mpv-engine/rsmpv, Rune NativeSurface importer,
+mpv `ao`, hand-rolled ISO parser. Chrono is deprecated — do not
+adopt. GPL crates rejected.
