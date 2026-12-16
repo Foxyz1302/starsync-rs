@@ -14,6 +14,7 @@ use starsync_core::{Member, Presence};
 use starsync_core::protocol::clean_member_color;
 
 use crate::state::{ShellTab, State};
+use crate::view::icons::{glyphs, icon_text};
 use crate::view::primary;
 
 fn chip_button(key: String, label: &str, t: &tok::Theme, press: fn(&mut State)) -> El {
@@ -116,21 +117,107 @@ fn initial_color(color: Color) -> Color {
     }
 }
 
-fn avatar_circle(key: String, name: &str, color: Color) -> El {
-    el().key(key)
+/// A `#rrggbb` wire colour as a Rune colour (the member_colour path
+/// for the stored profile colour when offline).
+pub(crate) fn color_from_wire(wire: &str) -> Option<Color> {
+    let cleaned = clean_member_color(wire);
+    if cleaned.len() != 7 {
+        return None;
+    }
+    let hex = u32::from_str_radix(&cleaned[1..], 16).ok()?;
+    let channel = |shift: u32| rune::color::srgb_decode(((hex >> shift) & 0xff) as f32 / 255.0);
+    Some(Color { r: channel(16), g: channel(8), b: channel(0), a: 1.0 })
+}
+
+/// The standing badge tile's colour per presence (Dart
+/// `StateBadge.glyphColor`: BRB #E8C77A, AFK #9FB3C8, Out #A0A0A8,
+/// through Rune's sRGB decode).
+pub(crate) fn presence_badge_color(presence: Presence) -> Color {
+    let (r, g, b) = match presence {
+        Presence::Brb => (0xE8, 0xC7, 0x7A),
+        Presence::Afk => (0x9F, 0xB3, 0xC8),
+        _ => (0xA0, 0xA0, 0xA8),
+    };
+    let channel = |v: u32| rune::color::srgb_decode(v as f32 / 255.0);
+    Color { r: channel(r), g: channel(g), b: channel(b), a: 1.0 }
+}
+
+/// One person's avatar (Dart `StatusAvatar`): their picture filling
+/// the shape when fetched, else the initial on their colour;
+/// BRB/AFK/Out wear a small dark badge tile at the bottom-right
+/// (icons, or words per Settings → Party → Badges), and an error
+/// wears a red "!" at the top-right. The shape is the Avatar shape
+/// setting (rounded square 22% corner, or circle). Loading /
+/// reconnecting edge arcs are not drawn (carried delta).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn avatar_el(
+    key: String,
+    name: &str,
+    color: Color,
+    image: Option<&rune::Image>,
+    presence: Presence,
+    gone: bool,
+    error: bool,
+    words: bool,
+    circle: bool,
+    size: f32,
+) -> El {
+    let radius = if circle { size / 2.0 } else { size * 0.22 };
+    let mut av = el().key(key)
         .role("button")
         .label(name.to_owned())
         .focusable(true)
-        .size(48.0, 48.0)
-        .radius(24.0)
+        .size(size, size)
+        .radius(radius)
         .fill(color)
-        .cursor(rune::Cursor::Pointer)
-        .center()
-        .child(
+        .cursor(rune::Cursor::Pointer);
+    if let Some(image) = image {
+        av = av.clip_rounded(radius).child(
+            el().w_full().h_full().pixels_fit(image.pixels(), rune::SurfaceFit::Fill).a11y_hidden(),
+        );
+    } else {
+        av = av.center().child(
             text(initial(name))
-                .font(TextStyle::new(20.0, 600.0))
+                .font(TextStyle::new(size * 0.42, 600.0))
                 .color(initial_color(color)),
-        )
+        );
+    }
+    let badge_presence = if gone { None } else { Some(presence) };
+    if let Some(p) = badge_presence.filter(|p| *p != Presence::In) {
+        let glyph = presence_badge_color(p);
+        let tile = el().absolute(size - 20.0, size - 20.0).size(20.0, 20.0).radius(6.0)
+            .fill(Color { r: 0.008, g: 0.008, b: 0.01, a: 1.0 })
+            .center()
+            .a11y_hidden();
+        let tile = if words {
+            tile.w(34.0).absolute(size - 34.0, size - 20.0).child(
+                text(match p {
+                    Presence::Brb => "BRB",
+                    Presence::Afk => "AFK",
+                    _ => "Out",
+                }.to_owned())
+                .font(TextStyle::new(9.0, 800.0))
+                .color(glyph),
+            )
+        } else {
+            match p {
+                Presence::Brb => tile.child(icon_text(glyphs::COFFEE, 12.0, glyph)),
+                Presence::Afk => tile.child(text("Zz").font(TextStyle::new(10.0, 800.0)).color(glyph)),
+                _ => tile.child(icon_text(glyphs::EYE_OFF, 12.0, glyph)),
+            }
+        };
+        av = av.child(tile);
+    }
+    if error {
+        av = av.child(
+            el().key("error-mark").absolute(size - 14.0, -2.0).size(16.0, 16.0).radius(8.0)
+                .fill(Color { r: 0.008, g: 0.008, b: 0.01, a: 1.0 })
+                .center()
+                .a11y_hidden()
+                .child(text("!").font(TextStyle::new(11.0, 800.0)).color(Color { r: 1.0, g: 0.35, b: 0.35, a: 1.0 })),
+        );
+    }
+    av
 }
 
 /// One strip tab (party_strip.dart:386-452): label w700 primary when
@@ -246,15 +333,15 @@ pub(crate) fn party_strip(
         .unwrap_or_default();
     let own_member = members.iter().find(|m| m.id == own_id && !own_id.is_empty());
 
-    // Own avatar: the profile picture slot — a picture is not wired
-    // (profile card is a deferred extra); member colour + initial,
-    // else the typed profile name's initial on the accent.
-    let (own_name, own_color) = match own_member {
-        Some(m) => (m.name.clone(), member_color(m)),
+    // Own avatar: the profile picture when one is stored (fetched
+    // from the profile, no round trip — Dart `memberAvatarImage`),
+    // else the initial on the profile colour; online the member's
+    // wire colour/name stand (hello carried the profile).
+    let (own_name, own_color, own_presence, own_error) = match own_member {
+        Some(m) => (m.name.clone(), member_color(m), m.presence_parsed(), m.error.is_some()),
         None => {
-            let name = s.home_name.text.trim().to_owned();
-            let shown = if name.is_empty() { "Rune".to_owned() } else { name };
-            (shown, prim)
+            let color = color_from_wire(&s.hello_color()).unwrap_or(prim);
+            (s.profile_name(), color, Presence::In, false)
         }
     };
     let own_key = own_member.map(|m| m.id.clone());
@@ -271,12 +358,23 @@ pub(crate) fn party_strip(
     if leading > 0.0 {
         strip = strip.child(el().w(leading).h_full().a11y_hidden());
     }
-    let own_avatar = avatar_circle("strip-profile".to_owned(), &own_name, own_color)
-        .on_press(move |s: &mut State| {
-            if let Some(id) = &own_key {
-                s.select_member(id);
-            }
-        });
+    let own_avatar = avatar_el(
+        "strip-profile".to_owned(),
+        &own_name,
+        own_color,
+        s.own_avatar(),
+        own_presence,
+        false,
+        own_error,
+        s.settings.badge_style == starsync_core::settings_schema::BadgeStyle::Words,
+        s.settings.avatar_circle,
+        48.0,
+    )
+    .on_press(move |s: &mut State| {
+        if let Some(id) = &own_key {
+            s.select_member(id);
+        }
+    });
     strip = strip
         .child(own_avatar)
         .child(el().w(12.0).h_full().a11y_hidden())
@@ -290,13 +388,29 @@ pub(crate) fn party_strip(
             .filter(|m| m.id != own_id || own_id.is_empty())
             .collect();
         let shown_cap = if compact { 3 } else { 5 };
+        // Avatars in the top bar (Settings → Party): overlapping
+        // (each tucked -14) or side by side (8 px gaps); until
+        // picked, as the avatar shape has it.
+        let overlap = s.settings.overlap_avatars();
         let mut stack = row().key("party-avatars").items_center();
         for (i, member) in others.iter().take(shown_cap).enumerate() {
             let id = member.id.clone();
-            let mut av = avatar_circle(format!("member-{}", member.id), &member.name, member_color(member))
-                .on_press(move |s: &mut State| s.select_member(&id));
+            let image = member.avatar_hash.as_deref().and_then(|h| s.member_avatar(h));
+            let mut av = avatar_el(
+                format!("member-{}", member.id),
+                &member.name,
+                member_color(member),
+                image,
+                member.presence_parsed(),
+                member.gone(),
+                member.error.is_some(),
+                s.settings.badge_style == starsync_core::settings_schema::BadgeStyle::Words,
+                s.settings.avatar_circle,
+                48.0,
+            )
+            .on_press(move |s: &mut State| s.select_member(&id));
             if i > 0 {
-                av = av.ml(-14.0);
+                av = av.ml(if overlap { -14.0 } else { 8.0 });
             }
             stack = stack.child(av);
         }
@@ -304,8 +418,8 @@ pub(crate) fn party_strip(
             stack = stack.child(
                 el().key("party-more")
                     .size(48.0, 48.0)
-                    .ml(-14.0)
-                    .radius(24.0)
+                    .ml(if overlap { -14.0 } else { 8.0 })
+                    .radius(if s.settings.avatar_circle { 24.0 } else { 48.0 * 0.22 })
                     .fill(t.control_track)
                     .center()
                     .child(

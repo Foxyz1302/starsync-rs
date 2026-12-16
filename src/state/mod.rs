@@ -29,6 +29,12 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Wall-clock seconds for the profile settle timers (Dart's
+/// `Timer`s); the poll passes the same clock in tests.
+pub(crate) fn wall_secs() -> f64 {
+    crate::sync::now_ms() as f64 / 1000.0
+}
+
 /// The `glsl-shaders` value for the current shader choice: the
 /// Anime4K preset's extracted files (the preset's file list, in mpv
 /// order) or the custom files, joined mpv-style; '' (off) for Off
@@ -86,6 +92,7 @@ fn short_error(message: &str) -> String {
     }
 }
 
+pub(crate) mod avatars;
 pub(crate) mod files;
 pub(crate) mod health;
 pub(crate) mod player;
@@ -492,6 +499,42 @@ pub(crate) struct State {
     pub(crate) hwdec_custom_text: TextEdit,
     /// The config-address field's draft (committed when valid).
     pub(crate) config_address_text: TextEdit,
+    // -- profile (Party → You) -----------------------------------------
+    /// The profile name field's draft (committed trimmed on edit,
+    /// pushed when it settles — Dart's 600 ms).
+    pub(crate) party_name: TextEdit,
+    /// The custom-colour hex field's draft.
+    pub(crate) party_hex: TextEdit,
+    /// The custom colour picker (hex field) is expanded.
+    pub(crate) party_color_custom_open: bool,
+    /// A plain-words error from the last picture pick.
+    pub(crate) party_avatar_error: Option<String>,
+    /// (value, wall-seconds deadline) of a name/colour push waiting
+    /// to settle (Dart Profile's 600 ms / 250 ms timers).
+    pub(crate) profile_pending_name: Option<(String, f64)>,
+    pub(crate) profile_pending_color: Option<(String, f64)>,
+    /// Your server port/password drafts + the password's show toggle.
+    pub(crate) host_port_text: TextEdit,
+    pub(crate) host_secret_text: TextEdit,
+    pub(crate) host_secret_shown: bool,
+    // -- avatars (own picture + member picture cache) -------------------
+    /// Your decoded profile picture (refreshed when the stored
+    /// base64 changes; keyed by [own_avatar_stamp]).
+    pub(crate) own_avatar_image: Option<rune::Image>,
+    pub(crate) own_avatar_stamp: String,
+    /// Member pictures by content hash (bounded, Dart keep 32).
+    pub(crate) member_avatars: std::collections::HashMap<String, rune::Image>,
+    pub(crate) member_avatar_order: std::collections::VecDeque<String>,
+    /// The picture fetch worker (created in `setup`).
+    pub(crate) avatar_fetcher: Option<crate::state::avatars::AvatarFetcher>,
+    /// In-flight picture fetches: generation -> hash.
+    pub(crate) avatar_inflight: std::collections::HashMap<u64, String>,
+    /// Hashes whose last fetch failed, with the wall instant.
+    pub(crate) avatar_failed_at: std::collections::HashMap<String, std::time::Instant>,
+    pub(crate) avatar_gen: u64,
+    /// Test seam: synchronous fetch results drained before the
+    /// worker's.
+    pub(crate) avatar_fake_results: std::collections::VecDeque<(u64, Result<Vec<u8>, String>)>,
 }
 
 impl Default for State {
@@ -660,6 +703,24 @@ impl Default for State {
             env_color: None,
             hwdec_custom_text: TextEdit::new(""),
             config_address_text: TextEdit::new(""),
+            party_name: TextEdit::new(""),
+            party_hex: TextEdit::new(""),
+            party_color_custom_open: false,
+            party_avatar_error: None,
+            profile_pending_name: None,
+            profile_pending_color: None,
+            host_port_text: TextEdit::new(""),
+            host_secret_text: TextEdit::new(""),
+            host_secret_shown: false,
+            own_avatar_image: None,
+            own_avatar_stamp: String::new(),
+            member_avatars: std::collections::HashMap::new(),
+            member_avatar_order: std::collections::VecDeque::new(),
+            avatar_fetcher: None,
+            avatar_inflight: std::collections::HashMap::new(),
+            avatar_failed_at: std::collections::HashMap::new(),
+            avatar_gen: 0,
+            avatar_fake_results: std::collections::VecDeque::new(),
         }
     }
 }
@@ -2437,6 +2498,250 @@ impl State {
         }
     }
 
+    // -- profile edits (Party → You; Dart Profile) ---------------------
+
+    /// The name field on edit: stored trimmed at once (Dart's signal
+    /// updates live); the push waits 600 ms for the typing to settle.
+    pub(crate) fn on_party_name_edited(&mut self) {
+        let value = self.party_name.text.clone();
+        if self.settings.set_profile_name(&value) {
+            self.profile_pending_name = Some((self.settings.name.clone(), wall_secs() + 0.6));
+        }
+    }
+
+    /// A colour pick (swatch or typed hex): shows at once; goes out
+    /// (and is stored) once it settles (Dart's 250 ms).
+    pub(crate) fn on_party_color_picked(&mut self, wire: &str) {
+        let cleaned = starsync_core::protocol::clean_member_color(wire);
+        if cleaned.is_empty() || cleaned == self.settings.profile_color {
+            return;
+        }
+        self.settings.set_profile_color_wire(&cleaned);
+        self.profile_pending_color = Some((cleaned, wall_secs() + 0.25));
+    }
+
+    /// The hex field on a valid typed colour: applies it (Dart
+    /// `ColorPicker._typed` sends on every valid parse).
+    pub(crate) fn on_party_hex_edited(&mut self) {
+        if let Some(wire) = starsync_core::settings_schema::color_from_hex(&self.party_hex.text) {
+            self.on_party_color_picked(&wire);
+        }
+    }
+
+    /// Settle due profile pushes (called from `poll` on the wall
+    /// clock): one `profile` frame per settled field, like Dart's
+    /// timers. Returns true when a frame went out. An empty pending
+    /// name (field cleared) never pushes (Dart ignores empties).
+    pub(crate) fn poll_profile_pushes_at(&mut self, now_secs: f64) -> bool {
+        let mut changed = false;
+        if let Some((name, deadline)) = self.profile_pending_name.clone() {
+            if now_secs >= deadline {
+                self.profile_pending_name = None;
+                if !name.trim().is_empty() {
+                    if let Some(side) = &mut self.sync {
+                        let msgs = side.coord.profile_intent(Some(&name), None, None);
+                        self.send_msgs(msgs);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some((color, deadline)) = self.profile_pending_color.clone() {
+            if now_secs >= deadline {
+                self.profile_pending_color = None;
+                if let Some(side) = &mut self.sync {
+                    let msgs = side.coord.profile_intent(None, None, Some(&color));
+                    self.send_msgs(msgs);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// A picture picked in the file dialog: shrunk/capped per Dart's
+    /// avatar rules, stored, pushed at once (Dart `setPicture`).
+    /// Errors land in [party_avatar_error] in Dart's words.
+    pub(crate) fn on_avatar_file_picked(&mut self, path: &std::path::Path, scale: f32) {
+        match crate::state::settings::encode_avatar_file(&path.to_string_lossy()) {
+            Ok(b64) => {
+                self.party_avatar_error = None;
+                self.settings.set_avatar_b64(b64.clone());
+                self.refresh_own_avatar_image(scale);
+                if let Some(side) = &mut self.sync {
+                    let msgs = side.coord.profile_intent(None, Some(&b64), None);
+                    self.send_msgs(msgs);
+                }
+            }
+            Err(message) => self.party_avatar_error = Some(message),
+        }
+    }
+
+    /// Remove the profile picture: stored clear + pushed `""`.
+    pub(crate) fn remove_profile_picture(&mut self) {
+        self.settings.clear_avatar();
+        self.own_avatar_image = None;
+        self.own_avatar_stamp = avatar_stamp("");
+        self.party_avatar_error = None;
+        if let Some(side) = &mut self.sync {
+            let msgs = side.coord.profile_intent(None, Some(""), None);
+            self.send_msgs(msgs);
+        }
+    }
+
+    /// Decode the stored profile picture into the strip's image when
+    /// it changed (the stamp is a cheap FNV-1a of the base64).
+    pub(crate) fn refresh_own_avatar_image(&mut self, scale: f32) {
+        let stamp = avatar_stamp(&self.settings.avatar_png_b64);
+        if stamp == self.own_avatar_stamp {
+            return;
+        }
+        self.own_avatar_stamp = stamp;
+        self.own_avatar_image = match self.settings.avatar_png_bytes() {
+            Some(bytes) => self
+                .image_cache
+                .as_ref()
+                .map(|cache| cache.load_scaled(bytes, 128.0, scale)),
+            None => None,
+        };
+    }
+
+    /// Your decoded picture when ready (the strip falls back to the
+    /// initial on your colour until — or unless — it decodes).
+    pub(crate) fn own_avatar(&self) -> Option<&rune::Image> {
+        self.own_avatar_image
+            .as_ref()
+            .filter(|img| img.is_ready() && img.error().is_none())
+    }
+
+    /// A member's fetched picture by content hash, when it landed.
+    pub(crate) fn member_avatar(&self, hash: &str) -> Option<&rune::Image> {
+        if hash.is_empty() {
+            return None;
+        }
+        self.member_avatars
+            .get(hash)
+            .filter(|img| img.is_ready() && img.error().is_none())
+    }
+
+    /// Drain picture fetches, fetch hashes the latest state wants
+    /// (ahead of use, Dart PictureCache), and refresh the own
+    /// picture. Bounded cache (32, Dart `keep`); failures retry
+    /// after 10 s. Returns true on a visible change.
+    pub(crate) fn poll_avatars(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        let scale = tx.scale();
+        self.refresh_own_avatar_image(scale);
+        let mut results: Vec<(u64, Result<Vec<u8>, String>)> = Vec::new();
+        results.extend(self.avatar_fake_results.drain(..));
+        if let Some(fetcher) = &self.avatar_fetcher {
+            results.extend(fetcher.drain());
+        }
+        // Live hashes from the latest state (for eviction + wants).
+        let live: Vec<String> = self
+            .sync
+            .as_ref()
+            .map(|side| {
+                side.coord
+                    .members()
+                    .iter()
+                    .filter_map(|m| m.avatar_hash.clone())
+                    .filter(|h| !h.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (generation, result) in results {
+            let Some(hash) = self.avatar_inflight.remove(&generation) else {
+                continue;
+            };
+            match result {
+                Ok(bytes) => {
+                    if let Some(cache) = &self.image_cache {
+                        let image = cache.load_scaled(bytes, 96.0, scale);
+                        self.insert_member_avatar(hash.clone(), image, &live);
+                        self.avatar_failed_at.remove(&hash);
+                        changed = true;
+                    }
+                }
+                Err(_) => {
+                    self.avatar_failed_at.insert(hash, std::time::Instant::now());
+                }
+            }
+        }
+        // Want every live hash we do not have (Dart fetches ahead).
+        let Some(side) = &self.sync else { return changed };
+        let token = side.conn.token().to_owned();
+        let endpoint = side.conn.params().map(|p| (p.host.clone(), p.port));
+        let (Some((host, port)), fetcher) = (endpoint, self.avatar_fetcher.clone()) else {
+            return changed;
+        };
+        if token.is_empty() {
+            return changed;
+        }
+        for hash in &live {
+            if self.member_avatars.contains_key(hash) || self.avatar_inflight.values().any(|h| h == hash) {
+                continue;
+            }
+            if let Some(at) = self.avatar_failed_at.get(hash) {
+                if at.elapsed() < std::time::Duration::from_secs(10) {
+                    continue;
+                }
+            }
+            self.avatar_gen += 1;
+            let generation = self.avatar_gen;
+            self.avatar_inflight.insert(generation, hash.clone());
+            match &fetcher {
+                Some(fetcher) => fetcher.fetch(generation, &avatars::avatar_url(&host, port, &token, hash)),
+                None => {
+                    // No worker (tests): the want is recorded; a fake
+                    // result can still land for this generation.
+                    let _ = generation;
+                }
+            }
+        }
+        changed
+    }
+
+    fn insert_member_avatar(&mut self, hash: String, image: rune::Image, live: &[String]) {
+        const KEEP: usize = 32;
+        if !self.member_avatars.contains_key(&hash) {
+            self.member_avatar_order.push_back(hash.clone());
+            while self.member_avatars.len() >= KEEP {
+                // Evict the oldest picture not in the latest state
+                // (Dart PictureCache), else the oldest outright.
+                let victim = self
+                    .member_avatar_order
+                    .iter()
+                    .find(|h| !live.contains(h))
+                    .cloned()
+                    .or_else(|| self.member_avatar_order.front().cloned());
+                match victim {
+                    Some(victim) => {
+                        self.member_avatars.remove(&victim);
+                        self.member_avatar_order.retain(|h| h != &victim);
+                    }
+                    None => break,
+                }
+            }
+        }
+        self.member_avatars.insert(hash, image);
+    }
+
+    /// Your server fields on edit: the port stores only when it is a
+    /// number in 1..=65535 (the field shows Dart's error until then);
+    /// the password stores as typed.
+    pub(crate) fn on_host_port_edited(&mut self) {
+        let value = self.host_port_text.text.clone();
+        if host_port_valid(&value) {
+            self.settings.set_host_port(&value);
+        }
+    }
+
+    pub(crate) fn on_host_secret_edited(&mut self) {
+        let value = self.host_secret_text.text.clone();
+        self.settings.set_host_secret(&value);
+    }
+
     /// Land finished through-me probes (called from `poll`): a
     /// probed link goes up relayed (or direct when live, refused
     /// when nothing relayable or only pieces came back — pieces
@@ -2743,4 +3048,23 @@ pub(crate) fn config_address_valid(value: &str) -> bool {
     }
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     !host.is_empty()
+}
+
+/// FNV-1a stamp of the stored avatar base64 (change detection for
+/// the decoded strip image).
+fn avatar_stamp(b64: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in b64.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{}:{hash:016x}", b64.len())
+}
+
+/// Dart `YourServerPanel.portProblem`: a number from 1 to 65535.
+pub(crate) fn host_port_valid(value: &str) -> bool {
+    match value.trim().parse::<i64>() {
+        Ok(n) => (1..=65535).contains(&n),
+        Err(_) => false,
+    }
 }

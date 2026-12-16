@@ -166,6 +166,11 @@ fn setup(s: &mut State, waker: Waker) {
     s.config_address_text = rune::TextEdit::new(&s.settings.config_address.clone());
     s.env_name = std::env::var("STARSYNC_NAME").ok().filter(|v| !v.trim().is_empty());
     s.env_color = std::env::var("STARSYNC_COLOR").ok().filter(|v| !v.trim().is_empty());
+    s.party_name = rune::TextEdit::new(&s.settings.name.clone());
+    s.party_hex = rune::TextEdit::new(s.settings.profile_color.trim_start_matches('#'));
+    s.host_port_text = rune::TextEdit::new(&s.settings.host_port.clone());
+    s.host_secret_text = rune::TextEdit::new(&s.settings.host_secret.clone());
+    s.avatar_fetcher = Some(state::avatars::AvatarFetcher::start(waker.clone()));
     s.watch_store = files::WatchStore::load_default();
     // Headless-proof seed (like the env auto-join): point the Files
     // tab at a folder and scan it synchronously at startup, so a
@@ -269,6 +274,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // Jellyfin auth outcomes land whether or not a sync session is
     // up (env seeding/validate run from startup).
     s.poll_jellyfin_auth();
+    if s.poll_avatars(tx) {
+        changed = true;
+    }
+    if s.poll_profile_pushes_at(state::wall_secs()) {
+        changed = true;
+    }
     // Space hold: tick the gesture on the frame clock so a hold fires
     // BRB / continue-without without waiting for a key event.
     if s.space.down() {
@@ -2364,6 +2375,148 @@ mod tests {
         frames(&mut rt, 2);
         assert_eq!(rt.state.settings.hwdec_mode, starsync_core::HwdecMode::Custom);
         assert!(rt.find("hwdec-custom").is_some(), "custom hwdec field shows under Custom");
+    }
+
+    #[test]
+    fn profile_name_env_precedence() {
+        let mut s = State::default();
+        assert_eq!(s.profile_name(), "Rune");
+        s.home_name = rune::TextEdit::new("Typed");
+        assert_eq!(s.profile_name(), "Typed");
+        s.settings.name = "Stored".to_owned();
+        assert_eq!(s.profile_name(), "Stored", "stored profile beats the typed home name");
+        s.env_name = Some("Env".to_owned());
+        assert_eq!(s.profile_name(), "Env", "STARSYNC_NAME wins over the stored profile");
+        s.env_name = Some("   ".to_owned());
+        assert_eq!(s.profile_name(), "Stored", "a blank env name does not win");
+        // Colour: stored wins unless a valid env colour is set.
+        assert_eq!(s.hello_color(), "#673ab7");
+        s.env_color = Some("#E91E63".to_owned());
+        assert_eq!(s.hello_color(), "#e91e63");
+        s.env_color = Some("pink".to_owned());
+        assert_eq!(s.hello_color(), "#673ab7", "invalid env colour ignored");
+    }
+
+    #[test]
+    fn party_page_color_and_name_push_when_settled() {
+        // UI on an offline runtime (online, the player owns the body
+        // while media is open — the interim layer model): the page
+        // mounts and a swatch tap applies at once.
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(State::default(), view::view, (1280.0, 2000.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        tap(&mut rt, "tab-settings");
+        tap(&mut rt, "settings-party");
+        frames(&mut rt, 2);
+        assert!(rt.find("party-you").is_some(), "You panel mounted");
+        assert!(rt.find("party-name").is_some(), "name field mounted");
+        assert!(rt.find("party-color-2").is_some(), "swatches mounted");
+        tap(&mut rt, "party-color-2");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.settings.profile_color, "#009688", "colour applies immediately");
+        assert!(rt.find("party-your-server").is_some());
+        assert!(rt.find("party-recents").is_some());
+        assert!(rt.find("host-port").is_some());
+        assert!(rt.find("host-secret").is_some());
+        assert!(rt.find("avatar-shape").is_some(), "How people look mounted");
+
+        // Wire: the settled pushes go out as profile intents (online
+        // runtime, state-level edits — the same methods the page's
+        // handlers call).
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.update(|s, _tx| s.on_party_color_picked("#009688"));
+        assert_eq!(rt.state.settings.profile_color, "#009688");
+        rec.clear_sent();
+        let later = state::wall_secs() + 1.0;
+        rt.update(|s, _tx| { s.poll_profile_pushes_at(later); });
+        frames(&mut rt, 3);
+        let sent = rec.sent();
+        assert!(
+            sent.iter().any(|m| matches!(m, starsync_core::ClientMsg::Profile(p) if p.color.as_deref() == Some("#009688"))),
+            "colour intent pushed after settle: {sent:?}"
+        );
+        rt.update(|s, _tx| {
+            s.party_name = rune::TextEdit::new("  Bob  ");
+            s.on_party_name_edited();
+        });
+        assert_eq!(rt.state.settings.name, "Bob");
+        rec.clear_sent();
+        let later = state::wall_secs() + 1.0;
+        rt.update(|s, _tx| { s.poll_profile_pushes_at(later); });
+        frames(&mut rt, 3);
+        let sent = rec.sent();
+        assert!(
+            sent.iter().any(|m| matches!(m, starsync_core::ClientMsg::Profile(p) if p.name.as_deref() == Some("Bob"))),
+            "name intent pushed after settle: {sent:?}"
+        );
+    }
+
+    #[test]
+    fn party_avatar_remove_clears_and_pushes_empty() {
+        use image::ImageEncoder;
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([200u8, 30, 90, 255]));
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(img.as_raw(), 8, 8, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let b64 = state::settings::avatar_wire_base64(&png).unwrap();
+        // UI on an offline runtime (see the colour test above).
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(State::default(), view::view, (1280.0, 2000.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        rt.update(|s, _tx| s.settings.set_avatar_b64(b64.clone()));
+        tap(&mut rt, "tab-settings");
+        tap(&mut rt, "settings-party");
+        frames(&mut rt, 2);
+        assert!(rt.find("profile-remove-picture").is_some(), "remove row shows with a picture");
+        tap(&mut rt, "profile-remove-picture");
+        frames(&mut rt, 3);
+        assert!(rt.state.settings.avatar_png_b64.is_empty(), "stored avatar cleared");
+        assert!(rt.find("profile-remove-picture").is_none(), "remove row gone");
+        // Wire: removing online pushes avatar "".
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.update(|s, _tx| {
+            s.settings.set_avatar_b64(b64.clone());
+            s.remove_profile_picture();
+        });
+        frames(&mut rt, 3);
+        assert!(rt.state.settings.avatar_png_b64.is_empty());
+        let sent = rec.sent();
+        assert!(
+            sent.iter().any(|m| matches!(m, starsync_core::ClientMsg::Profile(p) if p.avatar.as_deref() == Some(""))),
+            "avatar-clear intent pushed: {sent:?}"
+        );
+        assert!(rt.find("profile-remove-picture").is_none(), "remove row gone");
+    }
+
+    #[test]
+    fn member_avatar_fetch_landing_inserts_into_cache() {
+        use image::ImageEncoder;
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([10u8, 20, 30, 255]));
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(img.as_raw(), 8, 8, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.update(|s, tx| {
+            s.avatar_inflight.insert(7, "hash1".to_owned());
+            s.avatar_fake_results.push_back((7, Ok(png.clone())));
+            s.poll_avatars(tx);
+        });
+        assert!(rt.state.member_avatars.contains_key("hash1"), "landed picture cached by hash");
+        // A failure records the retry instant and keeps no entry.
+        rt.update(|s, tx| {
+            s.avatar_inflight.insert(8, "hash2".to_owned());
+            s.avatar_fake_results.push_back((8, Err("boom".to_owned())));
+            s.poll_avatars(tx);
+        });
+        assert!(!rt.state.member_avatars.contains_key("hash2"));
+        assert!(rt.state.avatar_failed_at.contains_key("hash2"), "failure remembered for the 10 s retry");
     }
 
     /// An online state over a recording link: welcomed as m1, group

@@ -23,7 +23,7 @@ use crate::view::{primary, theme};
 
 const BOOST_COLOR: u32 = 0xFFB74DFF; // Dart vol.boostColor 0xFFFFB74D
 
-fn panel(key: &str, title: &str, t: &tok::Theme, child: El) -> El {
+pub(crate) fn panel(key: &str, title: &str, t: &tok::Theme, child: El) -> El {
     col()
         .key(key.to_owned())
         .w_full()
@@ -39,7 +39,7 @@ fn panel(key: &str, title: &str, t: &tok::Theme, child: El) -> El {
 
 /// A setting row: label + help at the left, control at the right,
 /// optional [below] line under the row (setting_rows.dart).
-fn setting_row(label: &str, help: Option<&str>, control: El, below: Option<El>, t: &tok::Theme) -> El {
+pub(crate) fn setting_row(label: &str, help: Option<&str>, control: El, below: Option<El>, t: &tok::Theme) -> El {
     let mut left = col().grow(1.0).gap(1.0)
         .child(text(label.to_owned()).font(type_::BODY).color(t.text));
     if let Some(help) = help {
@@ -55,7 +55,7 @@ fn setting_row(label: &str, help: Option<&str>, control: El, below: Option<El>, 
     outer
 }
 
-fn switch_control(
+pub(crate) fn switch_control(
     key: &str,
     on: bool,
     label: &str,
@@ -83,7 +83,7 @@ fn switch_control(
         )
 }
 
-fn switch_row(
+pub(crate) fn switch_row(
     key: &str,
     label: &str,
     help: &str,
@@ -97,7 +97,7 @@ fn switch_row(
 }
 
 /// Dart's AppSelect as a cycling button (see module docs).
-fn select_control(key: &str, current: &str, t: &tok::Theme, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+pub(crate) fn select_control(key: &str, current: &str, t: &tok::Theme, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
     el().key(key.to_owned())
         .role("button")
         .label(current.to_owned())
@@ -117,7 +117,7 @@ fn select_control(key: &str, current: &str, t: &tok::Theme, press: impl Fn(&mut 
 
 type IndexSetter = fn(&mut State, usize, &mut Tx);
 
-fn cycle_select(
+pub(crate) fn cycle_select(
     key: &str,
     label: &str,
     help: &str,
@@ -150,7 +150,7 @@ fn snap_value(value: f64, min: f64, max: f64, step: f64) -> f64 {
 /// the readout at its right. Drag sets the value (snapped), arrow
 /// keys step it.
 #[allow(clippy::too_many_arguments)]
-fn slider_row(
+pub(crate) fn slider_row(
     key: &'static str,
     label: &str,
     help: &str,
@@ -212,7 +212,7 @@ fn slider_row(
     setting_row(label, Some(help), control, None, t)
 }
 
-fn fold(s: &State, id: &'static str, title: &str, t: &tok::Theme, content: El) -> El {
+pub(crate) fn fold(s: &State, id: &'static str, title: &str, t: &tok::Theme, content: El) -> El {
     let open = s.settings_fold_open(id);
     let mut out = col().w_full();
     out = out.child(
@@ -239,7 +239,7 @@ fn fold(s: &State, id: &'static str, title: &str, t: &tok::Theme, content: El) -
     out
 }
 
-fn action_button(
+pub(crate) fn action_button(
     key: &str,
     label: &str,
     filled: bool,
@@ -261,7 +261,7 @@ fn action_button(
         .child(text(label.to_owned()).font(type_::LABEL).color(fg))
 }
 
-fn text_field(
+pub(crate) fn text_field(
     key: &'static str,
     placeholder: &str,
     edit: &rune::TextEdit,
@@ -290,7 +290,7 @@ fn text_field(
     input
 }
 
-fn muted_text(body: &str, t: &tok::Theme) -> El {
+pub(crate) fn muted_text(body: &str, t: &tok::Theme) -> El {
     text(body.to_owned()).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).wrap()
 }
 
