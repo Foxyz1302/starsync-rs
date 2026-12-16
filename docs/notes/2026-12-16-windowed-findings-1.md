@@ -87,3 +87,36 @@ scroll/overflow sweep of every tab body and panel.
   recorded here for when it lands. Library fix must match:
   vertical wheel page + horizontal drag rows with physics.
 - Jellyfin connection itself verified working by owner.
+
+## Addendum (owner windowed run #3, same evening)
+
+After the handshake fix the owner joined the real server (3 members)
+and hit:
+
+- **Duplicate instance on relaunch**: relaunching while the first
+  instance still ran spawned a second full window (no
+  single-instance yet — packaging slice in flight adds lock+IPC).
+  Both instances share the identity file/seq, so they take over
+  each other's member slot; the loser's relay token dies →
+  `Can't play this: loading failed (-13)` in one window while the
+  other plays. Windows appear/disappear with focus stacking.
+  → packaging slice (single-instance) is the fix; verify no
+  second window after it lands.
+- **Video very blurry**: portrait relayed video upscaled soft;
+  terminal log showed an exported buffer of 480×248. Suspect
+  render-target sizing stuck small (fit from stale/zero area or
+  source-size learned late) vs genuinely low-res source.
+  Fix slice: log render size vs display size at open/layout,
+  ensure `set_target` tracks actual surface rect × scale.
+- **Hover controls never disappear**: Minimal auto-hide (3s) not
+  firing windowed (pointer-move stamps from poll/root handler
+  suspect — possibly continuous synthetic moves or stale clock).
+  Fix slice: reproduce logic in Runtime tests (move → advance
+  clock → hidden) + windowed owner recheck.
+- **Unbounded URL text overlay**: the full relay URL
+  (`http://…/r/default/<token>/…/%E5…`) renders as bottom-edge
+  text overflowing the window width. Find the element (seek
+  hover/status) and bound/ellipsize it per Flutter.
+- Owner note: "could just be uncovered areas yet" — more findings
+  expected in under-exercised surfaces; fix slice includes a
+  scroll/overflow sweep (see #1).
