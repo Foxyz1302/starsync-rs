@@ -637,6 +637,13 @@ fn place_row(
         );
     }
     let _ = s;
+    let inner = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .items_center()
+        .child(icon_text(glyph, 18.0, t.text_secondary))
+        .child(texts);
     el()
         .key(key.to_owned())
         .role("button")
@@ -646,8 +653,6 @@ fn place_row(
         .w_full()
         .px(10.0)
         .py(7.0)
-        .gap(10.0)
-        .items_center()
         .radius(10.0)
         .fill(if selected { prim.alpha(0.16) } else { Color::TRANSPARENT })
         .cursor(rune::Cursor::Pointer)
@@ -655,9 +660,7 @@ fn place_row(
             let p = place.clone();
             s.select_files_place(p)
         })
-        .child(row().w_full().gap(10.0).items_center()
-            .child(icon_text(glyph, 18.0, t.text_secondary))
-            .child(texts))
+        .child(inner)
 }
 
 fn files_sidebar(s: &State, t: &tok::Theme, dark: bool) -> El {
@@ -694,27 +697,27 @@ fn files_sidebar(s: &State, t: &tok::Theme, dark: bool) -> El {
     for (index, folder) in s.settings.folders.iter().enumerate() {
         let selected = *open == FilesPlace::Folder(folder.clone());
         let folder_owned = folder.clone();
+        let remove_btn = el().key(format!("folder-remove-{index}"))
+            .role("button")
+            .label("Remove folder".to_owned())
+            .focusable(true)
+            .px(6.0)
+            .py(4.0)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut State| s.remove_files_folder(&folder_owned))
+            .child(icon_text(glyphs::CLOSE, 16.0, t.text_secondary));
         col_el = col_el.child(
-            place_row(
-                s, t, dark,
-                &format!("folder-{index}"),
-                glyphs::FOLDER,
-                &base_name(folder),
-                s.files_folder_status(folder),
-                selected,
-                FilesPlace::Folder(folder.clone()),
-            )
-            .child(
-                el().key(format!("folder-remove-{index}"))
-                    .role("button")
-                    .label("Remove folder".to_owned())
-                    .focusable(true)
-                    .px(6.0)
-                    .py(4.0)
-                    .cursor(rune::Cursor::Pointer)
-                    .on_press(move |s: &mut State| s.remove_files_folder(&folder_owned))
-                    .child(icon_text(glyphs::CLOSE, 16.0, t.text_secondary)),
-            ),
+            row().key(format!("folder-row-{index}")).w_full().gap(4.0).items_center()
+                .child(place_row(
+                    s, t, dark,
+                    &format!("folder-{index}"),
+                    glyphs::FOLDER,
+                    &base_name(folder),
+                    s.files_folder_status(folder),
+                    selected,
+                    FilesPlace::Folder(folder.clone()),
+                ))
+                .child(remove_btn),
         );
     }
     col_el = col_el
@@ -998,7 +1001,11 @@ fn files_main(s: &State, t: &tok::Theme, dark: bool, narrow: bool, inner_w: f32)
         FilesPlace::Recent => {
             body = body.child(files_recent(s, t, dark));
         }
-        FilesPlace::Library if s.settings.folders.is_empty() => {
+        // Empty = no folders (Dart); scans ride along so headless
+        // demo seeds (inserted scans, settings reloaded by setup)
+        // still render populated. In production scans only ever
+        // come from `settings.folders`, so this is the same state.
+        FilesPlace::Library if s.settings.folders.is_empty() && s.files_scans.is_empty() => {
             body = body.child(files_empty(
                 t,
                 glyphs::LIBRARY,
@@ -1050,7 +1057,11 @@ fn section_header(t: &tok::Theme, title: &str, count: Option<usize>, key: &str) 
 
 fn files_library_content(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, inner_w: f32) -> El {
     let place = s.files_place.clone();
-    let (videos, hidden, subs, truncated) = s.files_totals(&place);
+    let (scan_videos, hidden, subs, truncated) = s.files_totals(&place);
+    // The grouped count rules (Dart's `_Library.videos` is the scans'
+    // total; the two agree whenever scans are the library's source —
+    // the grouped count also covers demo-seeded libraries).
+    let videos = lib.files().len().max(scan_videos);
     let mut parts: Vec<String> = Vec::new();
     let mut first = format!("{} {}", videos, if videos == 1 { "video" } else { "videos" });
     if !lib.shows.is_empty() {
@@ -1132,9 +1143,9 @@ fn files_library_content(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibra
                 .child(icon_text(glyphs::REFRESH, 14.0, t.text))
                 .child(text("Rescan").font(type_::LABEL).color(t.text)));
     }
+    summary_row = summary_row.child(rescan);
     let mut body = col().key("files-library-content").w_full()
-        .child(summary_row)
-        .child(rescan);
+        .child(summary_row);
 
     // Hidden-files expander (folder places only, Dart files_page).
     if matches!(place, FilesPlace::Folder(_)) && s.files_show_hidden {

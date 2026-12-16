@@ -799,6 +799,18 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(landed, "poster landed");
+        // The decoded image may trail the outcome (async ImageCache
+        // decode); give it a bounded real-time window.
+        let mut decoded = false;
+        for _ in 0..200 {
+            s.poll_files(1.0);
+            if s.thumb_image("/lib/[Grp] Show - 01.mkv").is_some() {
+                decoded = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(decoded, "poster image decoded and ready");
         assert_eq!(
             s.thumb_duration_ms("/lib/[Grp] Show - 01.mkv"),
             Some(90_000)
