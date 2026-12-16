@@ -3411,15 +3411,24 @@ mod tests {
     }
 
     #[test]
-    fn person_panel_opens_on_chip_and_actions_send() {
+    fn person_popover_opens_on_chip_and_actions_send() {
         use starsync_core::{ClientMsg, Presence};
         let rec = RecordingLink::default();
         let mut rt = online_runtime(&rec);
+        // Strip marks: Bob's BRB tile, Ann's loading spinner.
+        assert!(rt.find("state-brb").is_some(), "BRB badge tile on Bob's avatar");
+        assert!(rt.find("avatar-loading").is_some(), "Ann is loading: spinner on her avatar");
         tap(&mut rt, "member-m2");
-        assert!(rt.find("person-panel").is_some(), "panel mounted");
-        assert!(rt.find("person-dont-wait").is_some(), "Bob is BRB: don't-wait offered");
-        assert!(rt.find("person-nudge").is_some());
-        tap(&mut rt, "person-dont-wait");
+        assert!(rt.find("person-card").is_some(), "328px popover mounted");
+        assert!(rt.find("person-name").is_some());
+        assert!(rt.find("person-presence").is_some());
+        assert!(
+            rt.find("person-action-dontWaitFor").is_some(),
+            "Bob is BRB: don't-wait offered"
+        );
+        assert!(rt.find("person-action-waitFor").is_none(), "no wait-for while waited on");
+        assert!(rt.find("person-action-nudge").is_some());
+        tap(&mut rt, "person-action-dontWaitFor");
         frames(&mut rt, 4);
         assert!(
             rec.sent().iter().any(|m| matches!(
@@ -3429,15 +3438,42 @@ mod tests {
             "continue sent: {:?}",
             rec.sent()
         );
-        // Self panel: set-out offered, no nudge-self. (The own
-        // avatar is the strip's profile slot now, not a chip.)
+        assert!(rt.find("person-card").is_none(), "an action closes the card");
+        // Self card: Out offered, never nudge yourself; Esc closes.
         tap(&mut rt, "strip-profile");
-        assert!(rt.find("person-panel").is_some());
-        assert!(rt.find("person-out").is_some());
-        assert!(rt.find("person-nudge").is_none(), "never nudge yourself");
-        tap(&mut rt, "person-close");
-        assert!(rt.find("person-panel").is_none(), "close hides the panel");
+        assert!(rt.find("person-card").is_some());
+        assert!(rt.find("person-action-out").is_some());
+        assert!(rt.find("person-action-nudge").is_none(), "never nudge yourself");
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(0.0);
+        assert!(rt.find("person-card").is_none(), "Esc closes the card");
+        assert!(rt.state.selected_member.is_none());
         let _ = Presence::In;
+    }
+
+    #[test]
+    fn person_popover_host_crown_and_words_badges() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        // Bob hosts this room: crown on the strip avatar, pill in the card.
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().unwrap();
+        st.members[1].host = true;
+        let mut sink = sync::coordinator::FakePlayer::default();
+        rt.state.sync.as_mut().unwrap().coord.on_server_msg(
+            &starsync_core::ServerMsg::State(st),
+            sync::now_ms(),
+            &mut sink,
+        );
+        rt.frame(0.05);
+        assert!(rt.find("host-crown").is_some(), "host crown on Bob's strip avatar");
+        tap(&mut rt, "member-m2");
+        assert!(rt.find("person-host-pill").is_some(), "host pill in the card header");
+        // Words badges (Settings → Party): the tile reads BRB as a word.
+        rt.state.selected_member = None;
+        rt.state.settings.badge_style = starsync_core::settings_schema::BadgeStyle::Words;
+        rt.frame(0.05);
+        let ([_, _, w, h], _) = rt.presented("state-brb").expect("words tile presented");
+        assert!(h < 20.0 && w >= h, "words tile keeps the badge height {w}x{h}");
     }
 
     #[test]
@@ -3738,9 +3774,36 @@ mod tests {
             assert!(side.conn.state().online(), "re-welcomed online");
         }
         // Held transport, company present: 10 min without input
-        // sends `afk` (stepped 1 s frames on the Tx clock).
-        for _ in 0..601 {
+        // sends `afk` (stepped 1 s frames on the Tx clock). The
+        // connection clock is wall-based, so refresh it as we go
+        // (under parallel test load 601 frames can pass the 15 s
+        // silence window in real time and read Lost).
+        for i in 0..601 {
             rt.frame(1.0);
+            if i % 20 == 19 {
+                let wall = sync::now_ms();
+                let side = rt.state.sync.as_mut().unwrap();
+                if !side.conn.state().online() {
+                    let welcome = starsync_core::ServerMsg::Welcome(starsync_core::WelcomeMessage {
+                        token: "tok".to_owned(),
+                        member_id: "m1".to_owned(),
+                        instance: "boot".to_owned(),
+                        resumed: true,
+                        ..starsync_core::WelcomeMessage::default()
+                    });
+                    side.conn.on_event(&sync::link::LinkEvent::Frame(welcome.clone()), wall);
+                    let mut sink = sync::coordinator::FakePlayer::default();
+                    side.coord.on_server_msg(&welcome, wall, &mut sink);
+                } else {
+                    let pong = starsync_core::ServerMsg::Pong(starsync_core::PongMessage {
+                        client_ms: wall,
+                        server_ms: wall,
+                    });
+                    side.conn.on_event(&sync::link::LinkEvent::Frame(pong.clone()), wall);
+                    let mut sink = sync::coordinator::FakePlayer::default();
+                    side.coord.on_server_msg(&pong, wall, &mut sink);
+                }
+            }
         }
         frames(&mut rt, 2);
         let sent = rec.sent();

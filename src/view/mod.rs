@@ -182,15 +182,12 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_key_up(session::space_key_up)
         .on_key_preview(session::chat_tab_preview)
         .child(party::party_strip(s, &t, dark, compact, insets.leading, insets.trailing));
-    if s.player_open() {
-        if let Some(panel) = party::person_panel(s, &t) {
-            // The person panel hangs under the strip in the player
-            // body (the floating popover reskin is the q6 chat/
-            // people-card work; actions already mirror Dart).
-            root = root.child(panel);
-        }
-    }
     root = root.child(body_row);
+    // The pinned person card: anchored under the member's strip
+    // avatar wherever the strip is (Dart showPersonCard).
+    if let Some(popover) = party::person_popover(s, &t, dark) {
+        root = root.child(popover);
+    }
     // Join popover: dim barrier + card at the strip's bottom-right
     // (Dart Alignment(0.8,-0.75), black26 barrier) — runebooru's
     // proven in-window layer pattern (controls.rs:460-490 there):

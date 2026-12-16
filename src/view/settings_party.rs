@@ -70,6 +70,9 @@ fn you_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
         s.settings.badge_style == BadgeStyle::Words,
         s.settings.avatar_circle,
         64.0,
+        false,
+        false,
+        false,
     )
     .label(picture_label.to_owned())
     .on_press(pick_avatar);
