@@ -16,9 +16,15 @@
 //! reason. A `cancel` marks the pull; workers check before every
 //! frame and the socket thread drops queued frames of cancelled
 //! pulls. Drops that are not the stop codes (4001/4002/4003)
-//! reconnect with the connection backoff (`sync::connection::
-//! backoff_ms`) and resend the identical `info`, so the server
-//! continues the same buffer (relay_routes `_firstInfo`).
+//! reconnect after Dart's relay backoff ([`relay_backoff_ms`]) and
+//! resend the identical `info`, so the server continues the same
+//! buffer (relay_routes `_firstInfo`). The connected loop sends a
+//! tungstenite Ping every [`PING_INTERVAL`] (Dart's
+//! `ws.pingInterval`, relay.dart:420) and drops the channel when
+//! no frame (Pong included) has arrived for [`SILENCE_SECS`] —
+//! Dart's half-open detection is its missing pong
+//! (relay.dart:418-420); the 15 s window is core's /sync silence
+//! constant, belt-and-braces over the framework ping.
 //!
 //! Nothing here runs on the UI thread: `start`/`stop` are channel
 //! sends, state comes back as [`SourceEvent`]s for the status line.
@@ -35,7 +41,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rune::Waker;
-use starsync_core::constants::{RELAY_FRAME_BYTES, RELAY_MAX_WINDOW_BYTES, RELAY_MIN_WINDOW_BYTES};
+use starsync_core::constants::{
+    PING_INTERVAL_SECS, RELAY_FRAME_BYTES, RELAY_MAX_WINDOW_BYTES, RELAY_MIN_WINDOW_BYTES,
+    SILENCE_SECS,
+};
 use starsync_core::relay::{
     DEFAULT_SID, SourceInfo, SourceTrackInfo, encode_binary_frame, is_relay_stop_code,
     parse_source_frame, source_frame_text,
@@ -47,7 +56,28 @@ use tungstenite::handshake::client::ClientHandshake;
 use tungstenite::protocol::{CloseFrame, Message, WebSocket};
 
 use super::source::ByteSource;
-use crate::sync::backoff_ms;
+
+/// How often the source loop pings the server (`pingIntervalSecs`,
+/// constants.dart:65; Dart sets it on the channel websocket,
+/// relay.dart:420).
+pub const PING_INTERVAL: Duration = Duration::from_secs(PING_INTERVAL_SECS as u64);
+
+/// Inbound-silence window before the channel counts as half-open
+/// and is closed for a redial: core's /sync silence constant
+/// (`SILENCE_SECS`, constants.dart:71). Any frame — Pong included
+/// — resets it; Dart's own detection is the missing pong to its
+/// 5 s pings (relay.dart:418-420).
+pub const SILENCE_WINDOW: Duration = Duration::from_secs(SILENCE_SECS as u64);
+
+/// Dart `RelaySource`'s reconnect wait (relay.dart:362):
+/// `min(8000, 500 * 2^min(attempt, 4))` ms, no jitter. `attempt`
+/// is the loop counter reset to 0 on connect (relay.dart:422)
+/// and post-incremented per failure (relay.dart:440), so the
+/// waits run 500, 1000, 2000, 4000, 8000, 8000, …
+pub fn relay_backoff_ms(attempt: i64) -> i64 {
+    let shift = attempt.max(0).min(4) as u32;
+    (500i64 << shift).min(8000)
+}
 
 /// One track to serve: its kind (`""` for a single file held alone,
 /// `video`/`audio` in a tracks media) and where its bytes live.
@@ -290,13 +320,21 @@ pub struct RelaySourceHandle {
 
 impl RelaySourceHandle {
     pub fn new(waker: Waker) -> Self {
+        Self::new_inner(waker, PING_INTERVAL, SILENCE_WINDOW)
+    }
+
+    /// Shortened keepalive timings (tests: the silent-peer case in
+    /// milliseconds instead of waiting out 5 s/15 s).
+    fn new_inner(waker: Waker, ping_interval: Duration, silence: Duration) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SourceCmd>();
         let (event_tx, event_rx) = mpsc::channel::<SourceEvent>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
         let join = std::thread::Builder::new()
             .name("starsync-relay-source".to_owned())
-            .spawn(move || source_thread(cmd_rx, event_tx, waker, thread_shutdown))
+            .spawn(move || {
+                source_thread(cmd_rx, event_tx, waker, thread_shutdown, ping_interval, silence)
+            })
             .ok();
         Self {
             cmd_tx,
@@ -395,6 +433,8 @@ fn source_thread(
     event_tx: mpsc::Sender<SourceEvent>,
     waker: Waker,
     shutdown: Arc<AtomicBool>,
+    ping_interval: Duration,
+    silence_window: Duration,
 ) {
     let (out_tx, out_rx) = mpsc::channel::<Out>();
     let window = Arc::new(RelayWindow::new());
@@ -402,6 +442,10 @@ fn source_thread(
     let mut active: Option<Active> = None;
     let mut socket: Option<Socket> = None;
     let mut reconnect_at: Option<Instant> = None;
+    // Keepalive (connected branch only): last inbound frame and
+    // the next outbound Ping instant.
+    let mut last_rx: Option<Instant> = None;
+    let mut next_ping: Option<Instant> = None;
 
     // Returns true when the thread should exit (shutdown / channel gone).
     macro_rules! take_cmd {
@@ -558,6 +602,9 @@ fn source_thread(
                             }
                             act.attempt = 0;
                             socket = Some(sock);
+                            let now = Instant::now();
+                            last_rx = Some(now);
+                            next_ping = Some(now + ping_interval);
                             emit(&event_tx, &waker, SourceEvent::Serving);
                         }
                         Err(e) => {
@@ -614,7 +661,36 @@ fn source_thread(
         if active.is_none() || socket.is_none() {
             continue;
         }
+        // Keepalive (relay.dart:418-420): a peer that has sent
+        // nothing — no frame, no Pong — for the silence window is
+        // half-open: close and redial instead of waiting forever.
+        let now = Instant::now();
+        if last_rx.is_some_and(|t| now.duration_since(t) > silence_window) {
+            eprintln!(
+                "starsync: relay channel silent for {:?}; reconnecting",
+                now.duration_since(last_rx.expect("checked above"))
+            );
+            drop_socket(&mut socket, &mut pulls, &window, &mut active, &mut reconnect_at);
+            continue;
+        }
+        if next_ping.is_some_and(|t| now >= t) {
+            let sock = socket.as_mut().expect("checked above");
+            match sock
+                .write(Message::Ping(Vec::new().into()))
+                .and_then(|_| sock.flush())
+            {
+                Ok(()) => next_ping = Some(now + ping_interval),
+                Err(e) => {
+                    eprintln!("starsync: relay channel ping failed: {e}; reconnecting");
+                    drop_socket(&mut socket, &mut pulls, &window, &mut active, &mut reconnect_at);
+                    continue;
+                }
+            }
+        }
         let outcome = socket.as_mut().expect("checked above").read();
+        if matches!(outcome, Ok(_)) {
+            last_rx = Some(Instant::now());
+        }
         match outcome {
             Ok(Message::Text(text)) => {
                 handle_text(
@@ -687,9 +763,10 @@ fn cancel_all(pulls: &mut HashMap<u32, Arc<PullState>>, window: &RelayWindow) {
 
 fn schedule_reconnect(active: Option<&mut Active>, reconnect_at: &mut Option<Instant>) {
     if let Some(act) = active {
-        let attempt = (act.attempt + 1).max(1);
-        act.attempt = attempt;
-        let wait = backoff_ms(attempt, 0.5).max(0) as u64;
+        // Dart: `backoff(attempt++)` (relay.dart:440) — wait on the
+        // current attempt, then count the failure.
+        let wait = relay_backoff_ms(act.attempt).max(0) as u64;
+        act.attempt += 1;
         *reconnect_at = Some(Instant::now() + Duration::from_millis(wait));
     }
 }
@@ -1286,6 +1363,66 @@ mod tests {
 
         handle.stop();
         let _ = ws.close(None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn relay_backoff_matches_dart_schedule() {
+        // Dart (relay.dart:362): min(8000, 500 * 2^min(a,4)) ms,
+        // attempt reset on connect, post-incremented per failure —
+        // no jitter anywhere in the formula.
+        assert_eq!(relay_backoff_ms(0), 500);
+        assert_eq!(relay_backoff_ms(1), 1000);
+        assert_eq!(relay_backoff_ms(2), 2000);
+        assert_eq!(relay_backoff_ms(3), 4000);
+        assert_eq!(relay_backoff_ms(4), 8000);
+        assert_eq!(relay_backoff_ms(5), 8000);
+        assert_eq!(relay_backoff_ms(99), 8000);
+        assert_eq!(relay_backoff_ms(-3), 500);
+        assert_eq!(PING_INTERVAL, Duration::from_secs(5));
+        assert_eq!(SILENCE_WINDOW, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn silent_peer_gets_pings_then_a_redial() {
+        // Shortened keepalive (200 ms ping / 900 ms silence): the
+        // fake server never Pongs and never sends; the client must
+        // ping, notice the silence, close, and redial with the
+        // identical info (relay.dart:418-420).
+        let (path, _) = temp_bytes("silent", 1000);
+        let relay = fake_relay();
+        let mut handle =
+            RelaySourceHandle::new_inner(waker(), Duration::from_millis(200), Duration::from_millis(900));
+        handle.start(file_spec(relay.port, &path, "clip.mp4"));
+        wait_serving(&mut handle);
+
+        let mut ws = next_conn(&relay);
+        let info1 = read_text(&mut ws, "info");
+        // Observe pings without answering them.
+        let mut saw_ping = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        ws.get_mut()
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        while Instant::now() < deadline && !saw_ping {
+            match ws.read() {
+                Ok(Message::Ping(_)) => saw_ping = true, // deliberately no Pong back
+                Ok(Message::Pong(_)) => panic!("server never pongs in this test"),
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e))
+                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_ping, "client pinged the silent channel");
+        // Silence window lapses: the client closes and redials.
+        let mut ws2 = next_conn(&relay);
+        let info2 = read_text(&mut ws2, "info after silent-peer redial");
+        assert_eq!(info1, info2, "identical info resent");
+
+        handle.stop();
+        let _ = ws.close(None);
+        let _ = ws2.close(None);
         let _ = std::fs::remove_file(&path);
     }
 
