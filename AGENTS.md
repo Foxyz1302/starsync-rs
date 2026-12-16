@@ -7,8 +7,9 @@ settled branding.
 ## What this is
 
 Rune port of Starsync: watch videos together in sync, each person on
-their own machine. Desktop first (Linux/Windows, like the original);
-Android comes later via the path below. Canonical checkout:
+their own machine. Platform order (owner, 2026-12-16): **Linux
+first, then Windows; Android only once everything is ported 1:1.**
+Canonical checkout:
 `/home/foxyz/Projects/Apps/starsync`. Start a session here, not in a
 scratch worktree.
 
@@ -71,7 +72,9 @@ is a later decision, not MVP scope.
 - **Android is blocked at recent pins:** upstream blank-render
   regression, good at `43bdb657d`, bad at `d38c5dbf1` and `f1e6c9abc`
   (desktop unaffected). Tracked: https://github.com/anomalyco/rune/issues/8604
-  Don't start Android until it's resolved or fall back to `43bdb657d`.
+  Don't start Android until it's resolved or fall back to `43bdb657d`
+  — and per the platform order above, not until desktop parity (1:1)
+  is ported anyway.
 - Upstream first: issues/PRs get fast maintainer response. Before
   working around a Rune limitation, check upstream and prefer a bump;
   record workarounds with their removal condition. Bump the pin as its
