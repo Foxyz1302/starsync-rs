@@ -61,7 +61,7 @@ pub fn thumbnail_key(path: &str, size: u64, modified_ms: i64) -> String {
 /// `thumbnails/` location under the platform cache root.
 pub fn default_cache_dir() -> PathBuf {
     if let Some(x) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(x).join("starsync").join("thumbs");
+        return PathBuf::from(x).join("starsync").join("thumbnails");
     }
     if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(h).join(".cache/starsync/thumbs");
