@@ -47,7 +47,8 @@ being re-told.
    (`docs/notes/2026-12-16-flutter-ui-reference.md`): Library as
    home, Join-a-friend popover (recents with live `/health` status,
    separate address/port fields), details panel. Interim connect
-   screen retires.
+   screen retires. Delta list:
+   `docs/notes/2026-12-16-ui-fidelity-audit.md` (D1–D17, D33–D38).
 5. **Local library:** folder scan, thumbnails, episode grouping/next
    (port `local_library`/`release_name` basics), file swap via relay
    source from slice 3.
@@ -58,7 +59,9 @@ being re-told.
    (bottom timeline strip, glass pills, NEXT chip, announcement
    pills, idle poster/title overlay) — requires a chapter-list API
    in `mpv-session`. Standard design deferred unless owner says
-   otherwise.
+   otherwise. Deltas D18–D32 in
+   `docs/notes/2026-12-16-ui-fidelity-audit.md` (custom-paint
+   primitives and blur-over-video unverified at pin — spike first).
 7. **Live streams:** LiveFollow port (`live_follow.dart`), LIVE/behind
    UI, Go-live, rewind-within-common-window seeks.
 8. **Settings + profile + polish:** settings pages, avatar/color

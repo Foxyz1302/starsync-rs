@@ -52,9 +52,11 @@ sync transport (play/pause/seek/BRB/out/continue/nudge), chat panel,
 Up Next + countdown, Skip OP / next episode, standard player
 controls (subtitle/audio tracks, chapters, volume), local files,
 Jellyfin, links via yt-dlp, live streams, settings, basic profile,
-simple toasts, screenshots. Deferred extras: danmaku (scrolling
-notices/chat over the picture), Schedule/AniList/AnimeFlow, the
-Minimal player design, SFX packs, rich people-card popups, the
+simple toasts, screenshots. Player chrome: the Minimal design is
+primary (owner's daily design per reference screenshots); the
+Standard design is deferred. Deferred extras: danmaku (scrolling
+notices/chat over the picture), Schedule/AniList/AnimeFlow,
+SFX packs, rich people-card popups, the
 signed updater, automatic diagnostics sharing, remote config.
 The hosted Dart server stays as-is for the MVP (client speaks proto
 17 to it; no Rust server rewrite). Embedded "your server" hosting
