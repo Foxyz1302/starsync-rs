@@ -436,7 +436,14 @@ fn new_device_id() -> String {
 /// The device name sent to Jellyfin: the hostname, or "Desktop"
 /// (accounts.dart:230-237).
 fn hostname() -> String {
-    if let Ok(text) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+    // Bounded read: procfs files report size 0 and some never EOF
+    // usefully; a hostname is one short line either way.
+    let text = std::fs::File::open("/proc/sys/kernel/hostname").ok().and_then(|file| {
+        use std::io::Read as _;
+        let mut buf = String::new();
+        std::io::Read::take(file, 256).read_to_string(&mut buf).ok().map(|_| buf)
+    });
+    if let Some(text) = text {
         let name = text.trim();
         if !name.is_empty() {
             return name.to_owned();

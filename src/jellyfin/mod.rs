@@ -10,10 +10,7 @@ pub mod client;
 pub mod progress;
 pub mod track_prefs;
 
-pub use accounts::{AccountsStore, EnvAccount, JellyfinAccount, env_accounts};
-pub use client::{
-    AccountSnap, AuthDone, AuthEvent, JellyfinClient, JellyfinError, JellyfinService, ReportEvent,
-    ResolveEvent, ResolvedOwn, ValidateDone, LIST_FIELDS,
-};
-pub use progress::{PlayerSnapshot, ReportKind, ReportOutcome, Reporter};
+pub use accounts::{AccountsStore, JellyfinAccount, env_accounts};
+pub use client::{AccountSnap, AuthEvent, JellyfinService, ReportEvent, ResolveEvent};
+pub use progress::{PlayerSnapshot, Reporter};
 pub use track_prefs::{TrackChoice, TrackPrefsStore, choose_tracks};

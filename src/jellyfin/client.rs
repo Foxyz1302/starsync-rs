@@ -220,7 +220,15 @@ impl JellyfinClient {
         let mut resp = result.map_err(|e| JellyfinError::new(format!("{method} {path}: {e}"), None))?;
         let status = resp.status().as_u16();
         let mut bytes = Vec::new();
-        let _ = resp.body_mut().as_reader().read_to_end(&mut bytes);
+        // Capped: a JSON answer is never near this, and an unending
+        // body must not grow without bound (Dart reads it whole;
+        // the cap only changes behaviour for >16 MiB responses,
+        // which would fail JSON parsing anyway).
+        let _ = resp
+            .body_mut()
+            .as_reader()
+            .take(16 * 1024 * 1024)
+            .read_to_end(&mut bytes);
         let text = String::from_utf8_lossy(&bytes).into_owned();
         if !(200..300).contains(&status) {
             let detail: String = text.chars().take(200).collect();
@@ -904,6 +912,13 @@ enum Job {
         item_id: String,
         media_source_id: Option<String>,
     },
+    /// One item fetch for a pasted Jellyfin link's title/runtime
+    /// (mediaForLink's `client.item`).
+    FetchItem {
+        generation: u64,
+        account: AccountSnap,
+        item_id: String,
+    },
     Report {
         account: AccountSnap,
         kind: ReportKind,
@@ -916,6 +931,7 @@ struct Inner {
     auth_rx: Mutex<mpsc::Receiver<AuthEvent>>,
     probe_rx: Mutex<mpsc::Receiver<(u64, Result<ServerInfo, JellyfinError>)>>,
     resolve_rx: Mutex<mpsc::Receiver<ResolveEvent>>,
+    item_rx: Mutex<mpsc::Receiver<(u64, Result<JellyfinItem, JellyfinError>)>>,
     report_rx: Mutex<mpsc::Receiver<ReportEvent>>,
     shutdown: Arc<AtomicBool>,
     join: Mutex<Option<JoinHandle<()>>>,
@@ -935,6 +951,7 @@ impl JellyfinService {
         let (auth_tx, auth_rx) = mpsc::channel::<AuthEvent>();
         let (probe_tx, probe_rx) = mpsc::channel::<(u64, Result<ServerInfo, JellyfinError>)>();
         let (resolve_tx, resolve_rx) = mpsc::channel::<ResolveEvent>();
+        let (item_tx, item_rx) = mpsc::channel::<(u64, Result<JellyfinItem, JellyfinError>)>();
         let (report_tx, report_rx) = mpsc::channel::<ReportEvent>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
@@ -947,6 +964,7 @@ impl JellyfinService {
                         auth_tx,
                         probe_tx,
                         resolve_tx,
+                        item_tx,
                         report_tx,
                     },
                     waker,
@@ -960,6 +978,7 @@ impl JellyfinService {
                 auth_rx: Mutex::new(auth_rx),
                 probe_rx: Mutex::new(probe_rx),
                 resolve_rx: Mutex::new(resolve_rx),
+                item_rx: Mutex::new(item_rx),
                 report_rx: Mutex::new(report_rx),
                 shutdown,
                 join: Mutex::new(join),
@@ -1043,6 +1062,19 @@ impl JellyfinService {
         drain(&self.inner.resolve_rx)
     }
 
+    /// Start fetching one item (a pasted link's title/runtime).
+    pub fn start_fetch_item(&self, generation: u64, account: AccountSnap, item_id: &str) {
+        let _ = self.send(Job::FetchItem {
+            generation,
+            account,
+            item_id: item_id.to_owned(),
+        });
+    }
+
+    pub fn poll_items(&self) -> Vec<(u64, Result<JellyfinItem, JellyfinError>)> {
+        drain(&self.inner.item_rx)
+    }
+
     pub fn poll_reports(&self) -> Vec<ReportEvent> {
         drain(&self.inner.report_rx)
     }
@@ -1079,6 +1111,7 @@ struct JobOut {
     auth_tx: mpsc::Sender<AuthEvent>,
     probe_tx: mpsc::Sender<(u64, Result<ServerInfo, JellyfinError>)>,
     resolve_tx: mpsc::Sender<ResolveEvent>,
+    item_tx: mpsc::Sender<(u64, Result<JellyfinItem, JellyfinError>)>,
     report_tx: mpsc::Sender<ReportEvent>,
 }
 
@@ -1148,6 +1181,21 @@ fn run_job(job: Job, out: &JobOut) {
         } => {
             let result = run_resolve(&account, &item_id, media_source_id.as_deref());
             let _ = out.resolve_tx.send(ResolveEvent::Resolved { generation, result });
+        }
+        Job::FetchItem {
+            generation,
+            account,
+            item_id,
+        } => {
+            let client = JellyfinClient::with_auth(
+                &account.base_url,
+                account.client_info.clone(),
+                Some(account.token.clone()),
+                Some(account.user_id.clone()),
+                Duration::from_secs(6),
+            );
+            let result = client.item(&item_id);
+            let _ = out.item_tx.send((generation, result));
         }
         Job::Report {
             account,

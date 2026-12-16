@@ -510,6 +510,14 @@ impl Connection {
         self.params.as_ref()
     }
 
+    /// Whether this install currently plays Jellyfin with its own
+    /// account (the app refreshes it from its account store; Dart
+    /// recomputes `caps.jellyfin` at every hello,
+    /// session_coordinator.dart:491). Read at the next dial.
+    pub fn set_jellyfin_capability(&mut self, on: bool) {
+        self.caps.jellyfin = on;
+    }
+
     pub fn identity(&self) -> &IdentityStore {
         &self.identity
     }
