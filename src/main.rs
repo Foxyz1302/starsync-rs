@@ -330,6 +330,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // coordinator's serve/stop actions drive the source
         // channel; its events ride the status note.
         s.put_up_file_if_ready();
+        s.poll_link_probes();
         s.drain_source_actions();
         s.poll_source_events();
         tx.wake_after(Duration::from_millis(250));
@@ -1190,21 +1191,105 @@ mod tests {
     }
 
     #[test]
-    fn change_video_sends_swap_with_the_url() {
+    fn change_video_with_others_present_probes_and_swaps_relayed() {
+        // Others are present in online_runtime, so Dart's picker
+        // default applies: through me. The link is probed first
+        // (scripted here), then goes up relayed with no url.
+        use media::{ProbedLink, ProbedTrack};
         use starsync_core::ClientMsg;
         let rec = RecordingLink::default();
         let mut rt = online_runtime(&rec);
+        rt.state.sync.as_mut().unwrap().opener = Box::new(media::FakeOpener::new().outcome_probed(
+            "https://example.org/new-ep.mkv",
+            ProbedLink {
+                title: "new-ep.mkv".to_owned(),
+                duration: None,
+                is_live: false,
+                tracks: vec![ProbedTrack {
+                    kind: String::new(),
+                    url: "https://example.org/new-ep.mkv".to_owned(),
+                    headers: vec![],
+                    chunk_size: None,
+                    size: Some(10),
+                    is_pieces: false,
+                }],
+            },
+        ));
         tap(&mut rt, "change-video");
         assert!(rt.find("swap-url").is_some());
         rt.state.swap_url_text = rune::TextEdit::new("https://example.org/new-ep.mkv");
         tap(&mut rt, "swap-open");
+        frames(&mut rt, 6);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Swap(s)
+                    if s.media.url.is_none()
+                        && s.media.relay.is_some()
+                        && s.media.name == "new-ep.mkv"
+                        && s.media.size == 10
+            )),
+            "relayed swap sent after the probe: {:?}",
+            rec.sent()
+        );
+    }
+
+    #[test]
+    fn probe_failure_sends_no_swap_and_live_goes_direct() {
+        use media::{ProbedLink, ProbedTrack};
+        use starsync_core::ClientMsg;
+        // Failure: no swap, plain-words note (Dart returns the error).
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.state.sync.as_mut().unwrap().opener = Box::new(
+            media::FakeOpener::new()
+                .outcome_probe_failed("https://site/watch", "Not a video page yt-dlp knows"),
+        );
+        rt.state.swap_url_text = rune::TextEdit::new("https://site/watch");
+        rt.state.submit_swap();
+        frames(&mut rt, 4);
+        assert!(
+            !rec.sent().iter().any(|m| matches!(m, ClientMsg::Swap(_))),
+            "no swap on probe failure: {:?}",
+            rec.sent()
+        );
+        assert!(
+            rt.state
+                .source_note
+                .as_deref()
+                .is_some_and(|n| n.contains("cannot pass this on")),
+            "note: {:?}",
+            rt.state.source_note
+        );
+
+        // Live: direct swap with the URL, never relayed.
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.state.sync.as_mut().unwrap().opener = Box::new(media::FakeOpener::new().outcome_probed(
+            "https://site/live",
+            ProbedLink {
+                title: "Live".to_owned(),
+                duration: None,
+                is_live: true,
+                tracks: vec![ProbedTrack {
+                    kind: "video".to_owned(),
+                    url: "https://cdn/live".to_owned(),
+                    headers: vec![],
+                    chunk_size: None,
+                    size: None,
+                    is_pieces: false,
+                }],
+            },
+        ));
+        rt.state.swap_url_text = rune::TextEdit::new("https://site/live");
+        rt.state.submit_swap();
         frames(&mut rt, 4);
         assert!(
             rec.sent().iter().any(|m| matches!(
                 m,
-                ClientMsg::Swap(s) if s.media.url.as_deref() == Some("https://example.org/new-ep.mkv")
+                ClientMsg::Swap(s) if s.media.url.as_deref() == Some("https://site/live")
             )),
-            "swap sent: {:?}",
+            "live went direct: {:?}",
             rec.sent()
         );
     }

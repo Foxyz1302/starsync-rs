@@ -75,6 +75,13 @@ pub struct LinkTrackSource {
     pub kind: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
+    /// yt-dlp's `http_chunk_size` for this track's format, bounding
+    /// each upstream GET (Dart `HttpRelayBytes.chunkSize`).
+    pub chunk_size: Option<u64>,
+    /// The track's byte size when a probe already learned it
+    /// (yt-dlp `filesize` or a range probe), so serving need not
+    /// re-probe for its `info`.
+    pub known_size: Option<u64>,
 }
 
 /// What this member serves for the media it put up (Dart
@@ -816,6 +823,8 @@ mod tests {
                         kind: "video".to_owned(),
                         url: "https://cdn/v".to_owned(),
                         headers: vec![],
+                        chunk_size: None,
+                        known_size: Some(42),
                     }],
                 }
             )),

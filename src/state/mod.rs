@@ -103,6 +103,11 @@ pub(crate) struct State {
     /// `STARSYNC_PUT_UP_FILE` (spike wiring): a file to put up
     /// relayed as soon as the session is online, then cleared.
     pub(crate) put_up_pending: Option<String>,
+    /// Through-me link probe in flight (its generation + URL);
+    /// the coordinator decision routes link swaps here when not
+    /// alone, and `poll_link_probes` lands the relayed swap.
+    pub(crate) probe_seq: u64,
+    pub(crate) probe_url: Option<String>,
     /// Member id whose person panel is open, if any.
     pub(crate) selected_member: Option<String>,
     /// Local scrub preview position while the seek bar is dragged.
@@ -160,6 +165,8 @@ impl Default for State {
             relay_source: None,
             source_note: None,
             put_up_pending: None,
+            probe_seq: 0,
+            probe_url: None,
             selected_member: None,
             scrub_pos: None,
             seek_width: 0.0,
@@ -219,6 +226,23 @@ pub(crate) fn file_name_of(path: &str) -> String {
     }
 }
 
+/// A direct link's display name when no title came back (the
+/// coordinator's swap_url tail rule).
+fn link_swap_name(url: &str) -> String {
+    let tail = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    if tail.is_empty() {
+        url.to_owned()
+    } else {
+        tail.to_owned()
+    }
+}
+
 /// The serve spec for a claimed origin (the app side of a
 /// coordinator Start): a file reads locally; a link's tracks read
 /// over HTTP ranges (their headers never leave this machine).
@@ -240,7 +264,12 @@ fn serve_spec(
             .iter()
             .map(|t| ServeTrack {
                 kind: t.kind.clone(),
-                source: std::sync::Arc::new(HttpRangeSource::new(t.url.clone(), t.headers.clone())),
+                source: std::sync::Arc::new(HttpRangeSource::with_chunk(
+                    t.url.clone(),
+                    t.headers.clone(),
+                    t.chunk_size,
+                    t.known_size,
+                )),
             })
             .collect(),
     };
@@ -853,13 +882,111 @@ impl State {
     }
 
     pub(crate) fn submit_swap(&mut self) {
-        let url = self.swap_url_text.text.clone();
-        if let Some(side) = &mut self.sync {
-            let msgs = side.coord.swap_url(&url);
-            self.send_msgs(msgs);
+        let url = self.swap_url_text.text.trim().to_owned();
+        if !url.is_empty() {
+            // Dart's picker default is through-me, alone forcing
+            // direct (library_link.dart:518): with others present
+            // the link is probed first and goes up relayed from
+            // there (poll_link_probes); alone it goes up direct.
+            // Live-ness is only known after the probe, which routes
+            // live links back to direct there.
+            let through_me = self
+                .sync
+                .as_ref()
+                .is_some_and(|side| !side.coord.link_goes_direct(false));
+            if through_me {
+                self.probe_seq += 1;
+                self.probe_url = Some(url.clone());
+                if let Some(side) = &mut self.sync {
+                    side.opener.start_probe(&url, self.probe_seq);
+                }
+            } else if let Some(side) = &mut self.sync {
+                let msgs = side.coord.swap_url(&url);
+                self.send_msgs(msgs);
+            }
         }
         self.swap_open = false;
         self.swap_url_text = TextEdit::new("");
+    }
+
+    /// Land finished through-me probes (called from `poll`): a
+    /// probed link goes up relayed (or direct when live, refused
+    /// when nothing relayable or only pieces came back — pieces
+    /// serving is deferred). Failures ride the status note and no
+    /// swap goes up (Dart returns the error text instead,
+    /// session_coordinator.dart:1709-1711).
+    pub(crate) fn poll_link_probes(&mut self) {
+        enum Landed {
+            Send(Vec<ClientMsg>),
+            Note(String),
+        }
+        let mut landed: Vec<Landed> = Vec::new();
+        if let Some(side) = &mut self.sync {
+            let outcomes = side.opener.poll_probes();
+            for (generation, outcome) in outcomes {
+                if generation != self.probe_seq {
+                    continue;
+                }
+                let Some(url) = self.probe_url.take() else {
+                    continue;
+                };
+                use crate::media::ProbeOutcome;
+                match outcome {
+                    ProbeOutcome::Failed(text) => {
+                        landed.push(Landed::Note(format!("cannot pass this on: {text}")));
+                    }
+                    ProbeOutcome::Probed(link) => {
+                        if link.is_live {
+                            // A live stream is never passed on
+                            // (session_coordinator.dart:1666-1672).
+                            landed.push(Landed::Send(side.coord.swap_url(&url)));
+                        } else if link.tracks.is_empty() {
+                            landed.push(Landed::Note(
+                                "cannot pass this link on: This page has no video a relay can \
+                                 read. Choose 'Everyone fetches it' instead."
+                                    .to_owned(),
+                            ));
+                        } else if link.tracks.iter().any(|t| t.is_pieces) {
+                            landed.push(Landed::Note(
+                                "cannot pass this on: segmented streams cannot be relayed yet"
+                                    .to_owned(),
+                            ));
+                        } else {
+                            let name = if !link.title.is_empty() {
+                                link.title.clone()
+                            } else {
+                                link_swap_name(&url)
+                            };
+                            let size: i64 = link
+                                .tracks
+                                .iter()
+                                .map(|t| t.size.unwrap_or(0) as i64)
+                                .sum();
+                            let tracks: Vec<starsync_core::LinkTrackSource> = link
+                                .tracks
+                                .iter()
+                                .map(|t| starsync_core::LinkTrackSource {
+                                    kind: t.kind.clone(),
+                                    url: t.url.clone(),
+                                    headers: t.headers.clone(),
+                                    chunk_size: t.chunk_size,
+                                    known_size: t.size,
+                                })
+                                .collect();
+                            landed.push(Landed::Send(
+                                side.coord.swap_link_relayed(&url, &name, size, &tracks),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for item in landed {
+            match item {
+                Landed::Send(msgs) => self.send_msgs(msgs),
+                Landed::Note(note) => self.source_note = Some(note),
+            }
+        }
     }
 
     /// Stop the relay source (leave/cancel/session end) and forget

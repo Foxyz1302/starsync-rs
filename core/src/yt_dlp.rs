@@ -86,6 +86,10 @@ pub struct YtDlpFormat {
     pub ext: String,
     /// yt-dlp's `downloader_options.http_chunk_size`.
     pub chunk_size: Option<i64>,
+    /// The format's byte size when yt-dlp reported one (`filesize`,
+    /// else `filesize_approx`): a relay's `info` size without a
+    /// range probe (the probe remains the fallback).
+    pub filesize: Option<i64>,
     /// yt-dlp's `protocol` (`https`, `m3u8_native`, ...).
     pub protocol: String,
     /// DASH fragments (`http_dash_segments` only).
@@ -126,6 +130,10 @@ impl YtDlpFormat {
             height: (h != 0).then_some(h),
             ext: f.get("ext").map(dart_str).unwrap_or_default(),
             chunk_size: chunk,
+            filesize: num_field(f, "filesize")
+                .or_else(|| num_field(f, "filesize_approx"))
+                .filter(|n| *n > 0.0)
+                .map(|n| n as i64),
             protocol: f.get("protocol").map(dart_str).unwrap_or_default(),
             fragments: if f.get("protocol").and_then(Value::as_str) == Some("http_dash_segments") {
                 fragments_of(f)
@@ -1198,5 +1206,26 @@ mod tests {
         // Nothing playable at all: plain refusal.
         let err = ResolvedMedia::from_dump(&json!({"title": "x", "formats": []})).unwrap_err();
         assert_eq!(err, "no format a player opens");
+    }
+
+    #[test]
+    fn format_filesize_and_approx_parse() {
+        let f = info_of(json!({
+            "title": "x",
+            "formats": [
+                {"format_id":"a","protocol":"https","vcodec":"avc1","acodec":"none","ext":"mp4","url":"https://cdn/a","filesize":12345},
+                {"format_id":"b","protocol":"https","vcodec":"none","acodec":"mp4a","ext":"m4a","url":"https://cdn/b","filesize_approx":678.0},
+                {"format_id":"c","protocol":"https","vcodec":"avc1","acodec":"mp4a","ext":"mp4","url":"https://cdn/c"},
+            ],
+        }));
+        assert_eq!(f.formats["a"].filesize, Some(12345));
+        assert_eq!(f.formats["b"].filesize, Some(678));
+        assert_eq!(f.formats["c"].filesize, None);
+        let tracks = pick_tracks(&[
+            json!({"format_id":"a","protocol":"https","vcodec":"avc1","acodec":"none","ext":"mp4","url":"https://cdn/a","filesize":12345}),
+            json!({"format_id":"b","protocol":"https","vcodec":"none","acodec":"mp4a","ext":"m4a","url":"https://cdn/b","filesize_approx":678.0}),
+        ], MAX_HEIGHT);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].format.filesize, Some(12345));
     }
 }

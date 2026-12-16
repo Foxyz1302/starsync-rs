@@ -1008,6 +1008,47 @@ impl Coordinator {
         })]
     }
 
+    /// Put a link up through this member ("through me", Dart
+    /// `swapLink` relay-me branch, session_coordinator.dart:
+    /// 1674-1717): the swap carries the tracks' specs and summed
+    /// size, never the URL (the server drops `url` beside a relay
+    /// anyway); this member serves the tracks' bytes and plays the
+    /// link itself once the state claims the origin. The app probes
+    /// the link first (`media::MediaOpener::start_probe`) and calls
+    /// this with what the probe learned.
+    pub fn swap_link_relayed(
+        &mut self,
+        url: &str,
+        name: &str,
+        size: i64,
+        tracks: &[starsync_core::LinkTrackSource],
+    ) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        self.supersede_serving();
+        self.pending_origin = Some(MediaOrigin::Link {
+            url: url.to_owned(),
+            tracks: tracks.to_vec(),
+        });
+        let kinds: Vec<String> = tracks.iter().map(|t| t.kind.clone()).collect();
+        let specs = MediaOrigin::swap_track_specs_for_kinds(&kinds);
+        vec![ClientMsg::Swap(starsync_core::SwapIntent {
+            media: starsync_core::Media {
+                name: name.to_owned(),
+                size,
+                duration: 0.0,
+                url: None,
+                relay: Some(starsync_core::MediaRelay {
+                    tracks: specs,
+                    ..starsync_core::MediaRelay::default()
+                }),
+                ..starsync_core::Media::default()
+            },
+            queue_id: None,
+            restore: None,
+            extra: Default::default(),
+        })]
+    }
+
     /// Put a direct-link media up ("Change video": the URL goes up
     /// as-is; each app's sink resolves page URLs through its own
     /// yt-dlp when the state comes back). The through-me path (when
@@ -1962,6 +2003,62 @@ mod tests {
             vec!["http://127.0.0.1:18084/r/default/tok1/7/clip.mp4"]
         );
         assert!(c.take_source_actions().is_empty());
+    }
+
+    #[test]
+    fn link_swap_relayed_emits_tracks_shape_and_claim_starts_serving() {
+        // Dart swapLink through-me (session_coordinator.dart:1714-1716):
+        // {name, size=sum, relay:{tracks:[video,audio]}} and no url;
+        // the claim opens the link itself and starts serving tracks.
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let track = |kind: &str, url: &str| starsync_core::LinkTrackSource {
+            kind: kind.to_owned(),
+            url: url.to_owned(),
+            headers: vec![("User-Agent".to_owned(), "UA".to_owned())],
+            chunk_size: None,
+            known_size: Some(50),
+        };
+        let tracks = vec![
+            track("video", "https://cdn/v.m4s"),
+            track("audio", "https://cdn/a.m4s"),
+        ];
+        let out = c.swap_link_relayed("https://site/watch?v=1", "Page", 100, &tracks);
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(json["media"]["name"], json!("Page"));
+        assert_eq!(json["media"]["size"], json!(100));
+        assert_eq!(
+            json["media"]["relay"],
+            json!({"tracks":[{"kind":"video"},{"kind":"audio"}]})
+        );
+        assert!(json["media"].get("url").is_none(), "url dropped beside a relay");
+
+        let mut sink = FakePlayer::default();
+        let mut r = relay("m1", true);
+        r.tracks = vec![
+            starsync_core::RelayTrackSpec::new("video", false),
+            starsync_core::RelayTrackSpec::new("audio", false),
+        ];
+        let st = relay_state(1, 7, r, "Page");
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(sink.opened, vec!["https://site/watch?v=1"], "own link played (sink resolves it)");
+        assert_eq!(
+            c.take_source_actions(),
+            vec![SourceAction::Start {
+                origin: MediaOrigin::Link {
+                    url: "https://site/watch?v=1".to_owned(),
+                    tracks: tracks.clone(),
+                },
+                name: "Page".to_owned(),
+                duration: 0.0,
+            }]
+        );
+
+        // One track: the swap relay is the single-file {} form.
+        let mut c = welcomed();
+        let out = c.swap_link_relayed("https://cdn/v.mp4", "v.mp4", 50, &tracks[..1]);
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(json["media"]["relay"], json!({}));
     }
 
     #[test]
