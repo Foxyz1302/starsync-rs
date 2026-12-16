@@ -1,0 +1,1 @@
+{"t":"state","eventId":0,"transport":"held","position":0.0,"serverTime":"2026-12-16T19:30:44.933985Z","mediaId":1,"members":[{"id":"m1","name":"Probe","color":"#7e57c2","buffered":0.0,"presence":"in","app":"probe","caps":{"source":true,"resolve":true}}],"wish":"pause"}
