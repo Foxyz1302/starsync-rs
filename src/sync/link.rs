@@ -318,9 +318,14 @@ fn dial(
             return None;
         }
     };
-    let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut sock = match ClientHandshake::<TcpStream>::start(tcp, request, None) {
+    // Generous timeout until the handshake completes: the 100 ms
+    // poll timeout (set after, below) would abort slow internet
+    // handshakes — a 119 ms RTT to the real server was enough to
+    // trip it live, and tungstenite reports that starved read as
+    // Interrupted (retry), not failure.
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut mid = match ClientHandshake::<TcpStream>::start(tcp, request, None) {
         Err(e) => {
             emit(
                 event_tx,
@@ -332,8 +337,26 @@ fn dial(
             );
             return None;
         }
-        Ok(mid) => match mid.handshake() {
-            Ok((sock, _response)) => sock,
+        Ok(mid) => mid,
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut sock = loop {
+        match mid.handshake() {
+            Ok((sock, _response)) => break sock,
+            Err(tungstenite::handshake::HandshakeError::Interrupted(m)) => {
+                if std::time::Instant::now() >= deadline {
+                    emit(
+                        event_tx,
+                        waker,
+                        LinkEvent::Closed {
+                            detail: "connect failed: handshake interrupted".to_owned(),
+                            code: None,
+                        },
+                    );
+                    return None;
+                }
+                mid = m;
+            }
             Err(tungstenite::handshake::HandshakeError::Failure(e)) => {
                 emit(
                     event_tx,
@@ -345,19 +368,9 @@ fn dial(
                 );
                 return None;
             }
-            Err(tungstenite::handshake::HandshakeError::Interrupted(_)) => {
-                emit(
-                    event_tx,
-                    waker,
-                    LinkEvent::Closed {
-                        detail: "connect failed: handshake interrupted".to_owned(),
-                        code: None,
-                    },
-                );
-                return None;
-            }
-        },
+        }
     };
+    let _ = sock.get_ref().set_read_timeout(Some(Duration::from_millis(100)));
     if let Err(e) = sock
         .write(Message::Text(hello_json.to_owned().into()))
         .and_then(|_| sock.flush())
