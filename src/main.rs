@@ -9,14 +9,11 @@
 
 #![forbid(unsafe_code)]
 
-mod player;
-
 use std::time::Duration;
 
+use mpv_session::{Session, fit_render_size};
 use rune::tok::{self, type_};
 use rune::{AppSpec, Cx, El, SurfaceFit, Tx, Waker, col, el, row, text};
-
-use player::{Session, fit_render_size};
 
 struct State {
     session: Option<Session>,
@@ -141,7 +138,7 @@ fn setup(s: &mut State, waker: Waker) {
         return;
     };
     let target = fit_render_size((1280, 720), None);
-    match Session::open(source, Vec::new(), target, waker) {
+    match Session::open_exported(source, Vec::new(), target, waker) {
         Ok(mut session) => {
             session.set_volume(s.volume);
             session.set_muted(s.muted);
@@ -227,11 +224,25 @@ fn transport_button(key: &'static str, label: &str, a11y: &str, t: &tok::Theme) 
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let t = tok::theme(true);
     let media: El = match &s.session {
-        Some(session) if session.has_frame() => el()
-            .key("video")
-            .w_full()
-            .h_full()
-            .native_surface(session.surface(), SurfaceFit::Fit),
+        Some(session) if session.has_frame() => {
+            if let Some(surface) = session.surface() {
+                el()
+                    .key("video")
+                    .w_full()
+                    .h_full()
+                    .native_surface(surface, SurfaceFit::Fit)
+            } else if let Some(pixels) = session.pixels() {
+                el()
+                    .key("video")
+                    .w_full()
+                    .h_full()
+                    .pixels_fit(pixels, SurfaceFit::Fit)
+            } else {
+                text("loading…")
+                    .font(type_::BODY)
+                    .color(t.text_secondary)
+            }
+        }
         Some(_) => text("loading…")
             .font(type_::BODY)
             .color(t.text_secondary),

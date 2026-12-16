@@ -5,9 +5,12 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[workspace]
+members = [".", "shared/mpv-session"]
+
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "f1e6c9abc2ff18a69c0dcbe70edd6843c0d2301f" }
-mpv-engine = { path = "vendor/mpv-engine", features = ["export"] }
+mpv-session = { path = "shared/mpv-session" }
 
 [profile.dev]
 debug = "line-tables-only"

@@ -14,7 +14,8 @@ use mpv_engine::{Engine, ExportOptions, ExportedFrame};
 use rune::native_surface::linux::{Dmabuf, DmabufBuffer, DmabufPlane, import_target};
 use rune::{NativeSurface, Waker};
 
-use super::{fit_render_size, is_stream_source};
+use crate::is_stream_source;
+use crate::size::fit_render_size;
 
 /// Identity of one pool buffer, for caching its `Arc<DmabufBuffer>` so
 /// Rune's importer imports each pool allocation once instead of per
@@ -45,7 +46,7 @@ fn buffer_key(frame: &ExportedFrame) -> BufferKey {
 
 /// One playing source. `poll` moves the newest exported frame into the
 /// `NativeSurface`; transport calls go straight to mpv.
-pub struct Session {
+pub(crate) struct ExportSession {
     engine: Arc<Engine>,
     surface: NativeSurface,
     buffers: HashMap<BufferKey, Arc<DmabufBuffer>>,
@@ -62,10 +63,13 @@ pub struct Session {
     rate: f64,
     error: Option<String>,
     import_target_seen: Option<String>,
+    /// Errors reported from Rune threads via `Dmabuf::on_read`,
+    /// drained into `error` by `poll`.
+    read_errors: Arc<Mutex<Option<String>>>,
     logged_first_frame: bool,
 }
 
-impl Session {
+impl ExportSession {
     /// Build the engine, attach the exported renderer, load `source`.
     /// No software fallback: an export attach failure is an error the
     /// caller shows in the status line (owner's GPU-mandatory spike).
@@ -157,6 +161,7 @@ impl Session {
             rate: 1.0,
             error: None,
             import_target_seen: None,
+            read_errors: Arc::new(Mutex::new(None)),
             logged_first_frame: false,
         };
         session.set_volume(100.0);
@@ -307,6 +312,9 @@ impl Session {
                 self.error = Some(message);
             }
         }
+        if let Some(e) = self.read_errors.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.error = Some(format!("dmabuf read failed: {e}"));
+        }
         if self.source_size.is_none() {
             if let Ok(width) = self.engine.get_property::<i64>("dwidth") {
                 if let Ok(height) = self.engine.get_property::<i64>("dheight") {
@@ -322,7 +330,7 @@ impl Session {
         // device is noted, Some(render_node) after).
         let target_now = format!("{:?}", import_target());
         if self.import_target_seen.as_deref() != Some(target_now.as_str()) {
-            eprintln!("starsync: import_target={target_now}");
+            eprintln!("mpv-session: import_target={target_now}");
             self.import_target_seen = Some(target_now);
         }
         // Latest-wins: intermediates return to the pool unpushed.
@@ -364,6 +372,12 @@ impl Session {
                     Ok(buffer) => {
                         let buffer = Arc::new(buffer);
                         self.buffers.insert(key, Arc::clone(&buffer));
+                        eprintln!(
+                            "mpv-session: new dmabuf buffer key={key:?}                              ({width}x{height} fourcc={:#x} modifier={:#x} stride={})",
+                            frame.fourcc(),
+                            frame.modifier(),
+                            frame.stride()
+                        );
                         buffer
                     }
                     Err(e) => {
@@ -373,7 +387,7 @@ impl Session {
                             info.0, info.1, info.2,
                             frame.plane_offset()
                         );
-                        eprintln!("starsync: {msg}");
+                        eprintln!("mpv-session: {msg}");
                         self.error = Some(msg);
                         return false;
                     }
@@ -383,7 +397,7 @@ impl Session {
         if !self.logged_first_frame {
             self.logged_first_frame = true;
             eprintln!(
-                "starsync: export frame {width}x{height} fourcc={:#x} modifier={:#x} \
+                "mpv-session: export frame {width}x{height} fourcc={:#x} modifier={:#x} \
                  stride={} offset={} buffer_key={key:?} cached={cached} import_target={:?}",
                 info.0,
                 info.1,
@@ -399,9 +413,11 @@ impl Session {
         // completes. If Rune never draws this frame (replaced first),
         // the callback is dropped without running and the frame's own
         // Drop returns the slot instead.
+        let read_errors = Arc::clone(&self.read_errors);
         let dmabuf = Dmabuf::new(buffer).on_read(move |read: Result<(), String>| {
             if let Err(e) = &read {
-                eprintln!("starsync: dmabuf on_read error: {e}");
+                eprintln!("mpv-session: dmabuf on_read error: {e}");
+                *read_errors.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
             }
             frame.presented();
         });
@@ -413,7 +429,7 @@ impl Session {
             }
             Err(e) => {
                 let msg = format!("push_dmabuf failed: {e}");
-                eprintln!("starsync: {msg}");
+                eprintln!("mpv-session: {msg}");
                 self.error = Some(msg);
                 false
             }
