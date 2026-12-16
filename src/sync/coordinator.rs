@@ -2060,6 +2060,12 @@ impl Coordinator {
         self.growing
     }
 
+    /// The stream time of this player's 0, as read once for the
+    /// current live media (Dart `PlaybackController.knownStreamStart`).
+    pub fn live_stream_start(&self) -> Option<f64> {
+        self.live_start
+    }
+
     /// The live point of the last state at [now_ms] (Dart
     /// `_liveTopOf`): where the group would be without a rewind or a
     /// pause. `None` when nothing plays.

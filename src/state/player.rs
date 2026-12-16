@@ -243,6 +243,67 @@ impl State {
         chapters_from_starts(&starts, self.effective_duration())
     }
 
+    /// What plays is a live stream (`media.live`; Dart's `live`
+    /// computed, session_coordinator.dart:250).
+    pub(crate) fn is_live(&self) -> bool {
+        self.sync.as_ref().is_some_and(|side| side.coord.is_live())
+    }
+
+    /// A live stream watched behind live (Go live shows): playing
+    /// behind by at least `atLiveSecs` (Dart `behindLive`,
+    /// controls_model.dart:86).
+    pub(crate) fn behind_live(&self) -> bool {
+        self.is_live() && starsync_core::behind_live(self.live_behind_cached)
+    }
+
+    /// Refresh the live facts the view reads (Dart's `liveBehind`
+    /// computed follows the 1 s live clock while held; here the
+    /// poll stamps them on the server clock each frame).
+    pub(crate) fn poll_live(&mut self, now_ms: i64) {
+        match &self.sync {
+            Some(side) => {
+                self.live_behind_cached = side.coord.live_behind(now_ms);
+                self.live_top_cached = side.coord.live_top(now_ms);
+                self.live_seek_now_cached = side.coord.live_seek_now(now_ms);
+                self.live_back_at_live_cached = side.coord.live_back_at_live(now_ms);
+            }
+            None => {
+                self.live_behind_cached = 0.0;
+                self.live_top_cached = None;
+                self.live_seek_now_cached = None;
+                self.live_back_at_live_cached = false;
+            }
+        }
+    }
+
+    /// The live stream's seek bar now (Dart `liveBar`,
+    /// session_coordinator.dart:310-322): null unless every member
+    /// can rewind it (`state.liveFrom > 0`, not finished) and this
+    /// player's stream start is known. Follows a seek of this member
+    /// at once (its target), else the sampled position.
+    pub(crate) fn live_bar(&self) -> Option<starsync_core::LiveBar> {
+        let side = self.sync.as_ref()?;
+        let state = side.coord.last_state()?;
+        if !state.media.as_ref().is_some_and(|m| m.live)
+            || state.transport == "finished"
+            || state.live_from <= 0.0
+        {
+            return None;
+        }
+        let start = side.coord.live_stream_start()?;
+        let top = self.live_top_cached?;
+        let own = self
+            .live_seek_now_cached
+            .unwrap_or(self.position + start);
+        Some(starsync_core::LiveBar::of(
+            state.live_from,
+            top,
+            own,
+            start,
+            &self.cached_ranges,
+        ))
+    }
+
     /// The skip pill's offer at the played position (`skipOfferAt`,
     /// gated as Dart's `skipOffer` computed: nothing while finished,
     /// without a duration, or live).
@@ -276,6 +337,11 @@ impl State {
     /// `stepChapter`): the local preview moves at once, the group
     /// seek commits debounced (our UserSeekGate, as arrows do).
     pub(crate) fn step_chapter(&mut self, delta: i32, scale: f32) {
+        // Live: no chapters (Dart hides the buttons and the seek
+        // behind them; `_userSeek` returns on live).
+        if self.is_live() {
+            return;
+        }
         let chapters = self.marked_chapters();
         if let Some(target) = chapter_step_target(&chapters, self.display_position(), delta) {
             self.user_seek_to(target, scale);
@@ -699,15 +765,25 @@ impl State {
     }
 
     /// The status pill's line (Dart `statusOf`'s `_line`, ported
-    /// subset; status.dart:253-391). `None`: playing, nothing to say.
+    /// subset; status.dart:253-391): the main text, and the muted
+    /// second line Dart shows under it (only the paused live detail
+    /// is modeled; other details stay dropped as before this slice).
+    /// `None`: playing, nothing to say.
     pub(crate) fn status_line(&self) -> Option<String> {
+        self.status_text_detail().map(|(text, _)| text)
+    }
+
+    pub(crate) fn status_text_detail(&self) -> Option<(String, Option<String>)> {
         // Local-only: only a player error speaks.
         if self.sync.is_none() {
-            return self.error.as_ref().map(|e| format!("Can't play this: {e}"));
+            return self
+                .error
+                .as_ref()
+                .map(|e| (format!("Can't play this: {e}"), None));
         }
         let side = self.sync.as_ref()?;
         if side.conn.state().retrying() && side.coord.last_state().is_some() {
-            return Some("Reconnecting…".to_owned());
+            return Some(("Reconnecting…".to_owned(), None));
         }
         let state = side.coord.last_state()?;
         let media = state.media.as_ref()?;
@@ -715,14 +791,30 @@ impl State {
         let me = state.members.iter().find(|m| m.id == self_id && !self_id.is_empty());
         if let Some(me) = me {
             if me.presence_parsed().is_out() {
-                return Some("You're out".to_owned());
+                return Some(("You're out".to_owned(), None));
             }
             if me.presence_parsed() == Presence::Afk {
-                return Some("You're AFK".to_owned());
+                return Some(("You're AFK".to_owned(), None));
             }
         }
         if let Some(error) = &self.error {
-            return Some(format!("Can't play this: {error}"));
+            return Some((format!("Can't play this: {error}"), None));
+        }
+        // Live (status.dart:285-292): a seek loading the stream
+        // there, back at live after a pause nobody could rewind,
+        // and nothing to say before the first report sets the live
+        // point.
+        let live = media.live && state.transport != "finished";
+        if live {
+            if side.coord.live_loading() {
+                return Some(("Loading the stream there…".to_owned(), None));
+            }
+            if self.live_back_at_live_cached {
+                return Some(("This stream can't rewind: back at live".to_owned(), None));
+            }
+            if state.transport == "held" && state.position <= 0.0 {
+                return None;
+            }
         }
         // The relay: what everyone reads comes through the server
         // (skipped when this viewer plays Jellyfin with its own
@@ -742,22 +834,25 @@ impl State {
                     .is_some_and(|h| h.source && state.transport == "held");
                 if held_for_source {
                     let name = relay_source_name(state, relay, self_id);
-                    return Some(format!("Waiting for {name}"));
+                    return Some((format!("Waiting for {name}"), None));
                 }
                 if !relay.source.is_empty() && relay.source != self_id {
                     if relay.fetch && !relay.live {
-                        return Some("The server is getting the video…".to_owned());
+                        return Some(("The server is getting the video…".to_owned(), None));
                     }
                     let source_member = state.members.iter().find(|m| m.id == relay.source);
                     match source_member {
                         None => {
                             let name = relay_source_name(state, relay, self_id);
-                            return Some(format!("{name} left — playing what the server has"));
+                            return Some((format!("{name} left — playing what the server has"), None));
                         }
                         Some(m) if relay.source_gone || m.gone() => {
-                            return Some(format!(
-                                "{}'s connection dropped — playing what the server has",
-                                m.name
+                            return Some((
+                                format!(
+                                    "{}'s connection dropped — playing what the server has",
+                                    m.name
+                                ),
+                                None,
                             ));
                         }
                         _ => {}
@@ -767,7 +862,7 @@ impl State {
                             .map(|m| m.name.clone())
                             .filter(|n| !n.is_empty())
                             .unwrap_or_else(|| "the member who put it up".to_owned());
-                        return Some(format!("Waiting for {who} to pass the video on"));
+                        return Some((format!("Waiting for {who} to pass the video on"), None));
                     }
                 }
             }
@@ -776,7 +871,7 @@ impl State {
             return None;
         }
         if state.transport == "finished" {
-            return Some("Finished · seek back or pick the next video".to_owned());
+            return Some(("Finished · seek back or pick the next video".to_owned(), None));
         }
         let by_id = |id: &str| state.members.iter().find(|m| m.id == id);
         let hold = state.hold.as_ref();
@@ -800,17 +895,20 @@ impl State {
                 }
             }
             let joined = name_list(&names);
-            return Some(if wants {
-                format!("Waiting for {joined}")
-            } else {
-                format!("Paused · waiting for {joined}")
-            });
+            return Some((
+                if wants {
+                    format!("Waiting for {joined}")
+                } else {
+                    format!("Paused · waiting for {joined}")
+                },
+                None,
+            ));
         }
         // The group wants to play and waits for a video.
         let video_ids: Vec<&String> = hold.map(|h| h.video.iter().collect()).unwrap_or_default();
         if wants && !video_ids.is_empty() {
             if video_ids.iter().any(|id| **id == self_id) {
-                return Some("Loading the video…".to_owned());
+                return Some(("Loading the video…".to_owned(), None));
             }
             let names: Vec<String> = video_ids
                 .iter()
@@ -821,7 +919,7 @@ impl State {
                         .unwrap_or_else(|| id.to_string())
                 })
                 .collect();
-            return Some(format!("Waiting for {}", name_list(&names)));
+            return Some((format!("Waiting for {}", name_list(&names)), None));
         }
         // Members whose player cannot open it.
         let failed: Vec<&starsync_core::Member> = state
@@ -836,21 +934,29 @@ impl State {
             .collect();
         if let Some(first) = failed.first() {
             let who: Vec<String> = failed.iter().map(|m| m.name.clone()).collect();
-            return Some(format!(
-                "{} can't play this: {}",
-                name_list(&who),
-                first.error.as_deref().unwrap_or_default()
+            return Some((
+                format!(
+                    "{} can't play this: {}",
+                    name_list(&who),
+                    first.error.as_deref().unwrap_or_default()
+                ),
+                None,
             ));
         }
         if !wants {
-            return Some(match side.coord.paused_by() {
+            let text = match side.coord.paused_by() {
                 Some(by) if by == self_id => "Paused by you".to_owned(),
                 Some(by) => match by_id(by) {
                     Some(m) if !m.name.is_empty() => format!("Paused by {}", m.name),
                     _ => "Paused".to_owned(),
                 },
                 None => "Paused".to_owned(),
-            });
+            };
+            // A live stream that cannot be rewound goes on at live
+            // (status.dart:386-387).
+            let detail = (live && state.live_from <= 0.0)
+                .then(|| "This stream can't rewind: play goes back to live".to_owned());
+            return Some((text, detail));
         }
         None
     }

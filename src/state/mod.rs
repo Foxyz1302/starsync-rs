@@ -20,7 +20,7 @@ use crate::jellyfin::{
 use crate::media::relay_source::{RelaySourceHandle, ServeSpec, ServeTrack, SourceEvent};
 use crate::media::source::{HttpRangeSource, LocalFileSource};
 use crate::media::MediaOpener;
-use crate::sync::coordinator::{Coordinator, SourceAction};
+use crate::sync::coordinator::{Coordinator, PlayerSink, SourceAction};
 use crate::sync::link::Link;
 use crate::sync::session_sink::{JellyfinPlayback, RealBackend, SessionSink};
 use crate::sync::{ConnIntent, Connection, ConnectParams, IdentityStore};
@@ -176,6 +176,18 @@ pub(crate) struct State {
     pub(crate) selected_member: Option<String>,
     /// Local scrub preview position while the seek bar is dragged.
     pub(crate) scrub_pos: Option<f64>,
+    /// Live scrub preview: seconds from the live window's start
+    /// while the live band is dragged (the seek commits on release).
+    pub(crate) live_scrub: Option<f64>,
+    /// What mpv's demuxer cache holds, sampled with the meter
+    /// (player time; the live bar/follow read it).
+    pub(crate) cached_ranges: starsync_core::CachedRanges,
+    /// Live facts refreshed per poll on the server clock (the view
+    /// is pure; Dart's `liveBehind`/`liveBar` computeds).
+    pub(crate) live_behind_cached: f64,
+    pub(crate) live_top_cached: Option<f64>,
+    pub(crate) live_seek_now_cached: Option<f64>,
+    pub(crate) live_back_at_live_cached: bool,
     /// Last laid-out seek-bar width (positions the thumb knob).
     pub(crate) seek_width: f32,
     pub(crate) transport_visible: bool,
@@ -421,6 +433,12 @@ impl Default for State {
             probe_url: None,
             selected_member: None,
             scrub_pos: None,
+            live_scrub: None,
+            cached_ranges: starsync_core::CachedRanges::default(),
+            live_behind_cached: 0.0,
+            live_top_cached: None,
+            live_seek_now_cached: None,
+            live_back_at_live_cached: false,
             seek_width: 0.0,
             last_pointer_at: None,
             transport_visible: true,
@@ -1386,6 +1404,18 @@ pub(crate) fn toggle_mute(s: &mut State) {
     }
 }
 
+/// One coordinator seek call for `run_sync_seek`.
+enum SyncSeek {
+    /// Player-time user seek (the VOD gate path).
+    User(f64),
+    /// Stream-time live seek.
+    Live(f64),
+    /// Back to the live point.
+    GoLive,
+    /// Relative nudge (arrow keys).
+    Nudge(f64),
+}
+
 impl State {
     /// Duration for the seek bar: the sampled player duration, else
     /// the broadcast media's.
@@ -1419,7 +1449,13 @@ impl State {
     /// A committed user seek (arrow keys, seek-bar release): the
     /// coordinator's gate path when syncing (local preview now, one
     /// debounced group seek from its tick), a plain local seek else.
+    /// Live: player time is no group time — inert here (Dart
+    /// `_userSeek` returns on live; live seeks go through
+    /// `seek_live_to`/`keyboard_seek`'s nudge).
     pub(crate) fn user_seek_to(&mut self, position: f64, scale: f32) {
+        if self.sync.is_some() && self.is_live() {
+            return;
+        }
         let position = position.max(0.0);
         let duration = self.effective_duration();
         let position = if duration > 0.0 {
@@ -1428,26 +1464,7 @@ impl State {
             position
         };
         if self.sync.is_some() {
-            let mut slot = self.session.take();
-            let msgs = {
-                let side = self.sync.as_mut().expect("checked above");
-                let target = (
-                    (self.video_size.0 * scale).round().max(0.0) as u32,
-                    (self.video_size.1 * scale).round().max(0.0) as u32,
-                );
-                let backend = RealBackend {
-                    session: &mut slot,
-                    target,
-                    waker: side.waker.clone(),
-                    audio: side.audio,
-                    sharp: self.settings.sharp_video,
-                    live: false,
-                };
-                let mut sink = SessionSink::new(backend, &mut *side.opener, side.jellyfin.as_mut());
-                let now = crate::sync::now_ms();
-                side.coord.user_seek(position, now, &mut sink)
-            };
-            self.session = slot;
+            let msgs = self.run_sync_seek(SyncSeek::User(position), scale);
             self.send_msgs(msgs);
         } else if let Some(session) = &self.session {
             session.seek(position);
@@ -1456,9 +1473,70 @@ impl State {
         refresh_status(self);
     }
 
+    /// The live band's committed seek (Dart `seekLive`): the
+    /// coordinator clamps it into the window everyone can rewind to
+    /// (or back to live at/past the top) and moves this player at
+    /// once; the sampled position follows next poll.
+    pub(crate) fn seek_live_to(&mut self, stream_secs: f64, scale: f32) {
+        if self.sync.is_some() {
+            let msgs = self.run_sync_seek(SyncSeek::Live(stream_secs), scale);
+            self.send_msgs(msgs);
+        }
+        self.live_scrub = None;
+        refresh_status(self);
+    }
+
+    /// Go live: the group back to the live point (Dart `goLive`).
+    pub(crate) fn go_live_now(&mut self, scale: f32) {
+        if self.sync.is_some() {
+            let msgs = self.run_sync_seek(SyncSeek::GoLive, scale);
+            self.send_msgs(msgs);
+        }
+        self.live_scrub = None;
+        refresh_status(self);
+    }
+
+    /// One sync seek/nudge call through a fresh sink over the
+    /// session slot (the drain the coordinator's seek paths need).
+    fn run_sync_seek(&mut self, seek: SyncSeek, scale: f32) -> Vec<ClientMsg> {
+        let mut slot = self.session.take();
+        let msgs = {
+            let side = self.sync.as_mut().expect("sync checked by callers");
+            let target = (
+                (self.video_size.0 * scale).round().max(0.0) as u32,
+                (self.video_size.1 * scale).round().max(0.0) as u32,
+            );
+            let backend = RealBackend {
+                session: &mut slot,
+                target,
+                waker: side.waker.clone(),
+                audio: side.audio,
+                sharp: self.settings.sharp_video,
+                live: false,
+            };
+            let mut sink = SessionSink::new(backend, &mut *side.opener, side.jellyfin.as_mut());
+            sink.set_live_hint(side.coord.is_live());
+            let now = crate::sync::now_ms();
+            match seek {
+                SyncSeek::User(position) => side.coord.user_seek(position, now, &mut sink),
+                SyncSeek::Live(stream_secs) => side.coord.seek_live(stream_secs, now, &mut sink),
+                SyncSeek::GoLive => side.coord.go_live(now, &mut sink),
+                SyncSeek::Nudge(delta) => side.coord.nudge(delta, now, &mut sink),
+            }
+        };
+        self.session = slot;
+        msgs
+    }
+
     /// Arrow-key seek from what the bar shows now (Dart `nudge(±10)`,
-    /// `session_player.dart:449-458`).
+    /// `session_player.dart:449-458`). Live: relative to the group's
+    /// point (or a seek still in flight), clamped into the window.
     pub(crate) fn keyboard_seek(&mut self, delta: f64, scale: f32) {
+        if self.sync.is_some() && self.is_live() {
+            let msgs = self.run_sync_seek(SyncSeek::Nudge(delta), scale);
+            self.send_msgs(msgs);
+            return;
+        }
         let target = self.display_position() + delta;
         self.user_seek_to(target, scale);
     }

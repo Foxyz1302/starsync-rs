@@ -114,7 +114,20 @@ where
     } else {
         Color::TRANSPARENT
     };
+    // Dart MinimalButton: an icon, or icon + label (Go live) with
+    // 10 px horizontal padding and a 6 px gap (style.dart:99-162).
+    let has_label = glyph.is_some() && text_label.is_some();
     let icon_el = match (glyph, text_label) {
+        (Some(g), Some(t)) => row()
+            .items_center()
+            .child(icon_text(g, 22.0, fg))
+            .child(el().w(6.0))
+            .child(
+                text(t)
+                    .font(TextStyle::new(13.0, 400.0))
+                    .color(fg)
+                    .a11y_hidden(),
+            ),
         (Some(g), _) => icon_text(g, if accent { 26.0 } else { 22.0 }, fg),
         (_, Some(t)) => text(t)
             .font(TextStyle::new(20.0, 700.0))
@@ -137,6 +150,9 @@ where
         .center()
         .on_press(press)
         .child(icon_el);
+    if has_label {
+        button = button.h(38.0).min_w(38.0).px(10.0);
+    }
     if enabled {
         if let Some(count) = badge.filter(|n| *n > 0) {
             button = button.child(
@@ -680,7 +696,8 @@ fn bottom_pills(s: &State, dark: bool) -> El {
         ));
     }
     let chapters = s.marked_chapters();
-    if !chapters.is_empty() {
+    // Live: no chapter buttons (Dart barControls gates them `!live`).
+    if !chapters.is_empty() && !s.is_live() {
         left_children.push(min_button(
             "control-chapter-previous",
             Some(glyphs::CHEVRON_LEFT),
@@ -729,6 +746,24 @@ fn bottom_pills(s: &State, dark: bool) -> El {
     left_children.push(
         el().px(2.0).child(volume_bar(s, &crate::view::theme(dark), dark, 72.0, "volume-bar")),
     );
+    // Go live: last in the left cluster, only while the group watches
+    // behind live (Dart controls_layout: `s.live && s.behindLive`).
+    if s.behind_live() {
+        left_children.push(el().pl(2.0).child(min_button(
+            "control-go-live",
+            Some(glyphs::SKIP_FORWARD),
+            Some("Go live".to_owned()),
+            "Everyone back to live",
+            None,
+            false,
+            true,
+            dark,
+            |s: &mut State, tx: &mut Tx| {
+                let scale = tx.scale();
+                s.go_live_now(scale);
+            },
+        )));
+    }
 
     let mut right_children: Vec<El> = Vec::new();
     right_children.push(min_button(
@@ -847,24 +882,36 @@ fn circle_points(cx: f32, cy: f32, r: f32) -> Vec<[f32; 2]> {
         .collect()
 }
 
+/// What the timeline band draws (Dart `MinimalTimeline`'s inputs):
+/// the position/duration in band coordinates (player time for VOD,
+/// seconds from the window's start for live), the cache ahead's end,
+/// mpv's cached ranges, chapter marks as fractions, and whether the
+/// band is blank (live with the controls hidden: Dart fades it out
+/// entirely, reserving its height).
+struct BarModel {
+    position: f64,
+    duration: f64,
+    buffered_end: f64,
+    cached: starsync_core::CachedRanges,
+    chapter_fracs: Vec<f32>,
+    blank: bool,
+}
+
 /// The timeline band/collapsed line (Dart `MinimalTimelinePainter`):
 /// band fill, played tint, stripes over the uncached part, chapter
 /// cuts + dots, the white position line. Times are Els over it.
-fn timeline_canvas(s: &State, expanded: bool, accent: Color) -> El {
-    let duration = s.effective_duration();
-    let position = s.display_position();
+fn timeline_canvas(s: &State, expanded: bool, accent: Color, model: BarModel) -> El {
+    if model.blank {
+        return el().w_full().h_full().a11y_hidden();
+    }
+    let duration = model.duration;
+    let position = model.position;
     let frac = if duration > 0.0 {
         (position / duration).clamp(0.0, 1.0) as f32
     } else {
         0.0
     };
-    let buffered_end = position + s.buffered.max(0.0);
-    let spans = starsync_core::cached_spans(
-        &starsync_core::CachedRanges::default(),
-        position,
-        buffered_end,
-        duration,
-    );
+    let spans = starsync_core::cached_spans(&model.cached, position, model.buffered_end, duration);
     let uncached: Vec<(f32, f32)> = if duration > 0.0 {
         starsync_core::uncached_spans(&spans, duration)
             .iter()
@@ -873,12 +920,7 @@ fn timeline_canvas(s: &State, expanded: bool, accent: Color) -> El {
     } else {
         Vec::new()
     };
-    let chapters = s.marked_chapters();
-    let chapter_fracs: Vec<f32> = if duration > 0.0 {
-        chapters.iter().map(|c| (c.start / duration) as f32).collect()
-    } else {
-        Vec::new()
-    };
+    let chapter_fracs = model.chapter_fracs;
     let hover_fraction = if expanded && s.scrub_pos.is_none() {
         s.timeline_hover
     } else {
@@ -996,10 +1038,72 @@ fn timeline_canvas(s: &State, expanded: bool, accent: Color) -> El {
 }
 
 fn timeline(s: &State, dark: bool, expanded: bool) -> El {
-    let duration = s.effective_duration();
-    let position = s.display_position();
-    let height = if expanded { 36.0 } else { 3.0 };
-    let mut band = el().key("seek-bar")
+    // Live: the same band over what everyone can rewind to, the live
+    // edge at its right end, LIVE or how far behind it where the time
+    // is (Dart minimal_controls.dart:150-172); without a window the
+    // band only carries LIVE. On live the band keeps its full height
+    // even hidden (faded out blank), as in Dart.
+    let live = s.is_live();
+    let bar = if live { s.live_bar() } else { None };
+    let (position, duration, model) = if live {
+        match &bar {
+            Some(b) => {
+                let position = s.live_scrub.unwrap_or(b.position);
+                (
+                    position,
+                    b.length,
+                    BarModel {
+                        position,
+                        duration: b.length,
+                        buffered_end: b.position,
+                        cached: b.cached.clone(),
+                        chapter_fracs: Vec::new(),
+                        blank: !expanded,
+                    },
+                )
+            }
+            None => (
+                0.0,
+                0.0,
+                BarModel {
+                    position: 0.0,
+                    duration: 0.0,
+                    buffered_end: 0.0,
+                    cached: starsync_core::CachedRanges::default(),
+                    chapter_fracs: Vec::new(),
+                    blank: !expanded,
+                },
+            ),
+        }
+    } else {
+        let duration = s.effective_duration();
+        let position = s.display_position();
+        let chapters = s.marked_chapters();
+        let chapter_fracs: Vec<f32> = if duration > 0.0 {
+            chapters.iter().map(|c| (c.start / duration) as f32).collect()
+        } else {
+            Vec::new()
+        };
+        (
+            position,
+            duration,
+            BarModel {
+                position,
+                duration,
+                buffered_end: position + s.buffered.max(0.0),
+                cached: starsync_core::CachedRanges::default(),
+                chapter_fracs,
+                blank: false,
+            },
+        )
+    };
+    let height = if expanded || live { 36.0 } else { 3.0 };
+    let band_key = if live {
+        if bar.is_some() { "live-seek-bar" } else { "live-band" }
+    } else {
+        "seek-bar"
+    };
+    let mut band = el().key(band_key)
         .role("slider")
         .label("Seek")
         .range_value(position, 0.0, duration.max(1e-6))
@@ -1016,7 +1120,13 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             s.keyboard_seek(f64::from(steps) * 5.0, tx.scale());
         })
         .on_set_value(|s: &mut State, value: f64, tx: &mut Tx| {
-            s.user_seek_to(value, tx.scale());
+            if s.is_live() {
+                if let Some(bar) = s.live_bar() {
+                    s.seek_live_to(bar.stream_time(value), tx.scale());
+                }
+            } else {
+                s.user_seek_to(value, tx.scale());
+            }
         })
         .on_pointer_move_local(|s: &mut State, p: PointerEvent, tx: &mut Tx| {
             s.note_pointer(tx.clock());
@@ -1028,6 +1138,33 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
         .on_drag(|s: &mut State, drag: &mut Drag, tx: &mut Tx| {
             let w = drag.w;
             if w <= 0.0 {
+                return;
+            }
+            if s.is_live() {
+                // The live band: scrubbing previews the offset in
+                // the window; releasing seeks the group there (at
+                // or past the end goes live). No chapter dots and
+                // no time-display toggle: Dart's live timeline has
+                // neither. Without a window the band seeks nowhere.
+                let Some(bar) = s.live_bar() else {
+                    return;
+                };
+                let to_offset = |x: f32| f64::from((x / w).clamp(0.0, 1.0)) * bar.length;
+                match drag.phase {
+                    Phase::Down | Phase::Move => {
+                        s.live_scrub = Some(to_offset(drag.x));
+                        if matches!(drag.phase, Phase::Move) {
+                            tx.instant();
+                        }
+                    }
+                    Phase::Up => {
+                        if drag.cancelled() {
+                            s.live_scrub = None;
+                        } else {
+                            s.seek_live_to(bar.stream_time(to_offset(drag.x)), tx.scale());
+                        }
+                    }
+                }
                 return;
             }
             let duration = s.effective_duration().max(0.0);
@@ -1081,31 +1218,70 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                 }
             }
         })
-        .child(timeline_canvas(s, expanded, primary(dark)));
+        .child(timeline_canvas(s, expanded, primary(dark), model));
 
-    if expanded && duration > 0.0 {
-        let shown = s.scrub_pos.unwrap_or(position);
-        let frac = (shown / duration).clamp(0.0, 1.0) as f32;
-        // Elapsed left, total/remaining right (15 px, white, shadowed
-        // in Dart — Rune text has no shadow here, flagged).
-        band = band.child(
-            el().absolute(12.0, 10.0)
-                .a11y_hidden()
-                .child(text(fmt_time(shown)).font(TextStyle::new(15.0, 500.0)).color(WHITE)),
-        );
-        let right = if s.settings.time_remaining {
-            format!("-{}", fmt_time((duration - shown).max(0.0)))
+    if expanded && (duration > 0.0 || live) {
+        let shown = if live {
+            s.live_scrub.unwrap_or(position)
         } else {
-            fmt_time(duration)
+            s.scrub_pos.unwrap_or(position)
         };
-        band = band.child(
-            row().absolute(0.0, 10.0).w_full().pr(12.0).justify_end().a11y_hidden()
-                .child(text(right).font(TextStyle::new(15.0, 500.0)).color(WHITE)),
-        );
-        // The cache label by the position while under a minute ahead.
+        let frac = if duration > 0.0 {
+            (shown / duration).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        if live {
+            // Right end: the red dot at live, then LIVE or how far
+            // behind live (Dart liveTimeText + liveDotColor
+            // 0xFFE53935). No elapsed left, no cache label.
+            let behind = s.live_behind_cached;
+            let mut right_row = row()
+                .absolute(0.0, 10.0)
+                .w_full()
+                .pr(12.0)
+                .justify_end()
+                .items_center();
+            if behind < starsync_core::AT_LIVE_SECS {
+                right_row = right_row.child(
+                    el().key("live-dot")
+                        .size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(Color::srgba(0xE53935FF))
+                        .mr(7.0),
+                );
+            }
+            right_row = right_row.child(
+                text(starsync_core::live_time_text(behind))
+                    .key("live-time")
+                    .font(TextStyle::new(15.0, 500.0))
+                    .color(WHITE),
+            );
+            band = band.child(right_row);
+        } else {
+            // Elapsed left, total/remaining right (15 px, white,
+            // shadowed in Dart — Rune text has no shadow here,
+            // flagged).
+            band = band.child(
+                el().absolute(12.0, 10.0)
+                    .a11y_hidden()
+                    .child(text(fmt_time(shown)).font(TextStyle::new(15.0, 500.0)).color(WHITE)),
+            );
+            let right = if s.settings.time_remaining {
+                format!("-{}", fmt_time((duration - shown).max(0.0)))
+            } else {
+                fmt_time(duration)
+            };
+            band = band.child(
+                row().absolute(0.0, 10.0).w_full().pr(12.0).justify_end().a11y_hidden()
+                    .child(text(right).font(TextStyle::new(15.0, 500.0)).color(WHITE)),
+            );
+        }
+        // The cache label by the position while under a minute ahead
+        // (never on live: a live stream is never buffered to its end).
         let ahead = s.buffered.max(0.0);
         let cache_at_end = duration - (position + ahead) <= 0.5;
-        if ahead > 0.0 && ahead < 60.0 && !cache_at_end {
+        if !live && ahead > 0.0 && ahead < 60.0 && !cache_at_end {
             let label = format!("{}s", ahead.round() as i64);
             // Clamped between the two time labels (approx. insets).
             let w = s.seek_width.max(1.0);
@@ -1123,21 +1299,30 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                     ),
             );
         }
-        // Hover tip: chapter title + time under the cursor.
+        // Hover tip: chapter title + time under the cursor (on
+        // live: how far behind live that moment is).
         if let Some(hf) = s.timeline_hover {
-            if s.scrub_pos.is_none() {
+            if s.scrub_pos.is_none() && s.live_scrub.is_none() {
                 let w = s.seek_width.max(1.0);
                 let at = f64::from(hf) * duration;
-                let chapter = s
-                    .marked_chapters()
-                    .into_iter()
-                    .rev()
-                    .find(|c| c.start <= at);
-                let chapter_title = chapter.map(|c| c.title).unwrap_or_default();
-                let tip_text = if chapter_title.is_empty() {
-                    fmt_time(at)
+                let (chapter_title, tip_text) = if live {
+                    (
+                        String::new(),
+                        starsync_core::live_time_text((duration - at).max(0.0)),
+                    )
                 } else {
-                    chapter_title.clone()
+                    let chapter = s
+                        .marked_chapters()
+                        .into_iter()
+                        .rev()
+                        .find(|c| c.start <= at);
+                    let chapter_title = chapter.map(|c| c.title).unwrap_or_default();
+                    let tip_text = if chapter_title.is_empty() {
+                        fmt_time(at)
+                    } else {
+                        chapter_title.clone()
+                    };
+                    (chapter_title, tip_text)
                 };
                 let tip_w = (tip_text.chars().count() as f32 * 7.5 + 20.0).min(360.0);
                 let cx = w * hf;
@@ -1178,7 +1363,23 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
 }
 
 fn status_pill(s: &State) -> Option<El> {
-    let line = s.status_line()?;
+    let (line, detail) = s.status_text_detail()?;
+    // Main text, then the muted detail under it when there is one
+    // (Dart player_status.dart:303-310: 11.5 px white60).
+    let mut texts = col().key("player-status-texts").child(
+        text(line)
+            .key("player-status")
+            .font(TextStyle::new(13.0, 400.0))
+            .color(WHITE),
+    );
+    if let Some(detail) = detail {
+        texts = texts.child(
+            text(detail)
+                .key("player-status-detail")
+                .font(TextStyle::new(11.5, 500.0))
+                .color(WHITE.alpha(0.6)),
+        );
+    }
     Some(
         el().key("player-status-pill")
             .px(14.0)
@@ -1187,12 +1388,7 @@ fn status_pill(s: &State) -> Option<El> {
             .backdrop_blur(rune::BackdropBlur::new(16.0))
             .fill(pill_glass())
             .border(0.5, border_color())
-            .child(
-                text(line)
-                    .key("player-status")
-                    .font(TextStyle::new(13.0, 400.0))
-                    .color(WHITE),
-            ),
+            .child(texts),
     )
 }
 
@@ -2009,7 +2205,8 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         );
     }
     // Timeline: the band while controls are up, else the 3 px line.
-    let timeline_h = if visible { 36.0 } else { 3.0 };
+    // On live the band keeps its height when hidden (blank).
+    let timeline_h = if visible || s.is_live() { 36.0 } else { 3.0 };
     stack = stack.child(
         timeline(s, dark, visible).absolute(0.0, (vh - timeline_h).max(0.0)).w_full(),
     );

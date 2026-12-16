@@ -300,6 +300,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 s.duration = duration;
             }
             s.buffered = session.buffered_secs();
+            let cached = session.cached_ranges();
+            s.cached_ranges = starsync_core::CachedRanges { ranges: cached.ranges, to_end: cached.to_end };
             let hwdec = session.hwdec_current();
             if !hwdec.is_empty() && hwdec != s.hwdec_seen {
                 eprintln!("starsync: hwdec-current={hwdec}");
@@ -446,6 +448,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // Minimal-player state polls (countdown, start card, skip
     // announce, jellyfin neighbourhood) ride every frame.
     s.refresh_countdown(sync::now_ms());
+    s.poll_live(sync::now_ms());
     s.poll_start_card();
     s.poll_skip_announce(now);
     if s.poll_jf_adjacent() {
@@ -705,12 +708,31 @@ fn scene_minimal_playing(s: &mut State) {
     s.paused = false;
 }
 
-/// A no-op player sink for the queue-panel scene seed.
-struct DemoSink;
+/// A no-op player sink for scene seeds.
+struct DemoSink {
+    position_v: f64,
+    duration_v: f64,
+    buffered_v: f64,
+    stream_start_v: Option<f64>,
+    cached_v: starsync_core::CachedRanges,
+}
+
+impl Default for DemoSink {
+    fn default() -> Self {
+        Self {
+            position_v: 360.0,
+            duration_v: 1856.0,
+            buffered_v: 12.0,
+            stream_start_v: None,
+            cached_v: starsync_core::CachedRanges::default(),
+        }
+    }
+}
+
 impl sync::coordinator::PlayerSink for DemoSink {
-    fn position(&self) -> f64 { 360.0 }
-    fn duration(&self) -> f64 { 1856.0 }
-    fn buffered_secs(&self) -> f64 { 12.0 }
+    fn position(&self) -> f64 { self.position_v }
+    fn duration(&self) -> f64 { self.duration_v }
+    fn buffered_secs(&self) -> f64 { self.buffered_v }
     fn is_playing(&self) -> bool { false }
     fn play(&mut self) {}
     fn pause(&mut self) {}
@@ -719,6 +741,8 @@ impl sync::coordinator::PlayerSink for DemoSink {
     fn open(&mut self, _url: &str) {}
     fn stop(&mut self) {}
     fn take_error(&mut self) -> Option<String> { None }
+    fn stream_start(&self) -> Option<f64> { self.stream_start_v }
+    fn cached_ranges(&self) -> starsync_core::CachedRanges { self.cached_v.clone() }
 }
 
 /// Demo seed for `--scene minimal-queue`: a welcomed demo room
@@ -752,7 +776,7 @@ fn scene_minimal_queue(s: &mut State) {
         ..WelcomeMessage::default()
     });
     side.conn.on_event(&sync::link::LinkEvent::Frame(welcome.clone()), 10);
-    let mut sink = DemoSink;
+    let mut sink = DemoSink::default();
     side.coord.on_server_msg(&welcome, 10, &mut sink);
     let member = |id: &str, name: &str| Member {
         id: id.to_owned(),
@@ -838,6 +862,94 @@ fn scene_minimal_queue(s: &mut State) {
     s.start_started = true;
 }
 
+/// Demo seed for `--scene minimal-live`: a welcomed demo room
+/// watching a live stream 150 s behind live, rewound group point
+/// held, the window everyone can rewind in on the band.
+fn scene_minimal_live(s: &mut State) {
+    use starsync_core::{Media, Member, StateBroadcast, WelcomeMessage};
+    let waker: rune::Waker = std::sync::Arc::new(|| {});
+    let mut side = SyncSide {
+        link: Box::new(sync::link::FakeLink::new()),
+        conn: Connection::with_seed(
+            ConnectParams {
+                host: "127.0.0.1".to_owned(),
+                port: 18083,
+                secret: "pw".to_owned(),
+                name: "Rune".to_owned(),
+            },
+            IdentityStore::ephemeral(),
+            3,
+        ),
+        coord: sync::coordinator::Coordinator::new(),
+        waker: waker.clone(),
+        audio: false,
+        opener: Box::new(crate::media::YtDlpResolver::new(waker.clone())),
+        jellyfin: None,
+    };
+    side.conn.begin(0);
+    let welcome = starsync_core::ServerMsg::Welcome(WelcomeMessage {
+        token: "tok".to_owned(),
+        member_id: "m1".to_owned(),
+        instance: "boot".to_owned(),
+        ..WelcomeMessage::default()
+    });
+    side.conn.on_event(&sync::link::LinkEvent::Frame(welcome.clone()), 10);
+    let mut sink = DemoSink {
+        position_v: 550.0,
+        duration_v: 900.0,
+        buffered_v: 12.0,
+        stream_start_v: Some(42000.0),
+        cached_v: starsync_core::CachedRanges { ranges: vec![(0.0, 900.0)], to_end: false },
+    };
+    side.coord.on_server_msg(&welcome, 10, &mut sink);
+    let member = |id: &str, name: &str| Member {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        presence: "in".to_owned(),
+        ..Member::default()
+    };
+    let st = StateBroadcast {
+        event_id: 1,
+        transport: "held".to_string(),
+        position: 42550.0,
+        server_time: "2026-01-01T12:00:00Z".to_owned(),
+        media_id: 1,
+        media: Some(Media {
+            name: "Live show".to_owned(),
+            url: Some("https://example.org/live.m3u8".to_owned()),
+            live: true,
+            swap_by: Some("m1".to_owned()),
+            ..Media::default()
+        }),
+        members: vec![member("m1", "Me"), member("m2", "Bob")],
+        live_from: 42172.0,
+        behind: 150.0,
+        ..StateBroadcast::default()
+    };
+    side.coord.on_server_msg(&starsync_core::ServerMsg::State(st), 20, &mut sink);
+    // Refresh the conn clock to wall time (the queue scene's trick)
+    // so the snap's tick does not read the demo as dropped; the
+    // server clock reads the state's stamp time, so the held
+    // behind stays the seeded 150 s instead of growing by the
+    // wall-clock distance to it.
+    let now_ms = crate::sync::now_ms();
+    let pong = starsync_core::ServerMsg::Pong(starsync_core::PongMessage {
+        client_ms: now_ms,
+        server_ms: starsync_core::parse_iso8601_utc_ms("2026-01-01T12:00:00Z").unwrap(),
+    });
+    side.conn.on_event(&sync::link::LinkEvent::Frame(pong.clone()), now_ms);
+    side.coord.on_server_msg(&pong, now_ms, &mut sink);
+    s.sync = Some(side);
+    s.media_opened = true;
+    s.video_size = (1280.0, 660.0);
+    s.position = 550.0;
+    s.duration = 900.0;
+    s.buffered = 12.0;
+    s.cached_ranges = starsync_core::CachedRanges { ranges: vec![(300.0, 700.0)], to_end: false };
+    s.paused = true;
+    s.start_started = true;
+}
+
 fn scene_offer(s: &mut State) {
     s.offer_invite(starsync_core::InviteLink {
         host: "example.org".to_owned(),
@@ -866,6 +978,7 @@ fn main() {
             ("minimal-menu", scene_minimal_menu),
             ("minimal-playing", scene_minimal_playing),
             ("minimal-queue", scene_minimal_queue),
+            ("minimal-live", scene_minimal_live),
         ],
         ..AppSpec::new("Starsync", (1280.0, 720.0), State::default, view::view)
     })
@@ -2271,6 +2384,225 @@ mod tests {
         rt.on_key = Some(on_key);
         rt.frame(0.0);
         rt
+    }
+
+    /// A welcomed room watching a live stream: the coordinator
+    /// seeded through a scripted fake player (stream start 42000,
+    /// player at 550), the clock ponged so the server clock reads
+    /// 2026-01-01T12:00 at seed time.
+    fn live_runtime(rec: &RecordingLink, behind: f64, live_from: f64) -> Runtime<State> {
+        use starsync_core::{Member, StateBroadcast, WelcomeMessage};
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        let mut side = SyncSide {
+            link: Box::new(rec.clone()),
+            conn: Connection::with_seed(
+                ConnectParams {
+                    host: "127.0.0.1".to_owned(),
+                    port: 18083,
+                    secret: "pw".to_owned(),
+                    name: "Rune".to_owned(),
+                },
+                IdentityStore::ephemeral(),
+                3,
+            ),
+            coord: Coordinator::new(),
+            waker: waker.clone(),
+            audio: false,
+            opener: Box::new(media::FakeOpener::new()),
+            jellyfin: None,
+        };
+        side.conn.begin(0);
+        let welcome = starsync_core::ServerMsg::Welcome(WelcomeMessage {
+            token: "tok".to_owned(),
+            member_id: "m1".to_owned(),
+            instance: "boot".to_owned(),
+            ..WelcomeMessage::default()
+        });
+        side.conn.on_event(&sync::link::LinkEvent::Frame(welcome.clone()), 10);
+        let mut sink = sync::coordinator::FakePlayer::default();
+        sink.position_v = 550.0;
+        sink.duration_v = 900.0;
+        sink.buffered_v = 12.0;
+        sink.stream_start_v = Some(42000.0);
+        sink.cached_v = starsync_core::CachedRanges { ranges: vec![(0.0, 900.0)], to_end: false };
+        side.coord.on_server_msg(&welcome, 10, &mut sink);
+        let member = |id: &str, name: &str| Member {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            presence: "in".to_owned(),
+            ..Member::default()
+        };
+        let st = StateBroadcast {
+            event_id: 1,
+            transport: "playing".to_string(),
+            position: 42550.0,
+            server_time: "2026-01-01T12:00:00Z".to_owned(),
+            media_id: 1,
+            wish: "play".to_owned(),
+            media: Some(starsync_core::Media {
+                name: "Live show".to_owned(),
+                url: Some("https://example.org/live.m3u8".to_owned()),
+                live: true,
+                ..starsync_core::Media::default()
+            }),
+            members: vec![member("m1", "Me"), member("m2", "Bob")],
+            live_from,
+            behind,
+            ..StateBroadcast::default()
+        };
+        side.coord.on_server_msg(&starsync_core::ServerMsg::State(st), 10, &mut sink);
+        let t0 = starsync_core::parse_iso8601_utc_ms("2026-01-01T12:00:00Z").unwrap();
+        let wall = sync::now_ms();
+        let pong = starsync_core::ServerMsg::Pong(starsync_core::PongMessage {
+            client_ms: wall,
+            server_ms: t0,
+        });
+        side.conn.on_event(&sync::link::LinkEvent::Frame(pong.clone()), wall);
+        side.coord.on_server_msg(&pong, wall, &mut sink);
+
+        let mut state = State::default();
+        state.waker = Some(waker);
+        state.sync = Some(side);
+        state.media_opened = true;
+        state.position = 550.0;
+        state.duration = 900.0;
+        state.buffered = 12.0;
+        state.cached_ranges =
+            starsync_core::CachedRanges { ranges: vec![(300.0, 700.0)], to_end: false };
+        state.chapters = vec![
+            mpv_session::Chapter { title: "OP".to_owned(), time: 0.0 },
+            mpv_session::Chapter { title: "Main".to_owned(), time: 120.0 },
+        ];
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view::view, (960.0, 600.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn live_state_frame(transport: &str, position: f64, live_from: f64, behind: f64) -> starsync_core::StateBroadcast {
+        use starsync_core::{Member, StateBroadcast};
+        let member = |id: &str, name: &str| Member {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            presence: "in".to_owned(),
+            ..Member::default()
+        };
+        StateBroadcast {
+            event_id: 2,
+            transport: transport.to_string(),
+            position,
+            server_time: "2026-01-01T12:00:00Z".to_owned(),
+            media_id: 1,
+            wish: if transport == "playing" { "play" } else { "pause" }.to_owned(),
+            media: Some(starsync_core::Media {
+                name: "Live show".to_owned(),
+                url: Some("https://example.org/live.m3u8".to_owned()),
+                live: true,
+                ..starsync_core::Media::default()
+            }),
+            members: vec![member("m1", "Me"), member("m2", "Bob")],
+            live_from,
+            behind,
+            ..StateBroadcast::default()
+        }
+    }
+
+    #[test]
+    fn live_ui_behind_shows_window_go_live_and_no_chapters_or_skip() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = live_runtime(&rec, 150.0, 42172.0);
+        frames(&mut rt, 3);
+        assert!(rt.state.is_live());
+        assert!(rt.state.behind_live(), "150 s behind: Go live shows");
+        let bar = rt.state.live_bar().expect("the rewound window");
+        // Top ≈ group 42550 + behind 150 (plus sub-second run-on);
+        // the window is top - liveFrom.
+        assert!((bar.length - 528.0).abs() < 5.0, "bar length {}", bar.length);
+        assert_eq!(bar.from, 42172.0);
+        assert!(rt.find("live-seek-bar").is_some(), "live band with a window");
+        assert!(rt.find("seek-bar").is_none(), "no VOD seek bar");
+        assert!(rt.find("live-time").is_some(), "behind-live time at the right");
+        assert!(rt.find("live-dot").is_none(), "no dot while behind");
+        assert!(rt.find("control-go-live").is_some(), "Go live button");
+        assert!(rt.find("control-chapter-next").is_none(), "no chapter buttons on live");
+        assert!(rt.find("skip-pill").is_none(), "no skip pill on live");
+        // Go live: the group seek past the top goes out at once.
+        rec.clear_sent();
+        tap(&mut rt, "control-go-live");
+        frames(&mut rt, 3);
+        let seeks: Vec<f64> = rec
+            .sent()
+            .iter()
+            .filter_map(|m| match m {
+                ClientMsg::Seek(s) => Some(s.position),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            seeks.iter().any(|p| *p > 42700.0 && *p < 42900.0),
+            "go-live seek past the top (~42760): {seeks:?}"
+        );
+    }
+
+    #[test]
+    fn live_ui_at_live_shows_dot_and_no_go_live() {
+        let rec = RecordingLink::default();
+        let mut rt = live_runtime(&rec, 0.0, 42172.0);
+        frames(&mut rt, 3);
+        assert!(!rt.state.behind_live());
+        assert!(rt.find("live-seek-bar").is_some());
+        assert!(rt.find("live-time").is_some(), "LIVE at the right");
+        assert!(rt.find("live-dot").is_some(), "the red dot at live");
+        assert!(rt.find("control-go-live").is_none(), "no Go live at live");
+    }
+
+    #[test]
+    fn live_ui_without_window_band_carries_only_the_time() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = live_runtime(&rec, 150.0, 0.0);
+        frames(&mut rt, 3);
+        assert!(rt.state.live_bar().is_none(), "no window: no bar");
+        assert!(rt.find("live-band").is_some(), "the LIVE-only band");
+        assert!(rt.find("live-seek-bar").is_none());
+        assert!(rt.find("live-time").is_some());
+        assert!(rt.find("control-go-live").is_some(), "Go live needs no window");
+        rec.clear_sent();
+        tap(&mut rt, "live-band");
+        frames(&mut rt, 3);
+        assert!(
+            !rec.sent().iter().any(|m| matches!(m, ClientMsg::Seek(_))),
+            "a press on the windowless band seeks nowhere: {:?}",
+            rec.sent()
+        );
+    }
+
+    #[test]
+    fn live_status_paused_detail_and_silence_before_the_point() {
+        let rec = RecordingLink::default();
+        let mut rt = live_runtime(&rec, 150.0, 0.0);
+        // Paused, nobody can rewind: the pill says where play goes.
+        rec.push(sync::link::LinkEvent::Frame(starsync_core::ServerMsg::State(
+            live_state_frame("held", 42550.0, 0.0, 150.0),
+        )));
+        frames(&mut rt, 3);
+        assert_eq!(
+            rt.state.status_text_detail(),
+            Some(("Paused".to_owned(), Some("This stream can't rewind: play goes back to live".to_owned())))
+        );
+        assert!(rt.find("player-status-detail").is_some(), "the detail line mounted");
+        // Held at 0: nothing to say until the first report.
+        rec.push(sync::link::LinkEvent::Frame(starsync_core::ServerMsg::State(
+            live_state_frame("held", 0.0, 0.0, 0.0),
+        )));
+        frames(&mut rt, 3);
+        assert_eq!(rt.state.status_line(), None, "held at 0 says nothing");
     }
 
     fn frames(rt: &mut Runtime<State>, count: usize) {
