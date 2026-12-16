@@ -43,6 +43,22 @@ algorithm (position extrapolation + drift correction), late-join
 catch-up, invite-link format, and whether protocol compatibility with
 the released Flutter app is required.
 
+## MVP scope (owner, 2026-12-16)
+
+The port is meaningful: everything in the domain contract except the
+extras. In scope: join/invite handling, party strip + presence,
+sync transport (play/pause/seek/BRB/out/continue/nudge), chat panel,
+Up Next + countdown, Skip OP / next episode, standard player
+controls (subtitle/audio tracks, chapters, volume), local files,
+Jellyfin, links via yt-dlp, live streams, settings, basic profile,
+simple toasts, screenshots. Deferred extras: danmaku (scrolling
+notices/chat over the picture), Schedule/AniList/AnimeFlow, the
+Minimal player design, SFX packs, rich people-card popups, the
+signed updater, automatic diagnostics sharing, remote config.
+The hosted Dart server stays as-is for the MVP (client speaks proto
+17 to it; no Rust server rewrite). Embedded "your server" hosting
+is a later decision, not MVP scope.
+
 ## Stack and pin
 
 - Workspace: the Rune app (root package) + `core/` (`starsync-core`:
