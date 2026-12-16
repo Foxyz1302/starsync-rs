@@ -175,6 +175,10 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_pointer_move_local(|s: &mut State, _p, tx: &mut rune::Tx| {
             s.note_pointer(tx.clock());
         })
+        .on_any_press(|s: &mut State, _b, _e, tx: &mut rune::Tx| {
+            // Any pointer use anywhere is activity (auto sit-out).
+            s.mark_input_clock(tx.clock());
+        })
         .on_key_up(session::space_key_up)
         .on_key_preview(session::chat_tab_preview)
         .child(party::party_strip(s, &t, dark, compact, insets.leading, insets.trailing));

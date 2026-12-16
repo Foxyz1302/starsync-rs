@@ -293,6 +293,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(50));
         changed = true;
     }
+    // AFK watch: visibility safety net + the 1 s tick (Dart's
+    // coordinator ticker).
+    if s.poll_afk(now, tx) {
+        changed = true;
+    }
     if s.update_transport_visibility(now) {
         changed = true;
         // Subtitle lift follows the bar (mpv `sub-pos`).
@@ -538,6 +543,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 /// M mute, Tab chat, F fullscreen, Esc closes person panel, then
 /// fullscreen, then chat. PgUp/PgDn step chapters as mpv does.
 fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    // Any key is activity (auto sit-out, Dart `markInput`).
+    s.mark_input_clock(tx.clock());
     // The screenshot selection claims every key while it is up
     // (Dart `ShotOverlay`'s KeyboardClaim): Esc drops/cancels,
     // Enter picks, T switches the subtitles.
@@ -1188,6 +1195,12 @@ fn main() {
         ..AppSpec::new("Starsync", (1280.0, 720.0), State::default, view::view)
     })
     .titlebar(rune::Titlebar::new(60.0).own_frame(true))
+    .on_visibility(|s: &mut State, visible: bool, tx: &mut Tx| {
+        s.on_visibility_clock(visible, tx.clock());
+    })
+    .on_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
+        s.on_focus_clock(focused, tx.clock());
+    })
     .run();
 }
 
@@ -3679,6 +3692,97 @@ mod tests {
             rt.state.toasts.current().map(|t| t.text.as_str()),
             Some("Saved (couldn't copy it)"),
             "saved-but-not-copied toast"
+        );
+    }
+
+    #[test]
+    fn afk_idle_sends_afk_then_input_after_guard_sends_back() {
+        use starsync_core::{ClientMsg, Member, Presence, StateBroadcast};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let afk_sent = |rt: &Runtime<State>| {
+            rt.state
+                .sync
+                .as_ref()
+                .map(|side| side.coord.own_presence() == Presence::Afk)
+                .unwrap_or(false)
+        };
+        assert!(!afk_sent(&rt), "starts watching");
+        // Re-welcome at wall time: the harness was seeded at t=10,
+        // so the first poll tick already read the connection Lost
+        // (a welcome restores Online; the 601 fast frames then stay
+        // inside the silence window in real time).
+        {
+            let wall = sync::now_ms();
+            let welcome = starsync_core::ServerMsg::Welcome(starsync_core::WelcomeMessage {
+                token: "tok".to_owned(),
+                member_id: "m1".to_owned(),
+                instance: "boot".to_owned(),
+                resumed: true,
+                ..starsync_core::WelcomeMessage::default()
+            });
+            let pong = starsync_core::ServerMsg::Pong(starsync_core::PongMessage {
+                client_ms: wall,
+                server_ms: wall,
+            });
+            let mut sink = sync::coordinator::FakePlayer::default();
+            let side = rt.state.sync.as_mut().unwrap();
+            side.conn.on_event(&sync::link::LinkEvent::Frame(welcome.clone()), wall);
+            side.coord.on_server_msg(&welcome, wall, &mut sink);
+            side.conn.on_event(&sync::link::LinkEvent::Frame(pong.clone()), wall);
+            side.coord.on_server_msg(&pong, wall, &mut sink);
+            assert!(side.conn.state().online(), "re-welcomed online");
+        }
+        // Held transport, company present: 10 min without input
+        // sends `afk` (stepped 1 s frames on the Tx clock).
+        for _ in 0..601 {
+            rt.frame(1.0);
+        }
+        frames(&mut rt, 2);
+        let sent = rec.sent();
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::Presence(p) if p.state == Presence::Afk)),
+            "afk presence sent after idle: {sent:?}"
+        );
+        // The server echoes the AFK standing back.
+        let mut echo = StateBroadcast {
+            event_id: 2,
+            transport: "held".to_string(),
+            position: 10.0,
+            server_time: "2026-01-01T12:00:00Z".to_owned(),
+            media_id: 1,
+            wish: "pause".to_owned(),
+            members: vec![
+                Member { id: "m1".to_owned(), name: "Me".to_owned(), presence: "afk".to_owned(), ..Member::default() },
+                Member { id: "m2".to_owned(), name: "Bob".to_owned(), presence: "in".to_owned(), ..Member::default() },
+            ],
+            ..StateBroadcast::default()
+        };
+        echo.media = Some(starsync_core::Media { name: "Ep 06.mkv".to_owned(), ..starsync_core::Media::default() });
+        let mut sink = sync::coordinator::FakePlayer::default();
+        rt.state.sync.as_mut().unwrap().coord.on_server_msg(
+            &starsync_core::ServerMsg::State(echo),
+            sync::now_ms(),
+            &mut sink,
+        );
+        rt.frame(0.5);
+        // Input inside the guard does not end it; after the guard
+        // it sends `in` at once (markInput's immediate tick).
+        rt.key(rune::KeyEvent::from(rune::Key::Text("c".to_owned())));
+        rt.frame(0.0);
+        let before = rec.sent().len();
+        assert!(
+            !rec.sent()[before.saturating_sub(1)..].iter().any(|m| matches!(m, ClientMsg::Presence(p) if p.state == Presence::In)),
+            "guard-window input does not bring back yet"
+        );
+        rt.frame(2.0);
+        rt.key(rune::KeyEvent::from(rune::Key::Text("c".to_owned())));
+        rt.frame(0.0);
+        frames(&mut rt, 2);
+        let sent = rec.sent();
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::Presence(p) if p.state == Presence::In)),
+            "input after the guard sends back `in`: {sent:?}"
         );
     }
 

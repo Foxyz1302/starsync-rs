@@ -6,6 +6,7 @@
 //! only, unknown fields are tolerated (and captured where a struct carries
 //! an `extra` map).
 
+pub mod afk_watch;
 pub mod clock_sync;
 pub mod constants;
 pub mod invite;
@@ -29,6 +30,7 @@ pub mod watch_session;
 pub mod whats_next;
 pub mod yt_dlp;
 
+pub use afk_watch::{AFK_GUARD_MS, AFK_IDLE_MS, AFK_MINIMISED_MS, AfkStep, AfkWatch, WindowActivity};
 pub use clock_sync::ClockSync;
 pub use settings_schema::{
     ANIME4K_VERSION, BadgeStyle, ChatPopups, ControlsSize, ControlsSkin, HwdecMode, NotifyStyle,

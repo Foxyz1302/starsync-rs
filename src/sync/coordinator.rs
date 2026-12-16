@@ -50,8 +50,8 @@ use starsync_core::state_diff::{local_play_allowed, server_position_at};
 use starsync_core::user_seek::flush_position;
 use starsync_core::{
     ChatMessage, ChatNotice, ClockSync, ContinueIntent, PlayerAction, Presence, PresenceIntent,
-    ReportMessage, SeekIntent, SeekRetry, ServerMsg, SpaceAction, StateBroadcast, StateDiff,
-    UserSeekGate,
+    PresenceReason, ReportMessage, SeekIntent, SeekRetry, ServerMsg, SpaceAction, StateBroadcast,
+    StateDiff, UserSeekGate,
 };
 
 use super::link::LinkEvent;
@@ -1820,6 +1820,35 @@ impl Coordinator {
         })]
     }
 
+    /// Self AFK (Dart `_tickAfk`'s `afk` step,
+    /// session_coordinator.dart:1215-1217): the app's AfkWatch
+    /// decided; standing follows at once (the state echoes it).
+    pub fn set_afk_self(&mut self) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        self.own_presence = Presence::Afk;
+        vec![ClientMsg::Presence(PresenceIntent {
+            target: None,
+            state: Presence::Afk,
+            reason: None,
+            resume: false,
+            extra: Default::default(),
+        })]
+    }
+
+    /// Self out with a reason (Dart `goOut(null, reason)`): the
+    /// minimised auto-out and the mini player's close (`closed`).
+    pub fn set_out_self(&mut self, reason: Option<PresenceReason>) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        self.own_presence = Presence::Out;
+        vec![ClientMsg::Presence(PresenceIntent {
+            target: None,
+            state: Presence::Out,
+            reason,
+            resume: false,
+            extra: Default::default(),
+        })]
+    }
+
     /// Back from AFK/out (Dart `join`, :1526-1531): self `in`, only
     /// while we stand out.
     pub fn join_self(&mut self) -> Vec<starsync_core::ClientMsg> {
@@ -3568,6 +3597,29 @@ mod tests {
         st.media = Some(url_media());
         c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
         assert_eq!(c.user_play_pause(t0()), vec![ClientMsg::Pause]);
+    }
+
+    #[test]
+    fn afk_and_out_self_intents_carry_their_reasons() {
+        use starsync_core::ClientMsg;
+        let mut c = Coordinator::new();
+        let msgs = c.set_afk_self();
+        assert_eq!(c.own_presence(), Presence::Afk);
+        assert!(matches!(
+            &msgs[..],
+            [ClientMsg::Presence(p)] if p.state == Presence::Afk && p.target.is_none()
+        ));
+        let msgs = c.set_out_self(Some(PresenceReason::Minimised));
+        assert_eq!(c.own_presence(), Presence::Out);
+        assert!(matches!(
+            &msgs[..],
+            [ClientMsg::Presence(p)] if p.state == Presence::Out && p.reason == Some(PresenceReason::Minimised)
+        ));
+        let wire = serde_json::to_string(&msgs[0]).unwrap();
+        assert!(wire.contains("\"reason\":\"minimised\""), "wire: {wire}");
+        let msgs = c.set_out_self(Some(PresenceReason::Closed));
+        let wire = serde_json::to_string(&msgs[0]).unwrap();
+        assert!(wire.contains("\"reason\":\"closed\""), "wire: {wire}");
     }
 
     #[test]

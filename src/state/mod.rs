@@ -643,6 +643,18 @@ pub(crate) struct State {
     pub(crate) shot_seq: u64,
     /// Test seam: screenshot folder override (else Pictures/Starsync).
     pub(crate) shot_folder_override: Option<std::path::PathBuf>,
+    // -- AFK / window activity (8b) -------------------------------------
+    /// The AFK watch (core `AfkWatch`); started lazily on the Tx
+    /// clock's first stamp (setup has no Tx).
+    pub(crate) afk: starsync_core::AfkWatch,
+    pub(crate) afk_started: bool,
+    /// Tx-clock ms of the last AFK tick (1 s cadence).
+    pub(crate) afk_last_tick_ms: i64,
+    /// Where the window stands for the notifier (Dart
+    /// `Notifier.window`): focused/unfocused/minimised/hidden.
+    pub(crate) window_activity: starsync_core::WindowActivity,
+    /// Last `Tx::window_visible()` the poll saw (change detection).
+    pub(crate) window_visible_track: Option<bool>,
 }
 
 impl Default for State {
@@ -850,6 +862,11 @@ impl Default for State {
             shot_fake: None,
             shot_seq: 0,
             shot_folder_override: None,
+            afk: starsync_core::AfkWatch::new(0),
+            afk_started: false,
+            afk_last_tick_ms: 0,
+            window_activity: starsync_core::WindowActivity::Focused,
+            window_visible_track: None,
         }
     }
 }
@@ -1159,6 +1176,11 @@ impl State {
         for intent in side.conn.begin(now) {
             apply_conn_intent(&mut side, intent);
         }
+        // A fresh watch per connection epoch (Dart constructs
+        // AfkWatch with its coordinator); the Tx-clock domain is
+        // re-stamped lazily by the first input/tick.
+        self.afk_started = false;
+        self.afk_last_tick_ms = 0;
         self.sync = Some(side);
         self.offer = None;
         refresh_status(self);
@@ -3404,6 +3426,144 @@ impl State {
     pub(crate) fn note_pointer(&mut self, clock: f64) {
         self.last_pointer_at = Some(clock);
         self.transport_visible = true;
+        // Any pointer use anywhere is activity (auto sit-out).
+        self.mark_input_clock(clock);
+    }
+
+    // -- AFK / window activity (Dart AfkWatch wiring) -------------------
+
+    fn afk_ensure(&mut self, now_ms: i64) {
+        if !self.afk_started {
+            self.afk = starsync_core::AfkWatch::new(now_ms);
+            self.afk_started = true;
+            self.afk_last_tick_ms = now_ms;
+        }
+    }
+
+    /// Keyboard, mouse or any action (Dart `markInput`): stamps the
+    /// AFK watch and, once AFK, ticks at once so the way back is
+    /// not held to the next second.
+    pub(crate) fn mark_input_at(&mut self, now_ms: i64) {
+        self.afk_ensure(now_ms);
+        self.afk.input(now_ms);
+        let is_afk = self
+            .sync
+            .as_ref()
+            .is_some_and(|side| side.coord.own_presence() == Presence::Afk);
+        if is_afk {
+            self.tick_afk_at(now_ms);
+        }
+    }
+
+    pub(crate) fn mark_input_clock(&mut self, secs: f64) {
+        self.mark_input_at((secs * 1000.0) as i64);
+    }
+
+    /// The window's focus or visibility changed (Dart
+    /// `windowActivity`): feeds the watch and the notifier's
+    /// background context.
+    pub(crate) fn window_activity_at(&mut self, activity: starsync_core::WindowActivity, now_ms: i64) {
+        self.afk_ensure(now_ms);
+        self.afk.window(activity, now_ms);
+        self.window_activity = activity;
+    }
+
+    /// `App::on_visibility` adapter. The pin cannot tell minimised
+    /// from hidden or fully occluded (one visible bool); `AfkWatch`
+    /// treats minimised and hidden identically, and the notifier's
+    /// background is `!= focused` either way — so `Minimised` here
+    /// is behavior-identical (flagged deviation).
+    pub(crate) fn on_visibility_clock(&mut self, visible: bool, secs: f64) {
+        self.window_visible_track = Some(visible);
+        let activity = if visible {
+            starsync_core::WindowActivity::Unfocused
+        } else {
+            starsync_core::WindowActivity::Minimised
+        };
+        self.window_activity_at(activity, (secs * 1000.0) as i64);
+    }
+
+    /// `App::on_focus` adapter: focused counts as input and clears
+    /// the minimised clock (Dart `window(Focused)`); unfocused
+    /// clears the minimised clock too (Dart's quirk, preserved).
+    pub(crate) fn on_focus_clock(&mut self, focused: bool, secs: f64) {
+        let activity = if focused {
+            starsync_core::WindowActivity::Focused
+        } else {
+            starsync_core::WindowActivity::Unfocused
+        };
+        self.window_activity_at(activity, (secs * 1000.0) as i64);
+    }
+
+    /// One AFK tick (Dart `_tickAfk`): the session's standing,
+    /// whether the group plays and whether alone, into the watch;
+    /// the step out as a presence intent.
+    pub(crate) fn tick_afk_at(&mut self, now_ms: i64) -> bool {
+        self.afk_ensure(now_ms);
+        let Some(side) = &mut self.sync else { return false };
+        let self_presence = if side.conn.state().online() {
+            side.coord
+                .last_state()
+                .and_then(|state| {
+                    state
+                        .members
+                        .iter()
+                        .find(|m| m.id == side.coord.own_member_id() && !side.coord.own_member_id().is_empty())
+                })
+                .and_then(|me| (!me.gone()).then(|| me.presence_parsed()))
+        } else {
+            None
+        };
+        let playing = side.coord.transport() == Some("playing");
+        let alone = side.coord.is_alone();
+        let step = self.afk.tick(now_ms, self_presence, playing, alone);
+        let msgs = match step {
+            starsync_core::AfkStep::Afk => side.coord.set_afk_self(),
+            starsync_core::AfkStep::OutMinimised => {
+                side.coord.set_out_self(Some(starsync_core::PresenceReason::Minimised))
+            }
+            starsync_core::AfkStep::Back => side.coord.join_self(),
+            starsync_core::AfkStep::Stay => Vec::new(),
+        };
+        if step != starsync_core::AfkStep::Stay {
+            let line = match step {
+                starsync_core::AfkStep::Afk => "afk: no input while nothing plays",
+                starsync_core::AfkStep::OutMinimised => "out: minimised while it plays",
+                starsync_core::AfkStep::Back => "afk: back",
+                starsync_core::AfkStep::Stay => "",
+            };
+            self.diag(line);
+            self.send_msgs(msgs);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Per-poll AFK work on the Tx clock: visibility safety net
+    /// (`Tx::window_visible` transitions the hook may have missed)
+    /// and the 1 s tick.
+    pub(crate) fn poll_afk(&mut self, now_secs: f64, tx: &mut Tx) -> bool {
+        let now_ms = (now_secs * 1000.0) as i64;
+        let visible = tx.window_visible();
+        match self.window_visible_track {
+            None => {
+                self.window_visible_track = Some(visible);
+                if !visible {
+                    self.on_visibility_clock(false, now_secs);
+                }
+            }
+            Some(prev) if prev != visible => {
+                self.on_visibility_clock(visible, now_secs);
+            }
+            _ => {}
+        }
+        self.afk_ensure(now_ms);
+        if now_ms - self.afk_last_tick_ms >= 1000 {
+            self.afk_last_tick_ms = now_ms;
+            return self.tick_afk_at(now_ms);
+        }
+        false
     }
 
     /// Auto-hide: while playing with no move for 3 s (and no scrub
