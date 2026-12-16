@@ -5,8 +5,10 @@
 
 use std::sync::Arc;
 
+use leaf_pasteboard::Pasteboard;
+use leaf_ui::{ToastPoll, ToastState};
 use mpv_session::Session;
-use rune::{TextEdit, Waker};
+use rune::{TextEdit, Tx, Waker};
 use starsync_core::{ClientMsg, InviteLink};
 
 use starsync_core::{Presence, SpaceAction, SpaceGesture};
@@ -42,6 +44,25 @@ fn short_error(message: &str) -> String {
 
 pub(crate) mod settings;
 pub(crate) use settings::ConnectSettings;
+
+/// The shell's tabs (Dart `ShellTab`, party_strip.dart:24-31) minus
+/// Schedule: a deferred extra per the AGENTS MVP scope — the tab is
+/// omitted, not faked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ShellTab {
+    #[default]
+    Library,
+    Settings,
+}
+
+impl ShellTab {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            ShellTab::Library => "Library",
+            ShellTab::Settings => "Settings",
+        }
+    }
+}
 
 /// The live connection side: transport + state machine + coordinator.
 /// Created in `setup` when auto-join env/argv say so (see `sync_target`
@@ -169,6 +190,15 @@ pub(crate) struct State {
     pub(crate) jf_link_seq: u64,
     /// Jellyfin-link swap in flight, if any.
     pub(crate) jf_link_pending: Option<JfLinkPending>,
+    // -- persistent shell -------------------------------------------
+    /// The selected strip tab (Library/Settings; Schedule omitted).
+    pub(crate) tab: ShellTab,
+    /// The join popover is open over the body.
+    pub(crate) join_open: bool,
+    /// Transient toasts (copy/join feedback), from `leaf-ui`.
+    pub(crate) toasts: ToastState<()>,
+    /// Clipboard copies with honest sizes, from `leaf-pasteboard`.
+    pub(crate) pasteboard: Pasteboard<State>,
 }
 
 impl Default for State {
@@ -229,6 +259,10 @@ impl Default for State {
             jf_auth_seq: 0,
             jf_link_seq: 0,
             jf_link_pending: None,
+            tab: ShellTab::Library,
+            join_open: false,
+            toasts: ToastState::new(),
+            pasteboard: Pasteboard::default(),
         }
     }
 }
@@ -365,6 +399,66 @@ impl State {
         }
     }
 
+    /// The player occupies the body (interim layer model): while a
+    /// session is online/retrying or a local clip is open, the body
+    /// is the player and tab presses do not switch pages. Dart's
+    /// mini-player layer (library reachable while playing) is the
+    /// q6 layer slice — flagged deviation, see the slice report.
+    /// Leaving (or playback stopping with the session) clears this
+    /// through `in_session` and lands back on the Library tab.
+    pub(crate) fn player_open(&self) -> bool {
+        self.in_session()
+    }
+
+    /// A strip tab press. Inert while the player owns the body
+    /// (see [`State::player_open`]).
+    pub(crate) fn select_tab(&mut self, tab: ShellTab) {
+        if self.player_open() {
+            return;
+        }
+        self.tab = tab;
+    }
+
+    pub(crate) fn toggle_join_popover(&mut self) {
+        self.join_open = !self.join_open;
+    }
+
+    pub(crate) fn close_join_popover(&mut self) {
+        self.join_open = false;
+    }
+
+    /// Show a plain text toast at the given `Tx::clock` instant
+    /// (seconds; the shell poll expires it on the same clock).
+    pub(crate) fn show_toast_at(&mut self, now: f64, text: impl Into<String>) {
+        self.toasts.show_text(text, now);
+    }
+
+    /// Expire the current toast on the caller clock; schedule the
+    /// wake at its expiry so the pill comes down without a frame
+    /// source. An expiry marks the commit animated so the pill's
+    /// exit fade plays (leaf-ui/runebooru pattern).
+    pub(crate) fn poll_toasts(&mut self, now: f64, tx: &mut Tx) -> bool {
+        match self.toasts.poll(now) {
+            ToastPoll::Idle => false,
+            ToastPoll::Expired => {
+                tx.animated();
+                true
+            }
+            ToastPoll::Pending(left) => {
+                tx.wake_after(std::time::Duration::from_secs_f64(left.clamp(0.01, 2.0)));
+                false
+            }
+        }
+    }
+
+    /// Settle finished clipboard work (leaf-pasteboard worker jobs).
+    pub(crate) fn poll_pasteboard(&mut self, tx: &mut Tx) -> bool {
+        let mut board = std::mem::replace(&mut self.pasteboard, Pasteboard::default());
+        let changed = board.poll(self, tx);
+        self.pasteboard = board;
+        changed
+    }
+
     /// Queue outbound frames from a handler; `poll` flushes them.
     pub(crate) fn send_msgs(&mut self, msgs: Vec<ClientMsg>) {
         self.pending_out.extend(msgs);
@@ -487,6 +581,7 @@ impl State {
         self.stop_source();
         let Some(mut side) = self.sync.take() else {
             self.local_clip_mode = false;
+            self.tab = ShellTab::Library;
             return;
         };
         // The Jellyfin reporter's Stopped goes out on leave (Dart
@@ -530,6 +625,8 @@ impl State {
         self.scrub_pos = None;
         self.space_cancel();
         self.local_clip_mode = false;
+        self.tab = ShellTab::Library;
+        self.join_open = false;
         refresh_status(self);
     }
 

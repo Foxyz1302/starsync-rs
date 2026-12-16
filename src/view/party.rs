@@ -9,11 +9,12 @@
 //! protocol forbids it on others).
 
 use rune::tok::{self, type_};
-use rune::{Color, El, col, el, row, text};
+use rune::{Color, El, TextStyle, Tx, col, el, row, text};
 use starsync_core::{Member, Presence};
 use starsync_core::protocol::clean_member_color;
 
-use crate::state::State;
+use crate::state::{ShellTab, State};
+use crate::view::primary;
 
 fn chip_button(key: String, label: &str, t: &tok::Theme, press: fn(&mut State)) -> El {
     el().key(key)
@@ -69,24 +70,6 @@ pub(crate) fn member_color(member: &Member) -> Color {
     }
 }
 
-/// Badge one word on the chip (Dart `presenceText`, short form).
-fn badge(member: &Member) -> Option<&'static str> {
-    if member.gone() {
-        Some("reconnecting")
-    } else if member.error.is_some() {
-        Some("can't play")
-    } else if member.loading {
-        Some("loading")
-    } else {
-        match member.presence_parsed() {
-            Presence::In => None,
-            Presence::Brb => Some("BRB"),
-            Presence::Afk => Some("AFK"),
-            Presence::Out => Some("out"),
-        }
-    }
-}
-
 /// The standing in words for the person panel.
 pub(crate) fn standing_words(member: &Member) -> &'static str {
     if member.gone() {
@@ -122,86 +105,267 @@ fn initial(name: &str) -> String {
         .unwrap_or_else(|| "?".to_owned())
 }
 
-/// Top strip: media/server name at the left, one chip per member,
-/// Leave at the right (Dart: Invite yours / Leave a friend's server;
-/// invite-copying is out of this slice).
-pub(crate) fn party_strip(s: &State, t: &tok::Theme) -> El {
-    let title = s
+/// Contrast-aware initial colour: dark letter on pale member
+/// colours, white otherwise (Dart `avatar.dart` initial fg flips).
+fn initial_color(color: Color) -> Color {
+    let lum = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+    if lum > 0.30 {
+        Color { r: 0.08, g: 0.08, b: 0.09, a: 1.0 }
+    } else {
+        Color::WHITE
+    }
+}
+
+fn avatar_circle(key: String, name: &str, color: Color) -> El {
+    el().key(key)
+        .role("button")
+        .label(name.to_owned())
+        .focusable(true)
+        .size(48.0, 48.0)
+        .radius(24.0)
+        .fill(color)
+        .cursor(rune::Cursor::Pointer)
+        .center()
+        .child(
+            text(initial(name))
+                .font(TextStyle::new(20.0, 600.0))
+                .color(initial_color(color)),
+        )
+}
+
+/// One strip tab (party_strip.dart:386-452): label w700 primary when
+/// selected (w500 onSurfaceVariant otherwise) over a 22×3 underline.
+/// The underline width change rides Rune's layout tracks if they
+/// animate same-element width at this pin (unverified in-app — the
+/// 320 ms grow may land as a cut; flagged in the slice report).
+fn strip_tab(s: &State, t: &tok::Theme, dark: bool, tab: ShellTab, compact: bool) -> El {
+    let selected = s.tab == tab;
+    let prim = primary(dark);
+    let key = match tab {
+        ShellTab::Library => "tab-library",
+        ShellTab::Settings => "tab-settings",
+    };
+    el().key(key)
+        .role("button")
+        .label(tab.label().to_owned())
+        .focusable(true)
+        .a11y_selected(selected)
+        .px(if compact { 8.0 } else { 12.0 })
+        .h_full()
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State| s.select_tab(tab))
+        .child(
+            col()
+                .gap(4.0)
+                .items_center()
+                .child(
+                    text(tab.label().to_owned())
+                        .font(TextStyle::new(14.0, if selected { 700.0 } else { 500.0 }))
+                        .color(if selected { prim } else { t.text_secondary }),
+                )
+                .child(
+                    el().key(format!("{key}-underline"))
+                        .w(if selected { 22.0 } else { 0.0 })
+                        .h(3.0)
+                        .radius(2.0)
+                        .fill(prim)
+                        .a11y_hidden(),
+                ),
+        )
+}
+
+fn strip_button(key: &'static str, label: &str, t: &tok::Theme, filled: bool, dark: bool, press: fn(&mut State)) -> El {
+    let (fill, fg) = if filled {
+        (primary(dark), Color::WHITE)
+    } else {
+        (t.control_track, t.text)
+    };
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .px(14.0)
+        .py(7.0)
+        .radius(8.0)
+        .fill(fill)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(press)
+        .child(text(label.to_owned()).font(type_::LABEL).color(fg))
+}
+
+/// The persistent party strip (party_strip.dart:50-254): own avatar
+/// 48, tabs, then the social branch (online: avatar stack of the
+/// others ≤5/≤3 compact, server label + ready count, chat button
+/// with unread badge, Leave — ours is always a friend's server, no
+/// embedded "your server") or the alone branch (Join a friend,
+/// Invite). Rune's own-frame caption buttons draw over the trailing
+/// reserve (`chrome.trailing`); empty strip space drags the window.
+pub(crate) fn party_strip(
+    s: &State,
+    t: &tok::Theme,
+    dark: bool,
+    compact: bool,
+    leading: f32,
+    trailing: f32,
+) -> El {
+    let prim = primary(dark);
+    // Social = a live session (online, or in the reconnect loop
+    // after having been online — the same set `in_session` uses).
+    let online = s
         .sync
         .as_ref()
-        .and_then(|side| side.coord.media_name().map(str::to_owned))
-        .unwrap_or_else(|| "Watching together".to_owned());
+        .is_some_and(|side| side.conn.state().online() || side.conn.state().retrying());
+    let members: Vec<Member> = s
+        .sync
+        .as_ref()
+        .map(|side| side.coord.members())
+        .unwrap_or_default();
+    let own_id = s
+        .sync
+        .as_ref()
+        .map(|side| side.coord.own_member_id().to_owned())
+        .unwrap_or_default();
+    let own_member = members.iter().find(|m| m.id == own_id && !own_id.is_empty());
+
+    // Own avatar: the profile picture slot — a picture is not wired
+    // (profile card is a deferred extra); member colour + initial,
+    // else the typed profile name's initial on the accent.
+    let (own_name, own_color) = match own_member {
+        Some(m) => (m.name.clone(), member_color(m)),
+        None => {
+            let name = s.home_name.text.trim().to_owned();
+            let shown = if name.is_empty() { "Rune".to_owned() } else { name };
+            (shown, prim)
+        }
+    };
+    let own_key = own_member.map(|m| m.id.clone());
     let mut strip = row()
         .key("party-strip")
         .w_full()
-        .h(52.0)
-        .px(10.0)
-        .gap(8.0)
+        .h(60.0)
+        .pl(16.0)
+        .pr(8.0)
         .items_center()
-        .fill(t.card)
-        .child(
-            text(title)
-                .key("party-title")
-                .font(type_::LABEL)
-                .color(t.text),
-        );
-    if let Some(side) = &s.sync {
-        for member in side.coord.members() {
-            let id = member.id.clone();
-            let mut chip = row()
-                .key(format!("member-{}", member.id))
-                .role("button")
-                .label(member.name.clone())
-                .focusable(true)
-                .px(8.0)
-                .py(4.0)
-                .gap(6.0)
-                .radius(16.0)
-                .fill(t.control_track)
-                .cursor(rune::Cursor::Pointer)
-                .items_center()
-                .on_press(move |s: &mut State| s.select_member(&id))
-                .child(
-                    el().size(28.0, 28.0)
-                        .radius(14.0)
-                        .fill(member_color(&member))
-                        .center()
-                        .child(
-                            text(initial(&member.name))
-                                .font(type_::LABEL)
-                                .color(Color::WHITE),
-                        ),
-                )
-                .child(
-                    text(member.name.clone())
-                        .font(type_::LABEL)
-                        .color(t.text),
-                );
-            if member.host {
-                chip = chip.child(
-                    text("host")
-                        .font(type_::LABEL)
-                        .color(tok::accent(0, true)),
-                );
-            }
-            if let Some(badge) = badge(&member) {
-                chip = chip.child(
-                    text(badge.to_owned())
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
-                );
-            }
-            strip = strip.child(chip);
-        }
+        .fill(t.bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.separator.alpha(0.4))
+        .window_drag();
+    if leading > 0.0 {
+        strip = strip.child(el().w(leading).h_full().a11y_hidden());
     }
+    let own_avatar = avatar_circle("strip-profile".to_owned(), &own_name, own_color)
+        .on_press(move |s: &mut State| {
+            if let Some(id) = &own_key {
+                s.select_member(id);
+            }
+        });
     strip = strip
-        .child(el().grow(1.0).h_full())
-        .child(chip_button(
-            "leave".to_owned(),
-            "Leave",
-            t,
-            State::leave_session,
-        ));
+        .child(own_avatar)
+        .child(el().w(12.0).h_full().a11y_hidden())
+        .child(strip_tab(s, t, dark, ShellTab::Library, compact))
+        .child(strip_tab(s, t, dark, ShellTab::Settings, compact))
+        .child(el().grow(1.0).h_full().a11y_hidden());
+
+    if online {
+        let others: Vec<&Member> = members
+            .iter()
+            .filter(|m| m.id != own_id || own_id.is_empty())
+            .collect();
+        let shown_cap = if compact { 3 } else { 5 };
+        let mut stack = row().key("party-avatars").items_center();
+        for (i, member) in others.iter().take(shown_cap).enumerate() {
+            let id = member.id.clone();
+            let mut av = avatar_circle(format!("member-{}", member.id), &member.name, member_color(member))
+                .on_press(move |s: &mut State| s.select_member(&id));
+            if i > 0 {
+                av = av.ml(-14.0);
+            }
+            stack = stack.child(av);
+        }
+        if others.len() > shown_cap {
+            stack = stack.child(
+                el().key("party-more")
+                    .size(48.0, 48.0)
+                    .ml(-14.0)
+                    .radius(24.0)
+                    .fill(t.control_track)
+                    .center()
+                    .child(
+                        text(format!("+{}", others.len() - shown_cap))
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                    ),
+            );
+        }
+        strip = strip.child(stack).child(el().w(10.0).h_full().a11y_hidden());
+        if !compact {
+            let ready = members
+                .iter()
+                .filter(|m| !m.gone() && m.error.is_none() && !m.loading && m.presence_parsed() != Presence::Out)
+                .count();
+            let server = s
+                .sync
+                .as_ref()
+                .and_then(|side| side.conn.params())
+                .map(|p| p.host.clone())
+                .unwrap_or_default();
+            strip = strip.child(
+                col()
+                    .key("server-label")
+                    .gap(1.0)
+                    .px(6.0)
+                    .child(
+                        text(server)
+                            .font(TextStyle::new(13.0, 600.0))
+                            .color(t.text),
+                    )
+                    .child(
+                        text(format!("ready {ready}/{}", members.len()))
+                            .key("server-ready")
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(t.text_secondary),
+                    ),
+            ).child(el().w(6.0).h_full().a11y_hidden());
+        }
+        let unread = s.unread_chat();
+        let mut chat = el().key("strip-chat")
+            .role("button")
+            .label("Chat".to_owned())
+            .focusable(true)
+            .px(10.0)
+            .py(6.0)
+            .radius(8.0)
+            .fill(if s.chat_open { prim.alpha(0.25) } else { t.control_track })
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut State, _tx: &mut Tx| s.toggle_chat())
+            .child(text("Chat".to_owned()).font(type_::LABEL).color(t.text));
+        if unread > 0 {
+            chat = chat.child(
+                el().key("strip-chat-badge")
+                    .px(5.0)
+                    .py(1.0)
+                    .radius(7.0)
+                    .fill(prim)
+                    .child(text(format!("{unread}")).font(TextStyle::new(10.0, 700.0)).color(Color::WHITE)),
+            );
+        }
+        strip = strip
+            .child(chat)
+            .child(el().w(4.0).h_full().a11y_hidden())
+            .child(strip_button("leave", "Leave", t, false, dark, State::leave_session));
+    } else {
+        let join_label = if compact { "Join" } else { "Join a friend" };
+        strip = strip
+            .child(strip_button("strip-join", join_label, t, false, dark, |s: &mut State| {
+                s.join_open = true;
+            }))
+            .child(el().w(8.0).h_full().a11y_hidden())
+            .child(strip_button("strip-invite", "Invite", t, true, dark, |s: &mut State| {
+                s.join_open = true;
+            }));
+    }
+    if trailing > 0.0 {
+        strip = strip.child(el().w(trailing).h_full().a11y_hidden());
+    }
     strip
 }
 

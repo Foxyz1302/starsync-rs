@@ -149,6 +149,7 @@ fn setup(s: &mut State, waker: Waker) {
     );
     let (audio, headless, no_audio_env) = audio_for_run();
     s.waker = Some(waker.clone());
+    s.pasteboard.set_waker(waker.clone());
     s.audio_flag = audio;
     s.settings = state::ConnectSettings::load_default();
     // Spike wiring (like the env auto-join): put this file up
@@ -211,6 +212,14 @@ fn setup(s: &mut State, waker: Waker) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     let mut status_dirty = false;
+    // Shell surfaces: toast expiry + clipboard settlements run
+    // whether or not a sync session is up.
+    if s.poll_toasts(now, tx) {
+        changed = true;
+    }
+    if s.poll_pasteboard(tx) {
+        changed = true;
+    }
     // Jellyfin auth outcomes land whether or not a sync session is
     // up (env seeding/validate run from startup).
     s.poll_jellyfin_auth();
@@ -455,12 +464,17 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn main() {
-    rune::run(AppSpec {
+    // Flutter's default window is 1280×720 (audit D2); the 60 px
+    // own-frame titlebar is the party strip band, with Rune drawing
+    // the caption buttons over it (runebooru app.rs pattern).
+    rune::App::new(AppSpec {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new("Starsync", (960.0, 600.0), State::default, view::view)
-    });
+        ..AppSpec::new("Starsync", (1280.0, 720.0), State::default, view::view)
+    })
+    .titlebar(rune::Titlebar::new(60.0).own_frame(true))
+    .run();
 }
 
 #[cfg(test)]
@@ -690,6 +704,94 @@ mod tests {
     }
 
     #[test]
+    fn shell_alone_mounts_strip_tabs_and_join_invite() {
+        let rt = runtime();
+        for key in ["party-strip", "strip-profile", "tab-library", "tab-settings", "strip-join", "strip-invite"] {
+            assert!(rt.find(key).is_some(), "{key} mounted alone");
+        }
+        assert!(rt.find("tab-schedule").is_none(), "Schedule tab omitted (deferred extra)");
+        assert!(rt.find("leave").is_none(), "no Leave while alone");
+        assert!(rt.find("body-library").is_some(), "library body mounted");
+    }
+
+    #[test]
+    fn tab_switches_to_settings_and_back_when_no_player() {
+        let mut rt = runtime();
+        tap(&mut rt, "tab-settings");
+        assert_eq!(rt.state.tab, state::ShellTab::Settings);
+        assert!(rt.find("settings-title").is_some(), "settings page mounted");
+        assert!(rt.find("body-settings").is_some());
+        tap(&mut rt, "tab-library");
+        assert_eq!(rt.state.tab, state::ShellTab::Library);
+        assert!(rt.find("body-library").is_some());
+    }
+
+    #[test]
+    fn tabs_are_inert_while_the_player_owns_the_body() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        assert!(rt.state.player_open());
+        tap(&mut rt, "tab-settings");
+        assert_eq!(rt.state.tab, state::ShellTab::Library, "tab press ignored while playing");
+        assert!(rt.find("session-screen").is_some(), "player still the body");
+    }
+
+    #[test]
+    fn strip_chat_button_toggles_the_panel() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        assert!(rt.find("strip-chat").is_some(), "strip chat button mounted");
+        tap(&mut rt, "strip-chat");
+        assert!(rt.state.chat_open);
+        assert!(rt.find("chat-panel").is_some());
+    }
+
+    #[test]
+    fn window_corners_square_when_maximized() {
+        // runebooru pattern (tests.rs window_corners_fold_per_corner):
+        // shell root radii [0;4] maximized/fullscreen/tiled vs the
+        // 12 pt rounded corners otherwise (view::window_corners;
+        // upstream #7948 replaces it after a future pin bump).
+        fn root_radii(rt: &mut Runtime<State>) -> [f32; 4] {
+            let snap = rt.frame_snapshot(1.0 / 60.0);
+            for cmd in &snap.snapshot.commands {
+                if let rune::PaintCommand::Fill { key, shape, .. } = cmd
+                    && key.as_deref() == Some("shell")
+                {
+                    return shape.radii;
+                }
+            }
+            panic!("shell root fill not painted");
+        }
+        fn settle(rt: &mut Runtime<State>, frames: usize) {
+            for _ in 0..frames {
+                rt.frame(1.0 / 60.0);
+            }
+        }
+        let mut rt = runtime();
+        settle(&mut rt, 3);
+        assert_eq!(root_radii(&mut rt), [12.0; 4], "windowed");
+        rt.set_maximized(true);
+        settle(&mut rt, 90);
+        assert_eq!(root_radii(&mut rt), [0.0; 4], "maximized");
+        rt.set_maximized(false);
+        settle(&mut rt, 90);
+        assert_eq!(root_radii(&mut rt), [12.0; 4], "restored");
+        // Left edge only: the two left corners square (radii are
+        // [top_left, top_right, bottom_right, bottom_left]).
+        rt.set_window_manager_state(
+            rune::WindowManagerState::default()
+                .with_tiled_edges(Some(rune::TiledEdges::new(false, false, false, true))),
+        );
+        settle(&mut rt, 90);
+        assert_eq!(root_radii(&mut rt), [0.0, 12.0, 12.0, 0.0], "left tiled");
+        rt.set_window_manager_state(rune::WindowManagerState::default());
+        settle(&mut rt, 90);
+        assert_eq!(root_radii(&mut rt), [12.0; 4], "tiled state cleared");
+        rt.set_full_screen(true);
+        settle(&mut rt, 90);
+        assert_eq!(root_radii(&mut rt), [0.0; 4], "fullscreen");
+    }
+
+    #[test]
     fn typing_in_home_fields_updates_state() {
         let mut rt = runtime();
         tap(&mut rt, "server-field");
@@ -882,7 +984,7 @@ mod tests {
         let rt = online_runtime(&rec);
         for key in [
             "party-strip",
-            "member-m1",
+            "strip-profile",
             "member-m2",
             "member-m3",
             "seek-bar",
@@ -965,8 +1067,9 @@ mod tests {
             "continue sent: {:?}",
             rec.sent()
         );
-        // Self panel: set-out offered, no nudge-self.
-        tap(&mut rt, "member-m1");
+        // Self panel: set-out offered, no nudge-self. (The own
+        // avatar is the strip's profile slot now, not a chip.)
+        tap(&mut rt, "strip-profile");
         assert!(rt.find("person-panel").is_some());
         assert!(rt.find("person-out").is_some());
         assert!(rt.find("person-nudge").is_none(), "never nudge yourself");
@@ -1097,8 +1200,9 @@ mod tests {
         frames(&mut rt, 4);
         assert!(rec.sent().contains(&ClientMsg::Bye), "bye sent: {:?}", rec.sent());
         assert!(rt.state.sync.is_none());
-        assert!(rt.find("connect").is_some(), "back on home");
-        assert!(rt.find("party-strip").is_none());
+        assert!(rt.find("connect").is_some(), "back on the library body's connect form");
+        assert!(rt.find("party-strip").is_some(), "the strip is persistent (shell)");
+        assert!(rt.find("leave").is_none(), "leave goes away with the session");
     }
 
     #[test]

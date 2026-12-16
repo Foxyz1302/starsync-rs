@@ -56,8 +56,8 @@ fn field(
         .child(input)
 }
 
-pub(crate) fn home_view(s: &State, _: &mut Cx<State>) -> El {
-    let t = tok::theme(true);
+pub(crate) fn home_view(s: &State, _: &mut Cx<State>, dark: bool) -> El {
+    let t = crate::view::theme(dark);
     let mut screen = col()
         .key("home-screen")
         .w_full()
