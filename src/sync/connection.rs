@@ -205,8 +205,18 @@ impl IdentityStore {
     }
 
     /// `$XDG_DATA_HOME/starsync/identity.txt`, else
-    /// `~/.local/share/starsync/identity.txt`.
+    /// `~/.local/share/starsync/identity.txt`. Windows (second platform,
+    /// stub until that port): `%APPDATA%\Starsync\identity.txt`. No
+    /// Android paths — Android comes only after desktop 1:1 parity.
     pub fn default_path() -> PathBuf {
+        #[cfg(windows)]
+        {
+            if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+                return PathBuf::from(appdata)
+                    .join("Starsync")
+                    .join("identity.txt");
+            }
+        }
         let base = std::env::var_os("XDG_DATA_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
