@@ -23,10 +23,9 @@ use rune::{AppSpec, Tx, Waker};
 use starsync_core::InviteLink;
 
 use state::{State, SyncSide, refresh_status, toggle_mute};
-use sync::coordinator::Coordinator;
 use sync::link::WsLink;
 use sync::session_sink::SessionSink;
-use sync::{ConnIntent, Connection, ConnectParams, IdentityStore};
+use sync::{ConnIntent, ConnectParams, IdentityStore};
 
 /// Rune headless-tooling flags (`--snap`/`--tree`/`--frames`): checked
 /// in both process args and Rune's extra args (either may carry them).
@@ -399,6 +398,8 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
     use state::sync_status_text;
+    use sync::Connection;
+    use sync::coordinator::Coordinator;
 
     fn runtime() -> Runtime<State> {
         let env = Env {
