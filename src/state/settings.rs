@@ -33,15 +33,23 @@ pub struct RecentLink {
 /// Recent links kept (Dart `maxRecentLinks`).
 pub const RECENT_LINKS_CAP: usize = 12;
 
+/// Local files played last (Dart folder_store.dart `maxRecentFiles`,
+/// most recent first, no duplicates).
+pub const RECENT_FILES_CAP: usize = 30;
+
 #[derive(Debug, Clone)]
 pub struct ConnectSettings {
     pub name: String,
     pub address: String,
     pub password: String,
     pub recents: Vec<Recent>,
-    /// Library Files folders (minimal folder store; scanning is a
-    /// later slice).
+    /// Library Files folders, in the order they were added (Dart
+    /// `FolderStore.folders`; the shell slice put them here — the
+    /// local-library slice keeps that shape and adds recents).
     pub folders: Vec<String>,
+    /// Local files played last, most recent first (Dart
+    /// `FolderStore.recent`).
+    pub recent_files: Vec<String>,
     pub recent_links: Vec<RecentLink>,
     path: Option<PathBuf>,
 }
@@ -62,6 +70,7 @@ impl ConnectSettings {
             password: String::new(),
             recents: Vec::new(),
             folders: Vec::new(),
+            recent_files: Vec::new(),
             recent_links: Vec::new(),
             path: None,
         }
@@ -96,8 +105,13 @@ impl ConnectSettings {
                         });
                     }
                     "folder" => {
-                        if !value.is_empty() {
+                        if !value.is_empty() && !settings.folders.contains(&value) {
                             settings.folders.push(value);
+                        }
+                    }
+                    "recentfile" => {
+                        if !value.is_empty() && !settings.recent_files.contains(&value) {
+                            settings.recent_files.push(value);
                         }
                     }
                     "link" => {
@@ -118,6 +132,7 @@ impl ConnectSettings {
         }
         settings.recents.truncate(RECENTS_CAP);
         settings.recent_links.truncate(RECENT_LINKS_CAP);
+        settings.recent_files.truncate(RECENT_FILES_CAP);
         settings
     }
 
@@ -165,6 +180,25 @@ impl ConnectSettings {
             self.folders.remove(index);
             self.persist();
         }
+    }
+
+    pub fn remove_folder_path(&mut self, path: &str) {
+        self.folders.retain(|f| f != path);
+        self.persist();
+    }
+
+    /// Moves [path] to the top of the recent files (Dart
+    /// `FolderStore.addRecent`).
+    pub fn add_recent_file(&mut self, path: &str) {
+        self.recent_files.retain(|p| p != path);
+        self.recent_files.insert(0, path.to_owned());
+        self.recent_files.truncate(RECENT_FILES_CAP);
+        self.persist();
+    }
+
+    pub fn remove_recent_file(&mut self, path: &str) {
+        self.recent_files.retain(|p| p != path);
+        self.persist();
     }
 
     /// Remember a just-opened link (newest first, deduped by URL,
@@ -226,6 +260,9 @@ impl ConnectSettings {
         for folder in &self.folders {
             body.push_str(&format!("folder={}\n", escape(folder)));
         }
+        for file in &self.recent_files {
+            body.push_str(&format!("recentfile={}\n", escape(file)));
+        }
         for link in &self.recent_links {
             body.push_str(&format!(
                 "link={}\t{}\n",
@@ -252,7 +289,7 @@ impl ConnectSettings {
     }
 }
 
-fn escape(value: &str) -> String {
+pub(crate) fn escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -266,7 +303,7 @@ fn escape(value: &str) -> String {
     out
 }
 
-fn unescape(value: &str) -> String {
+pub(crate) fn unescape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut chars = value.chars();
     while let Some(ch) = chars.next() {
@@ -334,6 +371,43 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "settings file is 0600");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folders_and_recent_files_round_trip_dedup_and_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "starsync-settings-files-{}",
+            std::process::id()
+        ));
+        let path = dir.join("settings.txt");
+        let mut s = ConnectSettings::load(path.clone());
+        s.add_folder("/lib/Anime");
+        s.add_folder("/lib/Anime");
+        assert_eq!(s.folders, ["/lib/Anime".to_owned()], "folders deduped");
+        s.add_recent_file("/lib/Anime/[Grp] Show - 01.mkv");
+        s.add_recent_file("/lib/Anime/[Grp] Show - 02.mkv");
+        s.add_recent_file("/lib/Anime/[Grp] Show - 01.mkv");
+        assert_eq!(
+            s.recent_files,
+            [
+                "/lib/Anime/[Grp] Show - 01.mkv".to_owned(),
+                "/lib/Anime/[Grp] Show - 02.mkv".to_owned()
+            ],
+            "recent moves to front, no duplicates"
+        );
+        for i in 0..40 {
+            s.add_recent_file(&format!("/lib/f{i}.mkv"));
+        }
+        assert_eq!(s.recent_files.len(), RECENT_FILES_CAP);
+        let mut reloaded = ConnectSettings::load(path.clone());
+        assert_eq!(reloaded.folders, s.folders);
+        assert_eq!(reloaded.recent_files, s.recent_files);
+        reloaded.remove_recent_file("/lib/f39.mkv");
+        let mut again = ConnectSettings::load(path.clone());
+        assert!(!again.recent_files.contains(&"/lib/f39.mkv".to_owned()));
+        again.remove_folder_path("/lib/Anime");
+        assert!(ConnectSettings::load(path).folders.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

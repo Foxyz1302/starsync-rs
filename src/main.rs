@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+mod files;
 mod jellyfin;
 mod media;
 mod state;
@@ -154,6 +155,23 @@ fn setup(s: &mut State, waker: Waker) {
     s.image_cache = Some(rune::ImageCache::new(waker.clone()));
     s.audio_flag = audio;
     s.settings = state::ConnectSettings::load_default();
+    s.watch_store = files::WatchStore::load_default();
+    // Headless-proof seed (like the env auto-join): point the Files
+    // tab at a folder and scan it synchronously at startup, so a
+    // `--snap` of a populated library needs no clicks and no server.
+    // In-memory only (not persisted as a watched folder).
+    if let Ok(dir) = std::env::var("STARSYNC_FILES_DIR") {
+        let dir = dir.trim().to_owned();
+        if !dir.is_empty() {
+            if !s.settings.folders.contains(&dir) {
+                s.settings.folders.push(dir.clone());
+            }
+            let scan = files::scan_folder_sync(&dir);
+            s.files_scans.insert(dir, scan);
+            s.files_lib_dirty = true;
+            s.library_source = state::LibrarySource::Files;
+        }
+    }
     // Spike wiring (like the env auto-join): put this file up
     // relayed once online, for the two-process relay-source check.
     s.put_up_pending = std::env::var("STARSYNC_PUT_UP_FILE")

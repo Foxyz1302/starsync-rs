@@ -42,9 +42,11 @@ fn short_error(message: &str) -> String {
     }
 }
 
+pub(crate) mod files;
 pub(crate) mod health;
 pub(crate) mod library;
 pub(crate) mod settings;
+pub(crate) use files::FilesPlace;
 pub(crate) use library::{DetailsState, LibraryFake, LibrarySource};
 pub(crate) use health::{FakeHealth, HealthProber, RecentHealth, health_key};
 pub(crate) use settings::ConnectSettings;
@@ -260,6 +262,30 @@ pub(crate) struct State {
     /// Sticky: media has been opened in this session (the player
     /// body owns the shell until Leave; see `player_open`).
     pub(crate) media_opened: bool,
+    // -- files (local library) ---------------------------------------
+    /// The Files page's open place (Library/Recent/folder).
+    pub(crate) files_place: FilesPlace,
+    /// Show open per place key (the Files page's inner page).
+    pub(crate) files_open_shows: std::collections::HashMap<String, String>,
+    /// The folder place's "show some" hidden-files expander.
+    pub(crate) files_show_hidden: bool,
+    /// Plain-words error banner text (Files page).
+    pub(crate) files_error: Option<String>,
+    /// Session scans by folder (Dart `_scans`).
+    pub(crate) files_scans: std::collections::HashMap<String, crate::files::FolderScan>,
+    /// In-flight scans: folder -> generation.
+    pub(crate) files_scan_inflight: std::collections::HashMap<String, u64>,
+    pub(crate) files_scan_gen: u64,
+    pub(crate) files_scan_tx: Option<std::sync::mpsc::Sender<files::ScanLanding>>,
+    pub(crate) files_scan_rx: Option<std::sync::mpsc::Receiver<files::ScanLanding>>,
+    /// Test seam: synchronous fake scans by folder.
+    pub(crate) files_scan_fake:
+        Option<Arc<std::sync::Mutex<std::collections::HashMap<String, crate::files::FolderScan>>>>,
+    /// Grouped library per place key (`_Library` cache).
+    pub(crate) files_libs: std::collections::HashMap<String, starsync_core::library::LocalLibrary>,
+    pub(crate) files_lib_dirty: bool,
+    /// Device watch history for local files (persisted after setup).
+    pub(crate) watch_store: crate::files::WatchStore,
     // -- settings: jellyfin accounts ----------------------------------
     pub(crate) settings_jf_url: TextEdit,
     pub(crate) settings_jf_username: TextEdit,
@@ -371,6 +397,19 @@ impl Default for State {
             link_text: TextEdit::new(""),
             link_note: None,
             media_opened: false,
+            files_place: FilesPlace::default(),
+            files_open_shows: std::collections::HashMap::new(),
+            files_show_hidden: false,
+            files_error: None,
+            files_scans: std::collections::HashMap::new(),
+            files_scan_inflight: std::collections::HashMap::new(),
+            files_scan_gen: 0,
+            files_scan_tx: None,
+            files_scan_rx: None,
+            files_scan_fake: None,
+            files_libs: std::collections::HashMap::new(),
+            files_lib_dirty: true,
+            watch_store: crate::files::WatchStore::ephemeral(),
             settings_jf_url: TextEdit::new(""),
             settings_jf_username: TextEdit::new(""),
             settings_jf_password: TextEdit::new(""),

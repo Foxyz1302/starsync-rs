@@ -777,7 +777,8 @@ impl State {
     }
 
     pub(crate) fn add_folder_path(&mut self, path: &str) {
-        self.settings.add_folder(path);
+        // Dart `_addFolder`: store it, then open (and scan) its place.
+        self.add_files_folder(path);
     }
 
     // -- polling -------------------------------------------------------
@@ -831,6 +832,9 @@ impl State {
         if browsing || self.details.is_some() {
             changed |= self.request_posters();
         }
+        // Files scans land here too (the Files tab's share of the
+        // per-frame library work).
+        changed |= self.poll_files();
         changed
     }
 
