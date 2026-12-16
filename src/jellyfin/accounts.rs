@@ -410,17 +410,12 @@ pub(crate) fn write_atomic_0600(path: &std::path::Path, body: &str) {
 /// unreadable (non-Linux).
 fn new_device_id() -> String {
     let mut bytes = [0u8; 16];
-    let filled = std::fs::read("/dev/urandom")
-        .ok()
-        .and_then(|data| {
-            if data.len() >= 16 {
-                bytes.copy_from_slice(&data[..16]);
-                Some(())
-            } else {
-                None
-            }
-        })
-        .is_some();
+    // NOTE: read_exact, never fs::read — /dev/urandom has no EOF,
+    // so read-to-end allocates forever (OOM-killed the test binary
+    // at ~14G anon RSS on 2026-12-17).
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes))
+        .is_ok();
     if !filled {
         let mut state = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
