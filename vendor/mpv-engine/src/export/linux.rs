@@ -42,6 +42,13 @@ struct GbmBo {
 
 /// `GBM_BO_USE_RENDERING`.
 const GBM_USE_RENDERING: u32 = 1 << 2;
+/// `GBM_BO_USE_SCANOUT` (`/usr/include/gbm.h`: `(1 << 0)`; `1 << 1` is
+/// `GBM_BO_USE_CURSOR`). Starsync GPU-spike experiment: on this NVIDIA
+/// box `RENDERING|SCANOUT` yields modifier `0x03000000004fe014` instead
+/// of the render-only `0x0300000000cdb014` — test whether Rune's Vulkan
+/// importer enumerates/accepts the scanout modifier (see
+/// docs/notes/gpu-export-vendor-patches.md).
+const GBM_USE_SCANOUT: u32 = 1 << 0;
 /// `GBM_BO_USE_LINEAR` — only forced on the fallback path; see
 /// [`create_bo`] for why the preferred allocation leaves the layout to
 /// the driver.
@@ -578,7 +585,9 @@ fn create_bo(gbm: *mut GbmDevice, width: u32, height: u32, force_linear: bool) -
     let flags = if force_linear {
         GBM_USE_RENDERING | GBM_USE_LINEAR
     } else {
-        GBM_USE_RENDERING
+        // Starsync GPU-spike experiment (see const docs above): prefer
+        // the scanout-capable allocation on NVIDIA.
+        GBM_USE_RENDERING | GBM_USE_SCANOUT
     };
     for fourcc in [FOURCC_ARGB8888, FOURCC_XRGB8888] {
         let bo = unsafe { gbm_bo_create(gbm, width, height, fourcc, flags) };
