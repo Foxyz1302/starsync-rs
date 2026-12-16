@@ -6,175 +6,26 @@
 //! The clip opens once in `setup` (never in `State::default`, which headless
 //! tests construct directly) from the first non-flag argument, else
 //! `STARSYNC_TEST_CLIP`, else no session.
+//!
+//! Wiring only: the model lives in `state/`, the trees in `view/`,
+//! connection + coordination in `sync/`.
 
 #![forbid(unsafe_code)]
 
 use std::time::Duration;
 
+mod state;
 mod sync;
+mod view;
 
 use mpv_session::{Session, SessionOptions, fit_render_size};
-use rune::tok::{self, type_};
-use rune::{AppSpec, Cx, El, SurfaceFit, Tx, Waker, col, el, row, text};
+use rune::{AppSpec, Tx, Waker};
 use starsync_core::InviteLink;
 
-use sync::coordinator::Coordinator;
-use sync::link::{Link, WsLink};
+use state::{State, SyncSide, refresh_status, toggle_mute};
+use sync::link::WsLink;
 use sync::session_sink::SessionSink;
-use sync::{ConnIntent, Connection, ConnectParams, IdentityStore};
-
-/// The live connection side: transport + state machine + coordinator.
-/// Created in `setup` when auto-join env/argv say so (see `sync_target`).
-struct SyncSide {
-    link: Box<dyn Link>,
-    conn: Connection,
-    coord: Coordinator,
-    waker: Waker,
-    audio: bool,
-}
-
-struct State {
-    session: Option<Session>,
-    paused: bool,
-    volume: f64,
-    muted: bool,
-    rate: f64,
-    position: f64,
-    duration: f64,
-    buffered: f64,
-    hwdec: String,
-    hwdec_seen: String,
-    ao: String,
-    modifier: Option<u64>,
-    error: Option<String>,
-    status: String,
-    video_size: (f32, f32),
-    last_sample: f64,
-    sync: Option<SyncSide>,
-    /// Chat lines accumulated for the next slice's panel (the buffer
-    /// itself lives in the coordinator).
-    chat_count: usize,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            session: None,
-            paused: false,
-            volume: 100.0,
-            muted: false,
-            rate: 1.0,
-            position: 0.0,
-            duration: 0.0,
-            buffered: 0.0,
-            hwdec: String::new(),
-            hwdec_seen: String::new(),
-            ao: String::new(),
-            modifier: None,
-            error: None,
-            status: "0.0 / 0.0s · buffered 0.0s · hwdec: -".to_owned(),
-            video_size: (880.0, 480.0),
-            last_sample: 0.0,
-            sync: None,
-            chat_count: 0,
-        }
-    }
-}
-
-/// The connection segment appended to the status line: state, member
-/// count, media name, who the group waits for, the pending-media note.
-fn sync_status_text(s: &State) -> Option<String> {
-    let side = s.sync.as_ref()?;
-    let mut parts = vec![side.conn.state().label()];
-    if side.conn.state().online() {
-        let count = side.coord.member_count();
-        parts.push(format!("{count} member{}", if count == 1 { "" } else { "s" }));
-        if let Some(name) = side.coord.media_name() {
-            parts.push(name.to_owned());
-        }
-        let waiting = side.coord.waiting_names();
-        if !waiting.is_empty() {
-            parts.push(format!("waiting for {}", waiting.join(", ")));
-        }
-    }
-    if let Some(note) = side.coord.pending_media_note() {
-        parts.push(note.to_owned());
-    }
-    Some(parts.join(" · "))
-}
-
-fn status_text(s: &State) -> String {
-    if let Some(error) = &s.error {
-        return format!("error: {error}");
-    }
-    let hwdec = if s.hwdec.is_empty() {
-        "-"
-    } else {
-        s.hwdec.as_str()
-    };
-    let ao = if s.ao.is_empty() { "-" } else { s.ao.as_str() };
-    let modifier = match s.modifier {
-        Some(modifier) => format!(" · mod {modifier:#x}"),
-        None => String::new(),
-    };
-    let base = format!(
-        "{:.1} / {:.1}s · buffered {:.1}s · hwdec: {} · ao: {} · {}{}",
-        s.position,
-        s.duration,
-        s.buffered,
-        hwdec,
-        ao,
-        if s.paused { "paused" } else { "playing" },
-        modifier
-    );
-    match sync_status_text(s) {
-        Some(segment) => format!("{base} · {segment}"),
-        None => base,
-    }
-}
-
-fn refresh_status(s: &mut State) -> bool {
-    let text = status_text(s);
-    if text != s.status {
-        s.status = text;
-        true
-    } else {
-        false
-    }
-}
-
-fn toggle_play(s: &mut State) {
-    s.paused = !s.paused;
-    if let Some(session) = &mut s.session {
-        if s.paused {
-            session.pause();
-        } else {
-            session.play();
-        }
-    }
-}
-
-fn seek_by(s: &mut State, delta: f64) {
-    s.position = (s.position + delta).max(0.0);
-    if let Some(session) = &s.session {
-        session.seek(s.position);
-    }
-    refresh_status(s);
-}
-
-fn adjust_volume(s: &mut State, delta: f64) {
-    s.volume = (s.volume + delta).clamp(0.0, 150.0);
-    if let Some(session) = &mut s.session {
-        session.set_volume(s.volume);
-    }
-}
-
-fn toggle_mute(s: &mut State) {
-    s.muted = !s.muted;
-    if let Some(session) = &mut s.session {
-        session.set_muted(s.muted);
-    }
-}
+use sync::{ConnIntent, ConnectParams, IdentityStore};
 
 /// Rune headless-tooling flags (`--snap`/`--tree`/`--frames`): checked
 /// in both process args and Rune's extra args (either may carry them).
@@ -204,51 +55,69 @@ fn audio_for_run() -> (bool, bool, bool) {
     (!headless && !no_audio, headless, no_audio)
 }
 
-/// Where to auto-join, if anywhere: `STARSYNC_SERVER=host:port` wins,
-/// else a `starsync://…` invite link in argv (`extra_args`); the secret
-/// is `STARSYNC_SECRET` else the link's password, the name
-/// `STARSYNC_NAME` else "Rune".
-fn sync_target() -> Option<ConnectParams> {
-    let link = rune::extra_args()
+/// What startup decided, parsed purely from argv + env values (so the
+/// invite-offer path is testable without a process): the clip to open,
+/// an env auto-join, or an invite-link offer awaiting Join.
+pub(crate) struct StartupPlan {
+    pub clip: Option<String>,
+    pub auto_join: Option<ConnectParams>,
+    pub offer: Option<InviteLink>,
+}
+
+/// `STARSYNC_SERVER=host:port` (valid only with a port) auto-joins and
+/// wins over an argv invite link; otherwise a `starsync://…` argv link
+/// becomes an offer, not an auto-join. The secret is `STARSYNC_SECRET`
+/// else the link's password; the name `STARSYNC_NAME` else "Rune".
+pub(crate) fn startup_plan(
+    args: &[String],
+    env_server: Option<&str>,
+    env_secret: Option<&str>,
+    env_name: Option<&str>,
+    env_clip: Option<&str>,
+) -> StartupPlan {
+    let clip = args
         .iter()
-        .find_map(|arg| InviteLink::parse(arg));
-    let from_env = std::env::var("STARSYNC_SERVER")
-        .ok()
+        .find(|arg| !arg.is_empty() && !arg.starts_with('-') && !arg.starts_with("starsync://"))
+        .cloned()
+        .or_else(|| env_clip.filter(|value| !value.is_empty()).map(str::to_owned));
+    let link = args.iter().find_map(|arg| InviteLink::parse(arg));
+    let from_env = env_server
         .filter(|value| !value.trim().is_empty())
         .and_then(|value| {
             let value = value.trim();
             let (host, port) = value.rsplit_once(':')?;
             let port: u16 = port.trim().parse().ok()?;
+            if port == 0 || host.trim().is_empty() {
+                return None;
+            }
             Some((host.trim().to_owned(), port))
         });
-    let (host, port, link_password) = match (from_env, &link) {
-        (Some((host, port)), link) => (
-            host,
-            port,
-            link.as_ref().and_then(|l| l.password.clone()),
-        ),
-        (None, Some(link)) => (
-            link.host.clone(),
-            link.port,
-            link.password.clone(),
-        ),
-        (None, None) => return None,
-    };
-    let secret = std::env::var("STARSYNC_SECRET")
-        .ok()
+    let secret = env_secret
         .filter(|value| !value.is_empty())
-        .or(link_password)
+        .map(str::to_owned)
+        .or_else(|| link.as_ref().and_then(|l| l.password.clone()))
         .unwrap_or_default();
-    let name = std::env::var("STARSYNC_NAME")
-        .ok()
+    let name = env_name
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "Rune".to_owned());
-    Some(ConnectParams {
-        host,
-        port,
-        secret,
-        name,
-    })
+        .unwrap_or("Rune")
+        .to_owned();
+    match from_env {
+        Some((host, port)) => StartupPlan {
+            clip,
+            auto_join: Some(ConnectParams {
+                host,
+                port,
+                secret,
+                name,
+            }),
+            offer: None,
+        },
+        None => StartupPlan {
+            clip,
+            auto_join: None,
+            offer: link,
+        },
+    }
 }
 
 fn apply_intents(side: &mut SyncSide, intents: Vec<ConnIntent>) {
@@ -266,19 +135,23 @@ fn apply_intents(side: &mut SyncSide, intents: Vec<ConnIntent>) {
 
 /// Open the startup clip once: first non-flag `extra_args` entry, else
 /// `STARSYNC_TEST_CLIP`, else no session (the placeholder shows). Then
-/// auto-join a server when env/argv say so.
+/// auto-join a server when the env says so, or show the invite offer
+/// when argv carried a `starsync://` link.
 fn setup(s: &mut State, waker: Waker) {
-    let source = rune::extra_args()
-        .iter()
-        .find(|arg| !arg.is_empty() && !arg.starts_with('-') && !arg.starts_with("starsync://"))
-        .cloned()
-        .or_else(|| {
-            std::env::var("STARSYNC_TEST_CLIP")
-                .ok()
-                .filter(|value| !value.is_empty())
-        });
+    let plan = startup_plan(
+        rune::extra_args(),
+        std::env::var("STARSYNC_SERVER").ok().as_deref(),
+        std::env::var("STARSYNC_SECRET").ok().as_deref(),
+        std::env::var("STARSYNC_NAME").ok().as_deref(),
+        std::env::var("STARSYNC_TEST_CLIP").ok().as_deref(),
+    );
     let (audio, headless, no_audio_env) = audio_for_run();
-    if let Some(source) = source {
+    s.waker = Some(waker.clone());
+    s.audio_flag = audio;
+    s.settings = state::ConnectSettings::load_default();
+    s.prefill_from_settings();
+    s.identity = Some(IdentityStore::load_default());
+    if let Some(source) = plan.clip.clone() {
         let target = fit_render_size((1280, 720), None);
         eprintln!(
             "starsync: audio={audio} (headless_tooling={headless}, STARSYNC_NO_AUDIO={no_audio_env})"
@@ -300,21 +173,16 @@ fn setup(s: &mut State, waker: Waker) {
                 refresh_status(s);
             }
         }
+        if s.session.is_some() && plan.auto_join.is_none() && plan.offer.is_none() {
+            s.local_clip_mode = true;
+        }
     }
-    if let Some(params) = sync_target() {
+    if let Some(params) = plan.auto_join.clone() {
         eprintln!("starsync: auto-join {}:{}", params.host, params.port);
-        let mut side = SyncSide {
-            link: Box::new(WsLink::new(waker.clone())),
-            conn: Connection::new(params, IdentityStore::load_default()),
-            coord: Coordinator::new(),
-            waker,
-            audio,
-        };
-        let now = sync::now_ms();
-        let intents = side.conn.begin(now);
-        apply_intents(&mut side, intents);
-        s.sync = Some(side);
-        refresh_status(s);
+        s.begin_connect_with(params, Box::new(WsLink::new(waker.clone())), waker);
+    } else if let Some(offer) = plan.offer.clone() {
+        eprintln!("starsync: invite offer for {}", offer.address());
+        s.offer_invite(offer);
     }
 }
 
@@ -323,6 +191,21 @@ fn setup(s: &mut State, waker: Waker) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     let mut status_dirty = false;
+    // Space hold: tick the gesture on the frame clock so a hold fires
+    // BRB / continue-without without waiting for a key event.
+    if s.space.down() {
+        s.space_tick(now);
+        tx.wake_after(Duration::from_millis(50));
+        changed = true;
+    }
+    if s.update_transport_visibility(now) {
+        changed = true;
+    }
+    if s.fullscreen != s.fullscreen_applied {
+        tx.set_full_screen(s.fullscreen);
+        s.fullscreen_applied = s.fullscreen;
+        changed = true;
+    }
     if let Some(session) = &mut s.session {
         let scale = tx.scale();
         let target = fit_render_size(
@@ -382,7 +265,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             (s.video_size.1 * scale).round().max(0.0) as u32,
         );
         let mut session_slot = s.session.take();
-        let mut out_msgs: Vec<starsync_core::ClientMsg> = Vec::new();
+        let mut out_msgs: Vec<starsync_core::ClientMsg> = std::mem::take(&mut s.pending_out);
         let drain_changed;
         {
             let side = s.sync.as_mut().expect("checked above");
@@ -391,17 +274,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             drain_changed = !events.is_empty();
             for event in &events {
                 let intents = side.conn.on_event(event, now);
-                for intent in intents {
-                    match intent {
-                        ConnIntent::Dial(msg) => {
-                            if let Some(params) = side.conn.params() {
-                                let (host, port) = (params.host.clone(), params.port);
-                                side.link.connect(&host, port, &msg);
-                            }
-                        }
-                        ConnIntent::Drop => side.link.disconnect(),
-                    }
-                }
+                apply_intents(side, intents);
                 let msgs = side.coord.on_link_event(event, now, &mut sink);
                 out_msgs.extend(msgs);
             }
@@ -417,23 +290,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     session.set_rate(s.rate);
                 }
             }
-            for intent in tick_intents {
-                match intent {
-                    ConnIntent::Dial(msg) => {
-                        if let Some(params) = side.conn.params() {
-                            let (host, port) = (params.host.clone(), params.port);
-                            side.link.connect(&host, port, &msg);
-                        }
-                    }
-                    ConnIntent::Drop => side.link.disconnect(),
-                }
-            }
+            apply_intents(side, tick_intents);
             for msg in &out_msgs {
                 side.link.send(msg);
             }
             s.chat_count = side.coord.chat_lines().len();
         }
         s.session = session_slot;
+        s.sync_chat_seen();
         tx.wake_after(Duration::from_millis(250));
         if drain_changed || !out_msgs.is_empty() {
             changed = true;
@@ -446,123 +310,94 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn transport_button(key: &'static str, label: &str, a11y: &str, t: &tok::Theme) -> El {
-    el().key(key)
-        .role("button")
-        .label(a11y.to_owned())
-        .focusable(true)
-        .px(12.0)
-        .py(6.0)
-        .radius(8.0)
-        .fill(t.control_track)
-        .cursor(rune::Cursor::Pointer)
-        .child(text(label.to_owned()).font(type_::LABEL).color(t.text))
-}
-
-fn view(s: &State, _: &mut Cx<State>) -> El {
-    let t = tok::theme(true);
-    let media: El = match &s.session {
-        Some(session) if session.has_frame() => {
-            if let Some(surface) = session.surface() {
-                el()
-                    .key("video")
-                    .w_full()
-                    .h_full()
-                    .native_surface(surface, SurfaceFit::Fit)
-            } else if let Some(pixels) = session.pixels() {
-                el()
-                    .key("video")
-                    .w_full()
-                    .h_full()
-                    .pixels_fit(pixels, SurfaceFit::Fit)
-            } else {
-                text("loading…")
-                    .font(type_::BODY)
-                    .color(t.text_secondary)
+/// Session keyboard (Dart GUIDE "Keyboard shortcuts", verified
+/// against `session_player.dart:420-458` + `space_key.dart`; keys
+/// never act while typing in a text field — `tx.text_focused()`, which
+/// also keeps Tab native there): Space is the gesture (down here, up
+/// on the session root's `on_key_up`, holds ticked from `poll`; the
+/// root's `on_key_preview` claims Tab before focus navigation, this
+/// handler covers the nothing-focused case), ←/→ seek ∓10 s,
+/// Shift+→ skips 1:30 (+90 s, no Shift+← binding in Dart), ↑/↓ volume,
+/// M mute, Tab chat, F fullscreen, Esc closes person panel, then
+/// fullscreen, then chat. PgUp/PgDn chapter stepping stays deferred:
+/// mpv-session exposes no chapter list.
+fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if tx.text_focused() {
+        return false;
+    }
+    if matches!(key.key, rune::Key::Escape) {
+        if s.selected_member.is_some() {
+            s.close_person();
+            return true;
+        }
+        if s.fullscreen {
+            s.exit_fullscreen();
+            return true;
+        }
+        if s.chat_open {
+            s.close_chat();
+            return true;
+        }
+        return false;
+    }
+    if !s.in_session() {
+        return false;
+    }
+    match &key.key {
+        rune::Key::Text(text) if text == " " => {
+            s.space_down(tx.clock());
+            tx.wake_after(Duration::from_millis(50));
+            true
+        }
+        rune::Key::Right if key.mods.shift => {
+            s.skip_forward_90(tx.scale());
+            true
+        }
+        rune::Key::Left => {
+            s.keyboard_seek(-10.0, tx.scale());
+            true
+        }
+        rune::Key::Right => {
+            s.keyboard_seek(10.0, tx.scale());
+            true
+        }
+        rune::Key::Tab => {
+            s.toggle_chat();
+            true
+        }
+        rune::Key::Up => {
+            let next = (s.volume + 5.0).clamp(0.0, 150.0);
+            s.set_volume_to(next);
+            true
+        }
+        rune::Key::Down => {
+            let next = (s.volume - 5.0).clamp(0.0, 150.0);
+            s.set_volume_to(next);
+            true
+        }
+        rune::Key::Text(text) if text.chars().count() == 1 && !key.mods.cmd && !key.mods.ctrl && !key.mods.alt => {
+            match text.chars().next().unwrap().to_ascii_lowercase() {
+                'm' => {
+                    toggle_mute(s);
+                    true
+                }
+                'f' => {
+                    s.toggle_fullscreen();
+                    true
+                }
+                _ => false,
             }
         }
-        Some(_) => text("loading…")
-            .font(type_::BODY)
-            .color(t.text_secondary),
-        None => text("pass a video file as argument")
-            .font(type_::BODY)
-            .color(t.text_secondary),
-    };
-    let video_area = col()
-        .key("video-area")
-        .w_full()
-        .grow(1.0)
-        .center()
-        .radius(10.0)
-        .fill(t.card)
-        .on_layout(|s: &mut State, r: [f32; 4]| {
-            s.video_size = (r[2], r[3]);
-        })
-        .child(media);
-    let play_toggle = transport_button(
-        "play-toggle",
-        if s.paused { "Play" } else { "Pause" },
-        "Play or pause",
-        &t,
-    )
-    .on_press(|s: &mut State| toggle_play(s));
-    let transport = row()
-        .key("transport")
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(
-            transport_button("seek-back", "-10s", "Seek back 10 seconds", &t)
-                .on_press(|s: &mut State| seek_by(s, -10.0)),
-        )
-        .child(play_toggle)
-        .child(
-            transport_button("seek-forward", "+10s", "Seek forward 10 seconds", &t)
-                .on_press(|s: &mut State| seek_by(s, 10.0)),
-        )
-        .child(
-            text(format!("vol {:.0}", s.volume))
-                .key("volume-label")
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-        )
-        .child(
-            transport_button("volume-down", "-", "Volume down", &t)
-                .on_press(|s: &mut State| adjust_volume(s, -10.0)),
-        )
-        .child(
-            transport_button("volume-up", "+", "Volume up", &t)
-                .on_press(|s: &mut State| adjust_volume(s, 10.0)),
-        )
-        .child(
-            transport_button(
-                "mute-toggle",
-                if s.muted { "Unmute" } else { "Mute" },
-                "Mute or unmute",
-                &t,
-            )
-            .on_press(|s: &mut State| toggle_mute(s)),
-        );
-    let status = text(s.status.clone())
-        .key("player-status")
-        .font(type_::LABEL)
-        .color(t.text_secondary);
-    col()
-        .w_full()
-        .h_full()
-        .fill(t.bg)
-        .padding(12.0)
-        .gap(8.0)
-        .child(video_area)
-        .child(transport)
-        .child(status)
+        _ => false,
+    }
 }
 
 fn main() {
     rune::run(AppSpec {
         setup: Some(setup),
         poll: Some(poll),
-        ..AppSpec::new("Starsync", (960.0, 600.0), State::default, view)
+        on_key: Some(on_key),
+        ..AppSpec::new("Starsync", (960.0, 600.0), State::default, view::view)
     });
 }
 
@@ -570,15 +405,80 @@ fn main() {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+    use state::sync_status_text;
+    use sync::Connection;
+    use sync::coordinator::Coordinator;
 
     fn runtime() -> Runtime<State> {
         let env = Env {
             system_dark: true,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(State::default(), view, (960.0, 600.0), env);
+        let mut rt = Runtime::new(State::default(), view::view, (960.0, 600.0), env);
         rt.frame(0.0);
         rt
+    }
+
+    /// The session screen without a server: local-clip mode (no sync).
+    fn session_runtime() -> Runtime<State> {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.local_clip_mode = true;
+        let mut rt = Runtime::new(state, view::view, (960.0, 600.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        rt
+    }
+
+    /// A `Link` double with a shared handle the test can inspect
+    /// after boxing.
+    #[derive(Default)]
+    struct RecInner {
+        connects: Vec<(String, u16, starsync_core::ClientMsg)>,
+        sent: Vec<starsync_core::ClientMsg>,
+        inbound: std::collections::VecDeque<sync::link::LinkEvent>,
+        disconnects: usize,
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingLink(std::sync::Arc<std::sync::Mutex<RecInner>>);
+
+    impl RecordingLink {
+        fn push(&self, event: sync::link::LinkEvent) {
+            self.0.lock().unwrap().inbound.push_back(event);
+        }
+        fn sent(&self) -> Vec<starsync_core::ClientMsg> {
+            self.0.lock().unwrap().sent.clone()
+        }
+        fn connects(&self) -> Vec<(String, u16, starsync_core::ClientMsg)> {
+            self.0.lock().unwrap().connects.clone()
+        }
+    }
+
+    impl sync::link::Link for RecordingLink {
+        fn poll_events(&mut self) -> Vec<sync::link::LinkEvent> {
+            self.0.lock().unwrap().inbound.drain(..).collect()
+        }
+        fn send(&mut self, msg: &starsync_core::ClientMsg) {
+            self.0.lock().unwrap().sent.push(msg.clone());
+        }
+        fn connect(&mut self, host: &str, port: u16, hello: &starsync_core::ClientMsg) {
+            self.0
+                .lock()
+                .unwrap()
+                .connects
+                .push((host.to_owned(), port, hello.clone()));
+        }
+        fn disconnect(&mut self) {
+            self.0.lock().unwrap().disconnects += 1;
+        }
+        fn is_open(&self) -> bool {
+            true
+        }
     }
 
     fn tap(rt: &mut Runtime<State>, key: &str) {
@@ -592,7 +492,7 @@ mod tests {
 
     #[test]
     fn play_toggle_flips_state_without_needing_mpv() {
-        let mut rt = runtime();
+        let mut rt = session_runtime();
         assert!(!rt.state.paused);
         tap(&mut rt, "play-toggle");
         assert!(rt.state.paused, "first tap pauses");
@@ -602,12 +502,11 @@ mod tests {
 
     #[test]
     fn status_label_exists_and_view_builds_with_no_session() {
-        let rt = runtime();
+        let rt = session_runtime();
         assert!(rt.state.session.is_none());
         assert!(rt.find("player-status").is_some(), "status label mounted");
         assert!(rt.find("video-area").is_some(), "video area mounted");
-        assert!(rt.find("seek-back").is_some());
-        assert!(rt.find("seek-forward").is_some());
+        assert!(rt.find("seek-bar").is_some(), "seek bar replaces the ±10s buttons");
     }
 
     #[test]
@@ -699,16 +598,515 @@ mod tests {
     }
 
     #[test]
-    fn volume_buttons_move_within_0_to_150_without_a_session() {
-        let mut rt = runtime();
+    fn volume_keys_move_within_0_to_150_without_a_session() {
+        let mut rt = session_runtime();
         assert_eq!(rt.state.volume, 100.0);
-        tap(&mut rt, "volume-up");
-        assert_eq!(rt.state.volume, 110.0);
-        for _ in 0..6 {
-            tap(&mut rt, "volume-up");
+        let key = |rt: &mut Runtime<State>, k: rune::Key| {
+            rt.key(rune::KeyEvent::from(k));
+            rt.frame(0.0);
+        };
+        key(&mut rt, rune::Key::Up);
+        assert_eq!(rt.state.volume, 105.0);
+        for _ in 0..9 {
+            key(&mut rt, rune::Key::Up);
         }
         assert_eq!(rt.state.volume, 150.0, "clamped at 150");
-        tap(&mut rt, "volume-down");
-        assert_eq!(rt.state.volume, 140.0);
+        key(&mut rt, rune::Key::Down);
+        assert_eq!(rt.state.volume, 145.0);
+    }
+
+    #[test]
+    fn home_mounts_fields_connect_and_status() {
+        let rt = runtime();
+        for key in ["server-field", "password-field", "name-field", "connect", "connect-status"] {
+            assert!(rt.find(key).is_some(), "{key} mounted");
+        }
+        assert!(rt.find("play-toggle").is_none(), "session chrome stays off home");
+        assert_eq!(rt.state.connect_status_text(), "not connected");
+    }
+
+    #[test]
+    fn typing_in_home_fields_updates_state() {
+        let mut rt = runtime();
+        tap(&mut rt, "server-field");
+        for ch in "h:1".chars() {
+            rt.key(rune::KeyEvent::from(rune::Key::Text(ch.to_string())));
+            rt.frame(0.0);
+        }
+        assert_eq!(rt.state.home_address.text, "h:1");
+        tap(&mut rt, "name-field");
+        rt.key(rune::KeyEvent::from(rune::Key::Text("Bo".to_owned())));
+        rt.frame(0.0);
+        assert_eq!(rt.state.home_name.text, "Bo");
+    }
+
+    #[test]
+    fn connect_press_dials_and_refusal_offers_retry() {
+        let rec = RecordingLink::default();
+        let mut state = State::default();
+        state.home_address = rune::TextEdit::new("127.0.0.1:18083");
+        state.home_password = rune::TextEdit::new("probe-pw");
+        state.home_name = rune::TextEdit::new("Rune");
+        state.inject_link = Some(Box::new(rec.clone()));
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view::view, (960.0, 600.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        tap(&mut rt, "connect");
+        let connects = rec.connects();
+        assert_eq!(connects.len(), 1, "hello dialled once: {connects:?}");
+        assert_eq!(connects[0].0, "127.0.0.1");
+        assert_eq!(connects[0].1, 18083);
+        assert!(rt.find("cancel").is_some(), "cancel while connecting");
+
+        rec.push(sync::link::LinkEvent::Refused {
+            code: String::new(),
+            message: "host offline — check address and port".to_owned(),
+        });
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.state.connect_status_text().contains("refused"),
+            "status: {}",
+            rt.state.connect_status_text()
+        );
+        assert!(!rt.state.connect_status_text().contains("probe-pw"), "password never in status");
+        assert!(rt.find("retry").is_some(), "retry mounted after refusal");
+        assert_eq!(rt.state.settings.address, "127.0.0.1:18083", "last-used recorded");
+    }
+
+    #[test]
+    fn startup_plan_env_autojoins_and_link_offers() {
+        let link_arg = vec!["starsync://example.org:9000/?name=Bob%27s&pw=hunter2".to_owned()];
+        let plan = startup_plan(&link_arg, None, None, None, None);
+        assert!(plan.auto_join.is_none());
+        let offer = plan.offer.expect("link becomes an offer");
+        assert_eq!(offer.address(), "example.org:9000");
+
+        let plan = startup_plan(&link_arg, Some("192.168.1.5:8080"), Some("envpw"), None, None);
+        assert!(plan.offer.is_none(), "env wins over the offer");
+        let auto = plan.auto_join.expect("env auto-join");
+        assert_eq!(auto.host, "192.168.1.5");
+        assert_eq!(auto.secret, "envpw");
+        assert_eq!(auto.name, "Rune");
+    }
+
+    #[test]
+    fn invite_offer_mounts_and_join_prefills_and_connects() {
+        let rec = RecordingLink::default();
+        let mut state = State::default();
+        let link = InviteLink::parse("starsync://example.org:9000/?name=Bob%27s+server&pw=hunter2")
+            .expect("link parses");
+        state.offer_invite(link);
+        state.inject_link = Some(Box::new(rec.clone()));
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view::view, (960.0, 600.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        assert!(rt.find("join-offer").is_some(), "offer card mounted");
+        tap(&mut rt, "join-offer-join");
+        assert_eq!(rt.state.home_address.text, "example.org:9000");
+        assert_eq!(rt.state.home_password.text, "hunter2");
+        assert_eq!(rec.connects().len(), 1, "join dials");
+        assert!(rt.state.offer.is_none(), "offer consumed");
+    }
+
+    /// An online state over a recording link: welcomed as m1, group
+    /// held at 10 s with Bob BRB and Ann loading, media opened (via a
+    /// FakePlayer, so the coordinator's seek gate is armed).
+    fn online_runtime(rec: &RecordingLink) -> Runtime<State> {
+        online_runtime_brb(rec, true)
+    }
+
+    fn online_runtime_brb(rec: &RecordingLink, bob_brb: bool) -> Runtime<State> {
+        use starsync_core::{HoldInfo, Member, StateBroadcast, WelcomeMessage};
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        let mut side = SyncSide {
+            link: Box::new(rec.clone()),
+            conn: Connection::with_seed(
+                ConnectParams {
+                    host: "127.0.0.1".to_owned(),
+                    port: 18083,
+                    secret: "pw".to_owned(),
+                    name: "Rune".to_owned(),
+                },
+                IdentityStore::ephemeral(),
+                3,
+            ),
+            coord: Coordinator::new(),
+            waker: waker.clone(),
+            audio: false,
+        };
+        side.conn.begin(0);
+        let welcome = starsync_core::ServerMsg::Welcome(WelcomeMessage {
+            token: "tok".to_owned(),
+            member_id: "m1".to_owned(),
+            instance: "boot".to_owned(),
+            ..WelcomeMessage::default()
+        });
+        side.conn.on_event(&sync::link::LinkEvent::Frame(welcome.clone()), 10);
+        let mut sink = sync::coordinator::FakePlayer::default();
+        side.coord.on_server_msg(&welcome, 10, &mut sink);
+        let member = |id: &str, name: &str, presence: &str, loading: bool| Member {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            presence: presence.to_owned(),
+            loading,
+            ..Member::default()
+        };
+        let mut st = StateBroadcast {
+            event_id: 1,
+            transport: "held".to_string(),
+            position: 10.0,
+            server_time: "2026-01-01T12:00:00Z".to_owned(),
+            media_id: 1,
+            wish: "pause".to_owned(),
+            members: vec![
+                member("m1", "Me", "in", false),
+                member("m2", "Bob", if bob_brb { "brb" } else { "in" }, false),
+                member("m3", "Ann", "in", true),
+            ],
+            hold: bob_brb.then(|| HoldInfo {
+                brb: vec!["m2".to_owned()],
+                ..HoldInfo::default()
+            }),
+            ..StateBroadcast::default()
+        };
+        st.media = Some(starsync_core::Media {
+            name: "Ep 06.mkv".to_owned(),
+            url: Some("https://example.org/ep06.mkv".to_owned()),
+            duration: 100.0,
+            ..starsync_core::Media::default()
+        });
+        side.coord
+            .on_server_msg(&starsync_core::ServerMsg::State(st), 10, &mut sink);
+
+        let mut state = State::default();
+        state.waker = Some(waker);
+        state.sync = Some(side);
+        state.position = 10.0;
+        state.duration = 100.0;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view::view, (960.0, 600.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn frames(rt: &mut Runtime<State>, count: usize) {
+        for _ in 0..count {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn session_screen_shows_party_chips_and_transport() {
+        let rec = RecordingLink::default();
+        let rt = online_runtime(&rec);
+        for key in [
+            "party-strip",
+            "member-m1",
+            "member-m2",
+            "member-m3",
+            "seek-bar",
+            "play-toggle",
+            "volume-bar",
+            "mute-toggle",
+            "chat-toggle",
+            "change-video",
+            "fullscreen-toggle",
+            "leave",
+            "player-status",
+            "video-area",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} mounted");
+        }
+        assert!(rt.find("chat-panel").is_none(), "chat starts closed");
+    }
+
+    #[test]
+    fn play_toggle_sends_the_group_intent() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        // Group wish is pause-side, so the button asks to play.
+        tap(&mut rt, "play-toggle");
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().contains(&ClientMsg::Play),
+            "sent: {:?}",
+            rec.sent()
+        );
+    }
+
+    #[test]
+    fn chat_unread_increments_and_panel_sends() {
+        use starsync_core::{ClientMsg, ServerMsg};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::Chat(
+            starsync_core::ChatNotice {
+                text: "hi room".to_owned(),
+                from: "Bob".to_owned(),
+                from_id: "m2".to_owned(),
+                ..starsync_core::ChatNotice::default()
+            },
+        )));
+        frames(&mut rt, 6);
+        assert_eq!(rt.state.unread_chat(), 1, "unread while closed");
+        tap(&mut rt, "chat-toggle");
+        assert!(rt.find("chat-panel").is_some());
+        assert!(rt.find("chat-input").is_some());
+        assert_eq!(rt.state.unread_chat(), 0, "opening resets unread");
+        rt.state.chat_draft = rune::TextEdit::new("hello back");
+        tap(&mut rt, "chat-send");
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Chat(c) if c.text == "hello back")),
+            "sent: {:?}",
+            rec.sent()
+        );
+        assert!(rt.state.chat_draft.text.is_empty(), "draft cleared after send");
+    }
+
+    #[test]
+    fn person_panel_opens_on_chip_and_actions_send() {
+        use starsync_core::{ClientMsg, Presence};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        tap(&mut rt, "member-m2");
+        assert!(rt.find("person-panel").is_some(), "panel mounted");
+        assert!(rt.find("person-dont-wait").is_some(), "Bob is BRB: don't-wait offered");
+        assert!(rt.find("person-nudge").is_some());
+        tap(&mut rt, "person-dont-wait");
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Continue(c) if c.target.as_deref() == Some("m2")
+            )),
+            "continue sent: {:?}",
+            rec.sent()
+        );
+        // Self panel: set-out offered, no nudge-self.
+        tap(&mut rt, "member-m1");
+        assert!(rt.find("person-panel").is_some());
+        assert!(rt.find("person-out").is_some());
+        assert!(rt.find("person-nudge").is_none(), "never nudge yourself");
+        tap(&mut rt, "person-close");
+        assert!(rt.find("person-panel").is_none(), "close hides the panel");
+        let _ = Presence::In;
+    }
+
+    #[test]
+    fn space_tap_plays_and_hold_goes_brb() {
+        use starsync_core::{ClientMsg, Presence};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime_brb(&rec, false);
+        let space = || rune::KeyEvent::from(rune::Key::Text(" ".to_owned()));
+        // Tap while the group is paused-side: play on key-up.
+        rt.key(space());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.key_up(space()));
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().contains(&ClientMsg::Play),
+            "tap played: {:?}",
+            rec.sent()
+        );
+        // Hold ≥600 ms: BRB (keep-pause, group was paused-side).
+        rt.key(space());
+        for _ in 0..8 {
+            rt.frame(0.1);
+        }
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Presence(p) if p.state == Presence::Brb && !p.resume
+            )),
+            "hold went BRB: {:?}",
+            rec.sent()
+        );
+        // The release is eaten by the focused control here (Rune
+        // routing); the Done press is dropped by poll past 3 s.
+        let _ = rt.key_up(space());
+        for _ in 0..25 {
+            rt.frame(0.1);
+        }
+        assert!(!rt.state.space.down(), "orphaned Done press recovered");
+    }
+
+    #[test]
+    fn space_while_others_brb_tap_is_brb_too_and_long_hold_continues() {
+        use starsync_core::{ClientMsg, Presence};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec); // Bob BRB
+        let space = || rune::KeyEvent::from(rune::Key::Text(" ".to_owned()));
+        rt.key(space());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.key_up(space()));
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Presence(p) if p.state == Presence::Brb
+            )),
+            "tap while Bob BRB: BRB too: {:?}",
+            rec.sent()
+        );
+        // Hold ≥2 s: continue without them.
+        rt.key(space());
+        for _ in 0..23 {
+            rt.frame(0.1);
+        }
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Continue(_))),
+            "long hold continues without: {:?}",
+            rec.sent()
+        );
+        assert!(rt.key_up(space()));
+    }
+
+    #[test]
+    fn seek_bar_drag_previews_then_commits_on_release() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let ([x, y, w, h], _) = rt.presented("seek-bar").expect("seek bar presented");
+        assert!(w > 100.0, "seek bar has width {w}");
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.frame(0.0);
+        rt.pointer_move(x + w * 0.75, y + h * 0.5);
+        rt.frame(0.0);
+        let preview = rt.state.scrub_pos.expect("scrub preview");
+        assert!((preview - 75.0).abs() < 5.0, "preview at {preview}");
+        rt.pointer_up(x + w * 0.75, y + h * 0.5);
+        rt.frame(0.0);
+        assert!(rt.state.scrub_pos.is_none(), "preview cleared on release");
+        // The gate settles after 300 ms of quiet (wall clock in poll).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
+        while std::time::Instant::now() < deadline
+            && !rec.sent().iter().any(|m| matches!(m, starsync_core::ClientMsg::Seek(_)))
+        {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                starsync_core::ClientMsg::Seek(s) if (s.position - 75.0).abs() < 5.0
+            )),
+            "settled group seek sent: {:?}",
+            rec.sent()
+        );
+    }
+
+    #[test]
+    fn volume_bar_drag_sets_volume_and_leave_returns_home() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let ([x, y, w, h], _) = rt.presented("volume-bar").expect("volume bar presented");
+        rt.pointer_down(x + w * 0.2, y + h * 0.5);
+        rt.frame(0.0);
+        assert!(
+            (rt.state.volume - 30.0).abs() < 12.0,
+            "drag set volume {}",
+            rt.state.volume
+        );
+        rt.pointer_up(x + w * 0.2, y + h * 0.5);
+        tap(&mut rt, "leave");
+        frames(&mut rt, 4);
+        assert!(rec.sent().contains(&ClientMsg::Bye), "bye sent: {:?}", rec.sent());
+        assert!(rt.state.sync.is_none());
+        assert!(rt.find("connect").is_some(), "back on home");
+        assert!(rt.find("party-strip").is_none());
+    }
+
+    #[test]
+    fn keyboard_arrows_mute_and_chat_key() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.state.position = 50.0;
+        rt.key(rune::KeyEvent::from(rune::Key::Left));
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 40.0, "← seeks back 10s (Dart nudge(-10))");
+        rt.key(rune::KeyEvent::from(rune::Key::Right));
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 50.0, "→ seeks forward 10s (Dart nudge(10))");
+        // Shift+→: Skip 1:30 (+90 s), clamped to the known duration.
+        let mut shift_right = rune::KeyEvent::from(rune::Key::Right);
+        shift_right.mods.shift = true;
+        rt.key(shift_right);
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 100.0, "Shift+→ skips 1:30, clamped to duration");
+        // Shift+← has no Dart binding: it is the plain -10 s nudge.
+        let mut shift_left = rune::KeyEvent::from(rune::Key::Left);
+        shift_left.mods.shift = true;
+        rt.key(shift_left);
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 90.0, "Shift+← is just the -10s nudge");
+        rt.key(rune::KeyEvent::from(rune::Key::Text("m".to_owned())));
+        rt.frame(0.0);
+        assert!(rt.state.muted, "M mutes");
+        rt.key(rune::KeyEvent::from(rune::Key::Text("c".to_owned())));
+        rt.frame(0.0);
+        assert!(!rt.state.chat_open, "C no longer toggles chat");
+        rt.key(rune::KeyEvent::from(rune::Key::Tab));
+        rt.frame(0.0);
+        assert!(rt.state.chat_open, "Tab opens chat (GUIDE)");
+        assert!(rt.find("chat-panel").is_some());
+        rt.key(rune::KeyEvent::from(rune::Key::Tab));
+        rt.frame(0.0);
+        assert!(!rt.state.chat_open, "Tab closes chat again");
+        rt.key(rune::KeyEvent::from(rune::Key::Tab));
+        rt.frame(0.0);
+        assert!(rt.state.chat_open);
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(0.0);
+        assert!(!rt.state.chat_open, "Esc closes chat");
+    }
+
+    #[test]
+    fn skip_forward_90_needs_a_known_duration() {
+        let mut rt = session_runtime();
+        rt.state.position = 10.0;
+        rt.state.duration = 0.0;
+        rt.state.skip_forward_90(1.0);
+        assert_eq!(rt.state.position, 10.0, "no known duration: no skip");
+        rt.state.duration = 200.0;
+        rt.state.skip_forward_90(1.0);
+        assert_eq!(rt.state.position, 100.0, "+90s once the duration is known");
+    }
+
+    #[test]
+    fn change_video_sends_swap_with_the_url() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        tap(&mut rt, "change-video");
+        assert!(rt.find("swap-url").is_some());
+        rt.state.swap_url_text = rune::TextEdit::new("https://example.org/new-ep.mkv");
+        tap(&mut rt, "swap-open");
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Swap(s) if s.media.url.as_deref() == Some("https://example.org/new-ep.mkv")
+            )),
+            "swap sent: {:?}",
+            rec.sent()
+        );
     }
 }

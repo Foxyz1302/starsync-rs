@@ -154,6 +154,37 @@ impl Coordinator {
         self.last_state.as_ref().map_or(0, |s| s.members.len())
     }
 
+    /// Everyone in the room, as last broadcast (empty before any state).
+    pub fn members(&self) -> Vec<starsync_core::Member> {
+        self.last_state
+            .as_ref()
+            .map(|s| s.members.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether the group currently waits for `member_id` (their BRB, or
+    /// their video still loading — Dart `AvatarInfo.brb/activity`).
+    pub fn is_waited_for(&self, member_id: &str) -> bool {
+        let Some(hold) = self.last_state.as_ref().and_then(|s| s.hold.as_ref()) else {
+            return false;
+        };
+        hold.brb.iter().chain(hold.video.iter()).any(|id| id == member_id)
+    }
+
+    /// The group transport word (`playing`/`held`/`finished`), if known.
+    pub fn transport(&self) -> Option<&str> {
+        self.last_state.as_ref().map(|s| s.transport.as_str())
+    }
+
+    /// Media duration from the last state (the seek bar's fallback
+    /// before the player samples one).
+    pub fn media_duration(&self) -> f64 {
+        self.last_state
+            .as_ref()
+            .and_then(|s| s.media.as_ref())
+            .map_or(0.0, |m| m.duration)
+    }
+
     pub fn media_name(&self) -> Option<&str> {
         self.last_state
             .as_ref()
@@ -590,6 +621,122 @@ impl Coordinator {
         })]
     }
 
+    /// "Wait for X" (Dart `waitFor`, :1345-1349): set their presence
+    /// BRB (self widens to no target, as Dart's `''` encodes).
+    pub fn wait_for(&mut self, target: &str) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        if target.is_empty() {
+            return Vec::new();
+        }
+        let wire_target = if target == self.own_member_id {
+            None
+        } else {
+            Some(target.to_owned())
+        };
+        vec![ClientMsg::Presence(PresenceIntent {
+            target: wire_target,
+            state: Presence::Brb,
+            reason: None,
+            resume: false,
+            extra: Default::default(),
+        })]
+    }
+
+    /// "Don't wait for X" (Dart `dontWaitFor`, :1353-1357): continue
+    /// without that member.
+    pub fn dont_wait_for(&mut self, target: &str) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        if target.is_empty() {
+            return Vec::new();
+        }
+        vec![ClientMsg::Continue(ContinueIntent {
+            target: Some(target.to_owned()),
+            extra: Default::default(),
+        })]
+    }
+
+    /// Set out (Dart `goOut`, :1516-1522): `None` is self; anyone may
+    /// set anyone out. (`in` on others is forbidden by the protocol —
+    /// there is deliberately no bring-back-others method.)
+    pub fn set_out(&mut self, target: Option<&str>) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        let wire_target = target
+            .filter(|id| !id.is_empty() && *id != self.own_member_id)
+            .map(str::to_owned);
+        vec![ClientMsg::Presence(PresenceIntent {
+            target: wire_target,
+            state: Presence::Out,
+            reason: None,
+            resume: false,
+            extra: Default::default(),
+        })]
+    }
+
+    /// Back from AFK/out (Dart `join`, :1526-1531): self `in`, only
+    /// while we stand out.
+    pub fn join_self(&mut self) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        if !self.own_presence.is_out() {
+            return Vec::new();
+        }
+        self.own_presence = Presence::In;
+        vec![ClientMsg::Presence(PresenceIntent {
+            target: None,
+            state: Presence::In,
+            reason: None,
+            resume: false,
+            extra: Default::default(),
+        })]
+    }
+
+    /// Poke a member (Dart `nudgeMember`, :1534-1538): never self.
+    pub fn nudge_member(&mut self, target: &str) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        if target.is_empty() || target == self.own_member_id {
+            return Vec::new();
+        }
+        vec![ClientMsg::Nudge(starsync_core::NudgeIntent {
+            target: target.to_owned(),
+            extra: Default::default(),
+        })]
+    }
+
+    /// Put a direct-link media up ("Change video" minimal: the URL
+    /// goes to mpv as-is; yt-dlp resolution is a later slice, so page
+    /// URLs are the server's/media's problem, not ours).
+    pub fn swap_url(&mut self, url: &str) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        let url = url.trim();
+        if url.is_empty() {
+            return Vec::new();
+        }
+        let tail = url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(url)
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        let name = if tail.is_empty() { url } else { tail };
+        vec![ClientMsg::Swap(starsync_core::SwapIntent {
+            media: starsync_core::Media {
+                name: name.to_owned(),
+                url: Some(url.to_owned()),
+                ..starsync_core::Media::default()
+            },
+            queue_id: None,
+            restore: None,
+            extra: Default::default(),
+        })]
+    }
+
+    /// Leave the session now (Dart `leave(bye: true)`): one `bye`
+    /// frame; the connection drops the socket after it.
+    pub fn leave(&mut self) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        vec![ClientMsg::Bye]
+    }
+
     /// A Space-gesture action applied (Dart `space_key.dart:92-111`).
     pub fn apply_space_action(
         &mut self,
@@ -1010,6 +1157,72 @@ mod tests {
         st.media = Some(url_media());
         c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
         assert_eq!(c.user_play_pause(t0()), vec![ClientMsg::Pause]);
+    }
+
+    #[test]
+    fn presence_actions_for_others_and_self() {
+        let mut c = welcomed();
+        // Wait for Bob: BRB on his id.
+        let out = c.wait_for("m2");
+        assert!(matches!(
+            &out[0],
+            ClientMsg::Presence(p) if p.target.as_deref() == Some("m2") && p.state == Presence::Brb
+        ));
+        // Wait for self widens to no target (Dart '').
+        let out = c.wait_for("m1");
+        assert!(matches!(
+            &out[0],
+            ClientMsg::Presence(p) if p.target.is_none() && p.state == Presence::Brb
+        ));
+        // Don't wait: continue with target.
+        let out = c.dont_wait_for("m2");
+        assert!(matches!(
+            &out[0],
+            ClientMsg::Continue(i) if i.target.as_deref() == Some("m2")
+        ));
+        // Set out on Bob; self out has no target. No in-on-others API exists.
+        let out = c.set_out(Some("m2"));
+        assert!(matches!(
+            &out[0],
+            ClientMsg::Presence(p) if p.target.as_deref() == Some("m2") && p.state == Presence::Out
+        ));
+        let out = c.set_out(None);
+        assert!(matches!(
+            &out[0],
+            ClientMsg::Presence(p) if p.target.is_none() && p.state == Presence::Out
+        ));
+        // Nudge never targets self; join only from out.
+        assert!(c.nudge_member("m1").is_empty());
+        let out = c.nudge_member("m2");
+        assert!(matches!(&out[0], ClientMsg::Nudge(n) if n.target == "m2"));
+        assert!(c.join_self().is_empty(), "still in: nothing to join");
+        c.set_brb(false, false); // no-op while in
+        c.own_presence = Presence::Out;
+        let out = c.join_self();
+        assert!(matches!(
+            &out[0],
+            ClientMsg::Presence(p) if p.target.is_none() && p.state == Presence::In
+        ));
+    }
+
+    #[test]
+    fn swap_url_names_the_media_from_the_url_tail() {
+        let mut c = welcomed();
+        let out = c.swap_url("https://example.org/a/Ep%2006.mkv?x=1");
+        match &out[0] {
+            ClientMsg::Swap(swap) => {
+                assert_eq!(swap.media.url.as_deref(), Some("https://example.org/a/Ep%2006.mkv?x=1"));
+                assert_eq!(swap.media.name, "Ep%2006.mkv");
+            }
+            other => panic!("expected swap, got {other:?}"),
+        }
+        assert!(c.swap_url("   ").is_empty());
+    }
+
+    #[test]
+    fn leave_is_one_bye() {
+        let mut c = welcomed();
+        assert_eq!(c.leave(), vec![ClientMsg::Bye]);
     }
 
     #[test]
