@@ -7,6 +7,7 @@
 //! (interim layer model — Dart's mini player is the q6 layer slice).
 
 pub(crate) mod chat;
+pub(crate) mod details;
 pub(crate) mod icons;
 pub(crate) mod join;
 pub(crate) mod library;
@@ -122,6 +123,26 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(body);
 
     let mut body_row = row().key("shell-body").w_full().grow(1.0).child(body_el);
+    // Details panel: docked 400 px at window ≥1000 (slide-in 320 ms
+    // offset+fade; Dart's 0↔400 width animation has no proven Rune
+    // layout-track equivalent at this pin — flagged), floating
+    // card below that (library_tab.dart:327-361).
+    let details_showing = s.details.is_some()
+        && s.tab == ShellTab::Library
+        && s.library_source == crate::state::LibrarySource::Jellyfin
+        && !s.player_open();
+    if details_showing && win_w >= 1000.0 {
+        body_row = body_row.child(
+            el().key("details-dock")
+                .w(400.0)
+                .h_full()
+                .transition(
+                    Transition::offset(400.0, 0.0).combined(Transition::opacity()),
+                )
+                .transition_motion(ease_tween(0.32), Curve::tween(0.32, Easing::EASE_IN))
+                .child(details::details_panel(s, &t, dark, false)),
+        );
+    }
     if s.chat_open && s.sync.is_some() {
         body_row = body_row.child(chat::chat_panel(s, &t));
     }
@@ -185,6 +206,15 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 .focus_return("strip-join"),
                         ),
                 ),
+        );
+    }
+    if details_showing && win_w < 1000.0 {
+        root = root.child(
+            el().key("details-float")
+                .w(400.0)
+                .h((win_h - 76.0).max(200.0))
+                .absolute((win_w - 408.0).max(8.0), 68.0)
+                .child(details::details_panel(s, &t, dark, true)),
         );
     }
     // Join offer: floating top-centre card over the body.

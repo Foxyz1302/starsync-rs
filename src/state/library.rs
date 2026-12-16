@@ -16,7 +16,7 @@ use starsync_core::{ImageType, JellyfinItem, JellyfinRef};
 
 use crate::jellyfin::client::JellyfinClient;
 use crate::jellyfin::{AccountSnap, BrowseEvent, DetailsData, HomeData};
-use crate::state::State;
+use crate::state::{State, parse_address};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum LibrarySource {
@@ -346,6 +346,33 @@ pub(crate) fn latest_cards(items: &[JellyfinItem]) -> Vec<LatestCard> {
     cards
 }
 
+/// Queue one card's poster URL if unseen/uncached/not in flight.
+fn consider_url(
+    snap: &AccountSnap,
+    item: &JellyfinItem,
+    thumb: bool,
+    seen: &mut HashSet<String>,
+    images: &HashMap<String, Image>,
+    inflight: &HashMap<u64, String>,
+    wanted: &mut Vec<(String, i64)>,
+) {
+    let ref_ = if thumb {
+        item.own_image(ImageType::Thumb, 0)
+            .or_else(|| item.image(ImageType::Thumb))
+            .or_else(|| item.image(ImageType::Backdrop))
+            .or_else(|| item.image(ImageType::Primary))
+    } else {
+        item.image(ImageType::Primary)
+    };
+    if let Some(ref_) = ref_ {
+        let client = JellyfinClient::with_auth(&snap.base_url, snap.client_info.clone(), None, None, std::time::Duration::from_secs(5));
+        let url = client.image_url(&ref_, Some(480), None, 90);
+        if seen.insert(url.clone()) && !images.contains_key(&url) && !inflight.values().any(|u| *u == url) {
+            wanted.push((url, if thumb { 480 } else { 360 }));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------
 // State
 
@@ -472,6 +499,36 @@ impl State {
         if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(server_id)) {
             service.start_details(generation, snap, item_id);
         }
+    }
+
+    pub(crate) fn close_details(&mut self) {
+        self.details = None;
+    }
+
+    /// Settings' recents: fill the join fields from a recent and
+    /// open the popover (no dial — the popover's Join decides).
+    pub(crate) fn open_join_with_recent(&mut self, index: usize) {
+        let Some(recent) = self.settings.recents.get(index).cloned() else { return };
+        if let Some((host, port)) = parse_address(&recent.address) {
+            self.join_address = TextEdit::new(&host);
+            self.join_port = TextEdit::new(port.to_string());
+        }
+        self.join_password = TextEdit::new(&recent.password);
+        self.join_open = true;
+    }
+
+    /// The details banner image URL (backdrop → thumb → episode
+    /// primary → primary, details_panel.dart:251-254).
+    pub(crate) fn details_banner_url(&self) -> Option<String> {
+        let d = self.details.as_ref()?;
+        let snap = self.account_snap(&d.server_id)?;
+        let shown = &d.item;
+        let ref_ = shown.image(ImageType::Backdrop)
+            .or_else(|| shown.image(ImageType::Thumb))
+            .or_else(|| if shown.kind() == ItemKind::Episode { shown.own_image(ImageType::Primary, 0) } else { None })
+            .or_else(|| shown.image(ImageType::Primary))?;
+        let client = JellyfinClient::with_auth(&snap.base_url, snap.client_info.clone(), None, None, std::time::Duration::from_secs(5));
+        Some(client.image_url(&ref_, Some(800), None, 90))
     }
 
     fn find_browsed_item(&self, item_id: &str) -> Option<JellyfinItem> {
@@ -917,37 +974,25 @@ impl State {
         let Some(snap) = self.account_snap(&server_id) else { return false };
         let mut wanted: Vec<(String, i64)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let mut consider = |item: &JellyfinItem, thumb: bool| {
-            let ref_ = if thumb {
-                item.own_image(ImageType::Thumb, 0)
-                    .or_else(|| item.image(ImageType::Thumb))
-                    .or_else(|| item.image(ImageType::Backdrop))
-                    .or_else(|| item.image(ImageType::Primary))
-            } else {
-                item.image(ImageType::Primary)
-            };
-            if let Some(ref_) = ref_ {
-                let client = JellyfinClient::with_auth(&snap.base_url, snap.client_info.clone(), None, None, std::time::Duration::from_secs(5));
-                let url = client.image_url(&ref_, Some(480), None, 90);
-                if seen.insert(url.clone()) && !self.images.contains_key(&url) && !self.image_inflight.values().any(|u| *u == url) {
-                    wanted.push((url, if thumb { 480 } else { 360 }));
-                }
-            }
-        };
         if let Some(home) = &self.home {
             for item in home.resume.iter().chain(home.next_up.iter()).take(16) {
-                consider(item, true);
+                consider_url(&snap, item, true, &mut seen, &self.images, &self.image_inflight, &mut wanted);
             }
             for (_, _, items) in &home.latest {
                 for item in items.iter().take(12) {
-                    consider(item, false);
+                    consider_url(&snap, item, false, &mut seen, &self.images, &self.image_inflight, &mut wanted);
                 }
             }
         }
         if let Some(d) = &self.details {
-            consider(&d.item, true);
+            consider_url(&snap, &d.item, true, &mut seen, &self.images, &self.image_inflight, &mut wanted);
+            if let Some(url) = self.details_banner_url() {
+                if seen.insert(url.clone()) && !self.images.contains_key(&url) && !self.image_inflight.values().any(|u| *u == url) {
+                    wanted.push((url, 800));
+                }
+            }
             for e in d.episodes.iter().take(12) {
-                consider(e, true);
+                consider_url(&snap, e, true, &mut seen, &self.images, &self.image_inflight, &mut wanted);
             }
         }
         let mut changed = false;

@@ -1110,7 +1110,12 @@ mod tests {
             seasons: vec![season],
             next: Some(ep.clone()),
         };
-        fake.episodes = vec![ep];
+        let mut ep10 = ep.clone();
+        ep10.id = "ep10".to_owned();
+        ep10.name = "The Tenth".to_owned();
+        ep10.index_number = Some(10);
+        ep10.user_data = UserData { played: true, ..UserData::default() };
+        fake.episodes = vec![ep, ep10];
         fake
     }
 
@@ -1135,7 +1140,7 @@ mod tests {
         tap(&mut rt, "jf-card-ep9");
         let details = rt.state.details.as_ref().expect("details opened");
         assert_eq!(details.item.id, "series1", "fake details item (the series)");
-        assert_eq!(details.episodes.len(), 1, "episode list landed");
+        assert_eq!(details.episodes.len(), 2, "episode list landed");
         assert_eq!(details.episodes[0].id, "ep9");
         assert!(details.season_id.is_some(), "a season is picked");
         assert_eq!(rt.state.details_target().map(|i| i.id), Some("ep9".to_string()));
@@ -1191,6 +1196,164 @@ mod tests {
         assert!(rt.find("folder-0").is_some(), "folder row listed");
         tap(&mut rt, "folder-remove-0");
         assert!(rt.state.settings.folders.is_empty(), "remove drops the folder");
+    }
+
+    /// Online idle: welcomed, but no media broadcast yet — the
+    /// Library stays reachable (connected-but-idle interim model).
+    fn online_idle_runtime(rec: &RecordingLink) -> Runtime<State> {
+        use starsync_core::WelcomeMessage;
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        let mut side = SyncSide {
+            link: Box::new(rec.clone()),
+            conn: Connection::with_seed(
+                ConnectParams { host: "127.0.0.1".to_owned(), port: 18083, secret: "pw".to_owned(), name: "Rune".to_owned() },
+                IdentityStore::ephemeral(),
+                3,
+            ),
+            coord: Coordinator::new(),
+            waker: waker.clone(),
+            audio: false,
+            opener: Box::new(media::FakeOpener::new()),
+            jellyfin: None,
+        };
+        side.conn.begin(0);
+        let welcome = starsync_core::ServerMsg::Welcome(WelcomeMessage {
+            token: "tok".to_owned(),
+            member_id: "m1".to_owned(),
+            instance: "boot".to_owned(),
+            ..WelcomeMessage::default()
+        });
+        side.conn.on_event(&sync::link::LinkEvent::Frame(welcome.clone()), 10);
+        let mut sink = sync::coordinator::FakePlayer::default();
+        side.coord.on_server_msg(&welcome, 10, &mut sink);
+        let mut state = State::default();
+        state.waker = Some(waker);
+        state.sync = Some(side);
+        state.library_fake = Some(std::sync::Arc::new(fake_library()));
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(state, view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt
+    }
+
+    #[test]
+    fn details_panel_docked_episodes_watched_tick_and_mark_played() {
+        let mut rt = library_runtime(fake_library());
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 60);
+        for key in ["jf-details", "details-dock", "details-title", "details-play", "details-mark-played", "details-episode-ep9", "details-episode-ep10", "details-watched-ep10"] {
+            assert!(rt.find(key).is_some(), "{key} mounted in the docked panel");
+        }
+        tap(&mut rt, "details-mark-played");
+        frames(&mut rt, 3);
+        assert_eq!(rt.state.jf_marks, vec![("series1".to_owned(), true)], "a show's mark is the whole show's");
+        assert!(rt.state.details.as_ref().unwrap().item.user_data.played, "mark shows at once");
+        assert!(rt.find("details-mark-unplayed").is_some(), "button flips to unwatched");
+    }
+
+    #[test]
+    fn details_play_swaps_jellyfin_ref_and_opens_player() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_idle_runtime(&rec);
+        assert!(!rt.state.player_open(), "idle: library is the body");
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 60);
+        assert!(rt.find("details-play").is_some());
+        tap(&mut rt, "details-play");
+        frames(&mut rt, 4);
+        let sent = rec.sent();
+        let swap = sent.iter().find_map(|m| match m {
+            ClientMsg::Swap(s) if s.media.jellyfin.is_some() => Some(s),
+            _ => None,
+        }).expect("jellyfin ref swap sent");
+        assert_eq!(swap.media.jellyfin.as_ref().unwrap().item_id, "ep9", "series Play targets the next-up episode");
+        assert!(rt.state.media_opened, "player body opens");
+        assert!(rt.find("session-screen").is_some(), "player is the body after Play");
+        assert!(rt.state.details.is_none(), "panel closes into the player");
+    }
+
+    #[test]
+    fn episode_double_tap_puts_it_up() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_idle_runtime(&rec);
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 60);
+        tap(&mut rt, "details-episode-ep9");
+        assert_eq!(rt.state.details.as_ref().and_then(|d| d.target_id.as_deref()), Some("ep9"), "first tap picks");
+        tap(&mut rt, "details-episode-ep9");
+        frames(&mut rt, 3);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Swap(s) if s.media.jellyfin.as_ref().is_some_and(|r| r.item_id == "ep9"))),
+            "second tap (double-click) puts the episode up: {:?}",
+            rec.sent()
+        );
+    }
+
+    #[test]
+    fn settings_signin_fake_stores_account_and_remove_forgets() {
+        use crate::jellyfin::client::AuthDone;
+        use starsync_core::{AuthResult, JellyfinUser, ServerInfo};
+        let mut rt = runtime();
+        rt.update(|s, _tx| {
+            s.settings_jf_url = rune::TextEdit::new("http://jelly.example.com");
+            s.settings_jf_username = rune::TextEdit::new("alice");
+            s.settings_jf_password = rune::TextEdit::new("secret");
+            s.jf_signin_fake = Some(Ok(AuthDone {
+                base_url: "http://jelly.example.com".to_owned(),
+                server: ServerInfo { id: "srv1".to_owned(), name: "Home Jelly".to_owned(), version: "10.11.0".to_owned() },
+                auth: AuthResult {
+                    access_token: "tok1".to_owned(),
+                    server_id: "srv1".to_owned(),
+                    user: JellyfinUser { id: "u1".to_owned(), name: "alice".to_owned(), ..JellyfinUser::default() },
+                },
+            }));
+        });
+        tap(&mut rt, "tab-settings");
+        for key in ["settings-jf-url", "settings-jf-signin", "settings-jf-empty", "settings-conn-title"] {
+            assert!(rt.find(key).is_some(), "{key} mounted");
+        }
+        tap(&mut rt, "settings-jf-signin");
+        frames(&mut rt, 3);
+        let stored = rt.state.jellyfin_accounts.as_ref().unwrap().lock().unwrap();
+        assert_eq!(stored.accounts().len(), 1, "account stored");
+        assert_eq!(stored.accounts()[0].server_name, "Home Jelly");
+        drop(stored);
+        assert_eq!(rt.state.settings_jf_note.as_deref(), Some("Signed in to Home Jelly"));
+        assert!(rt.find("settings-account-srv1").is_some(), "account row mounted");
+        assert!(rt.find("settings-account-default-marker-srv1").is_some(), "first account is default");
+        tap(&mut rt, "settings-account-remove-srv1");
+        frames(&mut rt, 3);
+        let stored = rt.state.jellyfin_accounts.as_ref().unwrap().lock().unwrap();
+        assert!(stored.accounts().is_empty(), "remove forgets the account");
+        drop(stored);
+        assert!(rt.find("settings-jf-empty").is_some(), "empty state returns");
+    }
+
+    #[test]
+    fn settings_connection_lists_recents_and_current() {
+        let mut state = State::default();
+        state.settings.recents = vec![state::settings::Recent {
+            name: "Bob".to_owned(),
+            address: "example.org:9000".to_owned(),
+            password: "pw".to_owned(),
+        }];
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(state, view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        tap(&mut rt, "tab-settings");
+        assert!(rt.find("settings-conn-none").is_some(), "not connected line");
+        assert!(rt.find("settings-recent-0").is_some(), "recent row in Connection");
+        tap(&mut rt, "settings-open-join");
+        assert!(rt.state.join_open, "Join a server opens the popover");
+        assert_eq!(rt.state.join_address.text, "", "fields untouched until a recent is picked");
     }
 
     /// An online state over a recording link: welcomed as m1, group

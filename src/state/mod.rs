@@ -260,6 +260,18 @@ pub(crate) struct State {
     /// Sticky: media has been opened in this session (the player
     /// body owns the shell until Leave; see `player_open`).
     pub(crate) media_opened: bool,
+    // -- settings: jellyfin accounts ----------------------------------
+    pub(crate) settings_jf_url: TextEdit,
+    pub(crate) settings_jf_username: TextEdit,
+    pub(crate) settings_jf_password: TextEdit,
+    /// Plain-words note under the sign-in form (signing in…/signed
+    /// in/failed), cleared when the form is edited.
+    pub(crate) settings_jf_note: Option<String>,
+    /// Sign-in job id awaiting its AuthEvent (UI sign-in only).
+    pub(crate) jf_signin_pending: Option<u64>,
+    /// Test seam: the next UI sign-in resolves with this instead of
+    /// the worker service.
+    pub(crate) jf_signin_fake: Option<Result<crate::jellyfin::client::AuthDone, crate::jellyfin::client::JellyfinError>>,
 }
 
 impl Default for State {
@@ -359,6 +371,12 @@ impl Default for State {
             link_text: TextEdit::new(""),
             link_note: None,
             media_opened: false,
+            settings_jf_url: TextEdit::new(""),
+            settings_jf_username: TextEdit::new(""),
+            settings_jf_password: TextEdit::new(""),
+            settings_jf_note: None,
+            jf_signin_pending: None,
+            jf_signin_fake: None,
         }
     }
 }
@@ -1734,6 +1752,44 @@ impl State {
     /// every frame, sync or not): store the account, or mark it
     /// expired on a 401. An unreachable server leaves the token
     /// alone (it may still be fine — Dart's `offline`).
+    /// Store one finished sign-in (shared by the worker landing
+    /// and the Settings form's fake seam).
+    fn store_authenticated(store: &mut AccountsStore, done: crate::jellyfin::client::AuthDone) -> Option<String> {
+        let server_id = if !done.auth.server_id.is_empty() {
+            done.auth.server_id.clone()
+        } else {
+            done.server.id.clone()
+        };
+        if server_id.is_empty() {
+            return None;
+        }
+        let mut urls = vec![done.base_url.clone()];
+        if let Some(old) = store.account(&server_id) {
+            for u in &old.urls {
+                if !urls.contains(u) {
+                    urls.push(u.clone());
+                }
+            }
+        }
+        let display = if done.server.name.is_empty() {
+            done.base_url.clone()
+        } else {
+            done.server.name.clone()
+        };
+        store.upsert(JellyfinAccount {
+            server_id,
+            server_name: done.server.name,
+            server_version: done.server.version,
+            urls,
+            user_id: done.auth.user.id,
+            user_name: done.auth.user.name,
+            user_image_tag: done.auth.user.primary_image_tag,
+            token: done.auth.access_token,
+            expired: false,
+        });
+        Some(display)
+    }
+
     pub(crate) fn poll_jellyfin_auth(&mut self) {
         let Some(service) = self.jellyfin_service.clone() else { return };
         let events = service.poll_auth();
@@ -1744,39 +1800,31 @@ impl State {
         let mut store = lock(&store_arc);
         for event in events {
             match event {
-                AuthEvent::Authenticated { result, .. } => match result {
+                AuthEvent::Authenticated { id, result } => match result {
                     Ok(done) => {
-                        let server_id = if !done.auth.server_id.is_empty() {
-                            done.auth.server_id.clone()
-                        } else {
-                            done.server.id.clone()
-                        };
-                        if server_id.is_empty() {
-                            eprintln!("starsync: jellyfin sign-in gave no server id");
-                            continue;
-                        }
-                        let mut urls = vec![done.base_url.clone()];
-                        if let Some(old) = store.account(&server_id) {
-                            for u in &old.urls {
-                                if !urls.contains(u) {
-                                    urls.push(u.clone());
+                        match Self::store_authenticated(&mut store, done) {
+                            Some(display) => {
+                                if self.jf_signin_pending == Some(id) {
+                                    self.jf_signin_pending = None;
+                                    self.settings_jf_note = Some(format!("Signed in to {display}"));
+                                    self.settings_jf_password = TextEdit::new("");
+                                }
+                            }
+                            None => {
+                                eprintln!("starsync: jellyfin sign-in gave no server id");
+                                if self.jf_signin_pending == Some(id) {
+                                    self.jf_signin_pending = None;
+                                    self.settings_jf_note = Some("That sign-in didn't come back with a server. Try again.".to_owned());
                                 }
                             }
                         }
-                        store.upsert(JellyfinAccount {
-                            server_id,
-                            server_name: done.server.name,
-                            server_version: done.server.version,
-                            urls,
-                            user_id: done.auth.user.id,
-                            user_name: done.auth.user.name,
-                            user_image_tag: done.auth.user.primary_image_tag,
-                            token: done.auth.access_token,
-                            expired: false,
-                        });
                     }
                     Err(e) => {
                         eprintln!("starsync: jellyfin sign-in failed: {}", short_error(&e.message));
+                        if self.jf_signin_pending == Some(id) {
+                            self.jf_signin_pending = None;
+                            self.settings_jf_note = Some(short_error(&e.message));
+                        }
                     }
                 },
                 AuthEvent::Validated { server_id, result } => match result {
@@ -1797,6 +1845,72 @@ impl State {
                 },
             }
         }
+    }
+
+    /// The Settings form's Sign in: authenticate on the worker
+    /// (`poll_jellyfin_auth` lands the note); the fake seam applies
+    /// synchronously. Quick Connect's UI poll loop is deferred
+    /// (client methods exist; full settings is queue item 8).
+    pub(crate) fn submit_jellyfin_signin_form(&mut self) {
+        let url = self.settings_jf_url.text.trim().to_owned();
+        let username = self.settings_jf_username.text.trim().to_owned();
+        let password = self.settings_jf_password.text.clone();
+        if url.is_empty() || username.is_empty() {
+            self.settings_jf_note = Some("Add the server address and username first.".to_owned());
+            return;
+        }
+        if let Some(fake) = self.jf_signin_fake.take() {
+            match fake {
+                Ok(done) => {
+                    if let Some(store_arc) = &self.jellyfin_accounts {
+                        let mut store = lock(store_arc);
+                        match Self::store_authenticated(&mut store, done) {
+                            Some(display) => {
+                                self.settings_jf_note = Some(format!("Signed in to {display}"));
+                                self.settings_jf_password = TextEdit::new("");
+                            }
+                            None => {
+                                self.settings_jf_note = Some("That sign-in didn't come back with a server. Try again.".to_owned());
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.settings_jf_note = Some(short_error(&e.message));
+                }
+            }
+            return;
+        }
+        let Some(service) = self.jellyfin_service.clone() else {
+            self.settings_jf_note = Some("Sign-in isn't available right now.".to_owned());
+            return;
+        };
+        let info = match &self.jellyfin_accounts {
+            Some(store) => lock(store).client_info(),
+            None => {
+                self.settings_jf_note = Some("Sign-in isn't available right now.".to_owned());
+                return;
+            }
+        };
+        self.jf_auth_seq += 1;
+        let id = self.jf_auth_seq;
+        self.jf_signin_pending = Some(id);
+        self.settings_jf_note = Some("Signing in…".to_owned());
+        service.start_authenticate(id, &url, &username, &password, info);
+    }
+
+    /// Remove a linked account (Settings): forgets it locally; if
+    /// the Library was browsing it, fall back to the default.
+    pub(crate) fn remove_jellyfin_account_at(&mut self, server_id: &str, now: f64) {
+        if let Some(store) = &self.jellyfin_accounts {
+            lock(store).remove(server_id);
+        }
+        if self.library_account.as_deref() == Some(server_id) {
+            self.library_account = None;
+            self.home = None;
+            self.home_server = None;
+        }
+        self.show_toast_at(now, "Account removed");
     }
 
     /// Land finished through-me probes (called from `poll`): a
