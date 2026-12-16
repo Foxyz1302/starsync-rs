@@ -107,6 +107,18 @@ fallback clock (a 3 s clip advanced ~0.25 s of media in ~1.4 s of wall time in h
   backend (GL and software; exported frames are a no-op). Called right after a successful
   `render_sw_with`.
 
+## Starsync GPU-spike addition: prefer `RENDERING|SCANOUT` on Linux
+
+- `create_bo`'s preferred allocation is now
+  `GBM_BO_USE_RENDERING | GBM_BO_USE_SCANOUT` (`GBM_BO_USE_SCANOUT = 1 << 0`
+  per `/usr/include/gbm.h`) instead of `GBM_BO_USE_RENDERING` alone.
+  On NVIDIA Pascal / driver 580 this changes the allocated modifier from
+  `0x0300000000cdb014` to `0x03000000004fe014`. Rationale (Starsync, not
+  upstream): Rune's pin importer accepts the scanout modifier but
+  rejects the render-only one (`plan_import` not-found for ARGB8888).
+  Full evidence: `docs/notes/gpu-export-vendor-patches.md` in the
+  Starsync repo. The forced-linear retry path is unchanged.
+
 Additive API only; the GPUI path is unchanged and does not call it. Verified by
 `rune/app/src/video.rs::tests::the_fixture_clip_renders_a_frame`: the fixture clip reports
 `duration 3.0`, and 0.8 s of polling advances `time-pos` to 0.79 s.
