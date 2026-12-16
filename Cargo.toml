@@ -1,3 +1,6 @@
+[workspace]
+members = ["core"]
+
 [package]
 name = "starsync"
 version = "0.1.0"
