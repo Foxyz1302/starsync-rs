@@ -45,6 +45,7 @@ fn short_error(message: &str) -> String {
 pub(crate) mod files;
 pub(crate) mod health;
 pub(crate) mod player;
+pub(crate) mod queue;
 pub(crate) mod library;
 pub(crate) mod settings;
 pub(crate) use files::FilesPlace;
@@ -220,6 +221,17 @@ pub(crate) struct State {
     pub(crate) skip_announce_active: bool,
     /// The Up next panel (from the NEXT chip) is open.
     pub(crate) queue_panel_open: bool,
+    /// Queue add-link field open in the panel footer.
+    pub(crate) queue_add_typing: bool,
+    pub(crate) queue_add_text: TextEdit,
+    /// Queue add-link probe in flight (generation counter + url).
+    pub(crate) queue_add_seq: u64,
+    pub(crate) queue_add_pending: Option<(u64, String)>,
+    /// Plain-words note from the last queue add attempt.
+    pub(crate) queue_add_note: Option<String>,
+    /// Probe outcomes drained by the queue-add poll that belong to
+    /// a swap probe (and vice versa): one drain, two consumers.
+    pub(crate) probe_stash: Vec<(u64, crate::media::ProbeOutcome)>,
     /// `Tx::clock` of the last pointer move over the session screen.
     pub(crate) last_pointer_at: Option<f64>,
     pub(crate) fullscreen: bool,
@@ -435,6 +447,12 @@ impl Default for State {
             skip_announce_until: 0.0,
             skip_announce_active: false,
             queue_panel_open: false,
+            queue_add_typing: false,
+            queue_add_text: TextEdit::new(""),
+            queue_add_seq: 1_000_000, // disjoint from swap-probe generations
+            queue_add_pending: None,
+            queue_add_note: None,
+            probe_stash: Vec::new(),
             fullscreen: false,
             fullscreen_applied: false,
             jellyfin_accounts: Some(Arc::new(std::sync::Mutex::new(AccountsStore::ephemeral()))),
@@ -2081,9 +2099,13 @@ impl State {
         }
         let mut landed: Vec<Landed> = Vec::new();
         if let Some(side) = &mut self.sync {
-            let outcomes = side.opener.poll_probes();
+            let mut outcomes = std::mem::take(&mut self.probe_stash);
+            outcomes.extend(side.opener.poll_probes());
             for (generation, outcome) in outcomes {
                 if generation != self.probe_seq {
+                    // Another consumer's probe (queue add): keep it
+                    // for that poll (it runs first next frame).
+                    self.probe_stash.push((generation, outcome));
                     continue;
                 }
                 let Some(url) = self.probe_url.take() else {

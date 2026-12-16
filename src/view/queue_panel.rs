@@ -1,0 +1,430 @@
+//! The Up next panel (Dart `QueuePanel`, queue_ui.dart:520-1048):
+//! a 424 px glass card hanging under the NEXT chip — header with
+//! count, the queue rows (thumb/title/sub/meta, play/remove and
+//! move buttons), "Continues with" (the auto item + Clear), and
+//! the "+ Add link" footer. Scrim-tap and Esc dismiss.
+//!
+//! Deviations from Dart (flagged): rows reorder with up/down move
+//! buttons instead of drag handles (Rune drag-to-reorder across
+//! rows was judged costly here; moves go through the same
+//! `queue move` intent); play/remove are always visible instead
+//! of hover-only; further-episodes rows under the continuation
+//! need a seasons/episodes fetch the adjacent job doesn't do yet;
+//! paste/drop adding is not wired (the field + Open-file flows
+//! are); item thumbnails from `/i/` are placeholders until that
+//! fetch lands (locally added files still send their thumb).
+
+use rune::tok::type_;
+use rune::{Color, El, TextStyle, Tx, col, el, row, text};
+
+use starsync_core::QueueItem;
+
+use crate::state::State;
+use crate::view::icons::{glyphs, icon_text};
+use crate::view::session::{blank_thumb, meta_line};
+
+fn glass_card() -> El {
+    el().radius(12.0)
+        .backdrop_blur(rune::BackdropBlur::new(16.0))
+        .fill(Color::srgba(0x18181CD9))
+        .border(0.5, Color::srgba(0xFFFFFF1F))
+}
+
+fn round_icon<F>(
+    key: String,
+    glyph: Option<&'static str>,
+    label_text: Option<String>,
+    tip: &str,
+    press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    let icon_el = match (glyph, label_text) {
+        (Some(g), _) => icon_text(g, 16.0, Color::srgba(0xFFFFFFE6)),
+        (_, Some(t)) => text(t).font(TextStyle::new(13.0, 600.0)).color(Color::srgba(0xFFFFFFE6)).a11y_hidden(),
+        _ => el().size(0.0, 0.0),
+    };
+    el().key(key)
+        .role("button")
+        .label(tip.to_owned())
+        .focusable(true)
+        .size(34.0, 34.0)
+        .radius(17.0)
+        .fill(Color::srgba(0xFFFFFF24))
+        .cursor(rune::Cursor::Pointer)
+        .center()
+        .on_press(press)
+        .child(icon_el)
+}
+
+fn queue_row(s: &State, item: &QueueItem, index: usize, count: usize, self_id: &str) -> El {
+    let id = item.id.clone();
+    let id_up = id.clone();
+    let id_down = id.clone();
+    let id_play = id.clone();
+    let id_remove = id.clone();
+    let mut texts = col().grow(1.0).min_w(0.0).justify_center()
+        .child(
+            text(item.title.clone())
+                .font(TextStyle::new(14.0, 500.0))
+                .color(Color::WHITE)
+                .min_w(0.0),
+        );
+    if !item.sub.is_empty() {
+        texts = texts.child(
+            text(item.sub.clone())
+                .font(TextStyle::new(12.0, 400.0))
+                .color(Color::srgba(0xFFFFFF99))
+                .min_w(0.0),
+        );
+    }
+    texts = texts.child(el().h(2.0)).child(meta_line(item, self_id, 12.0));
+    let _ = s;
+    // Grip column carries the move buttons (up/down stack around a
+    // grip glyph); play/remove overlay at the right like Dart's
+    // hover actions (always visible here, flagged).
+    let grip_col = col().w(22.0).h_full().center().gap(1.0)
+        .child(
+            el().key(format!("queue-up-{id_up}"))
+                .role("button")
+                .label("Move up")
+                .focusable(true)
+                .size(20.0, 18.0)
+                .radius(4.0)
+                .cursor(rune::Cursor::Pointer)
+                .center()
+                .on_press(move |s: &mut State| {
+                    let to = (index.saturating_sub(1)) as i64;
+                    s.move_queue_item(&id_up, to);
+                })
+                .child(text("↑").font(TextStyle::new(11.0, 600.0)).color(Color::srgba(0xFFFFFF99)).a11y_hidden()),
+        )
+        .child(icon_text(glyphs::LIST, 14.0, Color::srgba(0xFFFFFF40)))
+        .child(
+            el().key(format!("queue-down-{id_down}"))
+                .role("button")
+                .label("Move down")
+                .focusable(true)
+                .size(20.0, 18.0)
+                .radius(4.0)
+                .cursor(rune::Cursor::Pointer)
+                .center()
+                .on_press(move |s: &mut State| {
+                    let to = ((index + 1).min(count.saturating_sub(1))) as i64;
+                    s.move_queue_item(&id_down, to);
+                })
+                .child(text("↓").font(TextStyle::new(11.0, 600.0)).color(Color::srgba(0xFFFFFF99)).a11y_hidden()),
+        );
+    // Panel inner width is 424; the row is full-width inside it.
+    let actions = row().absolute(340.0, 15.0)
+        .gap(2.0)
+        .items_center()
+        .px(4.0)
+        .py(2.0)
+        .radius(8.0)
+        .fill(Color::srgba(0x222226F2))
+        .child(round_icon(
+            format!("queue-play-{id_play}"),
+            Some(glyphs::PLAY),
+            None,
+            "Play now",
+            move |s: &mut State| {
+                s.play_queue_item(&id_play);
+            },
+        ))
+        .child(round_icon(
+            format!("queue-remove-{id_remove}"),
+            Some(glyphs::CLOSE),
+            None,
+            "Remove",
+            move |s: &mut State| {
+                s.remove_queue_item(&id_remove);
+            },
+        ));
+    row().key(format!("queue-row-{id}"))
+        .w_full()
+        .h(64.0)
+        .pr(8.0)
+        .items_center()
+        .child(grip_col)
+        .child(blank_thumb(item, 80.0, 6.0))
+        .child(el().w(12.0))
+        .child(texts)
+        .child(actions)
+}
+
+fn continues_row(item: &QueueItem) -> El {
+    let id_play = item.id.clone();
+    let mut texts = col().grow(1.0).min_w(0.0).justify_center()
+        .child(
+            text(item.title.clone())
+                .font(TextStyle::new(14.0, 500.0))
+                .color(Color::WHITE)
+                .min_w(0.0),
+        );
+    let sub2 = [item.sub.clone(), crate::view::session::queue_clock(item.duration)]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("  ·  ");
+    if !sub2.is_empty() {
+        texts = texts.child(
+            text(sub2)
+                .font(TextStyle::new(12.0, 400.0))
+                .color(Color::srgba(0xFFFFFF99))
+                .min_w(0.0),
+        );
+    }
+    row().key(format!("queue-continues-{}", item.id))
+        .w_full()
+        .h(64.0)
+        .pl(22.0)
+        .pr(8.0)
+        .items_center()
+        .opacity(0.7)
+        .child(blank_thumb(item, 80.0, 6.0))
+        .child(el().w(12.0))
+        .child(texts)
+        .child(round_icon(
+            format!("queue-play-{id_play}"),
+            Some(glyphs::PLAY),
+            None,
+            "Play now",
+            move |s: &mut State| {
+                s.play_queue_item(&id_play);
+            },
+        ))
+}
+
+pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
+    let Some(state) = s.sync.as_ref().and_then(|side| side.coord.last_state()) else {
+        return el().size(0.0, 0.0);
+    };
+    let self_id = s
+        .sync
+        .as_ref()
+        .map(|side| side.coord.own_member_id().to_owned())
+        .unwrap_or_default();
+    let items: Vec<&QueueItem> = state.queue.iter().filter(|q| !q.auto).collect();
+    let auto = state.queue.iter().find(|q| q.auto);
+    let adding = s.queue_add_pending.is_some();
+
+    // Height: content, capped like Dart's (260..600 of the window).
+    let mut rows_h = 0.0f32;
+    if items.is_empty() && auto.is_none() && !adding {
+        rows_h = 120.0;
+    } else {
+        if items.is_empty() {
+            rows_h += 28.0;
+        }
+        rows_h += items.len() as f32 * 64.0;
+        if adding {
+            rows_h += 64.0;
+        }
+        if auto.is_some() {
+            rows_h += 28.0 + 64.0;
+        }
+    }
+    let content_h = 40.0 + rows_h + 44.0;
+    let max_h = (vh - 140.0).clamp(260.0, 600.0);
+    let card_h = content_h.min(max_h);
+
+    let mut header = row().w_full().px(16.0).pt(8.0).pb(4.0).items_center()
+        .child(text("Up next").font(TextStyle::new(14.0, 600.0)).color(Color::WHITE));
+    if !items.is_empty() {
+        header = header
+            .child(el().w(8.0))
+            .child(
+                el().px(7.0).py(1.0).radius(999.0)
+                    .fill(Color::srgba(0xFFFFFF24))
+                    .child(text(items.len().to_string()).font(TextStyle::new(11.0, 400.0)).color(Color::srgba(0xFFFFFFB3))),
+            );
+    }
+    header = header
+        .child(el().grow(1.0))
+        .child(
+            el().key("queue-close")
+                .role("button")
+                .label("Close (Esc)")
+                .focusable(true)
+                .size(34.0, 34.0)
+                .radius(17.0)
+                .cursor(rune::Cursor::Pointer)
+                .center()
+                .on_press(|s: &mut State| {
+                    s.queue_panel_open = false;
+                })
+                .child(icon_text(glyphs::CLOSE, 18.0, Color::srgba(0xFFFFFF99))),
+        );
+
+    let mut list = col().w_full();
+    if items.is_empty() && auto.is_none() && !adding {
+        list = list.child(
+            col().w_full().px(20.0).pt(12.0).pb(18.0).items_center()
+                .child(icon_text(glyphs::LIST_VIDEO, 34.0, Color::srgba(0xFFFFFF4D)))
+                .child(el().h(10.0))
+                .child(text("Nothing up next").font(TextStyle::new(14.0, 400.0)).color(Color::WHITE))
+                .child(el().h(4.0))
+                .child(
+                    text("Press Ctrl+V to add a copied link, drop a video or a link here, or pick \"Add to queue\" in the library. It plays when this one ends.")
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(Color::srgba(0xFFFFFF8C))
+                        .wrap(),
+                ),
+        );
+    } else {
+        if items.is_empty() && !adding {
+            list = list.child(
+                el().px(12.0).pt(2.0).pb(8.0)
+                    .child(
+                        text("Nothing added yet. What plays next is below.")
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(Color::srgba(0xFFFFFF8C)),
+                    ),
+            );
+        }
+        let count = items.len();
+        for (i, item) in items.iter().enumerate() {
+            list = list.child(queue_row(s, item, i, count, &self_id));
+        }
+        if let Some((_, url)) = &s.queue_add_pending {
+            list = list.child(
+                row().key("queue-adding")
+                    .w_full()
+                    .h(64.0)
+                    .pl(22.0)
+                    .pr(8.0)
+                    .items_center()
+                    .child(
+                        el().size(80.0, 45.0).radius(6.0).clip_rounded(6.0)
+                            .fill(Color::srgba(0xFFFFFF1F))
+                            .center()
+                            .child(icon_text(glyphs::LINK, 20.0, Color::srgba(0xFFFFFF61))),
+                    )
+                    .child(el().w(12.0))
+                    .child(
+                        col().grow(1.0).min_w(0.0).justify_center()
+                            .child(text(url.clone()).font(TextStyle::new(14.0, 500.0)).color(Color::WHITE).min_w(0.0))
+                            .child(text("Adding…").font(TextStyle::new(12.0, 400.0)).color(Color::srgba(0xFFFFFF99))),
+                    ),
+            );
+        }
+        if let Some(auto) = auto {
+            list = list
+                .child(
+                    row().w_full().px(12.0)
+                        .child(
+                            text("CONTINUES WITH")
+                                .font(TextStyle::new(11.0, 600.0))
+                                .color(Color::srgba(0xFFFFFF61)),
+                        )
+                        .child(el().grow(1.0))
+                        .child(
+                            el().key("queue-clear-continuation")
+                                .role("button")
+                                .label("Clear")
+                                .focusable(true)
+                                .px(10.0)
+                                .py(4.0)
+                                .radius(8.0)
+                                .cursor(rune::Cursor::Pointer)
+                                .on_press(|s: &mut State| {
+                                    s.clear_queue_continuation();
+                                })
+                                .child(text("Clear").font(TextStyle::new(12.0, 400.0)).color(Color::srgba(0xFFFFFF8C))),
+                        ),
+                )
+                .child(continues_row(auto));
+        }
+    }
+
+    let footer = if s.queue_add_typing {
+        row().key("queue-add-field-row")
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .gap(8.0)
+            .items_center()
+            .child(
+                rune::text_input(&s.queue_add_text, type_::BODY)
+                    .key("queue-add-field")
+                    .label("Add link")
+                    .placeholder("https://…  (Enter adds)", Color::srgba(0xFFFFFF61))
+                    .color(Color::WHITE)
+                    .h(36.0)
+                    .px(10.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .radius(8.0)
+                    .fill(Color::srgba(0xFFFFFF0D))
+                    .single_line()
+                    .on_edit(|s: &mut State| &mut s.queue_add_text)
+                    .on_submit(|s: &mut State, tx: &mut Tx| {
+                        let now = tx.clock();
+                        s.submit_queue_add_field(now);
+                    }),
+            )
+            .child(
+                el().key("queue-add-close")
+                    .role("button")
+                    .label("Close (Esc)")
+                    .focusable(true)
+                    .size(30.0, 30.0)
+                    .radius(15.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .center()
+                    .on_press(|s: &mut State| {
+                        s.queue_add_typing = false;
+                        s.queue_add_text = rune::TextEdit::new("");
+                    })
+                    .child(icon_text(glyphs::CLOSE, 16.0, Color::srgba(0xFFFFFF99))),
+            )
+    } else {
+        row().w_full().px(12.0).py(8.0).items_center()
+            .child(
+                el().key("queue-add-link")
+                    .role("button")
+                    .label("Add link")
+                    .focusable(true)
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(|s: &mut State| {
+                        s.queue_add_typing = true;
+                        s.queue_add_note = None;
+                    })
+                    .child(
+                        row().gap(6.0).items_center()
+                            .child(icon_text(glyphs::PLUS, 16.0, Color::srgba(0xFFFFFFB3)))
+                            .child(text("Add link").font(TextStyle::new(13.0, 400.0)).color(Color::srgba(0xFFFFFFB3))),
+                    ),
+            )
+    };
+
+    let mut card_inner = col().w(424.0).h(card_h)
+        .child(header)
+        .child(
+            col().w_full().grow(1.0)
+                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+        .child(footer);
+    if let Some(note) = &s.queue_add_note {
+        card_inner = card_inner.child(
+            el().key("queue-add-error")
+                .w_full()
+                .px(16.0)
+                .pb(10.0)
+                .child(text(note.clone()).font(TextStyle::new(12.0, 400.0)).color(Color::srgba(0xFFFFFF8C)).wrap()),
+        );
+    }
+    let _ = vw;
+    glass_card()
+        .role("dialog")
+        .modal(true, |s: &mut State| {
+            s.queue_panel_open = false;
+        })
+        .child(card_inner)
+}

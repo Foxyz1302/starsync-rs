@@ -343,6 +343,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // back out; then both clocks tick. The session slot is handed to the
     // sink for the drain (no rendering happens concurrently).
     if s.sync.is_some() {
+        let clock_now = now;
         let now = sync::now_ms();
         let scale = tx.scale();
         let target = (
@@ -427,6 +428,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.put_up_file_if_ready();
         s.poll_link_probes();
         s.poll_jellyfin_link();
+        if s.poll_queue_probes(clock_now) {
+            changed = true;
+        }
+        if s.poll_queue_continuation() {
+            changed = true;
+        }
         s.drain_source_actions();
         s.poll_source_events();
         tx.wake_after(Duration::from_millis(250));
@@ -692,6 +699,139 @@ fn scene_minimal_menu(s: &mut State) {
     s.more_menu_open = true;
 }
 
+/// A no-op player sink for the queue-panel scene seed.
+struct DemoSink;
+impl sync::coordinator::PlayerSink for DemoSink {
+    fn position(&self) -> f64 { 360.0 }
+    fn duration(&self) -> f64 { 1856.0 }
+    fn buffered_secs(&self) -> f64 { 12.0 }
+    fn is_playing(&self) -> bool { false }
+    fn play(&mut self) {}
+    fn pause(&mut self) {}
+    fn seek(&mut self, _secs: f64) {}
+    fn set_rate(&mut self, _rate: f64) {}
+    fn open(&mut self, _url: &str) {}
+    fn stop(&mut self) {}
+    fn take_error(&mut self) -> Option<String> { None }
+}
+
+/// Demo seed for `--scene minimal-queue`: a welcomed demo room
+/// whose state carries two queued items + a continuation, panel open.
+fn scene_minimal_queue(s: &mut State) {
+    use starsync_core::{Media, Member, QueueHow, QueueItem, StateBroadcast, WelcomeMessage};
+    let waker: rune::Waker = std::sync::Arc::new(|| {});
+    let mut side = SyncSide {
+        link: Box::new(sync::link::FakeLink::new()),
+        conn: Connection::with_seed(
+            ConnectParams {
+                host: "127.0.0.1".to_owned(),
+                port: 18083,
+                secret: "pw".to_owned(),
+                name: "Rune".to_owned(),
+            },
+            IdentityStore::ephemeral(),
+            3,
+        ),
+        coord: sync::coordinator::Coordinator::new(),
+        waker: waker.clone(),
+        audio: false,
+        opener: Box::new(crate::media::YtDlpResolver::new(waker.clone())),
+        jellyfin: None,
+    };
+    side.conn.begin(0);
+    let welcome = starsync_core::ServerMsg::Welcome(WelcomeMessage {
+        token: "tok".to_owned(),
+        member_id: "m1".to_owned(),
+        instance: "boot".to_owned(),
+        ..WelcomeMessage::default()
+    });
+    side.conn.on_event(&sync::link::LinkEvent::Frame(welcome.clone()), 10);
+    let mut sink = DemoSink;
+    side.coord.on_server_msg(&welcome, 10, &mut sink);
+    let member = |id: &str, name: &str| Member {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        presence: "in".to_owned(),
+        ..Member::default()
+    };
+    let direct = QueueItem {
+        id: "q1".to_owned(),
+        media: Media {
+            name: "Next video".to_owned(),
+            url: Some("https://example.org/next.mkv".to_owned()),
+            ..Media::default()
+        },
+        how: QueueHow::Direct,
+        title: "Next video title".to_owned(),
+        sub: "Uploader".to_owned(),
+        duration: 754.0,
+        by: "m2".to_owned(),
+        by_name: "Bob".to_owned(),
+        ..QueueItem::default()
+    };
+    let file = QueueItem {
+        id: "q2".to_owned(),
+        media: Media { name: "Ep 07.mkv".to_owned(), size: 1 << 30, ..Media::default() },
+        how: QueueHow::File,
+        title: "ShowA".to_owned(),
+        sub: "S1E7".to_owned(),
+        duration: 1420.0,
+        by: "m1".to_owned(),
+        by_name: "Me".to_owned(),
+        key: "keyfile12345".to_owned(),
+        ..QueueItem::default()
+    };
+    let auto = QueueItem {
+        id: "q3".to_owned(),
+        media: Media { name: "Ep 08.mkv".to_owned(), ..Media::default() },
+        how: QueueHow::File,
+        title: "ShowA".to_owned(),
+        sub: "S1E8".to_owned(),
+        duration: 1420.0,
+        by: "m1".to_owned(),
+        by_name: "Me".to_owned(),
+        key: "keyfile22222".to_owned(),
+        auto: true,
+        for_media: 1,
+        ..QueueItem::default()
+    };
+    let st = StateBroadcast {
+        event_id: 1,
+        transport: "held".to_string(),
+        position: 360.0,
+        server_time: "2026-01-01T12:00:00Z".to_owned(),
+        media_id: 1,
+        media: Some(Media {
+            name: "Ep 06.mkv".to_owned(),
+            url: Some("https://example.org/ep06.mkv".to_owned()),
+            swap_by: Some("m1".to_owned()),
+            ..Media::default()
+        }),
+        members: vec![member("m1", "Me"), member("m2", "Bob")],
+        queue: vec![direct, file, auto],
+        ..StateBroadcast::default()
+    };
+    side.coord.on_server_msg(&starsync_core::ServerMsg::State(st), 20, &mut sink);
+    // Refresh the conn clock to wall time so the snap's tick does
+    // not read the demo as dropped.
+    let now_ms = crate::sync::now_ms();
+    let pong = starsync_core::ServerMsg::Pong(starsync_core::PongMessage {
+        client_ms: now_ms,
+        server_ms: now_ms,
+    });
+    side.conn.on_event(&sync::link::LinkEvent::Frame(pong.clone()), now_ms);
+    side.coord.on_server_msg(&pong, now_ms, &mut sink);
+    s.sync = Some(side);
+    s.media_opened = true;
+    s.queue_panel_open = true;
+    s.video_size = (1280.0, 660.0);
+    s.duration = 1856.0;
+    s.position = 360.0;
+    s.buffered = 12.0;
+    s.paused = true;
+    s.start_started = true;
+}
+
 fn scene_offer(s: &mut State) {
     s.offer_invite(starsync_core::InviteLink {
         host: "example.org".to_owned(),
@@ -718,6 +858,7 @@ fn main() {
             ("files-demo", scene_files_demo),
             ("minimal-demo", scene_minimal_demo),
             ("minimal-menu", scene_minimal_menu),
+            ("minimal-queue", scene_minimal_queue),
         ],
         ..AppSpec::new("Starsync", (1280.0, 720.0), State::default, view::view)
     })
@@ -777,6 +918,9 @@ mod tests {
         }
         fn sent(&self) -> Vec<starsync_core::ClientMsg> {
             self.0.lock().unwrap().sent.clone()
+        }
+        fn clear_sent(&self) {
+            self.0.lock().unwrap().sent.clear();
         }
         fn connects(&self) -> Vec<(String, u16, starsync_core::ClientMsg)> {
             self.0.lock().unwrap().connects.clone()
@@ -871,6 +1015,189 @@ mod tests {
         tap(&mut rt, "more-chapters");
         assert!(rt.find("chapters-menu").is_some());
         assert!(rt.find("chapter-1").is_some());
+    }
+
+    fn queue_state(items: Vec<starsync_core::QueueItem>) -> starsync_core::StateBroadcast {
+        use starsync_core::{Member, StateBroadcast};
+        let member = |id: &str, name: &str| Member {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            presence: "in".to_owned(),
+            ..Member::default()
+        };
+        StateBroadcast {
+            event_id: 2,
+            transport: "held".to_string(),
+            position: 10.0,
+            server_time: "2026-01-01T12:00:00Z".to_owned(),
+            media_id: 1,
+            media: Some(starsync_core::Media {
+                name: "Ep 06.mkv".to_owned(),
+                url: Some("https://example.org/ep06.mkv".to_owned()),
+                ..starsync_core::Media::default()
+            }),
+            members: vec![member("m1", "Me"), member("m2", "Bob")],
+            queue: items,
+            ..StateBroadcast::default()
+        }
+    }
+
+    fn qdirect(id: &str, by: &str) -> starsync_core::QueueItem {
+        starsync_core::QueueItem {
+            id: id.to_owned(),
+            media: starsync_core::Media {
+                name: "Next".to_owned(),
+                url: Some("https://example.org/next.mkv".to_owned()),
+                ..starsync_core::Media::default()
+            },
+            how: starsync_core::QueueHow::Direct,
+            title: "Next ep".to_owned(),
+            by: by.to_owned(),
+            by_name: "Bob".to_owned(),
+            ..starsync_core::QueueItem::default()
+        }
+    }
+
+    #[test]
+    fn queue_panel_rows_actions_and_add_field() {
+        use starsync_core::{ClientMsg, ServerMsg};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let mut item2 = qdirect("q2", "m1");
+        item2.how = starsync_core::QueueHow::File;
+        item2.key = "keyfile12345".to_owned();
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(queue_state(vec![
+            qdirect("q1", "m2"),
+            item2,
+        ]))));
+        frames(&mut rt, 4);
+        assert!(rt.find("up-next-button").is_some(), "NEXT chip mounted");
+        tap(&mut rt, "up-next-button");
+        assert!(rt.find("queue-panel-layer").is_some(), "panel mounted");
+        assert!(rt.find("queue-row-q1").is_some());
+        assert!(rt.find("queue-row-q2").is_some());
+        assert!(rt.find("queue-play-q1").is_some());
+        assert!(rt.find("queue-remove-q1").is_some());
+        // Remove sends the intent.
+        tap(&mut rt, "queue-remove-q1");
+        frames(&mut rt, 3);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Queue(q) if q.op == "remove" && q.id.as_deref() == Some("q1"))),
+            "remove sent: {:?}",
+            rec.sent()
+        );
+        // Move up on q2 sends move to 0.
+        tap(&mut rt, "queue-up-q2");
+        frames(&mut rt, 3);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Queue(q) if q.op == "move" && q.id.as_deref() == Some("q2") && q.to == Some(0))),
+            "move sent: {:?}",
+            rec.sent()
+        );
+        // Add-link field: submit starts a probe; the fake opener's
+        // unscripted failure lands as the note.
+        tap(&mut rt, "queue-add-link");
+        assert!(rt.find("queue-add-field").is_some(), "field mounted");
+        rec.clear_sent();
+        rt.update(|s, _tx| {
+            s.queue_add_text = rune::TextEdit::new("https://example.org/watch?v=1");
+            s.submit_queue_add_field(0.0);
+        });
+        frames(&mut rt, 4);
+        assert!(rt.find("queue-adding").is_some() || rt.state.queue_add_note.is_some(), "probe in flight or failed note");
+        frames(&mut rt, 4);
+        assert!(
+            rt.state.queue_add_note.as_deref().is_some_and(|n| n.contains("no scripted probe")),
+            "probe failure noted: {:?}",
+            rt.state.queue_add_note
+        );
+        // Esc closes the panel.
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(0.0);
+        assert!(!rt.state.queue_panel_open, "Esc closed the queue panel");
+    }
+
+    #[test]
+    fn queue_add_file_sends_file_item_and_registers_local() {
+        use starsync_core::{ClientMsg, ServerMsg};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(queue_state(vec![]))));
+        frames(&mut rt, 3);
+        let dir = std::env::temp_dir().join(format!("starsync-qtest-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("ShowA")).unwrap();
+        let path = dir.join("ShowA/[Grp] ShowA - 07.mkv");
+        std::fs::write(&path, b"x".repeat(2048)).unwrap();
+        let path_text = path.to_string_lossy().into_owned();
+        let result = rt.state.add_file_to_queue(&path_text, false, 0.0);
+        assert_eq!(result, Ok(()));
+        frames(&mut rt, 3);
+        let sent = rec.sent();
+        let add = sent.iter().find_map(|m| match m {
+            ClientMsg::Queue(q) if q.op == "add" => Some(q),
+            _ => None,
+        });
+        let add = add.expect("queue add sent");
+        let item = add.item.as_ref().expect("item");
+        assert_eq!(item.how, starsync_core::QueueHow::File);
+        assert!(starsync_core::valid_queue_key(&item.key), "key shape: {}", item.key);
+        assert_eq!(item.media.size, 2048);
+        assert!(item.media.url.is_none(), "a file's path never leaves");
+        // The local map knows the key (performer later swaps it up).
+        let origin = rt
+            .state
+            .sync
+            .as_ref()
+            .and_then(|side| side.coord.queue_local_origin(&item.key).cloned());
+        assert_eq!(
+            origin,
+            Some(starsync_core::MediaOrigin::File { path: path_text.clone() })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queue_continuation_adds_auto_from_adjacent() {
+        use starsync_core::{ClientMsg, ServerMsg};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let mut st = queue_state(vec![]);
+        st.event_id = 3;
+        st.media_id = 7;
+        let mut media = st.media.take().unwrap();
+        media.swap_by = Some("m1".to_owned());
+        media.jellyfin = Some(starsync_core::JellyfinRef {
+            server_id: "S1".to_owned(),
+            item_id: "I1".to_owned(),
+            title: "Ep 1".to_owned(),
+            ..starsync_core::JellyfinRef::default()
+        });
+        media.url = None;
+        st.media = Some(media);
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(st)));
+        frames(&mut rt, 3);
+        // The adjacent fetch landed (seeded): next episode I2.
+        let mut next_item = starsync_core::JellyfinItem::default();
+        next_item.id = "I2".to_owned();
+        next_item.name = "Ep 2".to_owned();
+        rt.update(|s, _tx| {
+            s.jf_adjacent_for = Some(7);
+            s.jf_adjacent = Some((None, Some(next_item.clone())));
+        });
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Queue(q) if q.op == "add" && q.item.as_ref().is_some_and(|i| i.auto && i.for_media == 7 && i.media.jellyfin.as_ref().is_some_and(|r| r.item_id == "I2")))),
+            "auto continuation sent: {:?}",
+            rec.sent()
+        );
+        // And not twice for the same media.
+        rec.clear_sent();
+        frames(&mut rt, 4);
+        assert!(
+            !rec.sent().iter().any(|m| matches!(m, ClientMsg::Queue(q) if q.op == "add")),
+            "no second auto add: {:?}",
+            rec.sent()
+        );
     }
 
     #[test]

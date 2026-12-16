@@ -2107,6 +2107,25 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
             );
         }
     }
+    if s.queue_panel_open && s.sync.is_some() {
+        // The Up next panel hangs under the NEXT chip, right edges
+        // aligned (Dart LeafPopover topRight/bottomRight, spacing 8).
+        stack = stack.child(
+            el().key("queue-panel-layer")
+                .absolute(0.0, 0.0).w_full().h_full()
+                .child(
+                    el().key("queue-panel-scrim")
+                        .absolute(0.0, 0.0).w_full().h_full()
+                        .on_press(|s: &mut State| {
+                            s.queue_panel_open = false;
+                        }),
+                )
+                .child(
+                    crate::view::queue_panel::queue_panel(s, vw, vh)
+                        .absolute((vw - 424.0 - 10.0).max(0.0), 80.0),
+                ),
+        );
+    }
     if s.player_panel_open {
         // Dart: right edge, between the top bar and the bottom
         // controls (the gear stays reachable to close it).

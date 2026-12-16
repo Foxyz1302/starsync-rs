@@ -708,8 +708,16 @@ impl State {
     /// scanned now (Dart `LocalNextFinder`: the folder itself is a
     /// hint, `groupLocal` rooted at its parent).
     pub(crate) fn resolve_next_path_full(&self, path: &str) -> Option<String> {
-        if let Some(p) = self.resolve_next_path_cached(path) {
-            return Some(p);
+        self.resolve_next_full(path).map(|n| n.episode.path().to_owned())
+    }
+
+    /// The next episode of [path] with its skipped-numbers gap
+    /// (the queue continuation's note; Dart `LocalNextFinder`).
+    pub(crate) fn resolve_next_full(&self, path: &str) -> Option<starsync_core::LocalNext> {
+        for lib in self.files_libs.values() {
+            if let Some(next) = next_after_path(lib, path) {
+                return Some(next);
+            }
         }
         let dir = std::path::Path::new(path).parent()?.to_path_buf();
         let scan = crate::files::scanner::scan_folder_sync(&dir.to_string_lossy());
@@ -718,7 +726,7 @@ impl State {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let lib = group_local(&scan.videos, &[parent]);
-        next_after_path(&lib, path).map(|n| n.episode.path().to_owned())
+        next_after_path(&lib, path)
     }
 
     /// "Next episode" from the player/details: in a room the next

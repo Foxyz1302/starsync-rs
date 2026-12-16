@@ -102,6 +102,31 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                                         .child(text(play_label).font(type_::LABEL).color(Color::WHITE)),
                                 ),
                         )
+                        .child({
+                            let item = target.clone().unwrap_or_else(|| d.item.clone());
+                            let server_id = d.server_id.clone();
+                            el().key("details-add-queue")
+                                .role("button")
+                                .label("Add to queue".to_owned())
+                                .focusable(true)
+                                .px(12.0)
+                                .py(9.0)
+                                .radius(8.0)
+                                .fill(t.control_track)
+                                .cursor(rune::Cursor::Pointer)
+                                .on_press(move |s: &mut State, tx: &mut Tx| {
+                                    let ref_ = starsync_core::JellyfinRef::from_item(&item, &server_id);
+                                    let now = tx.clock();
+                                    if let Err(e) = s.add_jellyfin_to_queue(&ref_, now) {
+                                        s.show_toast_at(now, e);
+                                    }
+                                })
+                                .child(
+                                    row().gap(7.0).items_center()
+                                        .child(icon_text(glyphs::LIST_VIDEO, 15.0, t.text))
+                                        .child(text("Add to queue").font(type_::LABEL).color(t.text)),
+                                )
+                        })
                         .child(
                             el().key(if subject_played { "details-mark-unplayed" } else { "details-mark-played" })
                                 .role("button")
@@ -440,6 +465,27 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
                     .child(icon_text(glyphs::PLAY, 16.0, Color::WHITE))
                     .child(text(verb.to_owned()).font(type_::LABEL).color(Color::WHITE))),
         );
+    let path_queue = path.clone();
+    buttons = buttons.child(
+        el().key("file-details-add-queue")
+            .role("button")
+            .label("Add to queue".to_owned())
+            .focusable(true)
+            .px(12.0)
+            .py(9.0)
+            .radius(8.0)
+            .fill(t.control_track)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                let now = tx.clock();
+                if let Err(e) = s.add_file_to_queue(&path_queue, false, now) {
+                    s.show_toast_at(now, e);
+                }
+            })
+            .child(row().gap(7.0).items_center()
+                .child(icon_text(glyphs::LIST_VIDEO, 15.0, t.text))
+                .child(text("Add to queue").font(type_::LABEL).color(t.text))),
+    );
     let path_mark = path.clone();
     buttons = buttons.child(
         el().key(if played { "file-details-mark-unplayed" } else { "file-details-mark-played" })

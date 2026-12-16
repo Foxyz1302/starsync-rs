@@ -1438,6 +1438,31 @@ impl Coordinator {
         self.paused_by.as_deref()
     }
 
+    /// The origin this member serves for the current media, when
+    /// claimed (the continuation's "our own file" check).
+    pub fn own_origin_for_current(&self) -> Option<MediaOrigin> {
+        let media_id = self.last_state.as_ref().map(|s| s.media_id)?;
+        match &self.active_origin {
+            Some((id, origin)) if *id == media_id => Some(origin.clone()),
+            _ => match &self.pending_origin {
+                Some(origin)
+                    if self
+                        .last_state
+                        .as_ref()
+                        .and_then(|s| s.media.as_ref())
+                        .is_some_and(|m| {
+                            m.relay
+                                .as_ref()
+                                .is_some_and(|r| r.source == self.own_member_id)
+                        }) =>
+                {
+                    Some(origin.clone())
+                }
+                _ => None,
+            },
+        }
+    }
+
     /// The link this member passes on for the current media, when
     /// it is the claimed origin (Dart `currentLink`'s own branch,
     /// session_coordinator.dart:1596-1597).

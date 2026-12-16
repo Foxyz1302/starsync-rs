@@ -12,6 +12,7 @@ pub(crate) mod icons;
 pub(crate) mod join;
 pub(crate) mod library;
 pub(crate) mod party;
+pub(crate) mod queue_panel;
 pub(crate) mod session;
 pub(crate) mod settings;
 
