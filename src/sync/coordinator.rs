@@ -462,9 +462,13 @@ impl Coordinator {
                 });
                 let is_opened = self.opened_media_id == Some(state.media_id);
                 let open_url: Option<String> = match &plan {
-                    ViewerSource::Direct { url, .. } | ViewerSource::ServerFile { url } => {
-                        Some(url.clone())
-                    }
+                    // Own file/link: played direct here (the file
+                    // itself; the link through the sink's resolver),
+                    // served to everyone else through the relay.
+                    ViewerSource::Direct { url, .. }
+                    | ViewerSource::ServerFile { url }
+                    | ViewerSource::OwnLink { url } => Some(url.clone()),
+                    ViewerSource::OwnFile { path } => Some(path.clone()),
                     ViewerSource::Relayed { url, waiting, .. } if !waiting => Some(url.clone()),
                     ViewerSource::Relayed { fetch, .. } => {
                         if !is_opened {
