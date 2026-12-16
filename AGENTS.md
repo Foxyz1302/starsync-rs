@@ -64,6 +64,15 @@ is a later decision, not MVP scope.
 
 ## UI fidelity (owner, 2026-12-16)
 
+Parity rule (owner, 2026-12-16): **functionality 1:1 with the
+Flutter app** — observable behavior, wire protocol, UX, and timing
+semantics match; **implementation uses Rust strengths wherever
+possible** instead of transliterating Dart structure (strong
+types over dynamic maps, traits/ownership/channels over class
+hierarchies and stream plumbing, zero-copy paths, perf). Internal
+restructuring is welcome and noted in slice reports; any divergence
+that changes observable behavior is a bug.
+
 Layout must be **identical** to the Flutter app, animations
 ideally identical too. The Flutter sources are the design spec
 (widgets under `apps/desktop/lib/src/shell/`, `controls/`,
