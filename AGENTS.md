@@ -101,9 +101,13 @@ replaced by the library-shell and Minimal-player slices.
 ## Commands
 
 - Build/test via the guard script (encodes the OOM rules: `-j2`,
-  shared target dir on tmpfs, RAM floor check): `scripts/cargo.sh test`,
+  shared on-disk target dir, RAM floor check): `scripts/cargo.sh test`,
   `scripts/cargo.sh test -p starsync-core`. Direct `cargo` must keep
-  the same env: `CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=/tmp/opencode/starsync-gpu-target`.
+  the same env: `CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=/home/foxyz/Projects/Apps/starsync/target`
+  (repo `target/`, gitignored, shared across worktrees).
+  **Never point `CARGO_TARGET_DIR` at `/tmp`** — it is a 16G tmpfs
+  (RAM-backed, non-evictable); living there caused OOMs (moved to
+  disk 2026-12-16).
   Check `free -h` before builds; sequential builds only (this machine:
   31G RAM, no swap, heavy desktop baseline — parallel builds OOMed
   twice, killing the opencode daemon).

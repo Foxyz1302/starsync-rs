@@ -12,12 +12,9 @@ if [ "${avail_mb:-0}" -lt "$MIN_AVAIL_MB" ]; then
   exit 1
 fi
 
-tmp_use=$(df -P /tmp | awk 'NR==2 {print $5}' | tr -d '%')
-if [ "${tmp_use:-0}" -ge 85 ]; then
-  echo "cargo-guard: /tmp tmpfs at ${tmp_use}% — target dirs live in RAM; delete finished target dirs before building." >&2
-  exit 1
-fi
-
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/opencode/starsync-gpu-target}"
+# Shared across worktrees, on DISK (repo target/, gitignored).
+# /tmp here is a 16G tmpfs — target dirs there are pinned RAM and
+# caused OOMs; never point this at /tmp again.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/home/foxyz/Projects/Apps/starsync/target}"
 exec cargo "$@"
