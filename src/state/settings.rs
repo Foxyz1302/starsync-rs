@@ -22,12 +22,27 @@ pub struct Recent {
     pub password: String,
 }
 
+/// A link put up from the Library Link tab before (Dart
+/// `RecentLink`, library_link.dart; newest first, capped).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecentLink {
+    pub url: String,
+    pub title: String,
+}
+
+/// Recent links kept (Dart `maxRecentLinks`).
+pub const RECENT_LINKS_CAP: usize = 12;
+
 #[derive(Debug, Clone)]
 pub struct ConnectSettings {
     pub name: String,
     pub address: String,
     pub password: String,
     pub recents: Vec<Recent>,
+    /// Library Files folders (minimal folder store; scanning is a
+    /// later slice).
+    pub folders: Vec<String>,
+    pub recent_links: Vec<RecentLink>,
     path: Option<PathBuf>,
 }
 
@@ -46,6 +61,8 @@ impl ConnectSettings {
             address: String::new(),
             password: String::new(),
             recents: Vec::new(),
+            folders: Vec::new(),
+            recent_links: Vec::new(),
             path: None,
         }
     }
@@ -78,11 +95,29 @@ impl ConnectSettings {
                             password: password.to_owned(),
                         });
                     }
+                    "folder" => {
+                        if !value.is_empty() {
+                            settings.folders.push(value);
+                        }
+                    }
+                    "link" => {
+                        let mut parts = value.splitn(2, '\t');
+                        if let Some(url) = parts.next() {
+                            let title = parts.next().unwrap_or("");
+                            if !url.is_empty() {
+                                settings.recent_links.push(RecentLink {
+                                    url: url.to_owned(),
+                                    title: title.to_owned(),
+                                });
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
         }
         settings.recents.truncate(RECENTS_CAP);
+        settings.recent_links.truncate(RECENT_LINKS_CAP);
         settings
     }
 
@@ -115,6 +150,58 @@ impl ConnectSettings {
         self.persist();
     }
 
+    /// Add a Library folder (deduped), then persist.
+    pub fn add_folder(&mut self, path: &str) {
+        let path = path.trim();
+        if path.is_empty() || self.folders.iter().any(|f| f == path) {
+            return;
+        }
+        self.folders.push(path.to_owned());
+        self.persist();
+    }
+
+    pub fn remove_folder(&mut self, index: usize) {
+        if index < self.folders.len() {
+            self.folders.remove(index);
+            self.persist();
+        }
+    }
+
+    /// Remember a just-opened link (newest first, deduped by URL,
+    /// capped — Dart `pushRecentLink`), then persist.
+    pub fn add_recent_link(&mut self, url: &str, title: &str) {
+        let url = url.trim();
+        if url.is_empty() {
+            return;
+        }
+        self.recent_links.retain(|l| l.url != url);
+        self.recent_links.insert(
+            0,
+            RecentLink {
+                url: url.to_owned(),
+                title: title.to_owned(),
+            },
+        );
+        self.recent_links.truncate(RECENT_LINKS_CAP);
+        self.persist();
+    }
+
+    pub fn remove_recent_link(&mut self, index: usize) {
+        if index < self.recent_links.len() {
+            self.recent_links.remove(index);
+            self.persist();
+        }
+    }
+
+    /// Forget one recent by index (the popover's ×; Dart
+    /// `forms.forget`), then persist.
+    pub fn forget_recent(&mut self, index: usize) {
+        if index < self.recents.len() {
+            self.recents.remove(index);
+            self.persist();
+        }
+    }
+
     fn persist(&self) {
         let Some(path) = &self.path else { return };
         let Some(parent) = path.parent() else { return };
@@ -134,6 +221,16 @@ impl ConnectSettings {
                 escape(&recent.name),
                 escape(&recent.address),
                 escape(&recent.password)
+            ));
+        }
+        for folder in &self.folders {
+            body.push_str(&format!("folder={}\n", escape(folder)));
+        }
+        for link in &self.recent_links {
+            body.push_str(&format!(
+                "link={}\t{}\n",
+                escape(&link.url),
+                escape(&link.title)
             ));
         }
         let written = (|| -> std::io::Result<()> {

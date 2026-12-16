@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "core", "shared/mpv-session"]
+members = [".", "core", "shared/mpv-session", "shared/leaf-ui", "shared/leaf-pasteboard"]
 
 [workspace.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "f1e6c9abc2ff18a69c0dcbe70edd6843c0d2301f" }
@@ -14,6 +14,8 @@ publish = false
 [dependencies]
 rune.workspace = true
 mpv-session = { path = "shared/mpv-session" }
+leaf-ui = { path = "shared/leaf-ui" }
+leaf-pasteboard = { path = "shared/leaf-pasteboard" }
 starsync-core = { path = "core" }
 serde_json = "1"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

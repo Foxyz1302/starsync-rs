@@ -878,6 +878,46 @@ pub enum ResolveEvent {
     },
 }
 
+/// One library-home load (views + Continue inputs + Latest rows):
+/// the library shell's start page (home_page.dart).
+#[derive(Debug, Clone)]
+pub struct HomeData {
+    pub views: Vec<JellyfinItem>,
+    pub resume: Vec<JellyfinItem>,
+    pub next_up: Vec<JellyfinItem>,
+    /// (view id, view name, items) for the first video views.
+    pub latest: Vec<(String, String, Vec<JellyfinItem>)>,
+}
+
+/// One details-panel load (item + seasons + next-up episode).
+#[derive(Debug, Clone)]
+pub struct DetailsData {
+    pub item: JellyfinItem,
+    pub seasons: Vec<JellyfinItem>,
+    pub next: Option<JellyfinItem>,
+}
+
+/// A finished browse job for the library shell.
+#[derive(Debug)]
+pub enum BrowseEvent {
+    Home {
+        generation: u64,
+        result: Result<HomeData, JellyfinError>,
+    },
+    Search {
+        generation: u64,
+        result: Result<Vec<JellyfinItem>, JellyfinError>,
+    },
+    Details {
+        generation: u64,
+        result: Result<DetailsData, JellyfinError>,
+    },
+    Episodes {
+        generation: u64,
+        result: Result<Vec<JellyfinItem>, JellyfinError>,
+    },
+}
+
 pub enum ReportEvent {
     Done {
         kind: ReportKind,
@@ -924,6 +964,35 @@ enum Job {
         kind: ReportKind,
         report: PlaybackReport,
     },
+    BrowseHome {
+        generation: u64,
+        account: AccountSnap,
+    },
+    BrowseSearch {
+        generation: u64,
+        account: AccountSnap,
+        term: String,
+    },
+    BrowseDetails {
+        generation: u64,
+        account: AccountSnap,
+        item_id: String,
+    },
+    BrowseEpisodes {
+        generation: u64,
+        account: AccountSnap,
+        series_id: String,
+        season_id: String,
+    },
+    BrowseImage {
+        generation: u64,
+        url: String,
+    },
+    BrowseMark {
+        account: AccountSnap,
+        item_id: String,
+        played: bool,
+    },
 }
 
 struct Inner {
@@ -933,6 +1002,9 @@ struct Inner {
     resolve_rx: Mutex<mpsc::Receiver<ResolveEvent>>,
     item_rx: Mutex<mpsc::Receiver<(u64, Result<JellyfinItem, JellyfinError>)>>,
     report_rx: Mutex<mpsc::Receiver<ReportEvent>>,
+    browse_rx: Mutex<mpsc::Receiver<BrowseEvent>>,
+    image_rx: Mutex<mpsc::Receiver<(u64, Result<Vec<u8>, JellyfinError>)>>,
+    mark_rx: Mutex<mpsc::Receiver<(String, bool, Result<UserData, JellyfinError>)>>,
     shutdown: Arc<AtomicBool>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
@@ -953,6 +1025,9 @@ impl JellyfinService {
         let (resolve_tx, resolve_rx) = mpsc::channel::<ResolveEvent>();
         let (item_tx, item_rx) = mpsc::channel::<(u64, Result<JellyfinItem, JellyfinError>)>();
         let (report_tx, report_rx) = mpsc::channel::<ReportEvent>();
+        let (browse_tx, browse_rx) = mpsc::channel::<BrowseEvent>();
+        let (image_tx, image_rx) = mpsc::channel::<(u64, Result<Vec<u8>, JellyfinError>)>();
+        let (mark_tx, mark_rx) = mpsc::channel::<(String, bool, Result<UserData, JellyfinError>)>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
         let join = std::thread::Builder::new()
@@ -966,6 +1041,9 @@ impl JellyfinService {
                         resolve_tx,
                         item_tx,
                         report_tx,
+                        browse_tx,
+                        image_tx,
+                        mark_tx,
                     },
                     waker,
                     thread_shutdown,
@@ -980,6 +1058,9 @@ impl JellyfinService {
                 resolve_rx: Mutex::new(resolve_rx),
                 item_rx: Mutex::new(item_rx),
                 report_rx: Mutex::new(report_rx),
+                browse_rx: Mutex::new(browse_rx),
+                image_rx: Mutex::new(image_rx),
+                mark_rx: Mutex::new(mark_rx),
                 shutdown,
                 join: Mutex::new(join),
             }),
@@ -1078,6 +1159,147 @@ impl JellyfinService {
     pub fn poll_reports(&self) -> Vec<ReportEvent> {
         drain(&self.inner.report_rx)
     }
+
+    // -- library-shell browsing --------------------------------------
+
+    pub fn start_browse_home(&self, generation: u64, account: AccountSnap) {
+        let _ = self.send(Job::BrowseHome { generation, account });
+    }
+
+    pub fn start_search(&self, generation: u64, account: AccountSnap, term: &str) {
+        let _ = self.send(Job::BrowseSearch {
+            generation,
+            account,
+            term: term.to_owned(),
+        });
+    }
+
+    pub fn start_details(&self, generation: u64, account: AccountSnap, item_id: &str) {
+        let _ = self.send(Job::BrowseDetails {
+            generation,
+            account,
+            item_id: item_id.to_owned(),
+        });
+    }
+
+    pub fn start_episodes(&self, generation: u64, account: AccountSnap, series_id: &str, season_id: &str) {
+        let _ = self.send(Job::BrowseEpisodes {
+            generation,
+            account,
+            series_id: series_id.to_owned(),
+            season_id: season_id.to_owned(),
+        });
+    }
+
+    pub fn start_image(&self, generation: u64, url: &str) {
+        let _ = self.send(Job::BrowseImage {
+            generation,
+            url: url.to_owned(),
+        });
+    }
+
+    pub fn start_mark(&self, account: AccountSnap, item_id: &str, played: bool) {
+        let _ = self.send(Job::BrowseMark {
+            account,
+            item_id: item_id.to_owned(),
+            played,
+        });
+    }
+
+    pub fn poll_browse(&self) -> Vec<BrowseEvent> {
+        drain(&self.inner.browse_rx)
+    }
+
+    pub fn poll_images(&self) -> Vec<(u64, Result<Vec<u8>, JellyfinError>)> {
+        drain(&self.inner.image_rx)
+    }
+
+    pub fn poll_marks(&self) -> Vec<(String, bool, Result<UserData, JellyfinError>)> {
+        drain(&self.inner.mark_rx)
+    }
+}
+
+/// Libraries that hold videos (home_page.dart `isVideoLibrary`).
+fn is_video_library(item: &JellyfinItem) -> bool {
+    matches!(
+        item.collection_type.as_deref(),
+        Some("movies" | "tvshows" | "homevideos" | "boxsets" | "mixed" | "musicvideos") | None
+    )
+}
+
+fn browse_client(account: &AccountSnap) -> JellyfinClient {
+    JellyfinClient::with_auth(
+        &account.base_url,
+        account.client_info.clone(),
+        Some(account.token.clone()),
+        Some(account.user_id.clone()),
+        Duration::from_secs(20),
+    )
+}
+
+fn run_home(account: &AccountSnap) -> Result<HomeData, JellyfinError> {
+    let client = browse_client(account);
+    let views: Vec<JellyfinItem> = client.user_views()?.into_iter().filter(is_video_library).collect();
+    let resume = client.resume(40, None)?;
+    let next_up = client.next_up(40, None, None, true)?;
+    let mut latest = Vec::new();
+    for view in views.iter().take(3) {
+        let items = client.latest(&view.id, 100, false).unwrap_or_default();
+        latest.push((view.id.clone(), view.name.clone(), items));
+    }
+    Ok(HomeData { views, resume, next_up, latest })
+}
+
+fn run_details(account: &AccountSnap, item_id: &str) -> Result<DetailsData, JellyfinError> {
+    let client = browse_client(account);
+    let item = client.item(item_id)?;
+    let (seasons, next) = match item.kind() {
+        starsync_core::ItemKind::Series => {
+            let seasons = client.seasons(item_id).unwrap_or_default();
+            let next = client
+                .next_up(1, Some(item_id), None, true)
+                .ok()
+                .and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) });
+            (seasons, next)
+        }
+        starsync_core::ItemKind::Episode => match &item.series_id {
+            Some(series_id) => {
+                let seasons = client.seasons(series_id).unwrap_or_default();
+                let next = client
+                    .next_up(1, Some(series_id), None, true)
+                    .ok()
+                    .and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) });
+                (seasons, next)
+            }
+            None => (Vec::new(), None),
+        },
+        _ => (Vec::new(), None),
+    };
+    Ok(DetailsData { item, seasons, next })
+}
+
+/// Fetch one image URL's bytes, bounded (take, never read-to-EOF on
+/// an unbounded body: 4 MiB+1 then fail honestly).
+fn fetch_image(url: &str) -> Result<Vec<u8>, JellyfinError> {
+    let agent = agent_with_timeout(Duration::from_secs(10));
+    let mut resp = agent
+        .get(url)
+        .call()
+        .map_err(|e| JellyfinError::new(format!("GET image: {e}"), None))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(JellyfinError::new(format!("GET image -> {status}"), Some(status)));
+    }
+    let mut bytes = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .take(4 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| JellyfinError::new(format!("GET image: {e}"), None))?;
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err(JellyfinError::new("image too large", None));
+    }
+    Ok(bytes)
 }
 
 impl Drop for JellyfinService {
@@ -1113,6 +1335,9 @@ struct JobOut {
     resolve_tx: mpsc::Sender<ResolveEvent>,
     item_tx: mpsc::Sender<(u64, Result<JellyfinItem, JellyfinError>)>,
     report_tx: mpsc::Sender<ReportEvent>,
+    browse_tx: mpsc::Sender<BrowseEvent>,
+    image_tx: mpsc::Sender<(u64, Result<Vec<u8>, JellyfinError>)>,
+    mark_tx: mpsc::Sender<(String, bool, Result<UserData, JellyfinError>)>,
 }
 
 fn worker_loop(cmd_rx: mpsc::Receiver<Job>, out: JobOut, waker: Waker, shutdown: Arc<AtomicBool>) {
@@ -1208,6 +1433,54 @@ fn run_job(job: Job, out: &JobOut) {
                 server_id: account.server_id.clone(),
                 result,
             });
+        }
+        Job::BrowseHome { generation, account } => {
+            let result = run_home(&account);
+            let _ = out.browse_tx.send(BrowseEvent::Home { generation, result });
+        }
+        Job::BrowseSearch {
+            generation,
+            account,
+            term,
+        } => {
+            let client = browse_client(&account);
+            let result = client.search(&term, 60, &["Movie", "Series", "Episode"]);
+            let _ = out.browse_tx.send(BrowseEvent::Search { generation, result });
+        }
+        Job::BrowseDetails {
+            generation,
+            account,
+            item_id,
+        } => {
+            let result = run_details(&account, &item_id);
+            let _ = out.browse_tx.send(BrowseEvent::Details { generation, result });
+        }
+        Job::BrowseEpisodes {
+            generation,
+            account,
+            series_id,
+            season_id,
+        } => {
+            let client = browse_client(&account);
+            let result = client.episodes(&series_id, Some(&season_id), false);
+            let _ = out.browse_tx.send(BrowseEvent::Episodes { generation, result });
+        }
+        Job::BrowseImage { generation, url } => {
+            let result = fetch_image(&url);
+            let _ = out.image_tx.send((generation, result));
+        }
+        Job::BrowseMark {
+            account,
+            item_id,
+            played,
+        } => {
+            let client = browse_client(&account);
+            let result = if played {
+                client.mark_played(&item_id)
+            } else {
+                client.mark_unplayed(&item_id)
+            };
+            let _ = out.mark_tx.send((item_id, played, result));
         }
     }
 }

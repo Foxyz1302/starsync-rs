@@ -360,9 +360,12 @@ fn health_label(health: &Health) -> &str {
 }
 
 /// Raw `GET /health` over a plain TCP socket (3 s budget, Dart
-/// `defaultHealthGet`): `Ok` when online (version fit is the caller's
-/// `version_fit_message` check), `Err` offline or mismatched.
-pub fn probe_health(host: &str, port: u16) -> Result<Health, HealthFail> {
+/// `defaultHealthGet`), without the version gate: `Ok` carries the
+/// health body even when our protocol ranges do not intersect the
+/// server's (the join popover's recents show that as a needs-update
+/// chip, Dart `ServerHealth.needsUpdate` — connect_cards.dart:366).
+/// [`probe_health`] is this plus the gate, for dialling.
+pub fn probe_health_full(host: &str, port: u16) -> Result<Health, HealthFail> {
     let offline = || HealthFail {
         code: String::new(),
         message: "host offline — check address and port".to_owned(),
@@ -414,6 +417,13 @@ pub fn probe_health(host: &str, port: u16) -> Result<Health, HealthFail> {
     if !health.ok {
         return Err(offline());
     }
+    Ok(health)
+}
+
+/// [`probe_health_full`] plus the version gate (dialling): a
+/// mismatched server is `Err(HealthFail { code: "version", .. })`.
+pub fn probe_health(host: &str, port: u16) -> Result<Health, HealthFail> {
+    let health = probe_health_full(host, port)?;
     if let Some(message) = version_fit_message(&health) {
         return Err(HealthFail {
             code: "version".to_owned(),

@@ -5,8 +5,10 @@
 
 use std::sync::Arc;
 
+use leaf_pasteboard::Pasteboard;
+use leaf_ui::{ToastPoll, ToastState};
 use mpv_session::Session;
-use rune::{TextEdit, Waker};
+use rune::{TextEdit, Tx, Waker};
 use starsync_core::{ClientMsg, InviteLink};
 
 use starsync_core::{Presence, SpaceAction, SpaceGesture};
@@ -40,8 +42,31 @@ fn short_error(message: &str) -> String {
     }
 }
 
+pub(crate) mod health;
+pub(crate) mod library;
 pub(crate) mod settings;
+pub(crate) use library::{DetailsState, LibraryFake, LibrarySource};
+pub(crate) use health::{FakeHealth, HealthProber, RecentHealth, health_key};
 pub(crate) use settings::ConnectSettings;
+
+/// The shell's tabs (Dart `ShellTab`, party_strip.dart:24-31) minus
+/// Schedule: a deferred extra per the AGENTS MVP scope — the tab is
+/// omitted, not faked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ShellTab {
+    #[default]
+    Library,
+    Settings,
+}
+
+impl ShellTab {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            ShellTab::Library => "Library",
+            ShellTab::Settings => "Settings",
+        }
+    }
+}
 
 /// The live connection side: transport + state machine + coordinator.
 /// Created in `setup` when auto-join env/argv say so (see `sync_target`
@@ -169,6 +194,84 @@ pub(crate) struct State {
     pub(crate) jf_link_seq: u64,
     /// Jellyfin-link swap in flight, if any.
     pub(crate) jf_link_pending: Option<JfLinkPending>,
+    // -- persistent shell -------------------------------------------
+    /// The selected strip tab (Library/Settings; Schedule omitted).
+    pub(crate) tab: ShellTab,
+    /// The join popover is open over the body.
+    pub(crate) join_open: bool,
+    /// Transient toasts (copy/join feedback), from `leaf-ui`.
+    pub(crate) toasts: ToastState<()>,
+    /// Clipboard copies with honest sizes, from `leaf-pasteboard`.
+    pub(crate) pasteboard: Pasteboard<State>,
+    // -- join popover -------------------------------------------------
+    /// Address / port / password fields (Dart `JoinFields`): the
+    /// address holds only the host; pasting `host:port` or an invite
+    /// splits live (see `on_join_address_edited`).
+    pub(crate) join_address: TextEdit,
+    pub(crate) join_port: TextEdit,
+    pub(crate) join_password: TextEdit,
+    /// In-card error (plain words), cleared on edit (Dart clearError).
+    pub(crate) join_error: Option<String>,
+    /// Live `/health` per recent key (host:port), polled while the
+    /// popover or an offer card is up.
+    pub(crate) recent_health: std::collections::HashMap<String, RecentHealth>,
+    pub(crate) health_prober: HealthProber,
+    /// Test seam: synchronous fake health answers by key.
+    pub(crate) health_fake: Option<FakeHealth>,
+    /// Keys with a probe round in flight.
+    pub(crate) health_inflight: Vec<String>,
+    /// `Tx::clock` of the next 10 s poll round, if scheduled.
+    pub(crate) health_next_poll: Option<f64>,
+    /// The invite URI built by the last Invite press (test seam for
+    /// the copy payload; the callback toasts on settle).
+    pub(crate) last_invite_uri: Option<String>,
+    // -- library ------------------------------------------------------
+    pub(crate) library_source: LibrarySource,
+    /// Selected Jellyfin account server id (None = store default).
+    pub(crate) library_account: Option<String>,
+    pub(crate) library_search: TextEdit,
+    pub(crate) library_search_term: Option<String>,
+    pub(crate) search_results: Vec<starsync_core::JellyfinItem>,
+    pub(crate) search_loading: bool,
+    pub(crate) home: Option<crate::jellyfin::HomeData>,
+    pub(crate) home_loading: bool,
+    pub(crate) home_error: Option<String>,
+    /// Server the loaded/loading home belongs to.
+    pub(crate) home_server: Option<String>,
+    pub(crate) details: Option<DetailsState>,
+    pub(crate) jf_home_gen: u64,
+    pub(crate) jf_search_gen: u64,
+    pub(crate) jf_details_gen: u64,
+    pub(crate) jf_episodes_gen: u64,
+    pub(crate) jf_image_gen: u64,
+    /// Poster bytes cache by image URL (bounded, FIFO-evicting).
+    pub(crate) images: library::ImageMap,
+    pub(crate) image_order: library::ImageOrder,
+    /// In-flight image jobs: generation -> URL.
+    pub(crate) image_inflight: std::collections::HashMap<u64, String>,
+    pub(crate) image_cache: Option<rune::ImageCache>,
+    /// Test seam: synchronous fake browse answers.
+    pub(crate) library_fake: Option<Arc<LibraryFake>>,
+    /// Marks landed (item id, played) — diagnostic/test record.
+    pub(crate) jf_marks: Vec<(String, bool)>,
+    /// Link tab field + note (plain words when it cannot open).
+    pub(crate) link_text: TextEdit,
+    pub(crate) link_note: Option<String>,
+    /// Sticky: media has been opened in this session (the player
+    /// body owns the shell until Leave; see `player_open`).
+    pub(crate) media_opened: bool,
+    // -- settings: jellyfin accounts ----------------------------------
+    pub(crate) settings_jf_url: TextEdit,
+    pub(crate) settings_jf_username: TextEdit,
+    pub(crate) settings_jf_password: TextEdit,
+    /// Plain-words note under the sign-in form (signing in…/signed
+    /// in/failed), cleared when the form is edited.
+    pub(crate) settings_jf_note: Option<String>,
+    /// Sign-in job id awaiting its AuthEvent (UI sign-in only).
+    pub(crate) jf_signin_pending: Option<u64>,
+    /// Test seam: the next UI sign-in resolves with this instead of
+    /// the worker service.
+    pub(crate) jf_signin_fake: Option<Result<crate::jellyfin::client::AuthDone, crate::jellyfin::client::JellyfinError>>,
 }
 
 impl Default for State {
@@ -229,6 +332,51 @@ impl Default for State {
             jf_auth_seq: 0,
             jf_link_seq: 0,
             jf_link_pending: None,
+            tab: ShellTab::Library,
+            join_open: false,
+            toasts: ToastState::new(),
+            pasteboard: Pasteboard::default(),
+            join_address: TextEdit::new(""),
+            join_port: TextEdit::new(""),
+            join_password: TextEdit::new(""),
+            join_error: None,
+            recent_health: std::collections::HashMap::new(),
+            health_prober: HealthProber::default(),
+            health_fake: None,
+            health_inflight: Vec::new(),
+            health_next_poll: None,
+            last_invite_uri: None,
+            library_source: LibrarySource::Jellyfin,
+            library_account: None,
+            library_search: TextEdit::new(""),
+            library_search_term: None,
+            search_results: Vec::new(),
+            search_loading: false,
+            home: None,
+            home_loading: false,
+            home_error: None,
+            home_server: None,
+            details: None,
+            jf_home_gen: 0,
+            jf_search_gen: 0,
+            jf_details_gen: 0,
+            jf_episodes_gen: 0,
+            jf_image_gen: 0,
+            images: std::collections::HashMap::new(),
+            image_order: std::collections::VecDeque::new(),
+            image_inflight: std::collections::HashMap::new(),
+            image_cache: Some(library::new_image_cache()),
+            library_fake: None,
+            jf_marks: Vec::new(),
+            link_text: TextEdit::new(""),
+            link_note: None,
+            media_opened: false,
+            settings_jf_url: TextEdit::new(""),
+            settings_jf_username: TextEdit::new(""),
+            settings_jf_password: TextEdit::new(""),
+            settings_jf_note: None,
+            jf_signin_pending: None,
+            jf_signin_fake: None,
         }
     }
 }
@@ -268,6 +416,31 @@ pub(crate) fn parse_address(text: &str) -> Option<(String, u16)> {
         }
         _ => Some((text.to_owned(), starsync_core::invite::DEFAULT_INVITE_PORT)),
     }
+}
+
+/// `host:port` split for the join address field (Dart `addressIn`):
+/// only when an explicit valid port is present; the host keeps its
+/// brackets for IPv6. A bare host is `None` (no split to do).
+pub(crate) fn split_host_port(text: &str) -> Option<(String, u16)> {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &text[..close + 2];
+        let port: u16 = text[close + 2..].strip_prefix(':')?.trim().parse().ok()?;
+        if port == 0 || host.len() <= 2 {
+            return None;
+        }
+        return Some((host.to_owned(), port));
+    }
+    let (host, port) = text.rsplit_once(':')?;
+    if host.trim().is_empty() || host.contains(':') {
+        return None;
+    }
+    let port: u16 = port.trim().parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((host.trim().to_owned(), port))
 }
 
 /// The file name of [path] (Dart `file.uri.pathSegments.last`):
@@ -363,6 +536,66 @@ impl State {
             Some(side) => side.conn.state().online() || side.conn.state().retrying(),
             None => false,
         }
+    }
+
+    /// The player occupies the body (interim layer model): once
+    /// media is open in a session (or a local clip plays), the body
+    /// is the player and tab presses do not switch pages, until
+    /// Leave. Connected-but-idle browses the Library (Dart shows
+    /// its idle/player layer only once media is up). Dart's
+    /// mini-player layer (library reachable while playing) is the
+    /// q6 layer slice — flagged deviation, see the slice report.
+    pub(crate) fn player_open(&self) -> bool {
+        self.local_clip_mode || (self.in_session() && self.media_opened)
+    }
+
+    /// A strip tab press. Inert while the player owns the body
+    /// (see [`State::player_open`]).
+    pub(crate) fn select_tab(&mut self, tab: ShellTab) {
+        if self.player_open() {
+            return;
+        }
+        self.tab = tab;
+    }
+
+    pub(crate) fn toggle_join_popover(&mut self) {
+        self.join_open = !self.join_open;
+    }
+
+    pub(crate) fn close_join_popover(&mut self) {
+        self.join_open = false;
+    }
+
+    /// Show a plain text toast at the given `Tx::clock` instant
+    /// (seconds; the shell poll expires it on the same clock).
+    pub(crate) fn show_toast_at(&mut self, now: f64, text: impl Into<String>) {
+        self.toasts.show_text(text, now);
+    }
+
+    /// Expire the current toast on the caller clock; schedule the
+    /// wake at its expiry so the pill comes down without a frame
+    /// source. An expiry marks the commit animated so the pill's
+    /// exit fade plays (leaf-ui/runebooru pattern).
+    pub(crate) fn poll_toasts(&mut self, now: f64, tx: &mut Tx) -> bool {
+        match self.toasts.poll(now) {
+            ToastPoll::Idle => false,
+            ToastPoll::Expired => {
+                tx.animated();
+                true
+            }
+            ToastPoll::Pending(left) => {
+                tx.wake_after(std::time::Duration::from_secs_f64(left.clamp(0.01, 2.0)));
+                false
+            }
+        }
+    }
+
+    /// Settle finished clipboard work (leaf-pasteboard worker jobs).
+    pub(crate) fn poll_pasteboard(&mut self, tx: &mut Tx) -> bool {
+        let mut board = std::mem::replace(&mut self.pasteboard, Pasteboard::default());
+        let changed = board.poll(self, tx);
+        self.pasteboard = board;
+        changed
     }
 
     /// Queue outbound frames from a handler; `poll` flushes them.
@@ -487,6 +720,8 @@ impl State {
         self.stop_source();
         let Some(mut side) = self.sync.take() else {
             self.local_clip_mode = false;
+            self.media_opened = false;
+            self.tab = ShellTab::Library;
             return;
         };
         // The Jellyfin reporter's Stopped goes out on leave (Dart
@@ -530,6 +765,10 @@ impl State {
         self.scrub_pos = None;
         self.space_cancel();
         self.local_clip_mode = false;
+        self.media_opened = false;
+        self.details = None;
+        self.tab = ShellTab::Library;
+        self.join_open = false;
         refresh_status(self);
     }
 
@@ -539,19 +778,310 @@ impl State {
         self.offer = Some(link);
     }
 
-    /// Join from the offer card: prefill address/password from the
-    /// link (the typed name stays), then connect.
+    /// Join from the offer card: prefill the join fields from the
+    /// link (password else the stored recent's, Dart accept()), open
+    /// the popover so a refusal lands in its card, and dial. The
+    /// popover closes itself on arrival (`poll_health`).
     pub(crate) fn join_offer(&mut self) {
         let Some(link) = self.offer.take() else {
             return;
         };
-        self.home_address = TextEdit::new(&link.address());
-        self.home_password = TextEdit::new(link.password.as_deref().unwrap_or(""));
-        self.connect_from_home();
+        let host = if link.host.contains(':') {
+            format!("[{}]", link.host)
+        } else {
+            link.host.clone()
+        };
+        self.join_address = TextEdit::new(&host);
+        self.join_port = TextEdit::new(link.port.to_string());
+        let password = match &link.password {
+            Some(password) if !password.is_empty() => password.clone(),
+            _ => self
+                .settings
+                .recents
+                .iter()
+                .find(|r| parse_address(&r.address).is_some_and(|(h, p)| h == link.host && p == link.port))
+                .map(|r| r.password.clone())
+                .unwrap_or_default(),
+        };
+        self.join_password = TextEdit::new(&password);
+        self.join_open = true;
+        self.connect_from_join();
     }
 
     pub(crate) fn dismiss_offer(&mut self) {
         self.offer = None;
+    }
+
+    // -- join popover --------------------------------------------------
+
+    /// The display name for a dial: the profile name (settings, else
+    /// the typed home name), else "Rune" (Dart's default; the join
+    /// card itself has no name field — D17).
+    pub(crate) fn profile_name(&self) -> String {
+        let name = self.settings.name.trim();
+        if !name.is_empty() {
+            return name.to_owned();
+        }
+        let name = self.home_name.text.trim();
+        if !name.is_empty() {
+            return name.to_owned();
+        }
+        "Rune".to_owned()
+    }
+
+    /// Open the join popover, prefilling untouched fields from the
+    /// last-used settings (Dart `JoinFields` starts from the form).
+    pub(crate) fn open_join_popover(&mut self) {
+        if self.join_address.text.is_empty()
+            && self.join_port.text.is_empty()
+            && self.join_password.text.is_empty()
+        {
+            if let Some((host, port)) = parse_address(&self.settings.address) {
+                self.join_address = TextEdit::new(&host);
+                self.join_port = TextEdit::new(port.to_string());
+            } else if !self.settings.address.trim().is_empty() {
+                self.join_address = TextEdit::new(self.settings.address.trim());
+            }
+            self.join_password = TextEdit::new(&self.settings.password);
+        }
+        self.join_open = true;
+    }
+
+    /// Live invite/`host:port` splitting on address edit (Dart
+    /// `_onAddress`, connect_cards.dart:143-156): an invite fills the
+    /// port and password; a `host:port` fills host + port. Runs from
+    /// the field's edit lens.
+    pub(crate) fn on_join_address_edited(&mut self) {
+        self.join_error = None;
+        let value = self.join_address.text.clone();
+        if let Some(link) = InviteLink::parse(&value) {
+            let host = if link.host.contains(':') {
+                format!("[{}]", link.host)
+            } else {
+                link.host.clone()
+            };
+            self.join_address = TextEdit::new(&host);
+            self.join_port = TextEdit::new(link.port.to_string());
+            if let Some(password) = &link.password {
+                if !password.is_empty() {
+                    self.join_password = TextEdit::new(password);
+                }
+            }
+            return;
+        }
+        if let Some((host, port)) = split_host_port(&value) {
+            if host != value.trim() {
+                self.join_address = TextEdit::new(&host);
+                self.join_port = TextEdit::new(port.to_string());
+            }
+        }
+    }
+
+    /// Join from the popover fields (or a recent row): record the
+    /// recent, then dial — the version gate runs in the dial itself
+    /// (`probe_health` in the link), refusals land back in the card.
+    pub(crate) fn connect_from_join(&mut self) {
+        let address = self.join_address.text.trim().to_owned();
+        if address.is_empty() {
+            self.join_error = Some("Add your friend's address first.".to_owned());
+            return;
+        }
+        let Some((host, _)) = parse_address(&address) else {
+            self.join_error = Some("That address doesn't look right — check the host.".to_owned());
+            return;
+        };
+        let port = self
+            .join_port
+            .text
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p > 0)
+            .or_else(|| parse_address(&address).map(|(_, p)| p));
+        let Some(port) = port else {
+            self.join_error = Some("That port doesn't look right.".to_owned());
+            return;
+        };
+        self.join_error = None;
+        let name = self.profile_name();
+        let password = self.join_password.text.clone();
+        let recorded = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        self.settings.record(&name, &recorded, &password);
+        // Mirror into the home fields: leave/cancel prefill and the
+        // pre-popover paths read them until the home screen retires.
+        self.home_name = TextEdit::new(&name);
+        self.home_address = TextEdit::new(&recorded);
+        self.home_password = TextEdit::new(&password);
+        let waker = self
+            .waker
+            .clone()
+            .unwrap_or_else(|| Arc::new(|| {}) as Waker);
+        let link: Box<dyn Link> = match self.inject_link.take() {
+            Some(link) => link,
+            None => Box::new(crate::sync::link::WsLink::new(waker.clone())),
+        };
+        self.begin_connect_with(
+            ConnectParams {
+                host,
+                port,
+                secret: password,
+                name,
+            },
+            link,
+            waker,
+        );
+    }
+
+    /// A recent row tap: join it (the whole row), filling the fields
+    /// first (Dart `_joinRecent`).
+    pub(crate) fn join_recent(&mut self, index: usize) {
+        let Some(recent) = self.settings.recents.get(index).cloned() else {
+            return;
+        };
+        if let Some((host, port)) = parse_address(&recent.address) {
+            self.join_address = TextEdit::new(&host);
+            self.join_port = TextEdit::new(port.to_string());
+        }
+        self.join_password = TextEdit::new(&recent.password);
+        self.connect_from_join();
+    }
+
+    /// Forget a recent (×): settings drop it; its health entry goes.
+    pub(crate) fn forget_recent(&mut self, index: usize) {
+        let Some(recent) = self.settings.recents.get(index).cloned() else {
+            return;
+        };
+        if let Some((host, port)) = parse_address(&recent.address) {
+            self.recent_health.remove(&health_key(&host, port));
+        }
+        self.settings.forget_recent(index);
+    }
+
+    /// The strip's Invite: connected — copy this server's invite
+    /// link (name from its health when known, password when the
+    /// server has one) and toast on settle; not connected — open
+    /// the join popover (we have no embedded own server to invite
+    /// to; Dart's always-available Invite is the flagged deviation).
+    pub(crate) fn invite_pressed(&mut self, tx: &mut Tx) {
+        let params = self.sync.as_ref().and_then(|side| side.conn.params().cloned());
+        let Some(params) = params else {
+            self.open_join_popover();
+            self.show_toast_at(
+                tx.clock(),
+                "Join a server first — Invite copies its link once you're in",
+            );
+            return;
+        };
+        let name = match self.recent_health.get(&health_key(&params.host, params.port)) {
+            Some(RecentHealth::Online { name, .. }) if !name.is_empty() => Some(name.clone()),
+            _ => None,
+        };
+        let link = InviteLink {
+            host: params.host.clone(),
+            port: params.port,
+            name,
+            password: (!params.secret.is_empty()).then(|| params.secret.clone()),
+        };
+        let uri = link.to_uri();
+        self.last_invite_uri = Some(uri.clone());
+        self.pasteboard.copy_text(
+            tx,
+            uri,
+            Box::new(|s: &mut State, res, tx| {
+                let text = if res.is_ok() {
+                    "Invite link copied"
+                } else {
+                    "Couldn't copy the invite link"
+                };
+                s.show_toast_at(tx.clock(), text);
+            }),
+        );
+    }
+
+    /// Health rounds while the popover or an offer card is up:
+    /// drain answers, send a round every 10 s (Dart
+    /// `healthPollEvery`). Returns true on any visible change.
+    pub(crate) fn poll_health(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        // Arrival closes the popover (Dart `_CloseInFriends`).
+        if self.join_open
+            && self
+                .sync
+                .as_ref()
+                .is_some_and(|side| side.conn.state().online())
+        {
+            self.join_open = false;
+            changed = true;
+        }
+        if !self.join_open && self.offer.is_none() {
+            self.health_next_poll = None;
+            return changed;
+        }
+        let mut wanted: Vec<(String, String, u16)> = Vec::new();
+        for recent in &self.settings.recents {
+            if let Some((host, port)) = parse_address(&recent.address) {
+                wanted.push((health_key(&host, port), host, port));
+            }
+        }
+        if let Some(offer) = &self.offer {
+            let key = health_key(&offer.host, offer.port);
+            if !wanted.iter().any(|(k, _, _)| *k == key) {
+                wanted.push((key, offer.host.clone(), offer.port));
+            }
+        }
+        if let Some(fake) = &self.health_fake {
+            let answers = lock(fake);
+            for (key, _, _) in &wanted {
+                if self.recent_health.contains_key(key) {
+                    continue;
+                }
+                let result = answers.get(key).cloned().unwrap_or_else(|| {
+                    Err(crate::sync::HealthFail {
+                        code: String::new(),
+                        message: "host offline — check address and port".to_owned(),
+                    })
+                });
+                self.recent_health.insert(key.clone(), RecentHealth::from_result(&result));
+                changed = true;
+            }
+        } else {
+            for (key, result) in self.health_prober.drain() {
+                self.health_inflight.retain(|k| k != &key);
+                self.recent_health.insert(key, RecentHealth::from_result(&result));
+                changed = true;
+            }
+            let due = self.health_next_poll.is_none_or(|t| now >= t);
+            if due && self.health_inflight.is_empty() && self.health_prober.is_started() && !wanted.is_empty() {
+                for (key, _, _) in &wanted {
+                    if !self.recent_health.contains_key(key) {
+                        self.recent_health.insert(key.clone(), RecentHealth::Checking);
+                        changed = true;
+                    }
+                }
+                self.health_inflight = wanted.iter().map(|(k, _, _)| k.clone()).collect();
+                self.health_prober.probe(wanted);
+                self.health_next_poll = Some(now + health::HEALTH_POLL_SECS);
+            }
+        }
+        if let Some(next) = self.health_next_poll {
+            let wait = (next - now).clamp(0.05, health::HEALTH_POLL_SECS);
+            tx.wake_after(std::time::Duration::from_secs_f64(wait));
+        } else if self.health_fake.is_none() && self.health_prober.is_started() {
+            tx.wake_after(std::time::Duration::from_millis(250));
+        }
+        changed
+    }
+
+    /// The health entry for a recent (Checking until first answer).
+    pub(crate) fn health_for(&self, host: &str, port: u16) -> RecentHealth {
+        self.recent_health
+            .get(&health_key(host, port))
+            .cloned()
+            .unwrap_or(RecentHealth::Checking)
     }
 
     /// A recent row was picked: fill the form from it.
@@ -1222,6 +1752,44 @@ impl State {
     /// every frame, sync or not): store the account, or mark it
     /// expired on a 401. An unreachable server leaves the token
     /// alone (it may still be fine — Dart's `offline`).
+    /// Store one finished sign-in (shared by the worker landing
+    /// and the Settings form's fake seam).
+    fn store_authenticated(store: &mut AccountsStore, done: crate::jellyfin::client::AuthDone) -> Option<String> {
+        let server_id = if !done.auth.server_id.is_empty() {
+            done.auth.server_id.clone()
+        } else {
+            done.server.id.clone()
+        };
+        if server_id.is_empty() {
+            return None;
+        }
+        let mut urls = vec![done.base_url.clone()];
+        if let Some(old) = store.account(&server_id) {
+            for u in &old.urls {
+                if !urls.contains(u) {
+                    urls.push(u.clone());
+                }
+            }
+        }
+        let display = if done.server.name.is_empty() {
+            done.base_url.clone()
+        } else {
+            done.server.name.clone()
+        };
+        store.upsert(JellyfinAccount {
+            server_id,
+            server_name: done.server.name,
+            server_version: done.server.version,
+            urls,
+            user_id: done.auth.user.id,
+            user_name: done.auth.user.name,
+            user_image_tag: done.auth.user.primary_image_tag,
+            token: done.auth.access_token,
+            expired: false,
+        });
+        Some(display)
+    }
+
     pub(crate) fn poll_jellyfin_auth(&mut self) {
         let Some(service) = self.jellyfin_service.clone() else { return };
         let events = service.poll_auth();
@@ -1232,39 +1800,31 @@ impl State {
         let mut store = lock(&store_arc);
         for event in events {
             match event {
-                AuthEvent::Authenticated { result, .. } => match result {
+                AuthEvent::Authenticated { id, result } => match result {
                     Ok(done) => {
-                        let server_id = if !done.auth.server_id.is_empty() {
-                            done.auth.server_id.clone()
-                        } else {
-                            done.server.id.clone()
-                        };
-                        if server_id.is_empty() {
-                            eprintln!("starsync: jellyfin sign-in gave no server id");
-                            continue;
-                        }
-                        let mut urls = vec![done.base_url.clone()];
-                        if let Some(old) = store.account(&server_id) {
-                            for u in &old.urls {
-                                if !urls.contains(u) {
-                                    urls.push(u.clone());
+                        match Self::store_authenticated(&mut store, done) {
+                            Some(display) => {
+                                if self.jf_signin_pending == Some(id) {
+                                    self.jf_signin_pending = None;
+                                    self.settings_jf_note = Some(format!("Signed in to {display}"));
+                                    self.settings_jf_password = TextEdit::new("");
+                                }
+                            }
+                            None => {
+                                eprintln!("starsync: jellyfin sign-in gave no server id");
+                                if self.jf_signin_pending == Some(id) {
+                                    self.jf_signin_pending = None;
+                                    self.settings_jf_note = Some("That sign-in didn't come back with a server. Try again.".to_owned());
                                 }
                             }
                         }
-                        store.upsert(JellyfinAccount {
-                            server_id,
-                            server_name: done.server.name,
-                            server_version: done.server.version,
-                            urls,
-                            user_id: done.auth.user.id,
-                            user_name: done.auth.user.name,
-                            user_image_tag: done.auth.user.primary_image_tag,
-                            token: done.auth.access_token,
-                            expired: false,
-                        });
                     }
                     Err(e) => {
                         eprintln!("starsync: jellyfin sign-in failed: {}", short_error(&e.message));
+                        if self.jf_signin_pending == Some(id) {
+                            self.jf_signin_pending = None;
+                            self.settings_jf_note = Some(short_error(&e.message));
+                        }
                     }
                 },
                 AuthEvent::Validated { server_id, result } => match result {
@@ -1285,6 +1845,72 @@ impl State {
                 },
             }
         }
+    }
+
+    /// The Settings form's Sign in: authenticate on the worker
+    /// (`poll_jellyfin_auth` lands the note); the fake seam applies
+    /// synchronously. Quick Connect's UI poll loop is deferred
+    /// (client methods exist; full settings is queue item 8).
+    pub(crate) fn submit_jellyfin_signin_form(&mut self) {
+        let url = self.settings_jf_url.text.trim().to_owned();
+        let username = self.settings_jf_username.text.trim().to_owned();
+        let password = self.settings_jf_password.text.clone();
+        if url.is_empty() || username.is_empty() {
+            self.settings_jf_note = Some("Add the server address and username first.".to_owned());
+            return;
+        }
+        if let Some(fake) = self.jf_signin_fake.take() {
+            match fake {
+                Ok(done) => {
+                    if let Some(store_arc) = &self.jellyfin_accounts {
+                        let mut store = lock(store_arc);
+                        match Self::store_authenticated(&mut store, done) {
+                            Some(display) => {
+                                self.settings_jf_note = Some(format!("Signed in to {display}"));
+                                self.settings_jf_password = TextEdit::new("");
+                            }
+                            None => {
+                                self.settings_jf_note = Some("That sign-in didn't come back with a server. Try again.".to_owned());
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.settings_jf_note = Some(short_error(&e.message));
+                }
+            }
+            return;
+        }
+        let Some(service) = self.jellyfin_service.clone() else {
+            self.settings_jf_note = Some("Sign-in isn't available right now.".to_owned());
+            return;
+        };
+        let info = match &self.jellyfin_accounts {
+            Some(store) => lock(store).client_info(),
+            None => {
+                self.settings_jf_note = Some("Sign-in isn't available right now.".to_owned());
+                return;
+            }
+        };
+        self.jf_auth_seq += 1;
+        let id = self.jf_auth_seq;
+        self.jf_signin_pending = Some(id);
+        self.settings_jf_note = Some("Signing in…".to_owned());
+        service.start_authenticate(id, &url, &username, &password, info);
+    }
+
+    /// Remove a linked account (Settings): forgets it locally; if
+    /// the Library was browsing it, fall back to the default.
+    pub(crate) fn remove_jellyfin_account_at(&mut self, server_id: &str, now: f64) {
+        if let Some(store) = &self.jellyfin_accounts {
+            lock(store).remove(server_id);
+        }
+        if self.library_account.as_deref() == Some(server_id) {
+            self.library_account = None;
+            self.home = None;
+            self.home_server = None;
+        }
+        self.show_toast_at(now, "Account removed");
     }
 
     /// Land finished through-me probes (called from `poll`): a

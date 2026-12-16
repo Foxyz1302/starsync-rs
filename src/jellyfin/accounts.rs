@@ -342,6 +342,15 @@ impl AccountsStore {
         self.persist();
     }
 
+    /// Make [server_id] the default account (Settings' "Use as
+    /// default"); unknown ids are ignored.
+    pub fn set_default(&mut self, server_id: &str) {
+        if self.account(server_id).is_some() && self.default_server_id.as_deref() != Some(server_id) {
+            self.default_server_id = Some(server_id.to_owned());
+            self.persist();
+        }
+    }
+
     /// Forget an account locally (sign-out's storage half).
     pub fn remove(&mut self, server_id: &str) {
         self.accounts.retain(|a| a.server_id != server_id);

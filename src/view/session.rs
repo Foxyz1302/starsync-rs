@@ -12,8 +12,7 @@ use rune::tok::{self, type_};
 use rune::{Cx, Drag, El, Key, KeyEvent, Phase, SurfaceFit, Tx, col, el, row, text};
 
 use crate::state::{State, toggle_mute};
-use crate::view::chat::chat_panel;
-use crate::view::party::{party_strip, person_panel};
+use crate::view::primary;
 
 fn fmt_time(secs: f64) -> String {
     if !secs.is_finite() || secs <= 0.0 {
@@ -63,7 +62,7 @@ fn seek_extents(position: f64, buffered: f64, duration: f64) -> (f32, f32, f32) 
     (played, cached, (1.0 - played - cached).max(0.0))
 }
 
-fn seek_bar(s: &State, t: &tok::Theme) -> El {
+fn seek_bar(s: &State, t: &tok::Theme, dark: bool) -> El {
     let duration = s.effective_duration();
     let position = s.display_position();
     let (played, cached, rest) = seek_extents(position, s.buffered, duration);
@@ -78,7 +77,7 @@ fn seek_bar(s: &State, t: &tok::Theme) -> El {
         .child(
             el().grow(played.max(0.0001))
                 .h_full()
-                .fill(tok::accent(0, true)),
+                .fill(primary(dark)),
         )
         .child(
             el().grow(cached.max(0.0001))
@@ -144,12 +143,12 @@ fn seek_bar(s: &State, t: &tok::Theme) -> El {
             el().absolute((played * width - 6.0).clamp(0.0, (width - 12.0).max(0.0)), 2.0)
                 .size(12.0, 12.0)
                 .radius(6.0)
-                .fill(tok::accent(0, true))
+                .fill(primary(dark))
                 .a11y_hidden(),
         )
 }
 
-fn volume_bar(s: &State, t: &tok::Theme) -> El {
+fn volume_bar(s: &State, t: &tok::Theme, dark: bool) -> El {
     let fraction = ((s.volume / 150.0) as f32).clamp(0.0, 1.0);
     let track = row()
         .w_full()
@@ -161,7 +160,7 @@ fn volume_bar(s: &State, t: &tok::Theme) -> El {
         .child(
             el().grow(fraction.max(0.0001))
                 .h_full()
-                .fill(tok::accent(0, true)),
+                .fill(primary(dark)),
         )
         .child(el().grow((1.0 - fraction).max(0.0001)).h_full());
     el().key("volume-bar")
@@ -207,8 +206,8 @@ fn small_button(key: &'static str, label: String, t: &tok::Theme, press: fn(&mut
         .child(text(label).font(type_::LABEL).color(t.text))
 }
 
-pub(crate) fn session_view(s: &State, _: &mut Cx<State>) -> El {
-    let t = tok::theme(true);
+pub(crate) fn session_view(s: &State, _: &mut Cx<State>, dark: bool) -> El {
+    let t = crate::view::theme(dark);
     let media: El = match &s.session {
         Some(session) if session.has_frame() => {
             if let Some(surface) = session.surface() {
@@ -275,7 +274,7 @@ pub(crate) fn session_view(s: &State, _: &mut Cx<State>) -> El {
                     .w_full()
                     .gap(8.0)
                     .items_center()
-                    .child(seek_bar(s, &t))
+                    .child(seek_bar(s, &t, dark))
                     .child(
                         text(format!(
                             "{} / {}",
@@ -305,7 +304,7 @@ pub(crate) fn session_view(s: &State, _: &mut Cx<State>) -> El {
                             .font(type_::LABEL)
                             .color(t.text_secondary),
                     )
-                    .child(volume_bar(s, &t))
+                    .child(volume_bar(s, &t, dark))
                     .child(small_button(
                         "mute-toggle",
                         if s.muted { "Unmute".to_owned() } else { "Mute".to_owned() },
@@ -412,35 +411,17 @@ pub(crate) fn session_view(s: &State, _: &mut Cx<State>) -> El {
         .font(type_::LABEL)
         .color(t.text_secondary);
 
-    let mut video_column = col()
-        .key("video-column")
-        .grow(1.0)
-        .gap(8.0)
-        .child(video_area)
-        .child(transport)
-        .child(status);
-    let _ = &mut video_column;
-
-    let mut body = row().key("session-body").w_full().grow(1.0).gap(8.0).child(video_column);
-    if s.chat_open {
-        body = body.child(chat_panel(s, &t));
-    }
-
-    let mut root = col()
+    // The player body only: the strip, person panel and chat panel
+    // are shell-level now (view/mod.rs). Transport stays below the
+    // video until the Minimal-player slice (q6).
+    col()
         .key("session-screen")
         .w_full()
         .h_full()
         .fill(t.bg)
         .padding(12.0)
         .gap(8.0)
-        .on_pointer_move_local(|s: &mut State, _p, tx: &mut Tx| {
-            s.note_pointer(tx.clock());
-        })
-        .on_key_up(space_key_up)
-        .on_key_preview(chat_tab_preview)
-        .child(party_strip(s, &t));
-    if let Some(panel) = person_panel(s, &t) {
-        root = root.child(panel);
-    }
-    root.child(body)
+        .child(video_area)
+        .child(transport)
+        .child(status)
 }
