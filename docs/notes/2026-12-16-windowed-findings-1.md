@@ -121,3 +121,34 @@ and hit:
 - Owner note: "could just be uncovered areas yet" — more findings
   expected in under-exercised surfaces; fix slice includes a
   scroll/overflow sweep (see #1).
+
+## Addendum #2 (owner run logs, same evening)
+
+Real-use log lines decoded against code:
+
+- `poll blocked 304 ms` — diagnostics upload runs synchronously
+  in `poll` (`main.rs` `poll_diag_upload` with ureq POST,
+  ≤2 s timeouts; 8b accepted deviation, now reversed): move to
+  a diag worker thread.
+- `on_press join-recents blocked 13 ms`, `on_press leave blocked
+  61 ms` — synchronous IO on the main thread in those handlers
+  (health/dial probe path on recents tap; bye + diag flush on
+  leave). Audit every handler/poll path for IO; move off main
+  thread (workers/`Latest`) per Rune's own warning text.
+- `hwdec-current=nvdec` + `import_target=Some(renderD128)` —
+  GPU-export path healthy on the real server media.
+- **dmabuf buffer churn**: repeated `new dmabuf buffer` log lines
+  with fresh fds (105/106/108/138…) at 480×248 — cache keyed by
+  (fd,dev,ino) misses as mpv-engine allocates new pool buffers;
+  `buffers.clear()` on every resize drops the cache wholesale.
+  Investigate presented() cadence/pool size; silence per-buffer
+  logging by default (env-gated).
+- **Blurry video, likely render-size policy**: exported frames at
+  source size (480×248) stretched by texture scaling. Our fit
+  never upscales the source even in sharp-video mode, where Dart
+  renders at screen size in mpv (better scaler + subs at display
+  res). Fix: sharp mode renders at destination size; capped mode
+  keeps source bound. Also verify `video_size` (on_layout) actually
+  tracks the Minimal surface (default 880×480 fallback suspect).
+- `.wrap()` ignored warning at `party.rs:687` — misuse on a flex
+  container; remove or switch to intended flex behavior.
