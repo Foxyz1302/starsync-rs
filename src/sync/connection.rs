@@ -456,6 +456,12 @@ pub struct Connection {
     member_id: String,
     instance: String,
     last_feed_seq: i64,
+    /// The profile hello carries besides the name (`hello.user`):
+    /// the app's stored picture (base64, '' none) and colour wire
+    /// (None = omit). Set by the app before `begin` (like
+    /// `set_jellyfin_capability`); every (re)dial reads them.
+    hello_avatar: String,
+    hello_color: Option<String>,
 }
 
 impl Connection {
@@ -489,6 +495,8 @@ impl Connection {
             member_id: String::new(),
             instance: String::new(),
             last_feed_seq: 0,
+            hello_avatar: String::new(),
+            hello_color: None,
         }
     }
 
@@ -526,6 +534,13 @@ impl Connection {
     /// session_coordinator.dart:491). Read at the next dial.
     pub fn set_jellyfin_capability(&mut self, on: bool) {
         self.caps.jellyfin = on;
+    }
+
+    /// The picture/colour `hello.user` carries from the next dial
+    /// on (the app's stored profile; Dart sends both in every hello).
+    pub fn set_hello_profile(&mut self, avatar_b64: &str, color_wire: Option<String>) {
+        self.hello_avatar = avatar_b64.to_owned();
+        self.hello_color = color_wire;
     }
 
     pub fn identity(&self) -> &IdentityStore {
@@ -580,8 +595,8 @@ impl Connection {
             secret: params.secret,
             user: User {
                 name: params.name,
-                avatar: String::new(),
-                color: None,
+                avatar: self.hello_avatar.clone(),
+                color: self.hello_color.clone(),
             },
             media: serde_json::json!({}),
             host_key: None,
@@ -984,6 +999,37 @@ mod tests {
         assert_eq!(c.token(), "tok1");
         assert_eq!(c.member_id(), "m1");
         assert_eq!(c.instance(), "boot1");
+    }
+
+    #[test]
+    fn hello_carries_the_stored_profile_from_the_next_dial() {
+        let mut c = conn();
+        c.set_hello_profile("aGVsbG8=", Some("#673ab7".to_owned()));
+        let hello = hello_of(&c.begin(0));
+        assert_eq!(hello.user.avatar, "aGVsbG8=");
+        assert_eq!(hello.user.color.as_deref(), Some("#673ab7"));
+        assert_eq!(hello.user.name, "Rune");
+        // A reconnect hello carries the same profile.
+        c.on_event(&LinkEvent::Frame(welcome("boot1", false)), 10);
+        c.on_event(&LinkEvent::Closed { detail: "closed".to_owned(), code: None }, 20);
+        let dial = |intents: &[ConnIntent]| {
+            intents
+                .iter()
+                .find_map(|i| match i {
+                    ConnIntent::Dial(ClientMsg::Hello(hello)) => Some(hello.clone()),
+                    _ => None,
+                })
+                .expect("a dial intent")
+        };
+        let redial = dial(&c.tick(30_000, false));
+        assert_eq!(redial.user.avatar, "aGVsbG8=");
+        assert_eq!(redial.user.color.as_deref(), Some("#673ab7"));
+        // Clearing restores the omit/empty defaults on the next dial.
+        c.set_hello_profile("", None);
+        c.on_event(&LinkEvent::Closed { detail: "closed".to_owned(), code: None }, 40_000);
+        let again = dial(&c.tick(120_000, false));
+        assert_eq!(again.user.avatar, "");
+        assert_eq!(again.user.color, None);
     }
 
     #[test]

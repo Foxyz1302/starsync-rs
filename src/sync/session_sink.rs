@@ -108,6 +108,12 @@ pub struct RealBackend<'a> {
     /// The next open is a live stream's (opened live: never
     /// cache-paused at its edge).
     pub live: bool,
+    /// Settings put on the fresh session at open (Dart applies the
+    /// same three on join = player start): subtitle size, decoder
+    /// choice, and the joined `glsl-shaders` list ('' = off).
+    pub sub_scale: f64,
+    pub hwdec: String,
+    pub glsl_shaders: String,
 }
 
 impl SessionBackend for RealBackend<'_> {
@@ -168,6 +174,11 @@ impl SessionBackend for RealBackend<'_> {
         ) {
             Ok(mut session) => {
                 session.set_render_cap(!self.sharp);
+                session.set_sub_scale(self.sub_scale);
+                if !self.hwdec.is_empty() {
+                    session.set_hwdec(&self.hwdec);
+                }
+                session.set_glsl_shaders(&self.glsl_shaders);
                 *self.session = Some(session);
                 Ok(())
             }

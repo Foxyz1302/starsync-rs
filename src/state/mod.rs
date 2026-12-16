@@ -29,6 +29,50 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The `glsl-shaders` value for the current shader choice: the
+/// Anime4K preset's extracted files (the preset's file list, in mpv
+/// order) or the custom files, joined mpv-style; '' (off) for Off
+/// and when a custom file is missing — Dart turns shaders off with a
+/// toast on the live path (the settings UI toasts there; at open it
+/// is silent).
+pub(crate) fn glsl_shaders_value(settings: &ConnectSettings) -> String {
+    use starsync_core::settings_schema::ShaderPreset;
+    match settings.shader_preset {
+        ShaderPreset::Off => String::new(),
+        ShaderPreset::Custom => {
+            if settings.custom_shaders.iter().all(|p| std::path::Path::new(p).is_file()) {
+                starsync_core::settings_schema::join_shader_paths(&settings.custom_shaders)
+            } else {
+                String::new()
+            }
+        }
+        preset if preset.is_anime4k() => {
+            let paths: Vec<String> = settings
+                .anime4k_paths()
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            starsync_core::settings_schema::join_shader_paths(&paths)
+        }
+        _ => String::new(),
+    }
+}
+
+/// The first custom shader file that is not there, if any (the live
+/// apply path's toast names it, like Dart's missing-file handling).
+pub(crate) fn missing_custom_shader(settings: &ConnectSettings) -> Option<String> {
+    use starsync_core::settings_schema::ShaderPreset;
+    if settings.shader_preset == ShaderPreset::Custom {
+        settings
+            .custom_shaders
+            .iter()
+            .find(|p| !std::path::Path::new(p.as_str()).is_file())
+            .cloned()
+    } else {
+        None
+    }
+}
+
 /// Truncate an error for a log line (Dart `_short`,
 /// accounts.dart:371-374: strip the exception prefix, cap at 160
 /// chars with an ellipsis).
@@ -1511,8 +1555,11 @@ impl State {
                 target,
                 waker: side.waker.clone(),
                 audio: side.audio,
-                sharp: self.settings.sharp_video,
+                sharp: self.settings.screen_res_video,
                 live: false,
+                sub_scale: self.settings.sub_scale,
+                hwdec: self.settings.effective_hwdec(),
+                glsl_shaders: glsl_shaders_value(&self.settings),
             };
             let mut sink = SessionSink::new(backend, &mut *side.opener, side.jellyfin.as_mut());
             sink.set_live_hint(side.coord.is_live());
@@ -2385,6 +2432,57 @@ impl State {
     /// Auto-hide: while playing with no move for 3 s (and no scrub
     /// running) the transport row hides; paused or scrubbing always
     /// shows. Simple version — see the slice report.
+    /// The mpv `sub-pos` for the current lift state (Dart
+    /// `subtitleLiftPos`): bottom subtitles above the control bar
+    /// while it is up, when the setting is on; 100 (the file's own
+    /// placement) otherwise. The stepped 4-frame glide of Dart's
+    /// SubtitleLifter is not reproduced — the value steps at once.
+    pub(crate) fn current_sub_pos(&self) -> f64 {
+        if self.settings.lift_subtitles && self.transport_visible && self.player_open() {
+            // The Minimal bar covers the bottom 90 logical px while
+            // shown (session.rs bottom_h); the view is the picture
+            // here (no letterbox term — the fitted size is not
+            // tracked separately, flagged in the slice report).
+            starsync_core::settings_schema::subtitle_lift_pos(
+                f64::from(self.video_size.0),
+                f64::from(self.video_size.1),
+                f64::from(self.video_size.0),
+                f64::from(self.video_size.1),
+                90.0,
+                8.0,
+            )
+        } else {
+            100.0
+        }
+    }
+
+    /// Push the current `sub-pos` onto [session] (live lift changes
+    /// and fresh opens).
+    pub(crate) fn apply_sub_pos_to(&self, session: &Session) {
+        session.set_sub_pos(self.current_sub_pos());
+    }
+
+    /// Apply the player's settings to the live session (Dart's
+    /// settings apply live): subtitle size, decoder, shaders (with
+    /// the missing-custom-file toast), subtitle lift. Returns
+    /// whether a custom shader file was missing (shaders off).
+    pub(crate) fn apply_player_settings_live(&mut self, now: f64) -> bool {
+        let missing = missing_custom_shader(&self.settings);
+        let glsl = glsl_shaders_value(&self.settings);
+        if let Some(session) = &self.session {
+            session.set_sub_scale(self.settings.sub_scale);
+            session.set_hwdec(&self.settings.effective_hwdec());
+            session.set_glsl_shaders(&glsl);
+            self.apply_sub_pos_to(session);
+        }
+        if let Some(path) = &missing {
+            let name = file_name_of(path);
+            self.show_toast_at(now, format!("Shader file not found: {name} — shaders off"));
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn update_transport_visibility(&mut self, now: f64) -> bool {
         let show = self.paused
             || self.scrub_pos.is_some()

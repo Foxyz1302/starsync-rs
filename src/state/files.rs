@@ -590,7 +590,7 @@ impl State {
         self.session = None;
         match mpv_session::Session::open_exported(path, Vec::new(), target, waker, options) {
             Ok(mut session) => {
-                session.set_render_cap(!self.settings.sharp_video);
+                session.set_render_cap(!self.settings.screen_res_video);
                 session.set_volume(self.volume);
                 session.set_muted(self.muted);
                 session.set_rate(self.rate);

@@ -2060,11 +2060,11 @@ fn player_panel(s: &State, dark: bool) -> El {
         );
         panel = panel.child(toggle_switch(
             "panel-sharp-video",
-            s.settings.sharp_video,
+            s.settings.screen_res_video,
             "Sharp video and subtitles",
             |s: &mut State| {
-                let on = !s.settings.sharp_video;
-                s.set_sharp_video(on);
+                let on = !s.settings.screen_res_video;
+                s.set_screen_res_video(on);
             },
         ));
         panel = panel.child(fold_header(s, "troubleshooting", "Troubleshooting"));

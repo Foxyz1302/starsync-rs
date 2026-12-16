@@ -1,19 +1,50 @@
-//! Connect-form persistence: last-used name/address/password plus a
-//! recents list (most recent first, capped at [`RECENTS_CAP`]), in a
-//! plain `key=value` file next to the identity file (`settings.txt`
-//! beside `identity.txt`), unix 0600, written atomically (temp file +
-//! rename) — the same pattern as `IdentityStore`. Values are
-//! percent-escaped (`%`, tab, CR, LF) so passwords with `=` or tabs
-//! survive; the file never leaves the machine and passwords are never
-//! logged or shown in status text.
+//! App settings persistence: the connect form (last-used
+//! name/address/password + recents), library folders/recents, and the
+//! full Dart settings schema (settings.dart / settings_schema.dart
+//! keys and defaults; the closed vocabularies live in
+//! `core/src/settings_schema.rs`), in one plain `key=value` file next
+//! to the identity file (`settings.txt` beside `identity.txt`), unix
+//! 0600, written atomically (temp file + rename) — the same pattern
+//! as `IdentityStore`. Values are percent-escaped (`%`, tab, CR, LF)
+//! so passwords with `=` or tabs survive; the file never leaves the
+//! machine and passwords are never logged or shown in status text.
+//!
+//! Format notes:
+//! - Keys are Dart's Hive key names where a Dart key exists
+//!   (`hwdecMode`, `subScale`, `playerVolume`, ...) so a stored file
+//!   reads like the Flutter app's box; the pre-settings connect-form
+//!   keys (`name`, `address`, `recent`, `folder`, ...) are kept and
+//!   migrated in place (Pic 8a: `sharp-video` feeds `screenResVideo`
+//!   when the new key is absent — the old Rust default was capped,
+//!   Dart's is screen-resolution, so an old file keeps its owner's
+//!   choice and a fresh install takes Dart's).
+//! - Unknown keys are preserved verbatim (raw value, in order) and
+//!   written back untouched: a newer build's keys survive this build,
+//!   exactly the forward-compat the Hive box gets for free in Dart.
+//! - `danmakuStyle` / `whatsNewNotes` are Dart maps; here they are
+//!   opaque preserved strings (parsed by nobody in this build).
 
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
-use crate::sync::IdentityStore;
+use starsync_core::settings_schema::{
+    BadgeStyle, ChatPopups, ControlsSize, ControlsSkin, HwdecMode, NotifyStyle, OptionalControl,
+    ShaderPreset, ShaderQuality, WaitDisplay, BRB_HOLD_RANGE, CONTINUE_HOLD_RANGE, PLAYER_VOLUME_DEFAULT,
+    PLAYER_VOLUME_MAX, SUB_SCALE_DEFAULT, SUB_SCALE_MAX, SUB_SCALE_MIN,
+};
+use starsync_core::SpaceTiming;
+use starsync_core::protocol::clean_member_color;
+
+use crate::sync::{APP_VERSION, IdentityStore};
 
 /// Recents kept (task scope: "max ~8").
 pub const RECENTS_CAP: usize = 8;
+
+/// Our file format's layout version (`schemaVersion` key). Dart's Hive
+/// migrations (settings_schema.dart) rewrite typed box values; this
+/// file's upgrades are the read-side mappings in `load` (legacy
+/// `sharp-video`), so the version only marks the format.
+pub const SETTINGS_FILE_VERSION: i64 = 1;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recent {
@@ -37,6 +68,16 @@ pub const RECENT_LINKS_CAP: usize = 12;
 /// most recent first, no duplicates).
 pub const RECENT_FILES_CAP: usize = 30;
 
+/// Dart's default update channel for a running version: dev for a test
+/// build (a `-` suffix marks one, core `isDevBuild`), else stable.
+pub fn default_update_channel(running_version: &str) -> &'static str {
+    if running_version.contains('-') {
+        "dev"
+    } else {
+        "stable"
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectSettings {
     pub name: String,
@@ -54,13 +95,114 @@ pub struct ConnectSettings {
     /// An episode this install puts up is continued by the next one
     /// (Dart `autoAdvance`, settings.dart:159; default on).
     pub auto_advance: bool,
-    /// Sharp video: render at screen size instead of the capped
-    /// render size (Dart `ScreenResSetting`'s screen-resolution
-    /// rendering, player_settings.dart:246-268; default off).
-    pub sharp_video: bool,
     /// The timeline's right-hand time counts down instead of
     /// showing the total (Dart `timeDisplay`, default elapsed).
     pub time_remaining: bool,
+    // -- Dart schema (settings.dart signals, same defaults) ----------
+    /// The video's volume as last set (0..150): every start begins
+    /// there (`playerVolume`, default 100).
+    pub player_volume: f64,
+    /// Subtitle size, mpv `sub-scale` (0.5..2, default 1).
+    pub sub_scale: f64,
+    /// Bottom subtitles also move up above the control bar while it
+    /// is up (`liftSubtitles`, default off).
+    pub lift_subtitles: bool,
+    /// The video output renders at the player's size on screen
+    /// (`screenResVideo`, Dart default ON; the pre-8a Rust key
+    /// `sharp-video` defaulted off and migrates when present).
+    pub screen_res_video: bool,
+    pub hwdec_mode: HwdecMode,
+    pub hwdec_custom: String,
+    pub shader_preset: ShaderPreset,
+    pub shader_quality: ShaderQuality,
+    /// `.glsl` files of the Custom choice, in mpv order.
+    pub custom_shaders: Vec<String>,
+    /// People's pictures as circles instead of rounded squares
+    /// (`avatarShape`; stored wire 'circle'/'rounded').
+    pub avatar_circle: bool,
+    pub wait_display: WaitDisplay,
+    pub badge_style: BadgeStyle,
+    /// A row of avatars overlapping or side by side (`avatarRow`:
+    /// 'overlap'/'side'); None until picked — follows the shape.
+    pub avatar_overlap: Option<bool>,
+    /// Held this long, Space is BRB (400..800 ms, default 600).
+    pub brb_hold_ms: i64,
+    /// Held this long while someone else is BRB, Space continues
+    /// without them (1500..3000 ms, default 2000).
+    pub continue_hold_ms: i64,
+    /// The player controls' skin. Dart defaults to Standard; this
+    /// port ships Minimal only, so the fresh default is Minimal
+    /// (flagged deviation — the stored value still round-trips).
+    pub controls_skin: ControlsSkin,
+    pub controls_size: ControlsSize,
+    /// Optional bar buttons switched off (stored; the Minimal bar
+    /// does not hide them yet — flagged in the slice report).
+    pub hidden_controls: Vec<OptionalControl>,
+    /// Leave out of "Latest" what was added long after it aired
+    /// (stored; set from the library's Latest menu in Dart).
+    pub hide_re_releases: bool,
+    /// A 2 px progress line at the bottom while controls are hidden
+    /// (default on; gates the Minimal collapsed line).
+    pub progress_line: bool,
+    /// Send this app's log lines to the server's session log while
+    /// in a session (default on; sending is the 8b diagnostics depth).
+    pub share_diagnostics: bool,
+    /// How notifications show over the full player (default toasts).
+    pub notify_style: NotifyStyle,
+    /// How danmaku lines look, as one opaque preserved string (Dart
+    /// stores a map; danmaku rendering is a deferred extra).
+    pub danmaku_style: String,
+    pub chat_popups: ChatPopups,
+    /// Joins and leaves also notify while out/backgrounded
+    /// (default off).
+    pub notify_people: bool,
+    /// App sounds volume 0..1 (default 1; stored and applied to the
+    /// app's own cues, never the video).
+    pub sound_volume: f64,
+    /// `SfxKind` names switched off one by one.
+    pub sounds_off: Vec<String>,
+    /// The sound set every sound uses unless overridden per sound
+    /// (Dart signal default 'cosmic').
+    pub sound_preset: String,
+    /// `SfxKind` name -> preset name, per-sound overrides.
+    pub sound_preset_for: Vec<(String, String)>,
+    /// The offline welcome band's × was pressed.
+    pub welcome_dismissed: bool,
+    /// Where updates come from ('dev'/'stable'; signed updates are a
+    /// deferred extra in this build).
+    pub update_channel: String,
+    /// An extra address for the signed config (a mirror); '' none.
+    pub config_address: String,
+    /// The AnimeFlow address a server offered ('' none; the Schedule
+    /// is a deferred extra).
+    pub anime_flow_address: String,
+    /// What's new: the version whose card was shown ('' none).
+    pub whats_new_seen: String,
+    /// What's new notes as one opaque preserved string (Dart map).
+    pub whats_new_notes: String,
+    // -- profile (identity.dart Profile) ------------------------------
+    /// Your colour as sent in hello/profile updates (`#rrggbb`;
+    /// default the first swatch, deepPurple).
+    pub profile_color: String,
+    /// Your cropped picture as sent in hello/profile updates:
+    /// base64 PNG ('' shows the initial on [profile_color]).
+    pub avatar_png_b64: String,
+    // -- your server (connect_prefs.dart ConnectForm) -----------------
+    /// Where friends reach your server once you Invite (default
+    /// '8080'); stored only — embedded hosting is post-MVP here.
+    pub host_port: String,
+    /// Asked of every friend joining your server; blank lets in
+    /// anyone who reaches the port. Stored only, same reason.
+    pub host_secret: String,
+    // -- web links (yt-dlp cookies) ------------------------------------
+    /// A cookies.txt / JSON export picked in Settings ('' none).
+    pub ytdlp_cookies_file: String,
+    /// Cookies from a browser ('' with empty profile = none set).
+    pub ytdlp_cookies_browser: String,
+    pub ytdlp_cookies_profile: String,
+    /// Unknown keys preserved verbatim: (key, raw value as written),
+    /// in file order. Written back untouched on every save.
+    extra: Vec<(String, String)>,
     path: Option<PathBuf>,
 }
 
@@ -70,9 +212,20 @@ impl Default for ConnectSettings {
     }
 }
 
+fn parse_bool(value: &str) -> bool {
+    value == "1"
+}
+
+fn parse_f64(value: &str) -> Option<f64> {
+    let v: f64 = value.trim().parse().ok()?;
+    v.is_finite().then_some(v)
+}
+
 impl ConnectSettings {
     /// Empty settings with no file behind them (`State::default` and
-    /// tests must not touch the disk).
+    /// tests must not touch the disk). Defaults are Dart's
+    /// (settings.dart signals), except `controls_skin` (Minimal here;
+    /// Dart Standard — see the field doc).
     pub fn ephemeral() -> Self {
         Self {
             name: String::new(),
@@ -83,8 +236,50 @@ impl ConnectSettings {
             recent_files: Vec::new(),
             recent_links: Vec::new(),
             auto_advance: true,
-            sharp_video: false,
             time_remaining: false,
+            player_volume: PLAYER_VOLUME_DEFAULT,
+            sub_scale: SUB_SCALE_DEFAULT,
+            lift_subtitles: false,
+            screen_res_video: true,
+            hwdec_mode: HwdecMode::Auto,
+            hwdec_custom: String::new(),
+            shader_preset: ShaderPreset::Off,
+            shader_quality: ShaderQuality::Hq,
+            custom_shaders: Vec::new(),
+            avatar_circle: false,
+            wait_display: WaitDisplay::Pill,
+            badge_style: BadgeStyle::Icons,
+            avatar_overlap: None,
+            brb_hold_ms: BRB_HOLD_RANGE.2,
+            continue_hold_ms: CONTINUE_HOLD_RANGE.2,
+            controls_skin: ControlsSkin::Minimal,
+            controls_size: ControlsSize::Normal,
+            hidden_controls: Vec::new(),
+            hide_re_releases: true,
+            progress_line: true,
+            share_diagnostics: true,
+            notify_style: NotifyStyle::Toasts,
+            danmaku_style: String::new(),
+            chat_popups: ChatPopups::All,
+            notify_people: false,
+            sound_volume: 1.0,
+            sounds_off: Vec::new(),
+            sound_preset: "cosmic".to_owned(),
+            sound_preset_for: Vec::new(),
+            welcome_dismissed: false,
+            update_channel: default_update_channel(APP_VERSION).to_owned(),
+            config_address: String::new(),
+            anime_flow_address: String::new(),
+            whats_new_seen: String::new(),
+            whats_new_notes: String::new(),
+            profile_color: starsync_core::settings_schema::DEFAULT_PROFILE_COLOR.to_owned(),
+            avatar_png_b64: String::new(),
+            host_port: "8080".to_owned(),
+            host_secret: String::new(),
+            ytdlp_cookies_file: String::new(),
+            ytdlp_cookies_browser: String::new(),
+            ytdlp_cookies_profile: String::new(),
+            extra: Vec::new(),
             path: None,
         }
     }
@@ -94,13 +289,21 @@ impl ConnectSettings {
             path: Some(path.clone()),
             ..Self::ephemeral()
         };
+        let mut screen_res: Option<bool> = None;
+        let mut legacy_sharp: Option<bool> = None;
+        let mut legacy_mpv_controls: Option<bool> = None;
+        let mut stored_skin: Option<String> = None;
         if let Ok(text) = std::fs::read_to_string(&path) {
             for line in text.lines() {
-                let Some((key, value)) = line.split_once('=') else {
+                let Some((key, raw_value)) = line.split_once('=') else {
                     continue;
                 };
-                let value = unescape(value.trim());
-                match key.trim() {
+                let key = key.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                let value = unescape(raw_value.trim());
+                match key {
                     "name" => settings.name = value,
                     "address" => settings.address = value,
                     "password" => settings.password = value,
@@ -139,12 +342,150 @@ impl ConnectSettings {
                             }
                         }
                     }
-                    "auto-advance" => settings.auto_advance = value != "0",
-                    "sharp-video" => settings.sharp_video = value == "1",
-                    "time-remaining" => settings.time_remaining = value == "1",
-                    _ => {}
+                    "auto-advance" | "autoAdvance" => settings.auto_advance = value != "0",
+                    "sharp-video" => legacy_sharp = Some(parse_bool(&value)),
+                    "screenResVideo" => screen_res = Some(parse_bool(&value)),
+                    "time-remaining" | "timeDisplay" => {
+                        settings.time_remaining = if key == "timeDisplay" {
+                            value == "remaining"
+                        } else {
+                            parse_bool(&value)
+                        }
+                    }
+                    "schemaVersion" => {}
+                    "playerVolume" => {
+                        if let Some(v) = parse_f64(&value) {
+                            settings.player_volume = v.clamp(0.0, PLAYER_VOLUME_MAX);
+                        }
+                    }
+                    "subScale" => {
+                        if let Some(v) = parse_f64(&value) {
+                            settings.sub_scale = v.clamp(SUB_SCALE_MIN, SUB_SCALE_MAX);
+                        }
+                    }
+                    "liftSubtitles" => settings.lift_subtitles = parse_bool(&value),
+                    "hwdecMode" => settings.hwdec_mode = HwdecMode::from_wire(&value),
+                    "hwdecCustom" => settings.hwdec_custom = value,
+                    "shaderPreset" => settings.shader_preset = ShaderPreset::from_wire(&value),
+                    "shaderQuality" => settings.shader_quality = ShaderQuality::from_wire(&value),
+                    "customShaders" => {
+                        if !value.is_empty() {
+                            settings.custom_shaders.push(value);
+                        }
+                    }
+                    "avatarShape" => settings.avatar_circle = value == "circle",
+                    "waitDisplay" => settings.wait_display = WaitDisplay::from_wire(&value),
+                    "badgeStyle" => settings.badge_style = BadgeStyle::from_wire(&value),
+                    "avatarRow" => {
+                        settings.avatar_overlap = match value.as_str() {
+                            "overlap" => Some(true),
+                            "side" => Some(false),
+                            _ => None,
+                        }
+                    }
+                    "brbHoldMs" => {
+                        if let Ok(v) = value.trim().parse::<i64>() {
+                            settings.brb_hold_ms = v.clamp(BRB_HOLD_RANGE.0, BRB_HOLD_RANGE.1);
+                        }
+                    }
+                    "continueHoldMs" => {
+                        if let Ok(v) = value.trim().parse::<i64>() {
+                            settings.continue_hold_ms = v.clamp(CONTINUE_HOLD_RANGE.0, CONTINUE_HOLD_RANGE.1);
+                        }
+                    }
+                    "controlsSkin" => stored_skin = Some(value),
+                    "mpvControls" => legacy_mpv_controls = Some(parse_bool(&value)),
+                    "controlsSize" => settings.controls_size = ControlsSize::from_wire(&value),
+                    "hiddenControls" => {
+                        settings.hidden_controls = value
+                            .split(',')
+                            .filter_map(|name| OptionalControl::from_wire(name.trim()))
+                            .collect();
+                    }
+                    "hideReReleases" => settings.hide_re_releases = parse_bool(&value),
+                    "progressLine" => settings.progress_line = parse_bool(&value),
+                    "shareDiagnostics" => settings.share_diagnostics = parse_bool(&value),
+                    "notifyStyle" => settings.notify_style = NotifyStyle::from_wire(&value),
+                    "danmakuStyle" => settings.danmaku_style = value,
+                    "chatPopups" => settings.chat_popups = ChatPopups::from_wire(&value),
+                    "notifyPeople" => settings.notify_people = parse_bool(&value),
+                    "soundVolume" => {
+                        if let Some(v) = parse_f64(&value) {
+                            settings.sound_volume = v.clamp(0.0, 1.0);
+                        }
+                    }
+                    "soundsOff" => {
+                        settings.sounds_off =
+                            value.split(',').filter(|k| !k.trim().is_empty()).map(|k| k.trim().to_owned()).collect();
+                    }
+                    "soundPreset" => {
+                        if !value.is_empty() {
+                            settings.sound_preset = value;
+                        }
+                    }
+                    "soundPresetFor" => {
+                        settings.sound_preset_for = value
+                            .split(';')
+                            .filter_map(|pair| {
+                                let (kind, preset) = pair.split_once('=')?;
+                                let kind = kind.trim();
+                                let preset = preset.trim();
+                                if kind.is_empty() || preset.is_empty() {
+                                    None
+                                } else {
+                                    Some((kind.to_owned(), preset.to_owned()))
+                                }
+                            })
+                            .collect();
+                    }
+                    "welcomeDismissed" => settings.welcome_dismissed = parse_bool(&value),
+                    "updateChannel" => {
+                        if value == "dev" || value == "stable" {
+                            settings.update_channel = value;
+                        }
+                    }
+                    "configAddress" => settings.config_address = value,
+                    "animeFlowAddress" => settings.anime_flow_address = value,
+                    "whatsNewSeen" => settings.whats_new_seen = value,
+                    "whatsNewNotes" => settings.whats_new_notes = value,
+                    "profileColor" => {
+                        let cleaned = clean_member_color(&value);
+                        if !cleaned.is_empty() {
+                            settings.profile_color = cleaned;
+                        }
+                    }
+                    "avatarPng" => settings.avatar_png_b64 = value,
+                    "hostPort" => {
+                        if !value.trim().is_empty() {
+                            settings.host_port = value;
+                        }
+                    }
+                    "hostSecret" => settings.host_secret = value,
+                    "ytdlpCookiesFile" => settings.ytdlp_cookies_file = value,
+                    "ytdlpCookiesBrowser" => settings.ytdlp_cookies_browser = value,
+                    "ytdlpCookiesProfile" => settings.ytdlp_cookies_profile = value,
+                    // Forward compat: a key this build does not know is
+                    // kept byte-for-byte and written back untouched.
+                    _ => settings.extra.push((key.to_owned(), raw_value.to_owned())),
                 }
             }
+        }
+        // Migration 8a: the pre-schema `sharp-video` key (Rust default
+        // off) feeds `screenResVideo` only when the schema key is
+        // absent; a fresh install takes Dart's default (on).
+        if screen_res.is_none() {
+            if let Some(sharp) = legacy_sharp {
+                settings.screen_res_video = sharp;
+            }
+        } else {
+            settings.screen_res_video = screen_res.expect("checked is_some");
+        }
+        // Controls skin: stored name, else the legacy mpvControls flag
+        // (Dart fromStored). A fresh file (neither key) keeps this
+        // build's Minimal default rather than Dart's Standard.
+        if stored_skin.is_some() || legacy_mpv_controls.is_some() {
+            settings.controls_skin =
+                ControlsSkin::from_stored(stored_skin.as_deref(), legacy_mpv_controls);
         }
         settings.recents.truncate(RECENTS_CAP);
         settings.recent_links.truncate(RECENT_LINKS_CAP);
@@ -159,6 +500,12 @@ impl ConnectSettings {
             .map(|dir| dir.join("settings.txt"))
             .unwrap_or_else(|| PathBuf::from("settings.txt"));
         Self::load(path)
+    }
+
+    /// The data directory the settings file lives in (shader
+    /// extraction, logs folder); `None` for ephemeral settings.
+    pub fn dir(&self) -> Option<&Path> {
+        self.path.as_deref().and_then(Path::parent)
     }
 
     /// Record a connect attempt as the last-used values and the newest
@@ -219,9 +566,9 @@ impl ConnectSettings {
 
     /// Persist the player toggles (auto-advance / sharp video /
     /// remaining-time) probed by the Minimal player's panel.
-    pub fn set_player_toggles(&mut self, auto_advance: bool, sharp_video: bool, time_remaining: bool) {
+    pub fn set_player_toggles(&mut self, auto_advance: bool, screen_res_video: bool, time_remaining: bool) {
         self.auto_advance = auto_advance;
-        self.sharp_video = sharp_video;
+        self.screen_res_video = screen_res_video;
         self.time_remaining = time_remaining;
         self.persist();
     }
@@ -261,6 +608,357 @@ impl ConnectSettings {
         }
     }
 
+    /// Clear every recent (Party → Recent servers has no clear-all in
+    /// Dart — only per-row forget; kept for parity of the store API).
+    pub fn clear_recents(&mut self) {
+        self.recents.clear();
+        self.persist();
+    }
+
+    // -- schema setters (Dart AppSettings setters: clamp, store) -----
+
+    pub fn set_player_volume(&mut self, volume: f64) {
+        self.player_volume = volume.clamp(0.0, PLAYER_VOLUME_MAX);
+        self.persist();
+    }
+
+    pub fn set_sub_scale(&mut self, value: f64) {
+        self.sub_scale = value.clamp(SUB_SCALE_MIN, SUB_SCALE_MAX);
+        self.persist();
+    }
+
+    pub fn set_lift_subtitles(&mut self, on: bool) {
+        self.lift_subtitles = on;
+        self.persist();
+    }
+
+    pub fn set_screen_res_video(&mut self, on: bool) {
+        self.screen_res_video = on;
+        self.persist();
+    }
+
+    pub fn set_hwdec_mode(&mut self, mode: HwdecMode) {
+        self.hwdec_mode = mode;
+        self.persist();
+    }
+
+    pub fn set_hwdec_custom(&mut self, value: &str) {
+        self.hwdec_custom = value.to_owned();
+        self.persist();
+    }
+
+    /// The mpv `hwdec` value to use: `SYNC_RELAY_HWDEC` wins when set
+    /// (Dart `applyHwdecLive` and player start), else the setting's.
+    pub fn effective_hwdec(&self) -> String {
+        if let Ok(env) = std::env::var("SYNC_RELAY_HWDEC") {
+            if !env.trim().is_empty() {
+                return env.trim().to_owned();
+            }
+        }
+        self.hwdec_mode.value(&self.hwdec_custom)
+    }
+
+    pub fn set_shader_preset(&mut self, preset: ShaderPreset) {
+        self.shader_preset = preset;
+        self.persist();
+    }
+
+    pub fn set_shader_quality(&mut self, quality: ShaderQuality) {
+        self.shader_quality = quality;
+        self.persist();
+    }
+
+    pub fn set_custom_shaders(&mut self, paths: Vec<String>) {
+        self.custom_shaders = paths;
+        self.persist();
+    }
+
+    /// Add shader files not already listed (Dart `CustomShaderFiles._addFiles`).
+    pub fn add_custom_shaders(&mut self, paths: &[String]) {
+        let mut added = false;
+        for path in paths {
+            if !self.custom_shaders.contains(path) {
+                self.custom_shaders.push(path.clone());
+                added = true;
+            }
+        }
+        if added {
+            self.persist();
+        }
+    }
+
+    pub fn remove_custom_shader(&mut self, index: usize) {
+        if index < self.custom_shaders.len() {
+            self.custom_shaders.remove(index);
+            self.persist();
+        }
+    }
+
+    pub fn set_avatar_circle(&mut self, circle: bool) {
+        self.avatar_circle = circle;
+        self.persist();
+    }
+
+    pub fn set_wait_display(&mut self, display: WaitDisplay) {
+        self.wait_display = display;
+        self.persist();
+    }
+
+    pub fn set_badge_style(&mut self, style: BadgeStyle) {
+        self.badge_style = style;
+        self.persist();
+    }
+
+    pub fn set_avatar_overlap(&mut self, overlap: bool) {
+        self.avatar_overlap = Some(overlap);
+        self.persist();
+    }
+
+    /// Whether a row of avatars overlaps: the picked value, else the
+    /// shape's (circles overlap, rounded squares side by side).
+    pub fn overlap_avatars(&self) -> bool {
+        self.avatar_overlap.unwrap_or(self.avatar_circle)
+    }
+
+    pub fn set_brb_hold(&mut self, ms: i64) {
+        self.brb_hold_ms = ms.clamp(BRB_HOLD_RANGE.0, BRB_HOLD_RANGE.1);
+        self.persist();
+    }
+
+    pub fn set_continue_hold(&mut self, ms: i64) {
+        self.continue_hold_ms = ms.clamp(CONTINUE_HOLD_RANGE.0, CONTINUE_HOLD_RANGE.1);
+        self.persist();
+    }
+
+    /// The Space gesture's timings from these settings (the tap/words
+    /// constants stay Dart's).
+    pub fn space_timing(&self) -> SpaceTiming {
+        SpaceTiming {
+            brb_hold_ms: self.brb_hold_ms,
+            continue_hold_ms: self.continue_hold_ms,
+            ..SpaceTiming::default()
+        }
+    }
+
+    pub fn set_controls_skin(&mut self, skin: ControlsSkin) {
+        self.controls_skin = skin;
+        self.persist();
+    }
+
+    pub fn set_controls_size(&mut self, size: ControlsSize) {
+        self.controls_size = size;
+        self.persist();
+    }
+
+    pub fn set_control_shown(&mut self, control: OptionalControl, shown: bool) {
+        if shown {
+            self.hidden_controls.retain(|c| *c != control);
+        } else if !self.hidden_controls.contains(&control) {
+            self.hidden_controls.push(control);
+        }
+        self.persist();
+    }
+
+    pub fn set_progress_line(&mut self, on: bool) {
+        self.progress_line = on;
+        self.persist();
+    }
+
+    pub fn set_hide_re_releases(&mut self, on: bool) {
+        self.hide_re_releases = on;
+        self.persist();
+    }
+
+    pub fn set_share_diagnostics(&mut self, on: bool) {
+        self.share_diagnostics = on;
+        self.persist();
+    }
+
+    pub fn set_notify_style(&mut self, style: NotifyStyle) {
+        self.notify_style = style;
+        self.persist();
+    }
+
+    pub fn set_chat_popups(&mut self, mode: ChatPopups) {
+        self.chat_popups = mode;
+        self.persist();
+    }
+
+    pub fn set_notify_people(&mut self, on: bool) {
+        self.notify_people = on;
+        self.persist();
+    }
+
+    pub fn set_sound_volume(&mut self, value: f64) {
+        self.sound_volume = value.clamp(0.0, 1.0);
+        self.persist();
+    }
+
+    pub fn set_sound_on(&mut self, kind: &str, on: bool) {
+        if on {
+            self.sounds_off.retain(|k| k != kind);
+        } else if !self.sounds_off.iter().any(|k| k == kind) {
+            self.sounds_off.push(kind.to_owned());
+        }
+        self.persist();
+    }
+
+    pub fn sound_on(&self, kind: &str) -> bool {
+        !self.sounds_off.iter().any(|k| k == kind)
+    }
+
+    pub fn set_sound_preset(&mut self, preset: &str) {
+        self.sound_preset = preset.to_owned();
+        self.persist();
+    }
+
+    /// [preset] None: the sound follows the overall set again.
+    pub fn set_sound_preset_for(&mut self, kind: &str, preset: Option<&str>) {
+        match preset {
+            None => self.sound_preset_for.retain(|(k, _)| k != kind),
+            Some(preset) => {
+                if let Some(slot) = self.sound_preset_for.iter_mut().find(|(k, _)| k == kind) {
+                    slot.1 = preset.to_owned();
+                } else {
+                    self.sound_preset_for.push((kind.to_owned(), preset.to_owned()));
+                }
+            }
+        }
+        self.persist();
+    }
+
+    pub fn sound_preset_for_kind(&self, kind: &str) -> Option<&str> {
+        self.sound_preset_for
+            .iter()
+            .find(|(k, _)| k == kind)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn dismiss_welcome(&mut self) {
+        self.welcome_dismissed = true;
+        self.persist();
+    }
+
+    pub fn set_update_channel(&mut self, channel: &str) {
+        if channel == "dev" || channel == "stable" {
+            self.update_channel = channel.to_owned();
+            self.persist();
+        }
+    }
+
+    pub fn set_config_address(&mut self, url: &str) {
+        self.config_address = url.trim().to_owned();
+        self.persist();
+    }
+
+    /// Keeps [url] as the AnimeFlow address (a server offered it);
+    /// empty or the same changes nothing (Dart `rememberAnimeFlow`).
+    pub fn remember_anime_flow(&mut self, url: &str) {
+        let url = url.trim();
+        if url.is_empty() || url == self.anime_flow_address {
+            return;
+        }
+        self.anime_flow_address = url.to_owned();
+        self.persist();
+    }
+
+    pub fn set_host_port(&mut self, port: &str) {
+        self.host_port = port.trim().to_owned();
+        self.persist();
+    }
+
+    pub fn set_host_secret(&mut self, secret: &str) {
+        self.host_secret = secret.to_owned();
+        self.persist();
+    }
+
+    pub fn set_ytdlp_cookies_file(&mut self, path: &str) {
+        self.ytdlp_cookies_file = path.trim().to_owned();
+        self.persist();
+    }
+
+    pub fn set_ytdlp_cookies_browser(&mut self, browser: &str, profile: &str) {
+        self.ytdlp_cookies_browser = browser.trim().to_owned();
+        self.ytdlp_cookies_profile = profile.trim().to_owned();
+        self.persist();
+    }
+
+    pub fn clear_ytdlp_cookies(&mut self) {
+        self.ytdlp_cookies_file.clear();
+        self.ytdlp_cookies_browser.clear();
+        self.ytdlp_cookies_profile.clear();
+        self.persist();
+    }
+
+    // -- profile (identity.dart Profile) ------------------------------
+
+    /// Your display name (the connect form's name is the profile's).
+    /// Trims and caps at 32 chars (Dart's field maxLength); empty
+    /// changes nothing (Dart `setName` ignores empties). Returns
+    /// whether the stored name changed.
+    pub fn set_profile_name(&mut self, value: &str) -> bool {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let capped: String = trimmed.chars().take(32).collect();
+        if capped == self.name {
+            return false;
+        }
+        self.name = capped;
+        self.persist();
+        true
+    }
+
+    /// Your colour wire (`#rrggbb`); an invalid value changes nothing.
+    pub fn set_profile_color_wire(&mut self, wire: &str) -> bool {
+        let cleaned = clean_member_color(wire);
+        if cleaned.is_empty() || cleaned == self.profile_color {
+            return false;
+        }
+        self.profile_color = cleaned;
+        self.persist();
+        true
+    }
+
+    /// Store the avatar picture's base64 PNG ('' = none, as sent in
+    /// hello/profile updates).
+    pub fn set_avatar_b64(&mut self, b64: String) {
+        if b64 != self.avatar_png_b64 {
+            self.avatar_png_b64 = b64;
+            self.persist();
+        }
+    }
+
+    pub fn clear_avatar(&mut self) {
+        self.set_avatar_b64(String::new());
+    }
+
+    /// The avatar PNG bytes behind the stored base64, if any.
+    pub fn avatar_png_bytes(&self) -> Option<Vec<u8>> {
+        if self.avatar_png_b64.is_empty() {
+            None
+        } else {
+            base64_decode(&self.avatar_png_b64)
+        }
+    }
+
+    /// The vendored Anime4K files extracted beside the settings file
+    /// (`<data dir>/shaders/anime4k/`), mpv order for the current
+    /// preset+quality. Missing extractions are (re)written from the
+    /// bundled bytes; `None` dir (ephemeral) uses the temp dir.
+    pub fn anime4k_paths(&self) -> Vec<PathBuf> {
+        let files = starsync_core::settings_schema::anime4k_files(self.shader_preset, self.shader_quality);
+        let dir = self
+            .dir()
+            .map(|d| d.join("shaders").join("anime4k"))
+            .unwrap_or_else(|| std::env::temp_dir().join("starsync-shaders").join("anime4k"));
+        files
+            .iter()
+            .filter_map(|name| ensure_anime4k_file(&dir, name))
+            .collect()
+    }
+
     fn persist(&self) {
         let Some(path) = &self.path else { return };
         let Some(parent) = path.parent() else { return };
@@ -295,12 +993,78 @@ impl ConnectSettings {
                 escape(&link.title)
             ));
         }
+        let flag = |on: bool| if on { 1 } else { 0 };
         body.push_str(&format!(
             "auto-advance={}\nsharp-video={}\ntime-remaining={}\n",
-            if self.auto_advance { 1 } else { 0 },
-            if self.sharp_video { 1 } else { 0 },
-            if self.time_remaining { 1 } else { 0 },
+            flag(self.auto_advance),
+            flag(self.screen_res_video),
+            flag(self.time_remaining),
         ));
+        // The Dart schema keys (settings.dart), in Dart's declaration
+        // order where practical. Legacy keys above stay for downgrade
+        // readability; `screenResVideo` is authoritative on load.
+        body.push_str(&format!("schemaVersion={}\n", SETTINGS_FILE_VERSION));
+        body.push_str(&format!("playerVolume={}\n", self.player_volume));
+        body.push_str(&format!("subScale={}\n", self.sub_scale));
+        body.push_str(&format!("liftSubtitles={}\n", flag(self.lift_subtitles)));
+        body.push_str(&format!("screenResVideo={}\n", flag(self.screen_res_video)));
+        body.push_str(&format!("hwdecMode={}\n", self.hwdec_mode.wire()));
+        body.push_str(&format!("hwdecCustom={}\n", escape(&self.hwdec_custom)));
+        body.push_str(&format!("shaderPreset={}\n", self.shader_preset.wire()));
+        body.push_str(&format!("shaderQuality={}\n", self.shader_quality.wire()));
+        for shader in &self.custom_shaders {
+            body.push_str(&format!("customShaders={}\n", escape(shader)));
+        }
+        body.push_str(&format!(
+            "avatarShape={}\n",
+            if self.avatar_circle { "circle" } else { "rounded" }
+        ));
+        body.push_str(&format!("waitDisplay={}\n", self.wait_display.wire()));
+        body.push_str(&format!("badgeStyle={}\n", self.badge_style.wire()));
+        if let Some(overlap) = self.avatar_overlap {
+            body.push_str(&format!("avatarRow={}\n", if overlap { "overlap" } else { "side" }));
+        }
+        body.push_str(&format!("brbHoldMs={}\ncontinueHoldMs={}\n", self.brb_hold_ms, self.continue_hold_ms));
+        body.push_str(&format!("controlsSkin={}\n", self.controls_skin.wire()));
+        body.push_str(&format!("controlsSize={}\n", self.controls_size.wire()));
+        if !self.hidden_controls.is_empty() {
+            let names: Vec<&str> = self.hidden_controls.iter().map(|c| c.wire()).collect();
+            body.push_str(&format!("hiddenControls={}\n", names.join(",")));
+        }
+        body.push_str(&format!("hideReReleases={}\n", flag(self.hide_re_releases)));
+        body.push_str(&format!("progressLine={}\n", flag(self.progress_line)));
+        body.push_str(&format!("shareDiagnostics={}\n", flag(self.share_diagnostics)));
+        body.push_str(&format!("notifyStyle={}\n", self.notify_style.wire()));
+        body.push_str(&format!("danmakuStyle={}\n", escape(&self.danmaku_style)));
+        body.push_str(&format!("chatPopups={}\n", self.chat_popups.wire()));
+        body.push_str(&format!("notifyPeople={}\n", flag(self.notify_people)));
+        body.push_str(&format!("soundVolume={}\n", self.sound_volume));
+        if !self.sounds_off.is_empty() {
+            body.push_str(&format!("soundsOff={}\n", escape(&self.sounds_off.join(","))));
+        }
+        body.push_str(&format!("soundPreset={}\n", escape(&self.sound_preset)));
+        if !self.sound_preset_for.is_empty() {
+            let pairs: Vec<String> =
+                self.sound_preset_for.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            body.push_str(&format!("soundPresetFor={}\n", escape(&pairs.join(";"))));
+        }
+        body.push_str(&format!("welcomeDismissed={}\n", flag(self.welcome_dismissed)));
+        body.push_str(&format!("updateChannel={}\n", self.update_channel));
+        body.push_str(&format!("configAddress={}\n", escape(&self.config_address)));
+        body.push_str(&format!("animeFlowAddress={}\n", escape(&self.anime_flow_address)));
+        body.push_str(&format!("whatsNewSeen={}\n", escape(&self.whats_new_seen)));
+        body.push_str(&format!("whatsNewNotes={}\n", escape(&self.whats_new_notes)));
+        body.push_str(&format!("profileColor={}\n", escape(&self.profile_color)));
+        body.push_str(&format!("avatarPng={}\n", escape(&self.avatar_png_b64)));
+        body.push_str(&format!("hostPort={}\n", escape(&self.host_port)));
+        body.push_str(&format!("hostSecret={}\n", escape(&self.host_secret)));
+        body.push_str(&format!("ytdlpCookiesFile={}\n", escape(&self.ytdlp_cookies_file)));
+        body.push_str(&format!("ytdlpCookiesBrowser={}\n", escape(&self.ytdlp_cookies_browser)));
+        body.push_str(&format!("ytdlpCookiesProfile={}\n", escape(&self.ytdlp_cookies_profile)));
+        // Unknown keys, verbatim (forward compat).
+        for (key, raw) in &self.extra {
+            body.push_str(&format!("{key}={raw}\n"));
+        }
         let written = (|| -> std::io::Result<()> {
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create(true).truncate(true);
@@ -318,6 +1082,43 @@ impl ConnectSettings {
             let _ = std::fs::remove_file(&tmp);
         }
     }
+}
+
+/// The vendored Anime4K v4.0.1 files (MIT, bloc97 — see
+/// `src/assets/shaders/anime4k/LICENSE`, copied file-for-file from
+/// the Flutter app's assets), extracted on demand so mpv can read
+/// them by path.
+const ANIME4K_BUNDLED: &[(&str, &[u8])] = &[
+    ("Anime4K_AutoDownscalePre_x2.glsl", include_bytes!("../assets/shaders/anime4k/Anime4K_AutoDownscalePre_x2.glsl")),
+    ("Anime4K_AutoDownscalePre_x4.glsl", include_bytes!("../assets/shaders/anime4k/Anime4K_AutoDownscalePre_x4.glsl")),
+    ("Anime4K_Clamp_Highlights.glsl", include_bytes!("../assets/shaders/anime4k/Anime4K_Clamp_Highlights.glsl")),
+    ("Anime4K_Restore_CNN_M.glsl", include_bytes!("../assets/shaders/anime4k/Anime4K_Restore_CNN_M.glsl")),
+    ("Anime4K_Restore_CNN_S.glsl", include_bytes!("../assets/shaders/anime4k/Anime4K_Restore_CNN_S.glsl")),
+    ("Anime4K_Restore_CNN_Soft_M.glsl", include_bytes!("../assets/shaders/anime4k/Anime4K_Restore_CNN_Soft_M.glsl")),
+    ("Anime4K_Restore_CNN_Soft_S.glsl", include_bytes!("../assets/shaders/anime4k/Anime4K_Restore_CNN_Soft_S.glsl")),
+    ("Anime4K_Restore_CNN_Soft_VL.glsl", include_bytes!("../assets/shaders/anime4k/Anime4K_Restore_CNN_Soft_VL.glsl")),
+    ("Anime4K_Restore_CNN_VL.glsl", include_bytes!("../assets/shaders/anime4k/Anime4K_Restore_CNN_VL.glsl")),
+    ("Anime4K_Upscale_CNN_x2_M.glsl", include_bytes!("../assets/shaders/anime4k/Anime4K_Upscale_CNN_x2_M.glsl")),
+    ("Anime4K_Upscale_CNN_x2_S.glsl", include_bytes!("../assets/shaders/anime4k/Anime4K_Upscale_CNN_x2_S.glsl")),
+    ("Anime4K_Upscale_CNN_x2_VL.glsl", include_bytes!("../assets/shaders/anime4k/Anime4K_Upscale_CNN_x2_VL.glsl")),
+    ("Anime4K_Upscale_Denoise_CNN_x2_M.glsl", include_bytes!("../assets/shaders/anime4k/Anime4K_Upscale_Denoise_CNN_x2_M.glsl")),
+    ("Anime4K_Upscale_Denoise_CNN_x2_VL.glsl", include_bytes!("../assets/shaders/anime4k/Anime4K_Upscale_Denoise_CNN_x2_VL.glsl")),
+];
+
+/// Write bundled shader [name] into [dir] when missing (or size
+/// differs) and return its path; `None` for an unknown name (the
+/// closed set in `anime4k_files` never produces one).
+fn ensure_anime4k_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    let (_, bytes) = ANIME4K_BUNDLED.iter().find(|(n, _)| *n == name)?;
+    let path = dir.join(name);
+    let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64);
+    if !fresh {
+        if std::fs::create_dir_all(dir).is_err() {
+            return None;
+        }
+        std::fs::write(&path, bytes).ok()?;
+    }
+    Some(path)
 }
 
 pub(crate) fn escape(value: &str) -> String {
@@ -364,16 +1165,128 @@ pub(crate) fn unescape(value: &str) -> String {
     out
 }
 
+// -- base64 (avatar wire; no crate dependency for two call sites) ----
+
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(B64_ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { B64_ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64_ALPHABET[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some((byte - b'A') as u32),
+            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            b'=' => Some(0),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let pad = chunk.iter().filter(|b| **b == b'=').count();
+        let n = chunk
+            .iter()
+            .try_fold(0u32, |acc, b| value(*b).map(|v| (acc << 6) | v))?;
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+// -- avatar pipeline (widgets/avatar_pipeline.dart) -------------------
+
+/// Any image's bytes shrunk to fit 128x128 as base64 PNG; the Dart
+/// error strings, user-facing.
+pub fn encode_avatar_bytes(raw: &[u8]) -> Result<String, String> {
+    use image::ImageEncoder;
+    let decoded = image::load_from_memory(raw)
+        .map_err(|_| "could not read that image — pick a PNG, JPG or WebP photo".to_owned())?;
+    let resized = decoded.thumbnail(128, 128);
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(
+            resized.as_bytes(),
+            resized.width(),
+            resized.height(),
+            resized.color().into(),
+        )
+        .map_err(|_| "could not read that image — pick a PNG, JPG or WebP photo".to_owned())?;
+    let b64 = base64_encode(&png);
+    if b64.len() > starsync_core::constants::MAX_AVATAR_BYTES as usize {
+        return Err("that photo is still too large after shrinking — pick a smaller one".to_owned());
+    }
+    Ok(b64)
+}
+
+/// An image file shrunk to 128px as base64 PNG ('' for an empty
+/// path). The read is bounded (32 MiB+1): a picked photo is never
+/// near it, and an endless file must not grow without bound.
+pub fn encode_avatar_file(path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let file = std::fs::File::open(trimmed)
+        .map_err(|_| "avatar file not found — pick it again".to_owned())?;
+    let mut raw = Vec::new();
+    file.take(32 * 1024 * 1024 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| "could not read that avatar file — pick it again".to_owned())?;
+    if raw.is_empty() {
+        return Err("that avatar file is empty — pick a PNG, JPG or WebP photo".to_owned());
+    }
+    encode_avatar_bytes(&raw)
+}
+
+/// The profile's PNG as sent to the server: as is when it fits the
+/// cap, else shrunk like [encode_avatar_bytes] (`avatarWireBase64`).
+pub fn avatar_wire_base64(png: &[u8]) -> Result<String, String> {
+    let b64 = base64_encode(png);
+    if b64.len() <= starsync_core::constants::MAX_AVATAR_BYTES as usize {
+        Ok(b64)
+    } else {
+        encode_avatar_bytes(png)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use starsync_core::constants::MAX_AVATAR_BYTES;
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("starsync-settings-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
 
     #[test]
     fn settings_round_trip_cap_and_dedup() {
-        let dir = std::env::temp_dir().join(format!(
-            "starsync-settings-test-{}",
-            std::process::id()
-        ));
+        let dir = test_dir("roundtrip");
         let path = dir.join("settings.txt");
         let mut s = ConnectSettings::load(path.clone());
         s.record("Bob", "example.org:8080", "pw\ttab=%x");
@@ -407,10 +1320,7 @@ mod tests {
 
     #[test]
     fn folders_and_recent_files_round_trip_dedup_and_cap() {
-        let dir = std::env::temp_dir().join(format!(
-            "starsync-settings-files-{}",
-            std::process::id()
-        ));
+        let dir = test_dir("files");
         let path = dir.join("settings.txt");
         let mut s = ConnectSettings::load(path.clone());
         s.add_folder("/lib/Anime");
@@ -447,5 +1357,261 @@ mod tests {
         for value in ["", "plain", "a%b", "tab\there", "nl\nhere", "%09"] {
             assert_eq!(unescape(&escape(value)), value);
         }
+    }
+
+    #[test]
+    fn schema_defaults_match_dart() {
+        let s = ConnectSettings::ephemeral();
+        assert!(s.auto_advance);
+        assert_eq!(s.player_volume, 100.0);
+        assert_eq!(s.sub_scale, 1.0);
+        assert!(!s.lift_subtitles);
+        assert!(s.screen_res_video, "Dart screenResVideo defaults on");
+        assert_eq!(s.hwdec_mode, HwdecMode::Auto);
+        assert_eq!(s.shader_preset, ShaderPreset::Off);
+        assert_eq!(s.shader_quality, ShaderQuality::Hq);
+        assert!(!s.avatar_circle);
+        assert_eq!(s.wait_display, WaitDisplay::Pill);
+        assert_eq!(s.badge_style, BadgeStyle::Icons);
+        assert_eq!(s.avatar_overlap, None);
+        assert!(!s.overlap_avatars(), "rounded squares sit side by side");
+        assert_eq!(s.brb_hold_ms, 600);
+        assert_eq!(s.continue_hold_ms, 2000);
+        assert_eq!(s.controls_skin, ControlsSkin::Minimal, "flagged: Dart defaults Standard");
+        assert_eq!(s.controls_size, ControlsSize::Normal);
+        assert!(s.progress_line);
+        assert!(s.hide_re_releases);
+        assert!(s.share_diagnostics);
+        assert_eq!(s.notify_style, NotifyStyle::Toasts);
+        assert_eq!(s.chat_popups, ChatPopups::All);
+        assert!(!s.notify_people);
+        assert_eq!(s.sound_volume, 1.0);
+        assert_eq!(s.sound_preset, "cosmic");
+        assert_eq!(s.update_channel, "dev", "0.1.0-rune is a test build");
+        assert_eq!(s.profile_color, "#673ab7");
+        assert_eq!(s.host_port, "8080");
+        let timing = s.space_timing();
+        assert_eq!((timing.brb_hold_ms, timing.continue_hold_ms, timing.tap_max_ms), (600, 2000, 300));
+    }
+
+    #[test]
+    fn schema_round_trip_and_clamps() {
+        let dir = test_dir("schema");
+        let path = dir.join("settings.txt");
+        let mut s = ConnectSettings::load(path.clone());
+        s.set_player_volume(137.5);
+        s.set_sub_scale(5.0);
+        assert_eq!(s.sub_scale, 2.0, "sub-scale clamped to Dart's range");
+        s.set_sub_scale(1.25);
+        s.set_lift_subtitles(true);
+        s.set_screen_res_video(false);
+        s.set_hwdec_mode(HwdecMode::Custom);
+        s.set_hwdec_custom("vaapi");
+        s.set_shader_preset(ShaderPreset::Bb);
+        s.set_shader_quality(ShaderQuality::Fast);
+        s.add_custom_shaders(&["/x/a.glsl".to_owned(), "/x/b.hook".to_owned(), "/x/a.glsl".to_owned()]);
+        s.set_avatar_circle(true);
+        s.set_badge_style(BadgeStyle::Words);
+        s.set_avatar_overlap(false);
+        s.set_brb_hold(10_000);
+        s.set_continue_hold(0);
+        s.set_wait_display(WaitDisplay::FadingCard);
+        s.set_controls_size(ControlsSize::Large);
+        s.set_control_shown(OptionalControl::Chat, false);
+        s.set_progress_line(false);
+        s.set_notify_style(NotifyStyle::Danmaku);
+        s.set_chat_popups(ChatPopups::Paused);
+        s.set_notify_people(true);
+        s.set_sound_volume(0.25);
+        s.set_sound_on("join", false);
+        s.set_sound_preset("abyss");
+        s.set_sound_preset_for("nudge", Some("woodAndGlass"));
+        s.set_update_channel("stable");
+        s.set_config_address("https://cfg.example/x.json");
+        s.set_profile_color_wire("#E91E63");
+        s.set_avatar_b64("aGVsbG8=".to_owned());
+        s.set_host_port("9090");
+        s.set_host_secret("s3cret");
+
+        let r = ConnectSettings::load(path.clone());
+        assert_eq!(r.player_volume, 137.5);
+        assert_eq!(r.sub_scale, 1.25);
+        assert!(r.lift_subtitles);
+        assert!(!r.screen_res_video);
+        assert_eq!(r.hwdec_mode, HwdecMode::Custom);
+        assert_eq!(r.effective_hwdec(), "vaapi");
+        assert_eq!(r.shader_preset, ShaderPreset::Bb);
+        assert_eq!(r.shader_quality, ShaderQuality::Fast);
+        assert_eq!(r.custom_shaders, ["/x/a.glsl", "/x/b.hook"]);
+        assert!(r.avatar_circle);
+        assert_eq!(r.badge_style, BadgeStyle::Words);
+        assert_eq!(r.avatar_overlap, Some(false));
+        assert!(!r.overlap_avatars());
+        assert_eq!(r.brb_hold_ms, 800, "clamped to range max");
+        assert_eq!(r.continue_hold_ms, 1500, "clamped to range min");
+        assert_eq!(r.wait_display, WaitDisplay::FadingCard);
+        assert_eq!(r.controls_size, ControlsSize::Large);
+        assert_eq!(r.hidden_controls, [OptionalControl::Chat]);
+        assert!(!r.progress_line);
+        assert_eq!(r.notify_style, NotifyStyle::Danmaku);
+        assert_eq!(r.chat_popups, ChatPopups::Paused);
+        assert!(r.notify_people);
+        assert_eq!(r.sound_volume, 0.25);
+        assert!(!r.sound_on("join"));
+        assert!(r.sound_on("leave"));
+        assert_eq!(r.sound_preset, "abyss");
+        assert_eq!(r.sound_preset_for_kind("nudge"), Some("woodAndGlass"));
+        assert_eq!(r.sound_preset_for_kind("join"), None);
+        assert_eq!(r.update_channel, "stable");
+        assert_eq!(r.config_address, "https://cfg.example/x.json");
+        assert_eq!(r.profile_color, "#e91e63");
+        assert_eq!(r.avatar_png_b64, "aGVsbG8=");
+        assert_eq!(r.avatar_png_bytes().as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(r.host_port, "9090");
+        assert_eq!(r.host_secret, "s3cret");
+        // Clearing the per-sound preset returns to the overall set.
+        let mut r2 = r;
+        r2.set_sound_preset_for("nudge", None);
+        assert_eq!(r2.sound_preset_for_kind("nudge"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_from_pre_schema_shape_and_unknown_keys_preserved() {
+        let dir = test_dir("migrate");
+        let path = dir.join("settings.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        // The pre-8a file shape (what the shell/local slices wrote),
+        // plus a future key this build must not drop.
+        std::fs::write(
+            &path,
+            "name=Bob\naddress=example.org:9000\npassword=pw\nrecent=Bob\texample.org:9000\tpw\n\
+             auto-advance=0\nsharp-video=1\ntime-remaining=1\nfutureKey=hello%25world\nanotherFuture=x\ty\n",
+        )
+        .unwrap();
+        let mut s = ConnectSettings::load(path.clone());
+        assert_eq!(s.name, "Bob");
+        assert!(!s.auto_advance);
+        assert!(s.screen_res_video, "legacy sharp-video=1 migrates");
+        assert!(s.time_remaining);
+        assert_eq!(s.recents.len(), 1);
+        // Saving (any setter) keeps the unknown keys verbatim.
+        s.set_progress_line(false);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("futureKey=hello%25world\n"), "unknown key verbatim:\n{text}");
+        assert!(text.contains("anotherFuture=x\ty\n"), "raw tab preserved:\n{text}");
+        assert!(text.contains("screenResVideo=1\n"));
+        let again = ConnectSettings::load(path.clone());
+        assert_eq!(again.extra, s.extra);
+        assert_eq!(again.extra.len(), 2);
+
+        // sharp-video=0 migrates to capped (the old Rust default).
+        std::fs::write(&path, "sharp-video=0\n").unwrap();
+        assert!(!ConnectSettings::load(path.clone()).screen_res_video);
+        // No sharp key at all: Dart's default (on).
+        std::fs::write(&path, "name=Bob\n").unwrap();
+        assert!(ConnectSettings::load(path.clone()).screen_res_video);
+        // The schema key beats the legacy one when both are present.
+        std::fs::write(&path, "sharp-video=0\nscreenResVideo=1\n").unwrap();
+        assert!(ConnectSettings::load(path).screen_res_video);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_setters_trim_cap_and_validate() {
+        let mut s = ConnectSettings::ephemeral();
+        assert!(s.set_profile_name("  Alice Liddell  "));
+        assert_eq!(s.name, "Alice Liddell");
+        assert!(!s.set_profile_name(""), "empty ignored like Dart");
+        assert!(!s.set_profile_name("Alice Liddell"), "unchanged is a no-op");
+        let long = "x".repeat(40);
+        assert!(s.set_profile_name(&long));
+        assert_eq!(s.name.chars().count(), 32);
+        assert!(s.set_profile_color_wire("#00FF00"));
+        assert_eq!(s.profile_color, "#00ff00");
+        assert!(!s.set_profile_color_wire("not-a-color"));
+        assert_eq!(s.profile_color, "#00ff00", "invalid keeps the old colour");
+        assert!(!s.set_profile_color_wire(""));
+    }
+
+    #[test]
+    fn base64_round_trips() {
+        for raw in [&b""[..], b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar", &[0u8, 255, 128, 7][..]] {
+            assert_eq!(base64_decode(&base64_encode(raw)).as_deref(), Some(raw), "{raw:?}");
+        }
+        assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+        assert_eq!(base64_decode("aGVsbG8="), Some(b"hello".to_vec()));
+        assert_eq!(base64_decode("aGVsbG8"), None, "missing padding rejected");
+        assert_eq!(base64_decode("!!!!"), None);
+    }
+
+    fn png_bytes(width: u32, height: u32, pixel: (u8, u8, u8, u8)) -> Vec<u8> {
+        use image::ImageEncoder;
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba([pixel.0, pixel.1, pixel.2, pixel.3]));
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut out)
+            .write_image(img.as_raw(), width, height, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn avatar_pipeline_downscales_caps_and_errors_like_dart() {
+        // A 512x256 photo shrinks to fit 128x128 as PNG (magic bytes).
+        let b64 = encode_avatar_bytes(&png_bytes(512, 256, (200, 30, 90, 255))).unwrap();
+        let png = base64_decode(&b64).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "PNG magic");
+        let decoded = image::load_from_memory(&png).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (128, 64));
+        assert!(b64.len() <= MAX_AVATAR_BYTES as usize);
+
+        // The cap constant is Dart's 256 KiB of base64.
+        assert_eq!(MAX_AVATAR_BYTES, 256 * 1024);
+
+        // Non-image and empty inputs carry Dart's messages.
+        assert_eq!(
+            encode_avatar_bytes(b"not an image").unwrap_err(),
+            "could not read that image — pick a PNG, JPG or WebP photo"
+        );
+        assert_eq!(encode_avatar_file("").unwrap(), "");
+        assert_eq!(
+            encode_avatar_file("/nonexistent/starsync-avatar.png").unwrap_err(),
+            "avatar file not found — pick it again"
+        );
+        let dir = test_dir("avatarfile");
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            encode_avatar_file(empty.to_str().unwrap()).unwrap_err(),
+            "that avatar file is empty — pick a PNG, JPG or WebP photo"
+        );
+        let good = dir.join("me.png");
+        std::fs::write(&good, png_bytes(64, 64, (10, 20, 30, 255))).unwrap();
+        let from_file = encode_avatar_file(good.to_str().unwrap()).unwrap();
+        assert!(from_file.starts_with("iVBOR"), "small PNG stays under the cap as-is");
+
+        // avatar_wire_base64: as-is under the cap (the cropped PNG).
+        let small = png_bytes(32, 32, (1, 2, 3, 255));
+        let wire = avatar_wire_base64(&small).unwrap();
+        assert_eq!(base64_decode(&wire).unwrap(), small);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anime4k_extraction_writes_the_bundled_set() {
+        // Every name in Dart's file lists is bundled here (14 files).
+        let dir = test_dir("shaders");
+        for name in starsync_core::settings_schema::anime4k_all_files() {
+            let path = ensure_anime4k_file(&dir, name).unwrap_or_else(|| panic!("{name} bundled"));
+            assert!(path.is_file(), "{name} extracted");
+            assert!(path.metadata().unwrap().len() > 0);
+        }
+        // Re-extraction is a no-op (same size kept).
+        let before = std::fs::read(dir.join("Anime4K_Clamp_Highlights.glsl")).unwrap();
+        ensure_anime4k_file(&dir, "Anime4K_Clamp_Highlights.glsl").unwrap();
+        assert_eq!(std::fs::read(dir.join("Anime4K_Clamp_Highlights.glsl")).unwrap(), before);
+        assert!(ensure_anime4k_file(&dir, "Nope.glsl").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

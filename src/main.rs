@@ -205,7 +205,10 @@ fn setup(s: &mut State, waker: Waker) {
         let options = SessionOptions { audio, live: false };
         match Session::open_exported(source, Vec::new(), target, waker.clone(), options) {
             Ok(mut session) => {
-                session.set_render_cap(!s.settings.sharp_video);
+                session.set_render_cap(!s.settings.screen_res_video);
+                session.set_sub_scale(s.settings.sub_scale);
+                session.set_hwdec(&s.settings.effective_hwdec());
+                session.set_glsl_shaders(&state::glsl_shaders_value(&s.settings));
                 session.set_volume(s.volume);
                 session.set_muted(s.muted);
                 session.set_rate(s.rate);
@@ -354,6 +357,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         );
         let mut session_slot = s.session.take();
         let mut out_msgs: Vec<starsync_core::ClientMsg> = std::mem::take(&mut s.pending_out);
+        let sub_pos_now = s.current_sub_pos();
         let drain_changed;
         {
             // Disjoint field borrows: the sink holds the opener while
@@ -381,8 +385,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 target,
                 waker: waker.clone(),
                 audio: *audio,
-                sharp: s.settings.sharp_video,
+                sharp: s.settings.screen_res_video,
                 live: false,
+                sub_scale: s.settings.sub_scale,
+                hwdec: s.settings.effective_hwdec(),
+                glsl_shaders: state::glsl_shaders_value(&s.settings),
             };
             let mut sink = SessionSink::new(backend, &mut **opener, jellyfin.as_mut());
             // The dialled endpoint feeds the viewer plan (/m/, /j/,
@@ -415,6 +422,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     session.set_volume(s.volume);
                     session.set_muted(s.muted);
                     session.set_rate(s.rate);
+                    session.set_sub_pos(sub_pos_now);
                 }
             }
             apply_intents(conn, &mut **link, tick_intents);
@@ -1100,9 +1108,9 @@ mod tests {
         // Player panel + sharp-video toggle.
         tap(&mut rt, "control-settings");
         assert!(rt.find("player-panel").is_some(), "panel mounted");
-        assert!(!rt.state.settings.sharp_video);
+        assert!(rt.state.settings.screen_res_video, "Dart default: screen-res on");
         tap(&mut rt, "panel-sharp-video");
-        assert!(rt.state.settings.sharp_video, "sharp toggle persisted in settings");
+        assert!(!rt.state.settings.screen_res_video, "sharp toggle persisted in settings");
         tap(&mut rt, "control-settings");
         assert!(!rt.state.player_panel_open, "gear closes the panel");
     }

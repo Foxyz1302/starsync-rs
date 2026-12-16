@@ -1691,6 +1691,43 @@ impl Coordinator {
         }
     }
 
+    /// A mid-session profile change (Dart `ProfileIntent` via
+    /// `Profile.push`, identity.dart:117-120+182-215): absent keeps
+    /// the old value; `""` avatar/colour clears it. The shapes are
+    /// normalized here so every caller agrees: the name is trimmed
+    /// and capped at 32 chars (empty becomes "unchanged" — Dart's
+    /// `setName` never pushes an empty name); the colour is cleaned
+    /// with `clean_member_color`, so `""` or anything invalid clears
+    /// it; the avatar goes out as given (the caller owns the base64
+    /// cap, `avatarWireBase64`). Nothing to change: no frame.
+    pub fn profile_intent(
+        &mut self,
+        name: Option<&str>,
+        avatar: Option<&str>,
+        color: Option<&str>,
+    ) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        let name = name.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.chars().take(32).collect::<String>())
+            }
+        });
+        let avatar = avatar.map(str::to_owned);
+        let color = color.map(|raw| starsync_core::protocol::clean_member_color(raw));
+        if name.is_none() && avatar.is_none() && color.is_none() {
+            return Vec::new();
+        }
+        vec![ClientMsg::Profile(starsync_core::ProfileIntent {
+            name,
+            avatar,
+            color,
+            extra: Default::default(),
+        })]
+    }
+
     /// Chat out (Dart `sendChat`, :1498-1505): blanks dropped, cut at
     /// 500 characters (`MAX_CHAT_LENGTH`).
     pub fn send_chat(&mut self, text: &str) -> Vec<starsync_core::ClientMsg> {
@@ -2904,6 +2941,59 @@ mod tests {
             other => panic!("expected chat, got {other:?}"),
         }
         assert!(c.send_chat("   ").is_empty(), "blank chat dropped");
+    }
+
+    #[test]
+    fn profile_intent_shapes_clear_and_cap_like_dart() {
+        let mut c = Coordinator::new();
+        // Nothing to change: no frame.
+        assert!(c.profile_intent(None, None, None).is_empty());
+        assert!(c.profile_intent(Some("   "), None, None).is_empty(), "blank name is unchanged");
+        // Name trimmed and capped at 32 chars.
+        let out = c.profile_intent(Some(&format!("  {}  ", "x".repeat(40))), None, None);
+        match &out[0] {
+            ClientMsg::Profile(p) => {
+                assert_eq!(p.name.as_deref().unwrap().chars().count(), 32);
+                assert!(p.avatar.is_none() && p.color.is_none());
+            }
+            other => panic!("expected profile, got {other:?}"),
+        }
+        // Avatar "" clears; a base64 payload goes out as given.
+        let out = c.profile_intent(None, Some(""), None);
+        match &out[0] {
+            ClientMsg::Profile(p) => assert_eq!(p.avatar.as_deref(), Some("")),
+            other => panic!("expected profile, got {other:?}"),
+        }
+        let out = c.profile_intent(None, Some("aGVsbG8="), None);
+        match &out[0] {
+            ClientMsg::Profile(p) => assert_eq!(p.avatar.as_deref(), Some("aGVsbG8=")),
+            other => panic!("expected profile, got {other:?}"),
+        }
+        // Colour cleaned: valid wire form, uppercase folded.
+        let out = c.profile_intent(None, None, Some("#E91E63"));
+        match &out[0] {
+            ClientMsg::Profile(p) => assert_eq!(p.color.as_deref(), Some("#e91e63")),
+            other => panic!("expected profile, got {other:?}"),
+        }
+        // Colour "" or invalid clears (cleanMemberColor -> "").
+        for bad in ["", "pink", "#12345", "#gggggg"] {
+            let out = c.profile_intent(None, None, Some(bad));
+            match &out[0] {
+                ClientMsg::Profile(p) => assert_eq!(p.color.as_deref(), Some(""), "{bad} clears"),
+                other => panic!("expected profile, got {other:?}"),
+            }
+        }
+        // All three at once ride one frame.
+        let out = c.profile_intent(Some("Bob"), Some(""), Some("#673ab7"));
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            ClientMsg::Profile(p) => {
+                assert_eq!(p.name.as_deref(), Some("Bob"));
+                assert_eq!(p.avatar.as_deref(), Some(""));
+                assert_eq!(p.color.as_deref(), Some("#673ab7"));
+            }
+            other => panic!("expected profile, got {other:?}"),
+        }
     }
 
     #[test]

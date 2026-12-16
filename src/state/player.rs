@@ -732,7 +732,7 @@ impl State {
 
     /// Sharp video toggle (Dart `ScreenResSetting`): persisted,
     /// applied to the live session's render cap.
-    pub(crate) fn set_sharp_video(&mut self, on: bool) {
+    pub(crate) fn set_screen_res_video(&mut self, on: bool) {
         let (auto, remaining) = (self.settings.auto_advance, self.settings.time_remaining);
         self.settings.set_player_toggles(auto, on, remaining);
         if let Some(session) = &mut self.session {
@@ -742,7 +742,7 @@ impl State {
 
     /// The timeline clock toggle (elapsed <-> remaining), persisted.
     pub(crate) fn toggle_time_remaining(&mut self) {
-        let (auto, sharp) = (self.settings.auto_advance, self.settings.sharp_video);
+        let (auto, sharp) = (self.settings.auto_advance, self.settings.screen_res_video);
         let remaining = !self.settings.time_remaining;
         self.settings.set_player_toggles(auto, sharp, remaining);
     }

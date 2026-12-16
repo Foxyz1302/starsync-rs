@@ -395,6 +395,32 @@ impl Session {
         }
     }
 
+    /// Subtitle size (mpv `sub-scale`, 1 = as the file has them):
+    /// applies live and to each new player (Dart `SubScaleSetting`).
+    pub fn set_sub_scale(&self, scale: f64) {
+        self.set_property_str("sub-scale", &format!("{scale}"));
+    }
+
+    /// The decoder choice (mpv `hwdec`): switches decoders on the
+    /// fly (Dart `applyHwdecLive`); also the open-time value the app
+    /// puts on a fresh session.
+    pub fn set_hwdec(&self, hwdec: &str) {
+        self.set_property_str("hwdec", hwdec);
+    }
+
+    /// Bottom-subtitle lift (mpv `sub-pos`, 100 = the file's own
+    /// placement; Dart `SubtitleLifter`): lines move up over the
+    /// control bar while it is up.
+    pub fn set_sub_pos(&self, pos: f64) {
+        self.set_property_str("sub-pos", &format!("{pos:.2}"));
+    }
+
+    /// The upscaling shaders (mpv `glsl-shaders`): the joined path
+    /// list, '' for off (Dart `applyShaders`).
+    pub fn set_glsl_shaders(&self, shaders: &str) {
+        self.set_property_str("glsl-shaders", shaders);
+    }
+
     /// The source this session opened (load string + headers), for
     /// consumers that must re-read or reopen it (a live playlist's
     /// window; Dart `_MkPlayer._lastOpen`).
@@ -759,6 +785,14 @@ mod tests {
         );
         // hwdec-current readback path works (empty for rawvideo).
         let _ = session.hwdec_current();
+        // The settings property wrappers apply without erroring the
+        // session (sub-scale/hwdec/sub-pos/glsl-shaders round-trips).
+        session.set_sub_scale(1.5);
+        session.set_hwdec("no");
+        session.set_sub_pos(85.0);
+        session.set_glsl_shaders("");
+        session.poll();
+        assert!(session.take_error().is_none(), "property setters must not error");
         let _ = std::fs::remove_file(&clip);
     }
 

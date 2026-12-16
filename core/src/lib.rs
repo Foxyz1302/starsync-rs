@@ -19,6 +19,7 @@ pub mod media_plan;
 pub mod presence;
 pub mod relay;
 pub mod protocol;
+pub mod settings_schema;
 pub mod space_gesture;
 pub mod state_diff;
 pub mod sync_rules;
@@ -29,6 +30,11 @@ pub mod whats_next;
 pub mod yt_dlp;
 
 pub use clock_sync::ClockSync;
+pub use settings_schema::{
+    ANIME4K_VERSION, BadgeStyle, ChatPopups, ControlsSize, ControlsSkin, HwdecMode, NotifyStyle,
+    OptionalControl, ShaderPreset, ShaderQuality, WaitDisplay, anime4k_all_files, anime4k_files,
+    auto_hwdec, color_from_hex, join_shader_paths, shader_label, shader_list_matches, subtitle_lift_pos,
+};
 pub use invite::InviteLink;
 pub use presence::{Presence, PresencePolicy, PresenceReason, Purpose};
 pub use space_gesture::{HoldKind, HoldView, SpaceAction, SpaceGesture, SpaceTiming};
