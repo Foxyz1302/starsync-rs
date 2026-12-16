@@ -456,6 +456,9 @@ impl Coordinator {
                     can_resolve_pages: self.can_resolve_pages,
                     // Own-account Jellyfin is the Jellyfin slice's.
                     own_jellyfin: &|_| false,
+                    // Origins land with the relay-source wiring below in
+                    // this slice; until then none is claimed.
+                    origin: None,
                 });
                 let is_opened = self.opened_media_id == Some(state.media_id);
                 let open_url: Option<String> = match &plan {

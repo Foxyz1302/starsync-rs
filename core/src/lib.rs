@@ -47,8 +47,13 @@ pub use protocol::{
     QueueAdvance, QueueIntent, RelayTrackSpec, ReportMessage, SeekIntent, ServerMsg,
     StateBroadcast, SwapIntent, SwapRestore, User, WelcomeMessage,
 };
-pub use media_plan::{ServerEndpoint, ViewerPlanInput, ViewerSource, plan_viewer_media, relay_waits_for_source};
+pub use media_plan::{
+    LinkTrackSource, MediaOrigin, ServerEndpoint, SwapDecision, ViewerPlanInput, ViewerSource,
+    alone_in, file_swap_decision, link_swap_decision, plan_viewer_media, relay_waits_for_source,
+};
 pub use relay::{
-    DEFAULT_SID, encode_component, hosted_file_url, jellyfin_relay_url, relay_track_url,
-    relay_url, relay_url_name, relay_viewer_url,
+    DEFAULT_SID, RELAY_STOP_CODES, SourceFrame, SourceInfo, SourceTrackInfo, decode_binary_frame,
+    encode_binary_frame, encode_component, hosted_file_url, is_relay_stop_code, jellyfin_relay_url,
+    parse_source_frame, relay_track_url, relay_url, relay_url_name, relay_viewer_url,
+    source_frame_json, source_frame_text,
 };
