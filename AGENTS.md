@@ -82,6 +82,21 @@ is a later decision, not MVP scope.
 
 ## Commands
 
+- Build/test via the guard script (encodes the OOM rules: `-j2`,
+  shared target dir on tmpfs, RAM floor check): `scripts/cargo.sh test`,
+  `scripts/cargo.sh test -p starsync-core`. Direct `cargo` must keep
+  the same env: `CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=/tmp/opencode/starsync-gpu-target`.
+  Check `free -h` before builds; sequential builds only (this machine:
+  31G RAM, no swap, heavy desktop baseline — parallel builds OOMed
+  twice, killing the opencode daemon).
+- Session start / crash recovery: `git worktree list`,
+  `git log --all --oneline -15`, `git status` per worktree,
+  `free -h`. State lives in git, not agent memory.
+- Orchestrator loop: on subagent/shell completion — review diff, run
+  scoped tests, merge if green, prune worktree, launch next slice
+  from `docs/ROADMAP.md`. Stop only for owner decisions/verification,
+  repeated infra failure, or queue exhaustion. Commit early/often
+  (OOM safety); agents commit on their slice branch, never push.
 - Run (desktop): `cargo run`
 - Test: `cargo test` (headless `Runtime` tests — no window needed)
 - Headless proof (debug build): `cargo run -- --snap <png> --tree <json> --realtime`

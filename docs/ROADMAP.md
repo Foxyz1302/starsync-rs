@@ -1,0 +1,85 @@
+# Roadmap — slice queue (living document)
+
+How to use: orchestrator works this queue top-down. On any subagent or
+shell completion: review diff → run scoped tests → merge if green →
+prune worktree → launch next slice. Stop only for owner decisions,
+owner-only verification (windowed runs), repeated infra failure, or
+queue exhaustion. Agents state this loop is already in effect; this
+file is the durable copy so a fresh/crashed session resumes without
+being re-told.
+
+## Done
+
+- Skeleton + workspace (`core/`, `vendor/mpv-engine`, pin in root
+  `Cargo.toml` `[workspace.dependencies]`).
+- `starsync-core`: proto-17 wire protocol, clock sync, presence,
+  invite links, time parser, StateDiff, sync rules, user-seek gate,
+  watch-session, whats-next, space gesture. (98→104 tests)
+- Wire fixtures captured from the real Dart server (`fixtures/wire/`).
+- Player: `shared/mpv-session` — GPU-exported DMA-BUF primary
+  (`hwdec: nvdec` on this box), software fallback, silent mode
+  (`ao=null` + `config=no` in tests/headless).
+- Connection/coordinator: tungstenite transport, Connection state
+  machine, identity store, /health gate, coordinator ↔ player-sink,
+  auto-join via env/invite argv. Live join vs Dart server verified.
+
+## In flight
+
+- Session UI (`feat/session-ui`): `state/`+`view/` restructure, home/
+  connect screen, party strip, seek bar, chat panel, Space key
+  hookup, minimal change-video URL swap.
+
+## Queue (in order)
+
+1. **Media sources — links:** yt-dlp subprocess resolution (port
+   `link_probe`/`yt_dlp` behavior: stream URLs, EDL video+audio,
+   headers/cookies), page-link swaps end-to-end.
+2. **Media sources — relay viewer:** open `/r/` relayed media
+   (single-file first; tracks/pieces after), `/j/` Jellyfin-relay and
+   `/m/` hosted-file URLs as plain opens.
+3. **Media sources — relay source:** this client serving its file/
+   link/Jellyfin item through the server buffer (source channel,
+   pull protocol, read-once local opener).
+4. **Jellyfin client:** accounts (sign-in, token storage 0600),
+   browse/search minimal, own-account direct play, watched-progress
+   reporting, Jellyfin-link → ref conversion.
+5. **Local library:** folder scan, thumbnails, episode grouping/next
+   (port `local_library`/`release_name` basics), file swap via relay
+   source from slice 3.
+6. **Queue/Up Next full:** queue UI, countdown display, performer
+   wiring (core rules done), Skip OP/ED (chapters + Jellyfin segments
+   when present), auto-next toggle.
+7. **Live streams:** LiveFollow port (`live_follow.dart`), LIVE/behind
+   UI, Go-live, rewind-within-common-window seeks.
+8. **Settings + profile + polish:** settings pages, avatar/color
+   profile, leaf-ui toasts extraction, screenshots (S / Shift+S),
+   AFK/minimized presence automation, diagnostics copy/share,
+   shortcut completeness vs GUIDE.
+9. **Packaging (Linux):** desktop entry + icon, `starsync://` scheme
+   handler, single-instance forwarding (std file lock + local
+   socket), clipboard invite offers.
+10. **Windows:** mpv-session shared-texture export backend, Windows
+    paths/packaging (libmpv bundled). After Linux MVP parity.
+11. **Android:** only after 1:1 desktop parity, and only once the
+    upstream blank-render blocker (#8604) is resolved or pin falls
+    back per AGENTS.md.
+
+## Owner-only gates
+
+- Windowed smoke test: real playback with sound, fullscreen,
+  sustained movie-length session, subtitle/audio track switching.
+- Perf measurement: CPU/GPU/RAM/VRAM at 1080p and 4K fullscreen;
+  decide render-size cap policy (currently runebooru's 1080p cap).
+- Non-NVIDIA GPU check: Intel/AMD exported-modifier behavior
+  (SCANOUT preference is NVIDIA/Pascal evidence only; generalization
+  path in `docs/notes/gpu-export-vendor-patches.md`).
+- Decisions flagged during slices (e.g. embedded "your server"
+  hosting post-MVP, updater story).
+
+## Research follow-ups (adopt at consuming slice)
+
+From `docs/notes/2026-12-16-rust-libs-net.md` (+ media when landed):
+ureq for HTTP/Jellyfin, fastrand for IDs/jitter, `dirs` when settings
+paths land, `tracing`+appender when logging lands, std
+`File::try_lock` for single-instance, `url` crate if parsing
+outgrows invite links. Chrono is deprecated — do not adopt.
