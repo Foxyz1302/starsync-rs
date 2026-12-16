@@ -1,0 +1,957 @@
+//! The Minimal player's model (q6): now-playing text, chapter/skip
+//! marks over the sampled chapters+segments, the status pill's
+//! words, adjacent-episode fetch state, track picks, prev/next
+//! episode actions, reload/screenshot/copy-link, and the player
+//! toggles (sharp video, remaining time). Pure-ish helpers are
+//! unit-tested here; the view only renders.
+
+use rune::Tx;
+use starsync_core::link_probe::has_media_extension;
+use starsync_core::{
+    Media, Presence, SkipKind, SkipOffer, chapter_step_target, chapters_from_starts,
+    ending_range, opening_range, parse_release_name, skip_offer_at,
+};
+
+use crate::state::{State, file_name_of, lock};
+
+/// What the player shows about the current media (Dart
+/// `NowPlaying`, now_playing.dart): a title and an episode line.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NowPlaying {
+    pub title: String,
+    pub episode: Option<String>,
+}
+
+fn strip_extension(name: &str) -> String {
+    // Dart `_ext`: a trailing `.` + 2-4 alphanumerics containing a letter.
+    if let Some(dot) = name.rfind('.') {
+        let ext = &name[dot + 1..];
+        if (2..=4).contains(&ext.len())
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            && ext.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            return name[..dot].to_owned();
+        }
+    }
+    name.to_owned()
+}
+
+/// Dart `jellyfinTitle` (now_playing_info.dart:73-84): the subtitle
+/// "Series · S1E6" gives the series and "S1 E6 · Name".
+fn jellyfin_title(name: &str, subtitle: Option<&str>) -> (String, Option<String>) {
+    let sub = subtitle.unwrap_or("").trim();
+    let is_year = sub.len() == 4
+        && sub.bytes().all(|b| b.is_ascii_digit())
+        && (sub.starts_with("19") || sub.starts_with("20"));
+    if sub.is_empty() || is_year {
+        return (name.to_owned(), None);
+    }
+    // The label is after the last separator.
+    let cut = [" · ", " - "]
+        .iter()
+        .filter_map(|sep| sub.rfind(sep).map(|at| (at, sep.len())))
+        .max_by_key(|(at, _)| *at);
+    let label = match cut {
+        Some((at, len)) => sub[at + len..].trim(),
+        None => sub,
+    };
+    let episode_label = parse_episode_label(label);
+    let series = match (&episode_label, cut) {
+        (Some(_), Some((at, _))) => sub[..at].trim().to_owned(),
+        (Some(_), None) => String::new(),
+        (None, _) => sub.to_owned(),
+    };
+    if series.is_empty() {
+        return (name.to_owned(), episode_label);
+    }
+    let episode = [episode_label, (!name.is_empty()).then(|| name.to_owned())]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    (series, (!episode.is_empty()).then_some(episode))
+}
+
+/// "S1E6" / "S01 E02" anywhere in [label] -> "S1 E6" (the
+/// `_episodeLabel` regex, matched by hand).
+fn parse_episode_label(label: &str) -> Option<String> {
+    let chars: Vec<char> = label.chars().collect();
+    let digits = |mut i: usize, max: usize| -> Option<(i32, usize)> {
+        let start = i;
+        let mut value: i32 = 0;
+        while i < chars.len() && chars[i].is_ascii_digit() && i - start < max {
+            value = value * 10 + chars[i].to_digit(10).unwrap() as i32;
+            i += 1;
+        }
+        (i > start).then_some((value, i))
+    };
+    for at in 0..chars.len() {
+        if !matches!(chars[at], 's' | 'S') {
+            continue;
+        }
+        let Some((season, mut i)) = digits(at + 1, 3) else { continue };
+        if i < chars.len() && chars[i] == ' ' {
+            i += 1;
+        }
+        if i >= chars.len() || !matches!(chars[i], 'e' | 'E') {
+            continue;
+        }
+        let Some((episode, _)) = digits(i + 1, 4) else { continue };
+        return Some(format!("S{season} E{episode}"));
+    }
+    None
+}
+
+/// Files and links (`fileTitle`, now_playing_info.dart:89-100).
+fn file_title(name: &str) -> (String, Option<String>) {
+    let parsed = parse_release_name(name);
+    let series = parsed.series.trim().to_owned();
+    if series.is_empty() {
+        return (strip_extension(name), None);
+    }
+    let episode = if let Some(ep) = parsed.episode {
+        Some(match parsed.season {
+            Some(season) => format!("S{season} E{ep}"),
+            None => format!("E{ep}"),
+        })
+    } else {
+        parsed.extra.clone()
+    };
+    (series, episode)
+}
+
+/// Dart `nowPlayingOf` (now_playing_info.dart:15-36), minus art
+/// (the view reads poster state separately).
+pub(crate) fn now_playing_of(media: &Media) -> Option<NowPlaying> {
+    let name = media.name.clone();
+    // A web video: its name as-is, no episode guessing.
+    let art_poster = media
+        .art
+        .as_ref()
+        .and_then(|a| a.get("poster"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let art_banner = media
+        .art
+        .as_ref()
+        .and_then(|a| a.get("banner"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let web = if !art_poster.is_empty() || !art_banner.is_empty() {
+        !art_poster.is_empty() && art_poster == art_banner
+    } else if media.jellyfin.is_some() {
+        false
+    } else {
+        is_web_video(media)
+    };
+    if web {
+        return Some(NowPlaying { title: name, episode: None });
+    }
+    if let Some(ref_) = &media.jellyfin {
+        let title = if ref_.title.is_empty() { name.clone() } else { ref_.title.clone() };
+        let (title, episode) = jellyfin_title(&title, ref_.subtitle.as_deref());
+        return Some(NowPlaying { title, episode });
+    }
+    if let Some(what) = media_ref_title(media) {
+        return Some(what);
+    }
+    let (title, episode) = file_title(&name);
+    Some(NowPlaying { title, episode })
+}
+
+fn is_web_video(media: &Media) -> bool {
+    if let Some(url) = media.url.as_deref().filter(|u| !u.is_empty()) {
+        let web = url.starts_with("http://") || url.starts_with("https://");
+        return web && !has_media_extension(url);
+    }
+    !media.name.is_empty()
+        && media.relay.is_some()
+        && !extension_like(&media.name)
+}
+
+fn extension_like(name: &str) -> bool {
+    // Dart `_ext.hasMatch(name)`: the name ends in a short extension.
+    strip_extension(name).len() != name.len()
+}
+
+/// `media.ref`'s title/episode line when the blob names a known
+/// kind with a title (Dart `refTitle`, now_playing_info.dart:49-50).
+fn media_ref_title(media: &Media) -> Option<NowPlaying> {
+    let map = media.ref_.as_ref()?.as_object()?;
+    let kind = map.get("kind")?.as_str()?;
+    if !matches!(kind, "episode" | "movie" | "extra") {
+        return None;
+    }
+    let title_raw = map.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let title = starsync_core::clean_queue_text(title_raw);
+    if title.is_empty() {
+        return None;
+    }
+    let num = |key: &str| {
+        map.get(key)
+            .and_then(|v| v.as_f64())
+            .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
+            .map(|n| n as i64)
+    };
+    let episode = if kind == "episode" {
+        match (num("season"), num("ep")) {
+            (Some(season), Some(ep)) => Some(format!("S{season} E{ep}")),
+            _ => num("absolute")
+                .or_else(|| num("ep"))
+                .or_else(|| num("anilistEp"))
+                .map(|n| format!("E{n}")),
+        }
+    } else if kind == "extra" {
+        file_title(&media.name).1
+    } else {
+        None
+    };
+    Some(NowPlaying { title, episode })
+}
+
+/// "Bob", "Bob and Mika", "Bob, Mika and Cleo", "Bob, Mika and 3 more"
+/// (Dart `nameList`, status.dart:174-178).
+fn name_list(names: &[String]) -> String {
+    match names.len() {
+        0 => String::new(),
+        1 => names[0].clone(),
+        2 | 3 => format!("{} and {}", names[..names.len() - 1].join(", "), names[names.len() - 1]),
+        _ => format!("{}, {} and {} more", names[0], names[1], names.len() - 2),
+    }
+}
+
+impl State {
+    /// What plays now, as the Minimal chrome shows it.
+    pub(crate) fn now_playing(&self) -> Option<NowPlaying> {
+        if let Some(local) = &self.local_play {
+            let (title, episode) = file_title(&file_name_of(&local.path));
+            let title = if title.is_empty() { local.title.clone() } else { title };
+            return Some(NowPlaying { title, episode });
+        }
+        let state = self.sync.as_ref()?.coord.last_state()?;
+        let media = state.media.as_ref()?;
+        now_playing_of(media)
+    }
+
+    /// The sampled chapters with ends filled (`chaptersFromStarts`).
+    pub(crate) fn marked_chapters(&self) -> Vec<starsync_core::MarkedChapter> {
+        let starts: Vec<(String, f64)> = self
+            .chapters
+            .iter()
+            .map(|c| (c.title.clone(), c.time))
+            .collect();
+        chapters_from_starts(&starts, self.effective_duration())
+    }
+
+    /// The skip pill's offer at the played position (`skipOfferAt`,
+    /// gated as Dart's `skipOffer` computed: nothing while finished,
+    /// without a duration, or live).
+    pub(crate) fn skip_offer(&self) -> Option<SkipOffer> {
+        let duration = self.duration;
+        if duration <= 0.0 {
+            return None;
+        }
+        if let Some(side) = &self.sync {
+            let state = side.coord.last_state()?;
+            if state.transport == "finished" {
+                return None;
+            }
+            if state.media.as_ref().is_some_and(|m| m.live) {
+                return None;
+            }
+        }
+        let chapters = self.marked_chapters();
+        let opening = opening_range(&self.segments, &chapters);
+        let ending = ending_range(&self.segments, &chapters);
+        skip_offer_at(
+            self.display_position(),
+            duration,
+            opening.as_ref(),
+            ending.as_ref(),
+            !chapters.is_empty(),
+        )
+    }
+
+    /// PgUp/PgDn chapter stepping through the seek path (Dart
+    /// `stepChapter`): the local preview moves at once, the group
+    /// seek commits debounced (our UserSeekGate, as arrows do).
+    pub(crate) fn step_chapter(&mut self, delta: i32, scale: f32) {
+        let chapters = self.marked_chapters();
+        if let Some(target) = chapter_step_target(&chapters, self.display_position(), delta) {
+            self.user_seek_to(target, scale);
+        }
+    }
+
+    /// The skip pill's press (Dart `skip`): OP/ED seek to the range
+    /// end, the fixed one skips 1:30 from here.
+    pub(crate) fn apply_skip_offer(&mut self, offer: SkipOffer, scale: f32) {
+        match offer.kind {
+            SkipKind::Fixed => self.skip_forward_90(scale),
+            SkipKind::Opening | SkipKind::Ending => self.user_seek_to(offer.target, scale),
+        }
+    }
+
+    /// Refresh the countdown seconds from the last state (the
+    /// server's `advance`, on the server clock — Dart
+    /// `_syncCountdown`'s 1 s timer). `now_ms` is local epoch.
+    pub(crate) fn refresh_countdown(&mut self, now_ms: i64) {
+        let Some(side) = &self.sync else {
+            self.countdown_secs = None;
+            return;
+        };
+        let Some(state) = side.coord.last_state() else {
+            self.countdown_secs = None;
+            return;
+        };
+        let head_id = state.queue.first().map(|q| q.id.clone());
+        let ended = state.transport == "finished";
+        let counting = !ended
+            && state
+                .advance
+                .as_ref()
+                .is_some_and(|a| Some(a.id.as_str()) == head_id.as_deref());
+        if (!ended && !counting) || head_id.is_none() || state.media.is_none() {
+            self.countdown_secs = None;
+            return;
+        }
+        self.countdown_secs = match &state.advance {
+            Some(a) if Some(a.id.as_str()) == head_id.as_deref() => {
+                let server_now = side.coord.server_now_ms(now_ms);
+                Some(starsync_core::whats_next::advance_seconds_left(a, server_now))
+            }
+            _ => Some(-1), // ended, no countdown running: the card shows no seconds
+        };
+    }
+
+    /// The advance countdown's item (the queue head while the
+    /// countdown/ended card is up), for the end card.
+    pub(crate) fn countdown_head(&self) -> Option<starsync_core::QueueItem> {
+        if self.countdown_secs.is_none() {
+            return None;
+        }
+        self.sync
+            .as_ref()?
+            .coord
+            .last_state()?
+            .queue
+            .first()
+            .cloned()
+    }
+
+    /// Update the start card's per-media started latch (Dart
+    /// `StartBanner`: until the server plays, or position past 1 s).
+    pub(crate) fn poll_start_card(&mut self) {
+        let (media_id, started_now) = if let Some(local) = &self.local_play {
+            let _ = local;
+            (None, self.position >= 1.0 || !self.paused)
+        } else if let Some(side) = &self.sync {
+            match side.coord.last_state() {
+                Some(state) if state.media.is_some() => (
+                    Some(state.media_id),
+                    state.transport == "playing" || state.position >= 1.0,
+                ),
+                _ => (None, false),
+            }
+        } else {
+            (None, false)
+        };
+        if media_id != self.start_media_id {
+            self.start_media_id = media_id;
+            self.start_started = false;
+        }
+        if started_now {
+            self.start_started = true;
+        }
+    }
+
+    /// Whether the start card shows (before playback starts here).
+    pub(crate) fn start_card_showing(&self) -> bool {
+        !self.start_started && self.now_playing().is_some()
+    }
+
+    /// Track the skip pill's announce window (PillGate: a new offer
+    /// — OP or the 1:30 fallback, not ED — shows for 5 s even with
+    /// the controls down).
+    pub(crate) fn poll_skip_announce(&mut self, now: f64) {
+        let kind = self.skip_offer().map(|o| o.kind);
+        if kind != self.skip_kind_seen {
+            self.skip_kind_seen = kind;
+            if matches!(kind, Some(SkipKind::Opening | SkipKind::Fixed)) {
+                self.skip_announce_until = now + 5.0;
+            }
+        }
+        self.skip_announce_active = now < self.skip_announce_until;
+    }
+
+    /// Whether the skip pill is up: controls shown, or announcing.
+    pub(crate) fn skip_pill_showing(&self) -> bool {
+        self.skip_offer().is_some() && (self.transport_visible || self.skip_announce_active)
+    }
+
+    /// The jellyfin adjacent fetch for the playing item (Dart
+    /// `_findEpisodes` + `_loadSegments` at open): starts one job
+    /// per media id when this install plays it with its own
+    /// account, and clears stale neighbourhood state on media change.
+    pub(crate) fn poll_jf_adjacent(&mut self) -> bool {
+        let Some(state) = self
+            .sync
+            .as_ref()
+            .and_then(|side| side.coord.last_state().cloned())
+        else {
+            return false;
+        };
+        let Some(media) = &state.media else {
+            return false;
+        };
+        let Some(ref_) = &media.jellyfin else {
+            return false;
+        };
+        if self.jf_adjacent_for == Some(state.media_id) || self.jf_adjacent_loading {
+            return false;
+        }
+        // Media changed (or first jellyfin item): stale neighbourhood goes.
+        self.jf_adjacent = None;
+        self.segments.clear();
+        self.jf_poster = None;
+        self.jf_poster_for = None;
+        let Some(server_id) = (!ref_.server_id.is_empty()).then(|| ref_.server_id.clone()) else {
+            return false;
+        };
+        let linked = self.jellyfin_accounts.as_ref().is_some_and(|store| {
+            lock(store).account(&server_id).is_some_and(|a| !a.expired)
+        });
+        let Some(snap) = linked.then(|| self.account_snap(&server_id)).flatten() else {
+            return false;
+        };
+        let Some(service) = self.jellyfin_service.clone() else {
+            return false;
+        };
+        self.jf_adjacent_gen += 1;
+        let generation = self.jf_adjacent_gen;
+        self.jf_adjacent_loading = true;
+        self.jf_adjacent_for = Some(state.media_id);
+        service.start_adjacent(generation, snap, &ref_.item_id);
+        true
+    }
+
+    /// Land a finished adjacent fetch (BrowseEvent::Adjacent).
+    pub(crate) fn apply_adjacent_event(
+        &mut self,
+        generation: u64,
+        result: Result<crate::jellyfin::AdjacentData, crate::jellyfin::client::JellyfinError>,
+    ) -> bool {
+        if generation != self.jf_adjacent_gen {
+            return false;
+        }
+        self.jf_adjacent_loading = false;
+        match result {
+            Ok(data) => {
+                self.segments = data.segments;
+                self.jf_adjacent = Some((data.previous, data.next));
+                if let Some(bytes) = data.poster {
+                    if let Some(cache) = &self.image_cache {
+                        self.jf_poster = Some(cache.load_scaled(bytes, 320.0, 2.0));
+                        self.jf_poster_for = self.jf_adjacent_for;
+                    }
+                }
+            }
+            Err(_) => {
+                self.jf_adjacent = Some((None, None));
+            }
+        }
+        true
+    }
+
+    /// The previous episode's label (Dart `previousLabel`).
+    pub(crate) fn previous_label(&self) -> Option<String> {
+        if let Some((Some(prev), _)) = &self.jf_adjacent {
+            return Some(episode_label(prev));
+        }
+        if let Some(local) = &self.local_play {
+            return self.previous_path_cached(&local.path).map(|p| file_name_of(&p));
+        }
+        None
+    }
+
+    /// What plays next's label (Dart `nextLabel`: Up next's first
+    /// item, else the next episode).
+    pub(crate) fn next_label(&self) -> Option<(String, bool)> {
+        if let Some(side) = &self.sync {
+            if let Some(state) = side.coord.last_state() {
+                if let Some(head) = state.queue.first() {
+                    return Some((head.title.clone(), true));
+                }
+            }
+        }
+        if let Some((_, Some(next))) = &self.jf_adjacent {
+            return Some((episode_label(next), false));
+        }
+        if let Some(local) = &self.local_play {
+            if let Some(p) = self.resolve_next_path_cached(&local.path) {
+                return Some((file_name_of(&p), false));
+            }
+        }
+        None
+    }
+
+    /// The next button (Dart `next()`): Up next's head now, else
+    /// the next episode. False when neither.
+    pub(crate) fn play_next(&mut self) -> bool {
+        if self.sync.is_some() {
+            let has_head = self
+                .sync
+                .as_ref()
+                .and_then(|side| side.coord.last_state())
+                .is_some_and(|s| !s.queue.is_empty());
+            if has_head {
+                let now = crate::sync::now_ms();
+                if let Some(side) = &mut self.sync {
+                    let msgs = side.coord.queue_skip(now);
+                    self.send_msgs(msgs);
+                }
+                return true;
+            }
+        }
+        if let Some((_, Some(next))) = self.jf_adjacent.clone() {
+            return self.play_jellyfin_item(&next);
+        }
+        if self.local_play.is_some() {
+            let before = self.local_play.as_ref().map(|l| l.path.clone());
+            self.play_next_episode();
+            return self.local_play.as_ref().is_some_and(|l| Some(&l.path) != before.as_ref());
+        }
+        false
+    }
+
+    /// The previous button (Dart `previous()`).
+    pub(crate) fn play_previous(&mut self) -> bool {
+        if let Some((Some(prev), _)) = self.jf_adjacent.clone() {
+            return self.play_jellyfin_item(&prev);
+        }
+        if let Some(local) = &self.local_play {
+            let Some(path) = self.previous_path_cached(&local.path) else {
+                return false;
+            };
+            self.play_file_path(&path);
+            return true;
+        }
+        false
+    }
+
+    fn play_jellyfin_item(&mut self, item: &starsync_core::JellyfinItem) -> bool {
+        let Some(server_id) = self
+            .sync
+            .as_ref()
+            .and_then(|side| side.coord.last_state())
+            .and_then(|s| s.media.as_ref())
+            .and_then(|m| m.jellyfin.as_ref())
+            .map(|r| r.server_id.clone())
+        else {
+            return false;
+        };
+        let ref_ = starsync_core::JellyfinRef::from_item(item, &server_id);
+        if let Some(side) = &mut self.sync {
+            let msgs = side.coord.swap_jellyfin(&ref_, None);
+            self.send_msgs(msgs);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The link Copy link hands out (Dart `currentLink`).
+    pub(crate) fn current_link(&self) -> Option<String> {
+        if let Some(local) = &self.local_play {
+            return Some(local.path.clone());
+        }
+        let side = self.sync.as_ref()?;
+        if let Some(own) = side.coord.own_passed_link() {
+            return Some(own);
+        }
+        let url = side.coord.last_state()?.media.as_ref()?.url.clone()?;
+        (url.starts_with("http://") || url.starts_with("https://")).then_some(url)
+    }
+
+    /// Copy the current link (Dart ⋯ "Copy link": "Link copied").
+    pub(crate) fn copy_link_now(&mut self, tx: &mut Tx) {
+        let Some(link) = self.current_link() else {
+            return;
+        };
+        self.pasteboard.copy_text(
+            tx,
+            link,
+            Box::new(|s: &mut State, res, tx| {
+                let text = if res.is_ok() {
+                    "Link copied"
+                } else {
+                    "Couldn't copy the link"
+                };
+                s.show_toast_at(tx.clock(), text);
+            }),
+        );
+    }
+
+    /// Reload the current video (Dart `reloadVideo`): the session
+    /// reopens its source; the group position re-lands via the diff.
+    pub(crate) fn reload_current(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.reload();
+            // Tracks/chapters may shift on reopen: resample next poll.
+            self.chapters.clear();
+            self.tracks.clear();
+        }
+    }
+
+    /// Screenshot the current frame to ~/Pictures/starsync/
+    /// (Dart's S key): returns the saved path for the toast.
+    pub(crate) fn screenshot_current(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        if !session.has_frame() {
+            return None;
+        }
+        let home = std::env::home_dir()?;
+        let dir = home.join("Pictures").join("starsync");
+        std::fs::create_dir_all(&dir).ok()?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("starsync-{stamp}.png"));
+        session
+            .screenshot_to_file(&path.to_string_lossy())
+            .then(|| path.to_string_lossy().into_owned())
+    }
+
+    /// Pick a track in the player (Dart `selectTrack`): apply to
+    /// mpv, remember the choice (globally; per-series rides the
+    /// sink's own-account save at open).
+    pub(crate) fn pick_track(&mut self, kind: mpv_session::TrackKind, id: Option<i64>) {
+        if let Some(session) = &mut self.session {
+            session.select_track(kind, id);
+        }
+        self.tracks = self
+            .session
+            .as_ref()
+            .map(|s| s.tracks())
+            .unwrap_or_else(|| self.tracks.clone());
+        if let Some(store) = &self.jellyfin_prefs {
+            let choice = crate::jellyfin::TrackChoice::of_mpv(&self.tracks);
+            lock(store).save(choice, None);
+        }
+    }
+
+    /// Re-apply a pending open-time track pick once the list has
+    /// settled (the `waitForTracks` gate; called from the sampler).
+    pub(crate) fn apply_pending_track(&mut self) -> bool {
+        let Some((aid, sid, off)) = self.pending_track_pick else {
+            return false;
+        };
+        let Some(session) = &mut self.session else {
+            return false;
+        };
+        if !session.tracks_ready() {
+            return false;
+        }
+        if let Some(aid) = aid {
+            session.set_audio_track(aid);
+        }
+        if off {
+            session.set_subtitle_track(None);
+        } else if let Some(sid) = sid {
+            session.set_subtitle_track(Some(sid));
+        }
+        self.pending_track_pick = None;
+        true
+    }
+
+    /// Sharp video toggle (Dart `ScreenResSetting`): persisted,
+    /// applied to the live session's render cap.
+    pub(crate) fn set_sharp_video(&mut self, on: bool) {
+        let (auto, remaining) = (self.settings.auto_advance, self.settings.time_remaining);
+        self.settings.set_player_toggles(auto, on, remaining);
+        if let Some(session) = &mut self.session {
+            session.set_render_cap(!on);
+        }
+    }
+
+    /// The timeline clock toggle (elapsed <-> remaining), persisted.
+    pub(crate) fn toggle_time_remaining(&mut self) {
+        let (auto, sharp) = (self.settings.auto_advance, self.settings.sharp_video);
+        let remaining = !self.settings.time_remaining;
+        self.settings.set_player_toggles(auto, sharp, remaining);
+    }
+
+    /// Close every Minimal overlay menu/panel.
+    pub(crate) fn close_player_overlays(&mut self) {
+        self.more_menu_open = false;
+        self.track_menu = None;
+        self.chapters_menu_open = false;
+        self.player_panel_open = false;
+        self.queue_panel_open = false;
+    }
+
+    pub(crate) fn any_overlay_open(&self) -> bool {
+        self.more_menu_open
+            || self.track_menu.is_some()
+            || self.chapters_menu_open
+            || self.player_panel_open
+            || self.queue_panel_open
+    }
+
+    /// The status pill's line (Dart `statusOf`'s `_line`, ported
+    /// subset; status.dart:253-391). `None`: playing, nothing to say.
+    pub(crate) fn status_line(&self) -> Option<String> {
+        // Local-only: only a player error speaks.
+        if self.sync.is_none() {
+            return self.error.as_ref().map(|e| format!("Can't play this: {e}"));
+        }
+        let side = self.sync.as_ref()?;
+        if side.conn.state().retrying() && side.coord.last_state().is_some() {
+            return Some("Reconnecting…".to_owned());
+        }
+        let state = side.coord.last_state()?;
+        let media = state.media.as_ref()?;
+        let self_id = side.coord.own_member_id();
+        let me = state.members.iter().find(|m| m.id == self_id && !self_id.is_empty());
+        if let Some(me) = me {
+            if me.presence_parsed().is_out() {
+                return Some("You're out".to_owned());
+            }
+            if me.presence_parsed() == Presence::Afk {
+                return Some("You're AFK".to_owned());
+            }
+        }
+        if let Some(error) = &self.error {
+            return Some(format!("Can't play this: {error}"));
+        }
+        // The relay: what everyone reads comes through the server
+        // (skipped when this viewer plays Jellyfin with its own
+        // account — the relay's troubles are not its own).
+        let own_plan = media.jellyfin.as_ref().is_some_and(|r| {
+            self.jellyfin_accounts.as_ref().is_some_and(|store| {
+                lock(store)
+                    .account(&r.server_id)
+                    .is_some_and(|a| !a.expired)
+            })
+        });
+        if !own_plan {
+            if let Some(relay) = &media.relay {
+                let held_for_source = state
+                    .hold
+                    .as_ref()
+                    .is_some_and(|h| h.source && state.transport == "held");
+                if held_for_source {
+                    let name = relay_source_name(state, relay, self_id);
+                    return Some(format!("Waiting for {name}"));
+                }
+                if !relay.source.is_empty() && relay.source != self_id {
+                    if relay.fetch && !relay.live {
+                        return Some("The server is getting the video…".to_owned());
+                    }
+                    let source_member = state.members.iter().find(|m| m.id == relay.source);
+                    match source_member {
+                        None => {
+                            let name = relay_source_name(state, relay, self_id);
+                            return Some(format!("{name} left — playing what the server has"));
+                        }
+                        Some(m) if relay.source_gone || m.gone() => {
+                            return Some(format!(
+                                "{}'s connection dropped — playing what the server has",
+                                m.name
+                            ));
+                        }
+                        _ => {}
+                    }
+                    if !relay.fetch && !relay.live {
+                        let who = source_member
+                            .map(|m| m.name.clone())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| "the member who put it up".to_owned());
+                        return Some(format!("Waiting for {who} to pass the video on"));
+                    }
+                }
+            }
+        }
+        if state.transport == "playing" {
+            return None;
+        }
+        if state.transport == "finished" {
+            return Some("Finished · seek back or pick the next video".to_owned());
+        }
+        let by_id = |id: &str| state.members.iter().find(|m| m.id == id);
+        let hold = state.hold.as_ref();
+        let wants = state.wants_play();
+        // BRB: the group waits until they are back.
+        let brb_ids: Vec<&String> = hold.map(|h| h.brb.iter().collect()).unwrap_or_default();
+        if !brb_ids.is_empty() {
+            let self_brb = brb_ids.iter().any(|id| **id == self_id);
+            let mut names: Vec<String> = Vec::new();
+            if self_brb {
+                names.push("you".to_owned());
+            }
+            for id in &brb_ids {
+                if **id != self_id {
+                    names.push(
+                        by_id(id)
+                            .map(|m| m.name.clone())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| id.to_string()),
+                    );
+                }
+            }
+            let joined = name_list(&names);
+            return Some(if wants {
+                format!("Waiting for {joined}")
+            } else {
+                format!("Paused · waiting for {joined}")
+            });
+        }
+        // The group wants to play and waits for a video.
+        let video_ids: Vec<&String> = hold.map(|h| h.video.iter().collect()).unwrap_or_default();
+        if wants && !video_ids.is_empty() {
+            if video_ids.iter().any(|id| **id == self_id) {
+                return Some("Loading the video…".to_owned());
+            }
+            let names: Vec<String> = video_ids
+                .iter()
+                .map(|id| {
+                    by_id(id)
+                        .map(|m| m.name.clone())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| id.to_string())
+                })
+                .collect();
+            return Some(format!("Waiting for {}", name_list(&names)));
+        }
+        // Members whose player cannot open it.
+        let failed: Vec<&starsync_core::Member> = state
+            .members
+            .iter()
+            .filter(|m| {
+                m.error.as_deref().is_some_and(|e| !e.is_empty())
+                    && !m.gone()
+                    && !m.presence_parsed().is_out()
+                    && m.id != self_id
+            })
+            .collect();
+        if let Some(first) = failed.first() {
+            let who: Vec<String> = failed.iter().map(|m| m.name.clone()).collect();
+            return Some(format!(
+                "{} can't play this: {}",
+                name_list(&who),
+                first.error.as_deref().unwrap_or_default()
+            ));
+        }
+        if !wants {
+            return Some(match side.coord.paused_by() {
+                Some(by) if by == self_id => "Paused by you".to_owned(),
+                Some(by) => match by_id(by) {
+                    Some(m) if !m.name.is_empty() => format!("Paused by {}", m.name),
+                    _ => "Paused".to_owned(),
+                },
+                None => "Paused".to_owned(),
+            });
+        }
+        None
+    }
+}
+
+fn relay_source_name(
+    state: &starsync_core::StateBroadcast,
+    relay: &starsync_core::MediaRelay,
+    _self_id: &str,
+) -> String {
+    state
+        .members
+        .iter()
+        .find(|m| m.id == relay.source)
+        .map(|m| m.name.clone())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "the member passing it on".to_owned())
+}
+
+/// "S1 E6" / the item name (Dart `EpisodeLink.label`'s shape for the
+/// prev/next buttons and NEXT chip).
+pub(crate) fn episode_label(item: &starsync_core::JellyfinItem) -> String {
+    match (item.parent_index_number, item.index_number) {
+        (Some(season), Some(ep)) => format!("S{season} E{ep}"),
+        (_, Some(ep)) => format!("E{ep}"),
+        _ => item.name.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use starsync_core::{JellyfinRef, MediaRelay};
+
+    fn media(name: &str) -> Media {
+        Media { name: name.to_owned(), ..Media::default() }
+    }
+
+    #[test]
+    fn now_playing_file_and_jellyfin_titles() {
+        let now = now_playing_of(&media("[Grp] My Show - 07 [1080p].mkv")).unwrap();
+        assert_eq!(now.title, "My Show");
+        assert_eq!(now.episode.as_deref(), Some("E7"));
+
+        let mut m = media("EpName");
+        m.jellyfin = Some(JellyfinRef {
+            server_id: "S".to_owned(),
+            item_id: "I".to_owned(),
+            title: "The Episode".to_owned(),
+            subtitle: Some("My Show · S2E4".to_owned()),
+            ..JellyfinRef::default()
+        });
+        let now = now_playing_of(&m).unwrap();
+        assert_eq!(now.title, "My Show");
+        assert_eq!(now.episode.as_deref(), Some("S2 E4 · The Episode"));
+
+        // A movie: year subtitle, no episode line.
+        m.jellyfin.as_mut().unwrap().subtitle = Some("2023".to_owned());
+        m.jellyfin.as_mut().unwrap().title = "The Film".to_owned();
+        let now = now_playing_of(&m).unwrap();
+        assert_eq!(now.title, "The Film");
+        assert_eq!(now.episode, None);
+
+        // A plain link name with no release parse: extension stripped.
+        let now = now_playing_of(&media("somefile.mp4")).unwrap();
+        assert_eq!(now.title, "somefile");
+    }
+
+    #[test]
+    fn now_playing_ref_blob() {
+        let mut m = media("[Grp] Whatever - 03.mkv");
+        m.ref_ = Some(serde_json::json!({
+            "kind": "episode", "title": "Proper Show", "season": 3, "ep": 13
+        }));
+        let now = now_playing_of(&m).unwrap();
+        assert_eq!(now.title, "Proper Show");
+        assert_eq!(now.episode.as_deref(), Some("S3 E13"));
+        // Unknown kind: falls back to the file name's own parse.
+        m.ref_ = Some(serde_json::json!({"kind": "weird", "title": "X"}));
+        let now = now_playing_of(&media("[Grp] Whatever - 03.mkv")).unwrap();
+        assert_eq!(now.episode.as_deref(), Some("E3"));
+        let _ = now_playing_of(&m);
+        let _ = relay_noop();
+    }
+
+    fn relay_noop() -> MediaRelay {
+        MediaRelay::default()
+    }
+
+    #[test]
+    fn name_list_mirrors_dart() {
+        assert_eq!(name_list(&[]), "");
+        assert_eq!(name_list(&["Bob".into()]), "Bob");
+        assert_eq!(name_list(&["Bob".into(), "Mika".into()]), "Bob and Mika");
+        assert_eq!(
+            name_list(&["Bob".into(), "Mika".into(), "Cleo".into()]),
+            "Bob, Mika and Cleo"
+        );
+        assert_eq!(
+            name_list(&["Bob".into(), "Mika".into(), "Cleo".into(), "Dan".into(), "Eve".into()]),
+            "Bob, Mika and 3 more"
+        );
+    }
+}

@@ -51,6 +51,16 @@ pub struct ConnectSettings {
     /// `FolderStore.recent`).
     pub recent_files: Vec<String>,
     pub recent_links: Vec<RecentLink>,
+    /// An episode this install puts up is continued by the next one
+    /// (Dart `autoAdvance`, settings.dart:159; default on).
+    pub auto_advance: bool,
+    /// Sharp video: render at screen size instead of the capped
+    /// render size (Dart `ScreenResSetting`'s screen-resolution
+    /// rendering, player_settings.dart:246-268; default off).
+    pub sharp_video: bool,
+    /// The timeline's right-hand time counts down instead of
+    /// showing the total (Dart `timeDisplay`, default elapsed).
+    pub time_remaining: bool,
     path: Option<PathBuf>,
 }
 
@@ -72,6 +82,9 @@ impl ConnectSettings {
             folders: Vec::new(),
             recent_files: Vec::new(),
             recent_links: Vec::new(),
+            auto_advance: true,
+            sharp_video: false,
+            time_remaining: false,
             path: None,
         }
     }
@@ -126,6 +139,9 @@ impl ConnectSettings {
                             }
                         }
                     }
+                    "auto-advance" => settings.auto_advance = value != "0",
+                    "sharp-video" => settings.sharp_video = value == "1",
+                    "time-remaining" => settings.time_remaining = value == "1",
                     _ => {}
                 }
             }
@@ -201,6 +217,15 @@ impl ConnectSettings {
         self.persist();
     }
 
+    /// Persist the player toggles (auto-advance / sharp video /
+    /// remaining-time) probed by the Minimal player's panel.
+    pub fn set_player_toggles(&mut self, auto_advance: bool, sharp_video: bool, time_remaining: bool) {
+        self.auto_advance = auto_advance;
+        self.sharp_video = sharp_video;
+        self.time_remaining = time_remaining;
+        self.persist();
+    }
+
     /// Remember a just-opened link (newest first, deduped by URL,
     /// capped — Dart `pushRecentLink`), then persist.
     pub fn add_recent_link(&mut self, url: &str, title: &str) {
@@ -270,6 +295,12 @@ impl ConnectSettings {
                 escape(&link.title)
             ));
         }
+        body.push_str(&format!(
+            "auto-advance={}\nsharp-video={}\ntime-remaining={}\n",
+            if self.auto_advance { 1 } else { 0 },
+            if self.sharp_video { 1 } else { 0 },
+            if self.time_remaining { 1 } else { 0 },
+        ));
         let written = (|| -> std::io::Result<()> {
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create(true).truncate(true);

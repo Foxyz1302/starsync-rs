@@ -12,6 +12,7 @@ pub mod invite;
 pub mod jellyfin;
 pub mod library;
 pub mod link_probe;
+pub mod media_marks;
 pub mod media_plan;
 pub mod presence;
 pub mod relay;
@@ -34,6 +35,11 @@ pub use sync_rules::{Correction, DriftAction, DriftTracker};
 pub use time::{parse_iso8601_utc_ms, parse_iso8601_utc_us};
 pub use user_seek::{SeekRetry, SettledSeek, UserSeekGate};
 pub use watch_session::{WatchOutcome, WatchSession, WatchVerdict};
+pub use media_marks::{
+    CachedRanges, MarkedChapter, SkipKind, SkipOffer, SkipRange, cached_spans,
+    chapter_index_at, chapter_step_target, chapters_from_starts, ending_range, format_clock,
+    is_ending_title, is_opening_title, opening_range, skip_offer_at, uncached_spans,
+};
 pub use whats_next::{QueueHow, QueuePerformer};
 pub use link_probe::{
     html_title, is_page_url, looks_like_media_file, may_need_sign_in, play_error_text, with_cookie_note,

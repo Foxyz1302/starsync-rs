@@ -582,13 +582,14 @@ impl State {
             (self.video_size.0 * scale).round().max(0.0) as u32,
             (self.video_size.1 * scale).round().max(0.0) as u32,
         );
-        let target = mpv_session::fit_render_size(target, None);
+        // Raw destination: the session fits its render size itself.
         let options = mpv_session::SessionOptions {
             audio: self.audio_flag,
         };
         self.session = None;
         match mpv_session::Session::open_exported(path, Vec::new(), target, waker, options) {
             Ok(mut session) => {
+                session.set_render_cap(!self.settings.sharp_video);
                 session.set_volume(self.volume);
                 session.set_muted(self.muted);
                 session.set_rate(self.rate);
@@ -677,6 +678,26 @@ impl State {
         for lib in self.files_libs.values() {
             if let Some(next) = next_after_path(lib, path) {
                 return Some(next.episode.path().to_owned());
+            }
+        }
+        None
+    }
+
+    /// The path of the episode before [path] in its show's distinct
+    /// episode order (the Minimal player's previous button,
+    /// local-only; cached libraries only, no I/O).
+    pub(crate) fn previous_path_cached(&self, path: &str) -> Option<String> {
+        for lib in self.files_libs.values() {
+            for show in &lib.shows {
+                let all: Vec<&starsync_core::LocalEpisode> =
+                    show.seasons.iter().flat_map(|s| s.distinct()).collect();
+                let Some(at) = all.iter().position(|e| e.path() == path) else {
+                    continue;
+                };
+                if at > 0 {
+                    return Some(all[at - 1].path().to_owned());
+                }
+                return None;
             }
         }
         None

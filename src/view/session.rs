@@ -1,32 +1,60 @@
-//! The session screen: party strip (+ person panel), the video, the
-//! standard transport row (seek bar with played/buffered extents,
-//! play/pause group intent, volume slider + mute, chat toggle with
-//! unread, change-video, fullscreen), the extended status line and
-//! the toggleable chat panel.
+//! The Minimal player (Dart `controls/minimal/` +
+//! `shell/session_player.dart`): full-bleed video; a top gradient
+//! bar with NowPlaying, the NEXT chip and the ⋯ menu; two glass
+//! capsules (left transport, right tracks/settings/chat/fullscreen)
+//! over a 36 px canvas timeline band (stripes, chapter dots, times)
+//! that collapses to a 3 px line when the controls hide; the status
+//! pill, skip pill, end-of-media card and start card floating over
+//! the picture. Menus and the player panel are in-window layers
+//! anchored to their buttons (the pin's Linux popover pattern —
+//! `Tx::popup_menu` is a no-op here); the Up next panel hangs here
+//! too (`queue_panel.rs`).
 //!
-//! Transport auto-hide is the simple version: the row hides after
-//! 3 s without a pointer move while playing (`poll` stamps it),
-//! shows on any move, and never hides while paused or scrubbing.
+//! Glass: `backdrop_blur(16)` over an exported `NativeSurface` is
+//! proven at this pin (2026-12-16 pin audit, surfaces_tests); over
+//! the software backend's `Pixels` it is unverified, and the CPU
+//! painter degrades blur to the translucent fill alone — so the
+//! capsules read as tinted glass either way, exact per backend.
+//!
+//! Motion: controls fade 150 ms in (extracted from the Flutter
+//! `ControlsFrame.fade`); the band collapses 120 ms (height change
+//! is immediate here — flagged); menu/panel entrances ride the
+//! 320 ms ease (`view::ease_tween`).
 
 use rune::tok::{self, type_};
-use rune::{Cx, Drag, El, Key, KeyEvent, Phase, SurfaceFit, Tx, col, el, row, text};
+use rune::{
+    Color, Cx, Drag, El, Key, KeyEvent, Phase, PointerEvent, Shape, SurfaceFit, TextStyle,
+    Transition, Tx, canvas_with, col, el, row, text,
+};
+use starsync_core::{QueueHow, QueueItem, SkipKind};
 
 use crate::state::{State, toggle_mute};
-use crate::view::primary;
+use crate::view::icons::{glyphs, icon_text};
+use crate::view::{ease_tween, primary};
+
+/// MinimalStyle colours (style.dart + app_menu.dart).
+fn pill_glass() -> Color {
+    Color::srgba(0x0000008C)
+}
+fn menu_glass() -> Color {
+    Color::srgba(0x18181CD9)
+}
+fn border_color() -> Color {
+    Color::srgba(0xFFFFFF1F)
+}
+fn band_color() -> Color {
+    Color::srgba(0x0E0E12CC)
+}
+fn tip_color() -> Color {
+    Color::srgba(0x18181CEB)
+}
+const WHITE: Color = Color::WHITE;
+fn dim() -> Color {
+    Color::srgba(0xFFFFFFB3)
+}
 
 fn fmt_time(secs: f64) -> String {
-    if !secs.is_finite() || secs <= 0.0 {
-        return "0:00".to_owned();
-    }
-    let total = secs.round() as i64;
-    let h = total / 3600;
-    let m = (total % 3600) / 60;
-    let s = total % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
+    starsync_core::format_clock(secs)
 }
 
 /// Tab toggles chat anywhere in a server (GUIDE). Claimed in
@@ -52,103 +80,93 @@ pub(crate) fn space_key_up(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-fn seek_extents(position: f64, buffered: f64, duration: f64) -> (f32, f32, f32) {
-    if duration <= 0.0 {
-        return (0.0, 0.0, 1.0);
-    }
-    let played = (position / duration).clamp(0.0, 1.0) as f32;
-    let buffered_end = ((position + buffered.max(0.0)) / duration).clamp(0.0, 1.0) as f32;
-    let cached = (buffered_end - played).max(0.0);
-    (played, cached, (1.0 - played - cached).max(0.0))
+fn glass(radius: f32) -> El {
+    el().radius(radius)
+        .backdrop_blur(rune::BackdropBlur::new(16.0))
+        .fill(pill_glass())
+        .border(0.5, border_color())
 }
 
-fn seek_bar(s: &State, t: &tok::Theme, dark: bool) -> El {
-    let duration = s.effective_duration();
-    let position = s.display_position();
-    let (played, cached, rest) = seek_extents(position, s.buffered, duration);
-    let width = s.seek_width.max(1.0);
-    let track = row()
-        .w_full()
-        .h(5.0)
-        .radius(3.0)
-        .clip_rounded(3.0)
-        .fill(t.control_track)
-        .a11y_hidden()
-        .child(
-            el().grow(played.max(0.0001))
-                .h_full()
-                .fill(primary(dark)),
-        )
-        .child(
-            el().grow(cached.max(0.0001))
-                .h_full()
-                .fill(t.text_secondary.alpha(0.35)),
-        )
-        .child(el().grow(rest.max(0.0001)).h_full());
-    el().key("seek-bar")
-        .role("slider")
-        .label("Seek")
-        .range_value(position, 0.0, duration.max(1e-6))
-        .range_step(5.0)
-        .a11y_value(format!(
-            "{} of {}",
-            fmt_time(position),
-            fmt_time(duration)
-        ))
+/// A Minimal button: 38 px, white icon (the play button accent-filled
+/// and round), optional count badge top-right. `press` closures get
+/// `&mut State` (+ `&mut Tx` on the louder variant below). Never
+/// takes focus in Dart; here it is focusable like the app's other
+/// buttons (keyboard traversal parity with the interim transport).
+#[allow(clippy::too_many_arguments)]
+fn min_button<F>(
+    key: &'static str,
+    glyph: Option<&'static str>,
+    text_label: Option<String>,
+    a11y: &str,
+    badge: Option<i64>,
+    accent: bool,
+    enabled: bool,
+    dark: bool,
+    press: F,
+) -> El
+where
+    F: Fn(&mut State, &mut Tx) + 'static,
+{
+    // Dart: onPrimary over the accent fill; white elsewhere.
+    let fg = if enabled { WHITE } else { dim().alpha(0.35) };
+    let fill = if accent {
+        primary(dark)
+    } else {
+        Color::TRANSPARENT
+    };
+    let icon_el = match (glyph, text_label) {
+        (Some(g), _) => icon_text(g, if accent { 26.0 } else { 22.0 }, fg),
+        (_, Some(t)) => text(t)
+            .font(TextStyle::new(20.0, 700.0))
+            .color(fg)
+            .a11y_hidden(),
+        _ => el(),
+    };
+    let mut button = el().key(key)
+        .role("button")
+        .label(a11y.to_owned())
         .focusable(true)
-        .keyboard_focus_only()
-        .w_full()
-        .h(16.0)
-        .items_center()
-        .on_layout(|s: &mut State, r: [f32; 4]| {
-            s.seek_width = r[2];
+        .size(38.0, 38.0)
+        .radius(if accent { 19.0 } else { 10.0 })
+        .fill(fill)
+        .cursor(if enabled {
+            rune::Cursor::Pointer
+        } else {
+            rune::Cursor::Default
         })
-        .on_step(|s: &mut State, steps: i32, tx: &mut Tx| {
-            s.keyboard_seek(f64::from(steps) * 5.0, tx.scale());
-        })
-        .on_set_value(|s: &mut State, value: f64, tx: &mut Tx| {
-            s.user_seek_to(value, tx.scale());
-        })
-        .on_drag(|s: &mut State, drag: &mut Drag, tx: &mut Tx| {
-            let w = drag.w;
-            if w <= 0.0 {
-                return;
-            }
-            let duration = s.effective_duration().max(0.0);
-            let to_time = |x: f32| f64::from((x / w).clamp(0.0, 1.0)) * duration;
-            match drag.phase {
-                Phase::Down | Phase::Move => {
-                    // Local preview only; the group seek commits on release.
-                    s.scrub_pos = Some(to_time(drag.x));
-                    if matches!(drag.phase, Phase::Move) {
-                        tx.instant();
-                    }
-                }
-                Phase::Up => {
-                    let target = if drag.cancelled() {
-                        None
-                    } else {
-                        Some(to_time(drag.x))
-                    };
-                    s.scrub_pos = None;
-                    if let Some(target) = target {
-                        s.user_seek_to(target, tx.scale());
-                    }
-                }
-            }
-        })
-        // No chapter markers: mpv-session exposes no chapter list.
-        .child(track)
-        .child(
-            el().absolute((played * width - 6.0).clamp(0.0, (width - 12.0).max(0.0)), 2.0)
-                .size(12.0, 12.0)
-                .radius(6.0)
-                .fill(primary(dark))
-                .a11y_hidden(),
-        )
+        .center()
+        .on_press(press)
+        .child(icon_el);
+    if enabled {
+        if let Some(count) = badge.filter(|n| *n > 0) {
+            button = button.child(
+                el().absolute(25.0, 1.0)
+                    .px(4.0)
+                    .radius(999.0)
+                    .fill(primary(dark))
+                    .a11y_hidden()
+                    .child(
+                        text(count.to_string())
+                            .font(TextStyle::new(9.0, 700.0))
+                            .color(WHITE),
+                    ),
+            );
+        }
+    }
+    button
 }
 
-fn volume_bar(s: &State, t: &tok::Theme, dark: bool) -> El {
+fn capsule(children: Vec<El>) -> El {
+    let mut capsule = glass(14.0).padding(4.0).gap(2.0);
+    for child in children {
+        capsule = capsule.child(child);
+    }
+    capsule
+}
+
+fn noop_press(_s: &mut State, _tx: &mut Tx) {}
+
+fn volume_bar(s: &State, t: &tok::Theme, dark: bool, width: f32, key: &'static str) -> El {
     let fraction = ((s.volume / 150.0) as f32).clamp(0.0, 1.0);
     let track = row()
         .w_full()
@@ -163,7 +181,7 @@ fn volume_bar(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .fill(primary(dark)),
         )
         .child(el().grow((1.0 - fraction).max(0.0001)).h_full());
-    el().key("volume-bar")
+    el().key(key)
         .role("slider")
         .label("Volume")
         .range_value(s.volume, 0.0, 150.0)
@@ -172,7 +190,7 @@ fn volume_bar(s: &State, t: &tok::Theme, dark: bool) -> El {
         .focusable(true)
         .keyboard_focus_only()
         .cursor(rune::Cursor::Pointer)
-        .w(110.0)
+        .w(width)
         .h(16.0)
         .items_center()
         .on_step(|s: &mut State, steps: i32, _tx: &mut Tx| {
@@ -192,22 +210,1749 @@ fn volume_bar(s: &State, t: &tok::Theme, dark: bool) -> El {
         .child(track)
 }
 
-fn small_button(key: &'static str, label: String, t: &tok::Theme, press: fn(&mut State)) -> El {
-    el().key(key)
-        .role("button")
-        .label(label.clone())
-        .focusable(true)
-        .px(12.0)
-        .py(6.0)
-        .radius(8.0)
-        .fill(t.control_track)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(press)
-        .child(text(label).font(type_::LABEL).color(t.text))
+/// Dart `MpvTrack.label` (track_prefs.dart:56-62) over the sampled
+/// track's fields.
+pub(crate) fn track_label(track: &mpv_session::Track) -> String {
+    let language = language_name(&track.lang).unwrap_or_else(|| format!("Track {}", track.id));
+    let codec: Vec<String> = [codec_name(&track.codec), channel_layout_name(track.channels)]
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut parts = vec![language.clone()];
+    let joined = codec.join(" ");
+    if !joined.is_empty() {
+        parts.push(joined);
+    }
+    if !track.title.is_empty() && Some(track.title.as_str()) != Some(language.as_str()) {
+        parts.push(track.title.clone());
+    }
+    if track.is_forced {
+        parts.push("Forced".to_owned());
+    }
+    if track.is_hearing_impaired {
+        parts.push("SDH".to_owned());
+    }
+    parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
-pub(crate) fn session_view(s: &State, _: &mut Cx<State>, dark: bool) -> El {
+fn language_name(code: &str) -> Option<String> {
+    if code.is_empty() {
+        return None;
+    }
+    let name = match code.to_ascii_lowercase().as_str() {
+        "jpn" | "ja" => "Japanese",
+        "eng" | "en" => "English",
+        "ger" | "deu" | "de" => "German",
+        "fre" | "fra" | "fr" => "French",
+        "spa" | "es" => "Spanish",
+        "ita" | "it" => "Italian",
+        "por" | "pt" => "Portuguese",
+        "rus" | "ru" => "Russian",
+        "chi" | "zho" | "zh" => "Chinese",
+        "kor" | "ko" => "Korean",
+        "ara" | "ar" => "Arabic",
+        "pol" | "pl" => "Polish",
+        "dut" | "nld" | "nl" => "Dutch",
+        "swe" | "sv" => "Swedish",
+        "fin" | "fi" => "Finnish",
+        "nor" | "no" => "Norwegian",
+        "dan" | "da" => "Danish",
+        "tur" | "tr" => "Turkish",
+        "hin" | "hi" => "Hindi",
+        "tha" | "th" => "Thai",
+        "vie" | "vi" => "Vietnamese",
+        "ind" | "id" => "Indonesian",
+        "may" | "msa" | "ms" => "Malay",
+        "heb" | "he" => "Hebrew",
+        "gre" | "ell" | "el" => "Greek",
+        "cze" | "ces" | "cs" => "Czech",
+        "hun" | "hu" => "Hungarian",
+        "ukr" | "uk" => "Ukrainian",
+        "rum" | "ron" | "ro" => "Romanian",
+        "und" => "Undetermined",
+        _ => return Some(code.to_uppercase()),
+    };
+    Some(name.to_owned())
+}
+
+fn codec_name(codec: &str) -> Option<String> {
+    if codec.is_empty() {
+        return None;
+    }
+    let lower = codec.to_ascii_lowercase();
+    if lower.starts_with("pcm") {
+        return Some("PCM".to_owned());
+    }
+    let name = match lower.as_str() {
+        "eac3" => "E-AC3",
+        "ac3" => "AC3",
+        "aac" => "AAC",
+        "flac" => "FLAC",
+        "opus" => "Opus",
+        "vorbis" => "Vorbis",
+        "mp3" => "MP3",
+        "truehd" => "TrueHD",
+        "dts" => "DTS",
+        "mlp" => "MLP",
+        "alac" => "ALAC",
+        "ass" => "ASS",
+        "ssa" => "SSA",
+        "subrip" | "srt" => "SRT",
+        "webvtt" => "VTT",
+        "mov_text" => "TX3G",
+        "hdmv_pgs_subtitle" | "pgssub" => "PGS",
+        "dvd_subtitle" | "dvdsub" => "VobSub",
+        "dvb_subtitle" => "DVB",
+        _ => return Some(codec.to_uppercase()),
+    };
+    Some(name.to_owned())
+}
+
+fn channel_layout_name(channels: Option<i64>) -> Option<String> {
+    match channels {
+        None => None,
+        Some(n) if n <= 0 => None,
+        Some(1) => Some("1.0".to_owned()),
+        Some(2) => Some("2.0".to_owned()),
+        Some(3) => Some("2.1".to_owned()),
+        Some(6) => Some("5.1".to_owned()),
+        Some(7) => Some("6.1".to_owned()),
+        Some(8) => Some("7.1".to_owned()),
+        Some(n) => Some(format!("{n}ch")),
+    }
+}
+
+/// Dart `queueHowLabel` (queue_logic.dart:12-26) and `queueClock`
+/// (:30-39), for the queue rows and the end card's meta line.
+pub(crate) fn queue_how_label(item: &QueueItem, self_id: &str) -> String {
+    let mine = item.by == self_id && !self_id.is_empty();
+    let who = if mine {
+        "you"
+    } else if item.by_name.is_empty() {
+        "who added it"
+    } else {
+        item.by_name.as_str()
+    };
+    match item.how {
+        QueueHow::Through => format!("through {who}"),
+        QueueHow::File => {
+            if mine {
+                "your file".to_owned()
+            } else {
+                format!("{who}'s file")
+            }
+        }
+        QueueHow::Server => "server fetches".to_owned(),
+        QueueHow::Direct => "everyone fetches".to_owned(),
+        QueueHow::Jellyfin => "Jellyfin".to_owned(),
+    }
+}
+
+pub(crate) fn queue_clock(secs: f64) -> String {
+    if secs <= 0.0 {
+        String::new()
+    } else {
+        fmt_time(secs)
+    }
+}
+
+/// The blank thumb + how icon (Dart `_blank`/`howIcon`); item art
+/// from `/i/` is not fetched yet (flagged in the slice report).
+pub(crate) fn blank_thumb(item: &QueueItem, width: f32, radius: f32) -> El {
+    let glyph = match item.how {
+        QueueHow::Through => glyphs::LINK,
+        QueueHow::Server => glyphs::SERVER,
+        QueueHow::Direct => glyphs::USERS,
+        QueueHow::Jellyfin => glyphs::LIBRARY,
+        QueueHow::File => glyphs::FILE_VIDEO,
+    };
+    el().size(width, width * 9.0 / 16.0)
+        .radius(radius)
+        .clip_rounded(radius)
+        .fill(Color::srgba(0xFFFFFF1F))
+        .center()
+        .a11y_hidden()
+        .child(icon_text(
+            glyph,
+            (width / 4.0).clamp(12.0, 32.0),
+            Color::srgba(0xFFFFFF61),
+        ))
+}
+
+/// The meta line under a queue item's title (Dart `_MetaLine`
+/// wrap form, minus the adder's avatar).
+pub(crate) fn meta_line(item: &QueueItem, self_id: &str, font_size: f32) -> El {
+    let style = TextStyle::new(font_size, 400.0);
+    let dim = Color::srgba(0xFFFFFF8C);
+    let mine = item.by == self_id && !self_id.is_empty();
+    let name = if mine {
+        "you"
+    } else if item.by_name.is_empty() {
+        "?"
+    } else {
+        item.by_name.as_str()
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let dur = queue_clock(item.duration);
+    if !dur.is_empty() {
+        parts.push(dur);
+    }
+    parts.push(format!("added by {name}"));
+    parts.push(queue_how_label(item, self_id));
+    let _ = style;
+    text(parts.join("  ·  "))
+        .font(TextStyle::new(font_size, 400.0))
+        .color(dim)
+        .wrap()
+        .a11y_hidden()
+}
+
+/// The now-playing cover (Dart `ArtCover`): a local file's thumb, a
+/// fetched Jellyfin poster, else the placeholder box.
+fn cover_el(s: &State, w: f32, h: f32, radius: f32) -> El {
+    let image = if let Some(local) = &s.local_play {
+        s.thumb_image(&local.path).cloned()
+    } else {
+        s.jf_poster.clone()
+    };
+    let mut cover = el().size(w, h).radius(radius).clip_rounded(radius).center();
+    match image {
+        Some(image) => {
+            cover = cover.child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden());
+        }
+        None => {
+            cover = cover
+                .fill(Color::srgba(0x2A2D35FF))
+                .child(icon_text(glyphs::FILM, w * 0.45, Color::srgba(0xFFFFFF61)));
+        }
+    }
+    cover.border(0.5, Color::srgba(0xFFFFFF1F))
+}
+
+fn wants_play(s: &State) -> bool {
+    if s.sync.is_some() {
+        s.sync
+            .as_ref()
+            .and_then(|side| side.coord.last_state())
+            .is_some_and(|state| state.wants_play())
+    } else {
+        !s.paused
+    }
+}
+
+fn top_bar(s: &State, dark: bool, vw: f32) -> El {
+    let _ = vw;
+    let now = s.now_playing();
+    let mut left = row().grow(1.0).min_w(0.0).items_center();
+    if let Some(now) = &now {
+        left = left
+            .child(cover_el(s, 32.0, 48.0, 4.0))
+            .child(el().w(12.0));
+        let mut texts = col().min_w(0.0).gap(1.0);
+        texts = texts.child(
+            text(now.title.clone())
+                .key("now-playing-title")
+                .font(TextStyle::new(16.0, 700.0))
+                .color(WHITE)
+                .min_w(0.0),
+        );
+        if let Some(ep) = &now.episode {
+            texts = texts.child(
+                text(ep.clone())
+                    .key("now-playing-episode")
+                    .font(TextStyle::new(13.0, 400.0))
+                    .color(dim())
+                    .min_w(0.0),
+            );
+        }
+        left = left.child(texts);
+    }
+    let playing = wants_play(s);
+    let _ = playing;
+    let mut bar = row()
+        .key("minimal-top")
+        .w_full()
+        .h(72.0)
+        .px(16.0)
+        .pr(10.0)
+        .items_center()
+        .child(left);
+
+    if s.sync.is_some() {
+        bar = bar.child(up_next_chip(s, dark));
+    }
+    // ⋯ (controls-more): a three-dot label (the icon font subset has
+    // no ellipsis glyph; flagged).
+    bar = bar.child(min_button(
+        "controls-more",
+        None,
+        Some("•••".to_owned()),
+        "Video and session",
+        None,
+        false,
+        true,
+        dark,
+        |s: &mut State, _tx: &mut Tx| {
+            s.more_menu_open = !s.more_menu_open;
+            s.track_menu = None;
+            s.chapters_menu_open = false;
+        },
+    ));
+    let fullscreen = s.fullscreen;
+    bar = bar.child(min_button(
+        "minimal-collapse",
+        Some(if fullscreen { glyphs::MINIMIZE } else { glyphs::MAXIMIZE }),
+        None,
+        if fullscreen {
+            "Exit fullscreen (Esc)"
+        } else {
+            "Back to the library (keeps playing)"
+        },
+        None,
+        false,
+        true,
+        dark,
+        |s: &mut State, _tx: &mut Tx| {
+            // Mini player is deferred (player owns the body); the
+            // corner button exits fullscreen, and windowed it is
+            // inert until the mini layer lands (flagged).
+            if s.fullscreen {
+                s.exit_fullscreen();
+            }
+        },
+    ));
+    el().key("minimal-top-grad")
+        .w_full()
+        .h(96.0)
+        .linear_gradient(
+            std::f32::consts::PI,
+            [(0.0, Color::BLACK.alpha(0.6)), (1.0, Color::TRANSPARENT)],
+        )
+        .child(bar)
+}
+
+/// The NEXT chip (Dart `UpNextButton`, minimal look): the head
+/// item's thumb + kicker/title, a +n count, ⏭ to play it now; the
+/// label opens the queue panel. Gone with nothing queued/continuing.
+fn up_next_chip(s: &State, dark: bool) -> El {
+    let Some(state) = s.sync.as_ref().and_then(|side| side.coord.last_state()) else {
+        return el().key("up-next-chip-empty").size(0.0, 0.0);
+    };
+    let items: Vec<&QueueItem> = state.queue.iter().filter(|q| !q.auto).collect();
+    let auto = state.queue.iter().find(|q| q.auto);
+    let open = s.queue_panel_open;
+    let Some(head) = items.first().copied().or(auto) else {
+        return el().key("up-next-chip-empty").size(0.0, 0.0);
+    };
+    let queued = !items.is_empty();
+    let more = items.len().saturating_sub(1);
+    let kicker = if queued {
+        "UP NEXT".to_owned()
+    } else if head.sub.is_empty() {
+        "NEXT".to_owned()
+    } else {
+        format!("NEXT  ·  {}", head.sub)
+    };
+    let label = el().key("up-next-button")
+        .role("button")
+        .label(format!("Up next: {}", head.title))
+        .focusable(true)
+        .h(46.0)
+        .pl(7.0)
+        .pr(6.0)
+        .radius(14.0)
+        .fill(if open {
+            Color::srgba(0xFFFFFF1F)
+        } else {
+            Color::TRANSPARENT
+        })
+        .cursor(rune::Cursor::Pointer)
+        .items_center()
+        .on_press(|s: &mut State| {
+            s.queue_panel_open = !s.queue_panel_open;
+            s.more_menu_open = false;
+            s.track_menu = None;
+            s.chapters_menu_open = false;
+        })
+        .child(row()
+            .items_center()
+            .child(blank_thumb(head, 56.9, 6.0))
+            .child(el().w(10.0))
+            .child(col()
+                .min_w(0.0)
+                .child(
+                    text(kicker)
+                        .font(TextStyle::new(10.0, 600.0))
+                        .color(dim())
+                        .min_w(0.0),
+                )
+                .child(
+                    text(head.title.clone())
+                        .font(TextStyle::new(13.0, 500.0))
+                        .color(if queued { WHITE } else { WHITE.alpha(0.85) })
+                        .min_w(0.0),
+                ))
+            .child(if more > 0 {
+                el().ml(8.0)
+                    .px(6.0)
+                    .py(1.0)
+                    .radius(999.0)
+                    .fill(Color::srgba(0xFFFFFF1F))
+                    .a11y_hidden()
+                    .child(text(format!("+{more}")).font(TextStyle::new(11.0, 400.0)).color(dim()))
+            } else {
+                el().size(0.0, 0.0)
+            })
+            .child(el().w(2.0)));
+    let play = min_button(
+        "up-next-play",
+        Some(glyphs::SKIP_FORWARD),
+        None,
+        &format!("Play {} now  (> or Shift+N)", head.title),
+        None,
+        false,
+        true,
+        dark,
+        |s: &mut State, _tx: &mut Tx| {
+            let now = crate::sync::now_ms();
+            if let Some(side) = &mut s.sync {
+                let msgs = side.coord.queue_skip(now);
+                s.send_msgs(msgs);
+            }
+        },
+    );
+    row().key("up-next-chip")
+        .mr(8.0)
+        .items_center()
+        .child(label)
+        .child(play)
+}
+
+fn track_count(s: &State, kind: mpv_session::TrackKind) -> i64 {
+    s.tracks.iter().filter(|t| t.ty == kind).count() as i64
+}
+
+fn bottom_pills(s: &State, dark: bool) -> El {
+    let playing = wants_play(s);
+    let mut left_children: Vec<El> = Vec::new();
+    // Play/pause, accent-filled with 4 px breathing room (Dart).
+    left_children.push(
+        el().pr(4.0).child(min_button(
+            "play-toggle",
+            Some(if playing { glyphs::PAUSE } else { glyphs::PLAY }),
+            None,
+            if playing { "Pause for everyone (Space)" } else { "Play for everyone (Space)" },
+            None,
+            true,
+            true,
+            dark,
+            |s: &mut State, _tx: &mut Tx| s.toggle_play_group(),
+        )),
+    );
+    if s.previous_label().is_some() {
+        left_children.push(min_button(
+            "control-previous",
+            Some(glyphs::SKIP_BACK),
+            None,
+            &format!("Previous: {}", s.previous_label().unwrap_or_default()),
+            None,
+            false,
+            true,
+            dark,
+            |s: &mut State, _tx: &mut Tx| {
+                s.play_previous();
+            },
+        ));
+    }
+    if let Some((label, _)) = s.next_label() {
+        left_children.push(min_button(
+            "control-next",
+            Some(glyphs::SKIP_FORWARD),
+            None,
+            &format!("Next: {label}"),
+            None,
+            false,
+            true,
+            dark,
+            |s: &mut State, _tx: &mut Tx| {
+                s.play_next();
+            },
+        ));
+    }
+    let chapters = s.marked_chapters();
+    if !chapters.is_empty() {
+        left_children.push(min_button(
+            "control-chapter-previous",
+            Some(glyphs::CHEVRON_LEFT),
+            None,
+            "Previous chapter (PgDn)",
+            None,
+            false,
+            true,
+            dark,
+            |s: &mut State, tx: &mut Tx| {
+                let scale = tx.scale();
+                s.step_chapter(-1, scale);
+            },
+        ));
+        left_children.push(min_button(
+            "control-chapter-next",
+            Some(glyphs::CHEVRON_RIGHT),
+            None,
+            "Next chapter (PgUp)",
+            None,
+            false,
+            true,
+            dark,
+            |s: &mut State, tx: &mut Tx| {
+                let scale = tx.scale();
+                s.step_chapter(1, scale);
+            },
+        ));
+    }
+    // Volume: icon (mute toggle) + slider.
+    left_children.push(min_button(
+        "volume-icon",
+        Some(if s.muted || s.volume <= 0.0 {
+            glyphs::VOLUME_OFF
+        } else {
+            glyphs::VOLUME_ON
+        }),
+        None,
+        "Volume (M mutes, scroll, ↑ / ↓)",
+        None,
+        false,
+        true,
+        dark,
+        |s: &mut State, _tx: &mut Tx| toggle_mute(s),
+    ));
+    left_children.push(
+        el().px(2.0).child(volume_bar(s, &crate::view::theme(dark), dark, 72.0, "volume-bar")),
+    );
+
+    let mut right_children: Vec<El> = Vec::new();
+    right_children.push(min_button(
+        "control-subtitles",
+        Some(glyphs::CAPTIONS),
+        None,
+        "Subtitles",
+        Some(track_count(s, mpv_session::TrackKind::Sub)),
+        false,
+        true,
+        dark,
+        |s: &mut State, _tx: &mut Tx| {
+            s.track_menu = Some(mpv_session::TrackKind::Sub);
+            s.more_menu_open = false;
+            s.chapters_menu_open = false;
+        },
+    ));
+    right_children.push(min_button(
+        "control-audio",
+        Some(glyphs::AUDIO),
+        None,
+        "Audio",
+        Some(track_count(s, mpv_session::TrackKind::Audio)),
+        false,
+        true,
+        dark,
+        |s: &mut State, _tx: &mut Tx| {
+            s.track_menu = Some(mpv_session::TrackKind::Audio);
+            s.more_menu_open = false;
+            s.chapters_menu_open = false;
+        },
+    ));
+    right_children.push(min_button(
+        "control-settings",
+        Some(glyphs::SETTINGS),
+        None,
+        "Player settings",
+        None,
+        false,
+        true,
+        dark,
+        |s: &mut State, _tx: &mut Tx| {
+            s.player_panel_open = !s.player_panel_open;
+        },
+    ));
+    if s.sync.is_some() {
+        let unread = s.unread_chat() as i64;
+        right_children.push(min_button(
+            "chat-toggle",
+            Some(glyphs::MESSAGE),
+            None,
+            "Chat & activity (Tab)",
+            (unread > 0).then_some(unread),
+            false,
+            true,
+            dark,
+            |s: &mut State, _tx: &mut Tx| s.toggle_chat(),
+        ));
+    }
+    right_children.push(min_button(
+        "fullscreen-toggle",
+        Some(if s.fullscreen {
+            glyphs::MINIMIZE
+        } else {
+            glyphs::MAXIMIZE
+        }),
+        None,
+        if s.fullscreen {
+            "Exit fullscreen (F, Esc)"
+        } else {
+            "Fullscreen (F)"
+        },
+        None,
+        false,
+        true,
+        dark,
+        |s: &mut State, _tx: &mut Tx| {
+            s.toggle_fullscreen();
+        },
+    ));
+
+    row().key("minimal-buttons")
+        .w_full()
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
+        .child(capsule(left_children))
+        .child(el().grow(1.0))
+        .child(capsule(right_children))
+}
+
+/// One stripe segment of the timeline canvas, clipped to
+/// `[ax, bx] x [0, h]` (the 45° uncached stripes).
+fn stripe_segment(x0: f32, h: f32, ax: f32, bx: f32) -> Option<([f32; 2], [f32; 2])> {
+    if h <= 0.0 {
+        return None;
+    }
+    // Line from (x0, h) to (x0 + h, 0): param t in [0, 1].
+    let lo = ((ax - x0) / h).max(0.0);
+    let hi = ((bx - x0) / h).min(1.0);
+    if hi <= lo {
+        return None;
+    }
+    Some((
+        [x0 + h * lo, h - h * lo],
+        [x0 + h * hi, h - h * hi],
+    ))
+}
+
+fn circle_points(cx: f32, cy: f32, r: f32) -> Vec<[f32; 2]> {
+    (0..16)
+        .map(|i| {
+            let a = i as f32 * std::f32::consts::TAU / 16.0;
+            [cx + r * a.cos(), cy + r * a.sin()]
+        })
+        .collect()
+}
+
+/// The timeline band/collapsed line (Dart `MinimalTimelinePainter`):
+/// band fill, played tint, stripes over the uncached part, chapter
+/// cuts + dots, the white position line. Times are Els over it.
+fn timeline_canvas(s: &State, expanded: bool, accent: Color) -> El {
+    let duration = s.effective_duration();
+    let position = s.display_position();
+    let frac = if duration > 0.0 {
+        (position / duration).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let buffered_end = position + s.buffered.max(0.0);
+    let spans = starsync_core::cached_spans(
+        &starsync_core::CachedRanges::default(),
+        position,
+        buffered_end,
+        duration,
+    );
+    let uncached: Vec<(f32, f32)> = if duration > 0.0 {
+        starsync_core::uncached_spans(&spans, duration)
+            .iter()
+            .map(|&(a, b)| ((a / duration) as f32, (b / duration) as f32))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let chapters = s.marked_chapters();
+    let chapter_fracs: Vec<f32> = if duration > 0.0 {
+        chapters.iter().map(|c| (c.start / duration) as f32).collect()
+    } else {
+        Vec::new()
+    };
+    let hover_fraction = if expanded && s.scrub_pos.is_none() {
+        s.timeline_hover
+    } else {
+        None
+    };
+    let visibility = if expanded { 1.0_f32 } else { 0.0_f32 };
+    canvas_with(move |size, _scale| {
+        let (w, h) = (size[0], size[1]);
+        let mut shape = Shape::new().fill(
+            vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]],
+            band_color(),
+        );
+        let lw = 2.0;
+        let line_x = (w * frac).clamp(lw / 2.0, (w - lw / 2.0).max(lw / 2.0));
+        if line_x > 0.0 {
+            shape = shape.fill(
+                vec![[0.0, 0.0], [line_x, 0.0], [line_x, h], [0.0, h]],
+                accent.alpha(0.4),
+            );
+        }
+        // Stripes on one 7 px grid over the uncached parts.
+        let period = 7.0;
+        let stripe_alpha = 0.12 + 0.22 * (1.0 - visibility);
+        let stripe_color = WHITE.alpha(stripe_alpha);
+        for &(from, to) in &uncached {
+            let ax = (w * from as f32).floor();
+            let bx = (w * to as f32).ceil();
+            if ax >= w || bx <= ax {
+                continue;
+            }
+            let mut c = (ax / period).floor() * period - h;
+            while c <= bx {
+                if let Some((a, b)) = stripe_segment(c, h, ax, bx) {
+                    shape = shape.line(a, b, 1.5, rune::LineCap::Butt, stripe_color);
+                }
+                c += period;
+            }
+        }
+        // Chapter cuts, then dots on the top edge.
+        for &f in &chapter_fracs {
+            if f <= 0.0 {
+                continue;
+            }
+            let cx = w * f;
+            shape = shape.line(
+                [cx, 0.0],
+                [cx, h],
+                1.0,
+                rune::LineCap::Butt,
+                Color::BLACK.alpha(0.3),
+            );
+        }
+        // The dot within reach (radius*2.5) of the hover point.
+        let hovered_chapter: Option<usize> = hover_fraction.and_then(|hf| {
+            let mut best: Option<(usize, f32)> = None;
+            for (i, &f) in chapter_fracs.iter().enumerate() {
+                let d = ((hf - f) * w).abs();
+                if d > 8.75 {
+                    continue;
+                }
+                if best.is_none_or(|(_, bd)| d < bd) {
+                    best = Some((i, d));
+                }
+            }
+            best.map(|(i, _)| i)
+        });
+        if visibility > 0.0 {
+            let r = 3.5 * visibility;
+            for (i, &f) in chapter_fracs.iter().enumerate() {
+                if f <= 0.0 || Some(i) == hovered_chapter {
+                    continue;
+                }
+                let cx = w * f;
+                shape = shape
+                    .fill(circle_points(cx, 0.0, r + 1.0), Color::BLACK.alpha(0.7))
+                    .fill(circle_points(cx, 0.0, r), WHITE.alpha(0.9));
+            }
+            if let Some(i) = hovered_chapter {
+                if let Some(&f) = chapter_fracs.get(i) {
+                    let cx = w * f;
+                    shape = shape
+                        .fill(circle_points(cx, 0.0, r * 1.7 + 1.0), Color::BLACK.alpha(0.7))
+                        .fill(circle_points(cx, 0.0, r * 1.7), accent);
+                }
+            }
+        }
+        if visibility > 0.0 && duration > 0.0 {
+            shape = shape.fill(
+                vec![
+                    [line_x - lw / 2.0, 0.0],
+                    [line_x + lw / 2.0, 0.0],
+                    [line_x + lw / 2.0, h],
+                    [line_x - lw / 2.0, h],
+                ],
+                WHITE.alpha(visibility),
+            );
+        }
+        if let Some(hf) = hover_fraction {
+            if hovered_chapter.is_none() {
+                let hx = w * hf;
+                shape = shape.line(
+                    [hx, 0.0],
+                    [hx, h],
+                    1.0,
+                    rune::LineCap::Butt,
+                    WHITE.alpha(0.45),
+                );
+            }
+        }
+        shape
+    })
+    .w_full()
+    .h_full()
+    .a11y_hidden()
+}
+
+fn timeline(s: &State, dark: bool, expanded: bool) -> El {
+    let duration = s.effective_duration();
+    let position = s.display_position();
+    let height = if expanded { 36.0 } else { 3.0 };
+    let mut band = el().key("seek-bar")
+        .role("slider")
+        .label("Seek")
+        .range_value(position, 0.0, duration.max(1e-6))
+        .range_step(5.0)
+        .a11y_value(format!("{} of {}", fmt_time(position), fmt_time(duration)))
+        .focusable(true)
+        .keyboard_focus_only()
+        .w_full()
+        .h(height)
+        .on_layout(|s: &mut State, r: [f32; 4]| {
+            s.seek_width = r[2];
+        })
+        .on_step(|s: &mut State, steps: i32, tx: &mut Tx| {
+            s.keyboard_seek(f64::from(steps) * 5.0, tx.scale());
+        })
+        .on_set_value(|s: &mut State, value: f64, tx: &mut Tx| {
+            s.user_seek_to(value, tx.scale());
+        })
+        .on_pointer_move_local(|s: &mut State, p: PointerEvent, tx: &mut Tx| {
+            s.note_pointer(tx.clock());
+            if s.seek_width > 0.0 {
+                s.timeline_hover = Some((p.x / s.seek_width).clamp(0.0, 1.0));
+                tx.instant();
+            }
+        })
+        .on_drag(|s: &mut State, drag: &mut Drag, tx: &mut Tx| {
+            let w = drag.w;
+            if w <= 0.0 {
+                return;
+            }
+            let duration = s.effective_duration().max(0.0);
+            let to_time = |x: f32| f64::from((x / w).clamp(0.0, 1.0)) * duration;
+            // A press on a hovered chapter dot jumps to that chapter;
+            // on the right-hand time it switches elapsed/remaining
+            // (Dart's two press targets, timeline.dart:360-380).
+            if matches!(drag.phase, Phase::Down) && duration > 0.0 {
+                let chapters = s.marked_chapters();
+                let mut jumped = false;
+                for c in &chapters {
+                    let cx = w * (c.start / duration) as f32;
+                    let d = (cx - drag.x).hypot(drag.y);
+                    if d <= 8.75 {
+                        s.user_seek_to(c.start, tx.scale());
+                        jumped = true;
+                        break;
+                    }
+                }
+                if jumped {
+                    return;
+                }
+                let right_text = if s.settings.time_remaining {
+                    format!("-{}", fmt_time((duration - s.display_position()).max(0.0)))
+                } else {
+                    fmt_time(duration)
+                };
+                let zone = w - (right_text.chars().count() as f32 * 8.5 + 20.0);
+                if drag.x >= zone.max(0.0) {
+                    s.toggle_time_remaining();
+                    return;
+                }
+            }
+            match drag.phase {
+                Phase::Down | Phase::Move => {
+                    s.scrub_pos = Some(to_time(drag.x));
+                    if matches!(drag.phase, Phase::Move) {
+                        tx.instant();
+                    }
+                }
+                Phase::Up => {
+                    let target = if drag.cancelled() {
+                        None
+                    } else {
+                        Some(to_time(drag.x))
+                    };
+                    s.scrub_pos = None;
+                    if let Some(target) = target {
+                        s.user_seek_to(target, tx.scale());
+                    }
+                }
+            }
+        })
+        .child(timeline_canvas(s, expanded, primary(dark)));
+
+    if expanded && duration > 0.0 {
+        let shown = s.scrub_pos.unwrap_or(position);
+        let frac = (shown / duration).clamp(0.0, 1.0) as f32;
+        // Elapsed left, total/remaining right (15 px, white, shadowed
+        // in Dart — Rune text has no shadow here, flagged).
+        band = band.child(
+            el().absolute(12.0, 10.0)
+                .a11y_hidden()
+                .child(text(fmt_time(shown)).font(TextStyle::new(15.0, 500.0)).color(WHITE)),
+        );
+        let right = if s.settings.time_remaining {
+            format!("-{}", fmt_time((duration - shown).max(0.0)))
+        } else {
+            fmt_time(duration)
+        };
+        band = band.child(
+            row().absolute(0.0, 10.0).w_full().pr(12.0).justify_end().a11y_hidden()
+                .child(text(right).font(TextStyle::new(15.0, 500.0)).color(WHITE)),
+        );
+        // The cache label by the position while under a minute ahead.
+        let ahead = s.buffered.max(0.0);
+        let cache_at_end = duration - (position + ahead) <= 0.5;
+        if ahead > 0.0 && ahead < 60.0 && !cache_at_end {
+            let label = format!("{}s", ahead.round() as i64);
+            // Clamped between the two time labels (approx. insets).
+            let w = s.seek_width.max(1.0);
+            let text_w = label.chars().count() as f32 * 7.0;
+            let min_x = 12.0 + 6.0 + fmt_time(shown).chars().count() as f32 * 8.5;
+            let max_x = w - 12.0 - 6.0 - text_w;
+            let x = (w * frac + 6.0).clamp(min_x, max_x.max(min_x));
+            band = band.child(
+                el().absolute(x, 13.0)
+                    .a11y_hidden()
+                    .child(
+                        text(label)
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(dim()),
+                    ),
+            );
+        }
+        // Hover tip: chapter title + time under the cursor.
+        if let Some(hf) = s.timeline_hover {
+            if s.scrub_pos.is_none() {
+                let w = s.seek_width.max(1.0);
+                let at = f64::from(hf) * duration;
+                let chapter = s
+                    .marked_chapters()
+                    .into_iter()
+                    .rev()
+                    .find(|c| c.start <= at);
+                let chapter_title = chapter.map(|c| c.title).unwrap_or_default();
+                let tip_text = if chapter_title.is_empty() {
+                    fmt_time(at)
+                } else {
+                    chapter_title.clone()
+                };
+                let tip_w = (tip_text.chars().count() as f32 * 7.5 + 20.0).min(360.0);
+                let cx = w * hf;
+                let left = (cx - tip_w / 2.0).clamp(4.0, (w - tip_w - 4.0).max(4.0));
+                let mut tip = col().key("minimal-hover-tip")
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(8.0)
+                    .fill(tip_color())
+                    .border(0.5, border_color())
+                    .a11y_hidden();
+                if !chapter_title.is_empty() {
+                    tip = tip.child(
+                        text(chapter_title)
+                            .key("minimal-hover-chapter")
+                            .font(TextStyle::new(13.0, 600.0))
+                            .color(WHITE),
+                    );
+                    tip = tip.child(
+                        text(fmt_time(at))
+                            .key("minimal-hover-time")
+                            .font(TextStyle::new(13.0, 400.0))
+                            .color(dim()),
+                    );
+                } else {
+                    tip = tip.child(
+                        text(tip_text)
+                            .key("minimal-hover-time")
+                            .font(TextStyle::new(13.0, 400.0))
+                            .color(WHITE),
+                    );
+                }
+                band = band.child(el().absolute(left, -44.0).child(tip));
+            }
+        }
+    }
+    band
+}
+
+fn status_pill(s: &State) -> Option<El> {
+    let line = s.status_line()?;
+    Some(
+        el().key("player-status-pill")
+            .px(14.0)
+            .py(7.0)
+            .radius(999.0)
+            .backdrop_blur(rune::BackdropBlur::new(16.0))
+            .fill(pill_glass())
+            .border(0.5, border_color())
+            .child(
+                text(line)
+                    .key("player-status")
+                    .font(TextStyle::new(13.0, 400.0))
+                    .color(WHITE),
+            ),
+    )
+}
+
+fn skip_pill(s: &State) -> Option<El> {
+    let offer = s.skip_offer()?;
+    let (label, tip) = match offer.kind {
+        SkipKind::Opening => ("Skip OP", format!("Skip to {} for everyone", fmt_time(offer.target))),
+        SkipKind::Ending => ("Skip ED", format!("Skip to {} for everyone", fmt_time(offer.target))),
+        SkipKind::Fixed => ("Skip 1:30", "Skip 1:30 for everyone (Shift+Right)".to_owned()),
+    };
+    Some(
+        el().key("skip-pill")
+            .role("button")
+            .label(tip)
+            .focusable(true)
+            .px(14.0)
+            .py(7.0)
+            .radius(999.0)
+            .backdrop_blur(rune::BackdropBlur::new(16.0))
+            .fill(pill_glass())
+            .border(0.5, border_color())
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                let scale = tx.scale();
+                s.apply_skip_offer(offer, scale);
+            })
+            .child(
+                row().items_center().gap(6.0)
+                    .child(text(label.to_owned()).font(TextStyle::new(14.0, 600.0)).color(WHITE))
+                    .child(icon_text(glyphs::SKIP_FORWARD, 18.0, WHITE)),
+            ),
+    )
+}
+
+/// The end-of-media card (Dart `UpNextCard`): the head item, the
+/// countdown, waiting note, Cancel + Play now. Right side, over the
+/// pills' place.
+fn end_card(s: &State, dark: bool) -> Option<El> {
+    let item = s.countdown_head()?;
+    let duration = s.effective_duration();
+    let short = duration > 0.0 && duration < 60.0;
+    let secs = s.countdown_secs.filter(|v| *v >= 0 && !short);
+    let what = if item.auto { "Next" } else { "Up next" };
+    let kicker = match secs {
+        Some(0) | None => what.to_owned(),
+        Some(left) => format!("{what} in {left} s"),
+    };
+    let self_id = s
+        .sync
+        .as_ref()
+        .map(|side| side.coord.own_member_id().to_owned())
+        .unwrap_or_default();
+    // Waiting line: nobody can put it up yet (Dart `waitingFor` /
+    // `performerNote` at zero).
+    let waiting: Option<String> = if secs == Some(0) {
+        let state_text = s.sync.as_ref().and_then(|side| {
+            let state = side.coord.last_state()?;
+            let performer = starsync_core::whats_next::queue_performer(
+                &item.performer_input(),
+                &state.members,
+                &[],
+            );
+            match performer.id.as_deref() {
+                Some(id) if id == self_id => None,
+                Some(id) => state
+                    .members
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map(|m| format!("{} puts it up", m.name)),
+                None => {
+                    let name = state
+                        .members
+                        .iter()
+                        .find(|m| m.id == item.by)
+                        .map(|m| m.name.clone())
+                        .unwrap_or_else(|| item.by_name.clone());
+                    Some(format!("Waiting for {name}"))
+                }
+            }
+        });
+        state_text
+    } else {
+        None
+    };
+    let mut card = col().key("up-next-card")
+        .w(400.0)
+        .padding(12.0)
+        .radius(12.0)
+        .backdrop_blur(rune::BackdropBlur::new(16.0))
+        .fill(menu_glass())
+        .border(0.5, border_color());
+    let mut texts = col().grow(1.0).min_w(0.0)
+        .child(text(kicker).font(TextStyle::new(12.0, 400.0)).color(dim()))
+        .child(el().h(2.0))
+        .child(
+            text(item.title.clone())
+                .font(TextStyle::new(15.0, 600.0))
+                .color(WHITE)
+                .wrap()
+                .min_w(0.0),
+        );
+    if !item.sub.is_empty() {
+        texts = texts.child(
+            text(item.sub.clone())
+                .font(TextStyle::new(12.0, 400.0))
+                .color(dim())
+                .wrap()
+                .min_w(0.0),
+        );
+    }
+    texts = texts.child(el().h(4.0)).child(meta_line(&item, &self_id, 11.0));
+    let head_row = row().items_start().gap(12.0)
+        .child(blank_thumb(&item, 132.0, 6.0))
+        .child(texts);
+    card = card.child(head_row);
+    if let Some(left) = secs {
+        let frac = (left as f32 / 10.0).clamp(0.0, 1.0);
+        card = card.child(
+            el().mt(10.0).w_full().h(3.0).radius(2.0).clip_rounded(2.0)
+                .fill(Color::srgba(0xFFFFFF1F))
+                .child(
+                    row().w_full().h_full()
+                        .child(el().grow(frac.max(0.0001)).h_full().fill(primary(dark)))
+                        .child(el().grow((1.0 - frac).max(0.0001)).h_full()),
+                ),
+        );
+    }
+    if let Some(waiting) = waiting {
+        card = card.child(
+            text(waiting)
+                .mt(8.0)
+                .font(TextStyle::new(12.0, 400.0))
+                .color(Color::srgba(0xFFFFFF8C)),
+        );
+    }
+    let mut buttons = row().mt(10.0).w_full().justify_end().items_center();
+    if secs.is_some() {
+        buttons = buttons.child(
+            el().key("up-next-cancel")
+                .role("button")
+                .label("Cancel")
+                .focusable(true)
+                .px(10.0)
+                .py(6.0)
+                .radius(8.0)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State| {
+                    if let Some(side) = &mut s.sync {
+                        let msgs = side.coord.queue_cancel();
+                        s.send_msgs(msgs);
+                    }
+                })
+                .child(text("Cancel").font(TextStyle::new(13.0, 400.0)).color(WHITE)),
+        );
+    }
+    buttons = buttons.child(
+        el().key("up-next-play-now")
+            .role("button")
+            .label("Play now")
+            .focusable(true)
+            .px(12.0)
+            .py(6.0)
+            .radius(8.0)
+            .fill(primary(dark))
+            .cursor(rune::Cursor::Pointer)
+            .items_center()
+            .on_press(|s: &mut State| {
+                let now = crate::sync::now_ms();
+                if let Some(side) = &mut s.sync {
+                    let msgs = side.coord.queue_skip(now);
+                    s.send_msgs(msgs);
+                }
+            })
+            .child(
+                row().items_center().gap(6.0)
+                    .child(icon_text(glyphs::PLAY, 18.0, WHITE))
+                    .child(text("Play now").font(TextStyle::new(13.0, 500.0)).color(WHITE)),
+            ),
+    );
+    card = card.child(buttons);
+    Some(card.transition(Transition::opacity()).transition_motion(ease_tween(0.32), ease_tween(0.32)))
+}
+
+fn start_card(s: &State) -> Option<El> {
+    if !s.start_card_showing() {
+        return None;
+    }
+    let now = s.now_playing()?;
+    let vh = s.video_size.1.max(320.0);
+    let vw = s.video_size.0.max(320.0);
+    let small = vh < 320.0;
+    let side = if small { 12.0 } else { (vw * 0.05).clamp(20.0, 72.0) };
+    let title_size = if small {
+        (vh * 0.08).clamp(13.0, 18.0)
+    } else {
+        (vh * 0.05).clamp(22.0, 44.0)
+    };
+    let cover_w = (vh * 0.26).clamp(84.0, 240.0) / 1.5;
+    let mut bottom_row = row().items_end();
+    if !small {
+        bottom_row = bottom_row
+            .child(cover_el(s, cover_w, cover_w * 1.5, 8.0))
+            .child(el().w(24.0));
+    }
+    let mut texts = col().min_w(0.0);
+    texts = texts.child(
+        text(now.title.clone())
+            .key("start-card-title")
+            .font(TextStyle::new(title_size, 800.0))
+            .color(WHITE)
+            .wrap()
+            .min_w(0.0),
+    );
+    if let Some(ep) = &now.episode {
+        texts = texts
+            .child(el().h(6.0))
+            .child(
+                text(ep.clone())
+                    .font(TextStyle::new(title_size * 0.42, 400.0))
+                    .color(dim())
+                    .min_w(0.0),
+            );
+    }
+    bottom_row = bottom_row.child(texts);
+    Some(
+        el().key("start-banner")
+            .w_full()
+            .h_full()
+            .linear_gradient(
+                std::f32::consts::PI,
+                [
+                    (0.0, Color::BLACK.alpha(0.33)),
+                    (0.35, Color::BLACK.alpha(0.13)),
+                    (1.0, Color::BLACK.alpha(0.9)),
+                ],
+            )
+            .child(
+                col().w_full().h_full()
+                    .child(el().grow(1.0))
+                    .child(
+                        el().w_full().pb(if small { 12.0 } else { 176.0 }).px(side)
+                            .child(bottom_row),
+                    ),
+            )
+            .a11y_hidden(),
+    )
+}
+
+/// One glass menu row (Dart `AppMenuItem`): check slot, label,
+/// right-aligned hint.
+fn menu_row<F>(
+    key: impl Into<String>,
+    label: String,
+    hint: Option<String>,
+    checked: bool,
+    enabled: bool,
+    press: F,
+) -> El
+where
+    F: Fn(&mut State, &mut Tx) + 'static,
+{
+    let fg = if enabled { WHITE } else { dim().alpha(0.5) };
+    row().key(key.into())
+        .role("button")
+        .label(label.clone())
+        .focusable(enabled)
+        .w_full()
+        .h(36.0)
+        .px(8.0)
+        .radius(8.0)
+        .items_center()
+        .cursor(if enabled {
+            rune::Cursor::Pointer
+        } else {
+            rune::Cursor::Default
+        })
+        .on_press(press)
+        .child(
+            el().w(18.0)
+                .center()
+                .child(if checked && enabled {
+                    icon_text(glyphs::CHECK, 16.0, WHITE)
+                } else {
+                    el().size(0.0, 0.0)
+                }),
+        )
+        .child(text(label).font(TextStyle::new(13.0, 400.0)).color(fg).min_w(0.0))
+        .child(el().grow(1.0))
+        .child(
+            hint.map(|h| text(h).font(TextStyle::new(12.0, 400.0)).color(dim()))
+                .unwrap_or_else(|| el().size(0.0, 0.0)),
+        )
+}
+
+fn menu_card(key: &'static str, rows: Vec<El>) -> El {
+    let mut card = col().key(key)
+        .w(248.0)
+        .padding(4.0)
+        .gap(2.0)
+        .radius(12.0)
+        .backdrop_blur(rune::BackdropBlur::new(16.0))
+        .fill(menu_glass())
+        .border(0.5, border_color())
+        .role("dialog")
+        .modal(true, |s: &mut State| s.close_player_overlays());
+    for row_el in rows {
+        card = card.child(row_el);
+    }
+    card
+}
+
+fn more_menu(s: &State) -> Option<El> {
+    if !s.more_menu_open {
+        return None;
+    }
+    let local = s.local_play.is_some();
+    let live = s
+        .sync
+        .as_ref()
+        .and_then(|side| side.coord.last_state())
+        .and_then(|st| st.media.as_ref())
+        .is_some_and(|m| m.live);
+    let has_duration = s.effective_duration() > 0.0;
+    let has_chapters = !s.chapters.is_empty();
+    let has_link = s.current_link().is_some();
+    let mut rows: Vec<El> = Vec::new();
+    if !local {
+        rows.push(menu_row(
+            "more-change-video",
+            "Change video…".to_owned(),
+            None,
+            false,
+            true,
+            |s: &mut State, _tx: &mut Tx| {
+                s.more_menu_open = false;
+                s.swap_open = !s.swap_open;
+            },
+        ));
+    }
+    if has_link {
+        rows.push(menu_row(
+            "more-copy-link",
+            "Copy link".to_owned(),
+            None,
+            false,
+            true,
+            |s: &mut State, tx: &mut Tx| {
+                s.more_menu_open = false;
+                s.copy_link_now(tx);
+            },
+        ));
+    }
+    rows.push(menu_row(
+        "more-screenshot",
+        "Screenshot".to_owned(),
+        Some("S".to_owned()),
+        false,
+        true,
+        |s: &mut State, tx: &mut Tx| {
+            s.more_menu_open = false;
+            match s.screenshot_current() {
+                Some(path) => {
+                    let now = tx.clock();
+                    s.show_toast_at(now, format!("Screenshot saved: {path}"));
+                }
+                None => {
+                    let now = tx.clock();
+                    s.show_toast_at(now, "Nothing to screenshot yet");
+                }
+            }
+        },
+    ));
+    rows.push(menu_row(
+        "more-reload",
+        "Reload video".to_owned(),
+        Some("Ctrl+R".to_owned()),
+        false,
+        true,
+        |s: &mut State, _tx: &mut Tx| {
+            s.more_menu_open = false;
+            s.reload_current();
+        },
+    ));
+    if has_duration && !live {
+        rows.push(menu_row(
+            "more-skip-forward",
+            "Skip 1:30".to_owned(),
+            Some("Shift+Right".to_owned()),
+            false,
+            true,
+            |s: &mut State, tx: &mut Tx| {
+                s.more_menu_open = false;
+                let scale = tx.scale();
+                s.skip_forward_90(scale);
+            },
+        ));
+    }
+    if has_chapters && !live {
+        rows.push(menu_row(
+            "more-chapters",
+            "Chapters…".to_owned(),
+            Some("PgDn / PgUp".to_owned()),
+            false,
+            true,
+            |s: &mut State, _tx: &mut Tx| {
+                s.more_menu_open = false;
+                s.chapters_menu_open = true;
+            },
+        ));
+    }
+    // "Mark a problem" is omitted (diagnostics slice; flagged).
+    rows.push(menu_row(
+        "more-leave",
+        if local { "Back to library".to_owned() } else { "Leave server".to_owned() },
+        None,
+        false,
+        true,
+        |s: &mut State, _tx: &mut Tx| {
+            s.more_menu_open = false;
+            if s.local_play.is_some() {
+                s.leave_local_playback();
+            } else {
+                s.leave_session();
+            }
+        },
+    ));
+    Some(menu_card("controls-more-menu", rows))
+}
+
+fn track_menu(s: &State, kind: mpv_session::TrackKind) -> Option<El> {
+    let tracks: Vec<&mpv_session::Track> =
+        s.tracks.iter().filter(|t| t.ty == kind).collect();
+    let selected = tracks.iter().find(|t| t.selected).map(|t| t.id);
+    let mut rows: Vec<El> = Vec::new();
+    match kind {
+        mpv_session::TrackKind::Sub => {
+            rows.push({
+                let off_selected = selected.is_none();
+                menu_row(
+                    "track-off",
+                    "Off".to_owned(),
+                    None,
+                    off_selected,
+                    true,
+                    |s: &mut State, _tx: &mut Tx| {
+                        s.track_menu = None;
+                        s.pick_track(mpv_session::TrackKind::Sub, None);
+                    },
+                )
+            });
+        }
+        mpv_session::TrackKind::Audio => {
+            if tracks.is_empty() {
+                rows.push(menu_row(
+                    "track-none",
+                    "None".to_owned(),
+                    None,
+                    false,
+                    false,
+                    noop_press,
+                ));
+            }
+        }
+    }
+    for track in tracks {
+        let id = track.id;
+        let label = track_label(track);
+        rows.push(menu_row(
+            format!("track-{}-{id}", kind.wire()),
+            label,
+            None,
+            selected == Some(id),
+            true,
+            move |s: &mut State, _tx: &mut Tx| {
+                s.track_menu = None;
+                s.pick_track(kind, Some(id));
+            },
+        ));
+    }
+    Some(menu_card(
+        if kind == mpv_session::TrackKind::Sub {
+            "subtitles-menu"
+        } else {
+            "audio-menu"
+        },
+        rows,
+    ))
+}
+
+fn chapters_menu(s: &State) -> Option<El> {
+    if !s.chapters_menu_open || s.chapters.is_empty() {
+        return None;
+    }
+    let marked = s.marked_chapters();
+    let current = starsync_core::chapter_index_at(&marked, s.display_position());
+    let mut rows: Vec<El> = Vec::new();
+    for chapter in &marked {
+        let label = if chapter.title.is_empty() {
+            format!("Chapter {}", chapter.index + 1)
+        } else {
+            chapter.title.clone()
+        };
+        let start = chapter.start;
+        rows.push(menu_row(
+            format!("chapter-{}", chapter.index),
+            label,
+            Some(fmt_time(start)),
+            current == Some(chapter.index),
+            true,
+            move |s: &mut State, tx: &mut Tx| {
+                s.chapters_menu_open = false;
+                let scale = tx.scale();
+                s.user_seek_to(start, scale);
+            },
+        ));
+    }
+    Some(menu_card("chapters-menu", rows))
+}
+
+fn fold_header(s: &State, section: &'static str, title: &str) -> El {
+    let folded = s.panel_folded.contains(&section);
+    row().key(format!("panel-fold-{section}"))
+        .role("button")
+        .label(title.to_owned())
+        .focusable(true)
+        .w_full()
+        .h(28.0)
+        .items_center()
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State| {
+            if let Some(at) = s.panel_folded.iter().position(|f| *f == section) {
+                s.panel_folded.remove(at);
+            } else {
+                s.panel_folded.push(section);
+            }
+        })
+        .child(
+            text(title.to_uppercase())
+                .font(TextStyle::new(11.0, 600.0))
+                .color(dim()),
+        )
+        .child(el().grow(1.0))
+        .child(icon_text(
+            if folded {
+                glyphs::CHEVRON_RIGHT
+            } else {
+                glyphs::CHEVRON_DOWN
+            },
+            14.0,
+            dim(),
+        ))
+}
+
+fn toggle_switch(key: &'static str, on: bool, label: &str, press: fn(&mut State)) -> El {
+    row().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .w_full()
+        .h(36.0)
+        .items_center()
+        .cursor(rune::Cursor::Pointer)
+        .on_press(press)
+        .child(text(label.to_owned()).font(TextStyle::new(13.0, 400.0)).color(WHITE).min_w(0.0))
+        .child(el().grow(1.0))
+        .child(
+            el().w(40.0).h(22.0).radius(11.0)
+                .fill(if on { primary(true) } else { Color::srgba(0xFFFFFF33) })
+                .child(
+                    el().absolute(if on { 21.0 } else { 3.0 }, 3.0)
+                        .size(16.0, 16.0)
+                        .radius(8.0)
+                        .fill(WHITE),
+                ),
+        )
+}
+
+fn track_pick_rows(s: &State, kind: mpv_session::TrackKind, key_prefix: &'static str) -> El {
+    let tracks: Vec<&mpv_session::Track> =
+        s.tracks.iter().filter(|t| t.ty == kind).collect();
+    let mut col_el = col().gap(2.0);
+    if kind == mpv_session::TrackKind::Sub {
+        col_el = col_el.child(menu_row(
+            "panel-sub-off",
+            "Off".to_owned(),
+            None,
+            !tracks.iter().any(|t| t.selected),
+            true,
+            |s: &mut State, _tx: &mut Tx| {
+                s.pick_track(mpv_session::TrackKind::Sub, None);
+            },
+        ));
+    }
+    if tracks.is_empty() && kind == mpv_session::TrackKind::Audio {
+        col_el = col_el.child(menu_row(
+            "panel-audio-none",
+            "None".to_owned(),
+            None,
+            false,
+            false,
+            noop_press,
+        ));
+    }
+    for track in tracks {
+        let id = track.id;
+        col_el = col_el.child(menu_row(
+            format!("{key_prefix}-{id}"),
+            track_label(track),
+            None,
+            track.selected,
+            true,
+            move |s: &mut State, _tx: &mut Tx| {
+                s.pick_track(kind, Some(id));
+            },
+        ));
+    }
+    col_el
+}
+
+/// The player settings panel (⚙, Dart `PlayerPanel` scoped): Sound
+/// (volume), Subtitles & audio (track lists), Picture (hwdec mode
+/// display + sharp-video toggle, Troubleshooting hwdec readout).
+/// Over-video/controls sections (danmaku etc.) are deferred extras.
+fn player_panel(s: &State, dark: bool) -> El {
     let t = crate::view::theme(dark);
+    let mut panel = col().key("player-panel")
+        .w(312.0)
+        .h_full()
+        .padding(12.0)
+        .gap(4.0)
+        .fill(Color::srgba(0x18181CF5))
+        .border(0.5, border_color())
+        .role("dialog")
+        .modal(true, |s: &mut State| {
+            s.player_panel_open = false;
+        });
+    // Sound
+    panel = panel.child(fold_header(s, "sound", "Sound"));
+    if !s.panel_folded.contains(&"sound") {
+        panel = panel.child(
+            row().w_full().h(36.0).items_center().gap(10.0)
+                .child(text("Volume").font(TextStyle::new(13.0, 400.0)).color(WHITE))
+                .child(el().grow(1.0))
+                .child(volume_bar(s, &t, dark, 140.0, "panel-volume"))
+                .child(
+                    text(format!("{:.0}", s.volume))
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(dim()),
+                ),
+        );
+    }
+    // Subtitles & audio
+    panel = panel.child(fold_header(s, "subtitles", "Subtitles & audio"));
+    if !s.panel_folded.contains(&"subtitles") {
+        panel = panel
+            .child(text("Subtitles").font(TextStyle::new(12.0, 600.0)).color(dim()))
+            .child(track_pick_rows(s, mpv_session::TrackKind::Sub, "panel-sub"))
+            .child(text("Audio").font(TextStyle::new(12.0, 600.0)).color(dim()))
+            .child(track_pick_rows(s, mpv_session::TrackKind::Audio, "panel-audio"));
+    }
+    // Picture
+    panel = panel.child(fold_header(s, "picture", "Picture"));
+    if !s.panel_folded.contains(&"picture") {
+        panel = panel.child(
+            row().w_full().h(36.0).items_center()
+                .child(text("Hardware decoding").font(TextStyle::new(13.0, 400.0)).color(WHITE))
+                .child(el().grow(1.0))
+                .child(text("auto").font(TextStyle::new(13.0, 400.0)).color(dim())),
+        );
+        panel = panel.child(toggle_switch(
+            "panel-sharp-video",
+            s.settings.sharp_video,
+            "Sharp video and subtitles",
+            |s: &mut State| {
+                let on = !s.settings.sharp_video;
+                s.set_sharp_video(on);
+            },
+        ));
+        panel = panel.child(fold_header(s, "troubleshooting", "Troubleshooting"));
+        if !s.panel_folded.contains(&"troubleshooting") {
+            let hwdec = if s.hwdec.is_empty() { "—" } else { s.hwdec.as_str() };
+            panel = panel.child(
+                row().w_full().h(36.0).items_center()
+                    .child(text("Decoder in use").font(TextStyle::new(13.0, 400.0)).color(WHITE))
+                    .child(el().grow(1.0))
+                    .child(text(hwdec.to_owned()).font(TextStyle::new(13.0, 400.0)).color(dim())),
+            );
+        }
+    }
+    panel
+}
+
+fn swap_bar(s: &State, t: &tok::Theme, vw: f32) -> El {
+    let w = (vw - 24.0).clamp(240.0, 640.0);
+    row().key("swap-row")
+        .w(w)
+        .gap(8.0)
+        .items_center()
+        .child(
+            rune::text_input(&s.swap_url_text, type_::BODY)
+                .key("swap-url")
+                .label("Video URL")
+                .placeholder("https://… video link", t.text_secondary)
+                .color(t.text)
+                .h(34.0)
+                .px(10.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .radius(7.0)
+                .fill(t.control_track)
+                .single_line()
+                .on_edit(|s: &mut State| &mut s.swap_url_text)
+                .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_swap()),
+        )
+        .child(
+            el().key("swap-open")
+                .role("button")
+                .label("Open")
+                .focusable(true)
+                .px(12.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(State::submit_swap)
+                .child(text("Open").font(type_::LABEL).color(t.text)),
+        )
+        .child(
+            el().key("open-file")
+                .role("button")
+                .label("Open file…")
+                .focusable(true)
+                .px(12.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|_s: &mut State, tx: &mut Tx| {
+                    let options = rune::FileDialogOptions {
+                        title: "Open file".to_owned(),
+                        ..Default::default()
+                    };
+                    tx.open_file(options, |s: &mut State, result, _tx| {
+                        if let Ok(Some(path)) = result {
+                            s.swap_file_path(&path);
+                        }
+                    });
+                })
+                .child(text("Open file…").font(type_::LABEL).color(t.text)),
+        )
+}
+
+pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
+    let t = crate::view::theme(dark);
+    let (win_w, win_h) = cx.window_size();
+    let vw = if s.video_size.0 > 0.0 { s.video_size.0 } else { win_w };
+    let vh = if s.video_size.1 > 0.0 { s.video_size.1 } else { (win_h - 60.0).max(1.0) };
+    let visible = s.transport_visible;
+    let bottom_h = if visible { 90.0 } else { 3.0 };
+
     let media: El = match &s.session {
         Some(session) if session.has_frame() => {
             if let Some(surface) = session.surface() {
@@ -223,230 +1968,163 @@ pub(crate) fn session_view(s: &State, _: &mut Cx<State>, dark: bool) -> El {
                     .h_full()
                     .pixels_fit(pixels, SurfaceFit::Fit)
             } else {
-                text("loading…")
-                    .font(type_::BODY)
-                    .color(t.text_secondary)
+                el().w_full().h_full().center().child(text("loading…").font(type_::BODY).color(t.text_secondary))
             }
         }
-        Some(_) => text("loading…")
+        Some(_) => el().w_full().h_full().center().child(text("loading…").font(type_::BODY).color(t.text_secondary)),
+        None => el().w_full().h_full().center().child(
+            text(if s.local_play.is_some() {
+                "loading…"
+            } else {
+                "nothing is playing yet — open a video from the room"
+            })
             .font(type_::BODY)
-            .color(t.text_secondary),
-        None => text(if s.local_play.is_some() {
-            "loading…"
-        } else {
-            "nothing is playing yet — open a video from the room"
-        })
-        .font(type_::BODY)
-        .color(t.text_secondary),
+            .color(t.text_secondary)
+            .wrap(),
+        ),
     };
-    let video_area = col()
-        .key("video-area")
+
+    let mut stack = el().key("video-area")
         .w_full()
         .grow(1.0)
-        .center()
-        .radius(10.0)
-        .fill(t.card)
+        .fill(Color::BLACK)
         .on_layout(|s: &mut State, r: [f32; 4]| {
             s.video_size = (r[2], r[3]);
         })
         .child(media);
 
-    let wants_play = s
-        .sync
-        .as_ref()
-        .and_then(|side| side.coord.last_state())
-        .is_some_and(|state| state.wants_play());
-    let play_label = if s.sync.is_some() {
-        if wants_play { "Pause" } else { "Play" }
-    } else if s.paused {
-        "Play"
-    } else {
-        "Pause"
-    };
+    if let Some(card) = start_card(s) {
+        stack = stack.child(card.absolute(0.0, 0.0));
+    }
 
-    let mut transport = col().key("transport").w_full().gap(4.0);
-    if s.transport_visible {
-        let unread = s.unread_chat();
-        let chat_label = if unread > 0 {
-            format!("Chat ({unread})")
-        } else {
-            "Chat".to_owned()
-        };
-        transport = transport
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .items_center()
-                    .child(seek_bar(s, &t, dark))
-                    .child(
-                        text(format!(
-                            "{} / {}",
-                            fmt_time(s.display_position()),
-                            fmt_time(s.effective_duration())
-                        ))
-                        .key("time-label")
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
-                    ),
-            )
-            .child({
-                let mut buttons = row()
-                    .key("transport-row")
-                    .w_full()
-                    .gap(8.0)
-                    .items_center()
-                    .child(small_button(
-                        "play-toggle",
-                        play_label.to_owned(),
-                        &t,
-                        State::toggle_play_group,
-                    ))
-                    .child(
-                        text(format!("vol {:.0}", s.volume))
-                            .key("volume-label")
-                            .font(type_::LABEL)
-                            .color(t.text_secondary),
-                    )
-                    .child(volume_bar(s, &t, dark))
-                    .child(small_button(
-                        "mute-toggle",
-                        if s.muted { "Unmute".to_owned() } else { "Mute".to_owned() },
-                        &t,
-                        toggle_mute,
-                    ));
-                if let Some(local) = &s.local_play {
-                    // Local-only: no room, no chat, no change-video —
-                    // back to the library, and the next episode.
-                    let has_next = s.resolve_next_path_cached(&local.path).is_some();
-                    buttons = buttons.child(small_button(
-                        "local-leave",
-                        "Back to library".to_owned(),
-                        &t,
-                        State::leave_local_playback,
-                    ));
-                    if has_next {
-                        buttons = buttons.child(small_button(
-                            "local-next",
-                            "Next episode".to_owned(),
-                            &t,
-                            State::play_next_episode,
-                        ));
-                    }
-                } else {
-                    buttons = buttons
-                        .child(small_button(
-                            "chat-toggle",
-                            chat_label,
-                            &t,
-                            State::toggle_chat,
-                        ))
-                        .child(small_button(
-                            "change-video",
-                            "Change video".to_owned(),
-                            &t,
-                            State::toggle_swap,
-                        ));
-                }
-                buttons.child(
-                    el().key("fullscreen-toggle")
-                        .role("button")
-                        .label("Toggle fullscreen")
-                        .focusable(true)
-                        .px(12.0)
-                        .py(6.0)
-                        .radius(8.0)
-                        .fill(t.control_track)
-                        .cursor(rune::Cursor::Pointer)
-                        .on_press(|s: &mut State| {
-                            s.toggle_fullscreen();
-                        })
-                        .child(
-                            text("Fullscreen")
-                                .font(type_::LABEL)
-                                .color(t.text),
-                        ),
-                )
-            });
-        if s.swap_open {
-            transport = transport.child(
-                row()
-                    .key("swap-row")
-                    .w_full()
-                    .gap(8.0)
-                    .items_center()
-                    .child(
-                        rune::text_input(&s.swap_url_text, type_::BODY)
-                            .key("swap-url")
-                            .label("Video URL")
-                            .placeholder("https://… video link", t.text_secondary)
-                            .color(t.text)
-                            .h(34.0)
-                            .px(10.0)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .radius(7.0)
-                            .fill(t.control_track)
-                            .single_line()
-                            .on_edit(|s: &mut State| &mut s.swap_url_text)
-                            .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_swap()),
-                    )
-                    .child(small_button(
-                        "swap-open",
-                        "Open".to_owned(),
-                        &t,
-                        State::submit_swap,
-                    ))
-                    // Sanctioned addition (relay-source slice): put a
-                    // local file up through the relay, inside the
-                    // existing change-video row.
-                    .child(
-                        el().key("open-file")
-                            .role("button")
-                            .label("Open file…")
-                            .focusable(true)
-                            .px(12.0)
-                            .py(6.0)
-                            .radius(8.0)
-                            .fill(t.control_track)
-                            .cursor(rune::Cursor::Pointer)
-                            .on_press(|_s: &mut State, tx: &mut Tx| {
-                                let options = rune::FileDialogOptions {
-                                    title: "Open file".to_owned(),
-                                    ..Default::default()
-                                };
-                                tx.open_file(options, |s: &mut State, result, _tx| {
-                                    if let Ok(Some(path)) = result {
-                                        s.swap_file_path(&path);
-                                    }
-                                });
-                            })
-                            .child(
-                                text("Open file…")
-                                    .font(type_::LABEL)
-                                    .color(t.text),
-                            ),
-                    ),
+    if visible {
+        stack = stack.child(top_bar(s, dark, vw).absolute(0.0, 0.0));
+        stack = stack.child(
+            bottom_pills(s, dark)
+                .absolute(0.0, (vh - 90.0).max(0.0))
+                .w_full()
+                .opacity(1.0)
+                .transition(rune::Transition::opacity())
+                .transition_motion(ease_tween(0.15), ease_tween(0.15)),
+        );
+    }
+    // Timeline: the band while controls are up, else the 3 px line.
+    let timeline_h = if visible { 36.0 } else { 3.0 };
+    stack = stack.child(
+        timeline(s, dark, visible).absolute(0.0, (vh - timeline_h).max(0.0)).w_full(),
+    );
+
+    // Status pill (centre above the bottom cluster) and the action
+    // pills/card at the right (end card wins over the skip pill).
+    if visible {
+        if let Some(pill) = status_pill(s) {
+            stack = stack.child(
+                row().w_full().justify_center()
+                    .absolute(0.0, (vh - 90.0 - 52.0).max(0.0))
+                    .child(pill),
+            );
+        }
+    }
+    if let Some(card) = end_card(s, dark) {
+        let card_w = 400.0;
+        stack = stack.child(
+            card.absolute((vw - card_w - 12.0).max(0.0), (vh - bottom_h - 210.0).max(0.0)),
+        );
+    } else if s.skip_pill_showing() {
+        if let Some(pill) = skip_pill(s) {
+            stack = stack.child(
+                row().w_full().justify_end().pr(12.0)
+                    .absolute(0.0, (vh - bottom_h - 52.0).max(0.0))
+                    .child(pill),
             );
         }
     }
 
-    let status = text(s.status.clone())
-        .key("player-status")
-        .font(type_::LABEL)
-        .color(t.text_secondary);
+    // Change-video bar (above the bottom cluster).
+    if s.swap_open && s.sync.is_some() {
+        let t = crate::view::theme(dark);
+        stack = stack.child(
+            row().w_full().justify_center()
+                .absolute(0.0, (vh - bottom_h - 96.0).max(0.0))
+                .child(swap_bar(s, &t, vw)),
+        );
+    }
 
-    // The player body only: the strip, person panel and chat panel
-    // are shell-level now (view/mod.rs). Transport stays below the
-    // video until the Minimal-player slice (q6).
-    col()
-        .key("session-screen")
+    // Menus: scrim + card anchored to their buttons.
+    if s.more_menu_open {
+        if let Some(menu) = more_menu(s) {
+            stack = stack.child(
+                el().key("more-menu-layer")
+                    .absolute(0.0, 0.0).w_full().h_full()
+                    .child(
+                        el().key("more-menu-scrim")
+                            .absolute(0.0, 0.0).w_full().h_full()
+                            .on_press(|s: &mut State| {
+                                s.more_menu_open = false;
+                            }),
+                    )
+                    .child(menu.absolute((vw - 248.0 - 10.0).max(0.0), 80.0)),
+            );
+        }
+    }
+    if s.chapters_menu_open {
+        if let Some(menu) = chapters_menu(s) {
+            stack = stack.child(
+                el().key("chapters-menu-layer")
+                    .absolute(0.0, 0.0).w_full().h_full()
+                    .child(
+                        el().key("chapters-menu-scrim")
+                            .absolute(0.0, 0.0).w_full().h_full()
+                            .on_press(|s: &mut State| {
+                                s.chapters_menu_open = false;
+                            }),
+                    )
+                    .child(menu.absolute((vw - 248.0 - 10.0).max(0.0), 80.0)),
+            );
+        }
+    }
+    if let Some(kind) = s.track_menu {
+        if let Some(menu) = track_menu(s, kind) {
+            let rows = s.tracks.iter().filter(|t| t.ty == kind).count()
+                + if kind == mpv_session::TrackKind::Sub { 1 } else { 0 };
+            let card_h = (rows as f32) * 36.0 + 12.0;
+            stack = stack.child(
+                el().key("track-menu-layer")
+                    .absolute(0.0, 0.0).w_full().h_full()
+                    .child(
+                        el().key("track-menu-scrim")
+                            .absolute(0.0, 0.0).w_full().h_full()
+                            .on_press(|s: &mut State| {
+                                s.track_menu = None;
+                            }),
+                    )
+                    .child(
+                        menu.absolute(
+                            (vw - 248.0 - 12.0).max(0.0),
+                            (vh - 90.0 - card_h - 8.0).max(0.0),
+                        ),
+                    ),
+            );
+        }
+    }
+    if s.player_panel_open {
+        // Dart: right edge, between the top bar and the bottom
+        // controls (the gear stays reachable to close it).
+        let panel_h = (vh - 80.0 - bottom_h - 12.0).max(120.0);
+        stack = stack.child(
+            el().key("player-panel-layer")
+                .absolute(0.0, 0.0).w_full().h_full()
+                .child(
+                    player_panel(s, dark)
+                        .h(panel_h)
+                        .absolute((vw - 312.0 - 12.0).max(0.0), 80.0),
+                ),
+        );
+    }
+
+    col().key("session-screen")
         .w_full()
         .h_full()
-        .fill(t.bg)
-        .padding(12.0)
-        .gap(8.0)
-        .child(video_area)
-        .child(transport)
-        .child(status)
+        .fill(Color::BLACK)
+        .child(stack)
 }

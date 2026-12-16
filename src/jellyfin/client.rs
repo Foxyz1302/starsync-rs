@@ -897,6 +897,18 @@ pub struct DetailsData {
     pub next: Option<JellyfinItem>,
 }
 
+/// What playing an item with our own account learns about its
+/// neighbourhood (the player's adjacent episodes, poster and media
+/// segments; Dart `_findEpisodes` + `_loadSegments` +
+/// `nowPlayingOf`'s art). Poster/segments are best-effort.
+#[derive(Debug, Clone)]
+pub struct AdjacentData {
+    pub previous: Option<JellyfinItem>,
+    pub next: Option<JellyfinItem>,
+    pub poster: Option<Vec<u8>>,
+    pub segments: Vec<MediaSegment>,
+}
+
 /// A finished browse job for the library shell.
 #[derive(Debug)]
 pub enum BrowseEvent {
@@ -915,6 +927,10 @@ pub enum BrowseEvent {
     Episodes {
         generation: u64,
         result: Result<Vec<JellyfinItem>, JellyfinError>,
+    },
+    Adjacent {
+        generation: u64,
+        result: Result<AdjacentData, JellyfinError>,
     },
 }
 
@@ -983,6 +999,11 @@ enum Job {
         account: AccountSnap,
         series_id: String,
         season_id: String,
+    },
+    BrowseAdjacent {
+        generation: u64,
+        account: AccountSnap,
+        item_id: String,
     },
     BrowseImage {
         generation: u64,
@@ -1191,6 +1212,16 @@ impl JellyfinService {
         });
     }
 
+    /// The neighbourhood of the item this member plays with its own
+    /// account (player adjacent episodes + poster + segments).
+    pub fn start_adjacent(&self, generation: u64, account: AccountSnap, item_id: &str) {
+        let _ = self.send(Job::BrowseAdjacent {
+            generation,
+            account,
+            item_id: item_id.to_owned(),
+        });
+    }
+
     pub fn start_image(&self, generation: u64, url: &str) {
         let _ = self.send(Job::BrowseImage {
             generation,
@@ -1276,6 +1307,30 @@ fn run_details(account: &AccountSnap, item_id: &str) -> Result<DetailsData, Jell
         _ => (Vec::new(), None),
     };
     Ok(DetailsData { item, seasons, next })
+}
+
+fn run_adjacent(account: &AccountSnap, item_id: &str) -> Result<AdjacentData, JellyfinError> {
+    let client = browse_client(account);
+    let item = client.item(item_id)?;
+    let (previous, next) = client.adjacent_episodes(&item).unwrap_or((None, None));
+    // MediaSegments (own account only; a server without the endpoint
+    // or a segment provider gives none — Dart `_loadSegments`).
+    let segments = client.media_segments(item_id).unwrap_or_default();
+    // Poster: an episode's own still, else thumb/backdrop/primary
+    // (Dart `_jellyfinThumb`, queue_controller.dart:303-312), bounded.
+    let poster_ref = if item.kind() == starsync_core::ItemKind::Episode {
+        item.own_image(ImageType::Primary, 0)
+    } else {
+        None
+    }
+    .or_else(|| item.image(ImageType::Thumb))
+    .or_else(|| item.image(ImageType::Backdrop))
+    .or_else(|| item.image(ImageType::Primary));
+    let poster = poster_ref.and_then(|image_ref| {
+        let url = client.image_url(&image_ref, Some(480), None, 80);
+        fetch_image(&url).ok()
+    });
+    Ok(AdjacentData { previous, next, poster, segments })
 }
 
 /// Fetch one image URL's bytes, bounded (take, never read-to-EOF on
@@ -1464,6 +1519,14 @@ fn run_job(job: Job, out: &JobOut) {
             let client = browse_client(&account);
             let result = client.episodes(&series_id, Some(&season_id), false);
             let _ = out.browse_tx.send(BrowseEvent::Episodes { generation, result });
+        }
+        Job::BrowseAdjacent {
+            generation,
+            account,
+            item_id,
+        } => {
+            let result = run_adjacent(&account, &item_id);
+            let _ = out.browse_tx.send(BrowseEvent::Adjacent { generation, result });
         }
         Job::BrowseImage { generation, url } => {
             let result = fetch_image(&url);

@@ -27,7 +27,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use mpv_session::{Session, SessionOptions, fit_render_size};
+use mpv_session::{Session, SessionOptions};
 use rune::Waker;
 use starsync_core::{JellyfinRef, ResolvedMedia};
 
@@ -77,6 +77,9 @@ pub struct RealBackend<'a> {
     pub target: (u32, u32),
     pub waker: Waker,
     pub audio: bool,
+    /// Sharp video (screen-size rendering); the session caps its
+    /// render size unless this is on.
+    pub sharp: bool,
 }
 
 impl SessionBackend for RealBackend<'_> {
@@ -124,7 +127,9 @@ impl SessionBackend for RealBackend<'_> {
         // Drop first: one source per Session, and the drop joins the old
         // backend's render thread before the new engine starts.
         *self.session = None;
-        let target = fit_render_size(self.target, None);
+        // Raw destination: the session fits its render size itself
+        // (capped, or screen-size when sharp video is on).
+        let target = self.target;
         let options = SessionOptions { audio: self.audio };
         match Session::open_exported(
             load.to_owned(),
@@ -133,7 +138,8 @@ impl SessionBackend for RealBackend<'_> {
             self.waker.clone(),
             options,
         ) {
-            Ok(session) => {
+            Ok(mut session) => {
+                session.set_render_cap(!self.sharp);
                 *self.session = Some(session);
                 Ok(())
             }
@@ -244,6 +250,10 @@ pub struct JellyfinPlayback {
     pending: Option<u64>,
     reporter: Option<Reporter>,
     started_at: Instant,
+    /// The last carry-over pick handed to the backend, for the app
+    /// to re-apply once mpv's track list settles (Dart's
+    /// `waitForTracks` gate — an id set before demux may not stick).
+    pending_tracks: Option<(Option<i64>, Option<i64>, bool)>,
 }
 
 impl JellyfinPlayback {
@@ -261,7 +271,14 @@ impl JellyfinPlayback {
             pending: None,
             reporter: None,
             started_at: Instant::now(),
+            pending_tracks: None,
         }
+    }
+
+    /// Take the last applied carry-over pick, if any (the app
+    /// re-applies it when the session's tracks are ready).
+    pub fn take_pending_tracks(&mut self) -> Option<(Option<i64>, Option<i64>, bool)> {
+        self.pending_tracks.take()
     }
 
     fn now_ms(&self) -> i64 {
@@ -453,6 +470,7 @@ impl JellyfinPlayback {
                         if let Some(choice) = choice {
                             let (aid, sid, off) = choose_tracks(&choice, Some(&resolved.source));
                             backend.set_track_ids(aid, sid, off);
+                            self.pending_tracks = Some((aid, sid, off));
                         }
                         outcome.opened_now = true;
                     }

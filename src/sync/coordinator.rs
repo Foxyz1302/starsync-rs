@@ -1438,6 +1438,17 @@ impl Coordinator {
         self.paused_by.as_deref()
     }
 
+    /// The link this member passes on for the current media, when
+    /// it is the claimed origin (Dart `currentLink`'s own branch,
+    /// session_coordinator.dart:1596-1597).
+    pub fn own_passed_link(&self) -> Option<String> {
+        let media_id = self.last_state.as_ref().map(|s| s.media_id)?;
+        match self.active_origin.as_ref() {
+            Some((id, MediaOrigin::Link { url, .. })) if *id == media_id => Some(url.clone()),
+            _ => None,
+        }
+    }
+
     /// Remember what an adder-only item stands for on this machine
     /// (Dart `_local`, queue_controller.dart:98-100): the app calls
     /// this when it builds a through/file add (and `queue_add` too).

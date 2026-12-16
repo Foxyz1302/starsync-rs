@@ -9,11 +9,10 @@
 //! `track_prefs` becomes `jellyfin-track-prefs.json` here).
 //!
 //! Dart's `TrackChoice.of` can also read traits from mpv's own
-//! track list when the Jellyfin source is unknown; mpv-session
-//! exposes no track list in this slice, so [`TrackChoice::of`]
-//! here takes the Jellyfin source only (the player-panel slice
-//! can widen it). [`choose_tracks`] likewise needs the source to
-//! name mpv ids; without one it can still turn subtitles off.
+//! track list when the Jellyfin source is unknown; [`TrackChoice::of_mpv`]
+//! is that branch (the q6 player picks tracks through it).
+//! [`choose_tracks`] likewise needs the source to name mpv ids;
+//! without one it can still turn subtitles off.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -97,6 +96,46 @@ impl TrackChoice {
             subtitle: pref_from_json(map.get("subtitle"), StreamType::Subtitle),
             subtitles_off: matches!(map.get("subtitlesOff"), Some(Value::Bool(true))),
         })
+    }
+
+    /// The choice behind mpv's current selection, traits taken from
+    /// mpv's own track list (Dart `TrackChoice.of`'s mpv branch,
+    /// track_prefs.dart:164-186): used when a track is picked in the
+    /// player, where the Jellyfin source may be unknown.
+    pub fn of_mpv(tracks: &[mpv_session::Track]) -> Self {
+        let pref = |kind: mpv_session::TrackKind, id: Option<i64>| -> Option<TrackPreference> {
+            let id = id?;
+            let track = tracks.iter().find(|t| t.ty == kind && t.id == id)?;
+            let text = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+            Some(TrackPreference {
+                stream_type: match kind {
+                    mpv_session::TrackKind::Audio => StreamType::Audio,
+                    mpv_session::TrackKind::Sub => StreamType::Subtitle,
+                },
+                language: text(&track.lang),
+                title: text(&track.title),
+                codec: text(&track.codec),
+                channels: track.channels,
+                is_forced: track.is_forced,
+                is_hearing_impaired: track.is_hearing_impaired,
+            })
+        };
+        let (aid, sid) = tracks
+            .iter()
+            .fold((None, None), |mut acc, t| {
+                if t.selected {
+                    match t.ty {
+                        mpv_session::TrackKind::Audio => acc.0 = Some(t.id),
+                        mpv_session::TrackKind::Sub => acc.1 = Some(t.id),
+                    }
+                }
+                acc
+            });
+        Self {
+            audio: pref(mpv_session::TrackKind::Audio, aid),
+            subtitle: pref(mpv_session::TrackKind::Sub, sid),
+            subtitles_off: sid.is_none(),
+        }
     }
 
     /// The choice behind mpv's `aid`/`sid` (null = none/off), traits

@@ -927,6 +927,9 @@ impl State {
                 }
                 true
             }
+            BrowseEvent::Adjacent { generation, result } => {
+                self.apply_adjacent_event(generation, result)
+            }
             BrowseEvent::Episodes { generation, result } => {
                 if generation != self.jf_episodes_gen {
                     return false;

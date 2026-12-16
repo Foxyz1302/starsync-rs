@@ -21,6 +21,7 @@ pub(crate) mod glyphs {
     pub const FOLDER: &str = "\u{e0dc}";
     pub const REFRESH: &str = "\u{e147}";
     pub const CHEVRON_DOWN: &str = "\u{e071}";
+    pub const CHEVRON_LEFT: &str = "\u{e072}";
     pub const CHEVRON_RIGHT: &str = "\u{e073}";
     pub const CLOCK: &str = "\u{e08b}";
     pub const EYE_OFF: &str = "\u{e0bf}";

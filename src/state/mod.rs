@@ -44,6 +44,7 @@ fn short_error(message: &str) -> String {
 
 pub(crate) mod files;
 pub(crate) mod health;
+pub(crate) mod player;
 pub(crate) mod library;
 pub(crate) mod settings;
 pub(crate) use files::FilesPlace;
@@ -176,9 +177,51 @@ pub(crate) struct State {
     pub(crate) scrub_pos: Option<f64>,
     /// Last laid-out seek-bar width (positions the thumb knob).
     pub(crate) seek_width: f32,
+    pub(crate) transport_visible: bool,
+    // -- Minimal player (q6) -----------------------------------------
+    /// Chapters sampled from the session (menus, marks, dots).
+    pub(crate) chapters: Vec<mpv_session::Chapter>,
+    /// Audio/subtitle tracks sampled from the session.
+    pub(crate) tracks: Vec<mpv_session::Track>,
+    /// Jellyfin media segments of the current item (marks).
+    pub(crate) segments: Vec<starsync_core::MediaSegment>,
+    /// (previous, next) episodes of the current Jellyfin item.
+    pub(crate) jf_adjacent: Option<(Option<starsync_core::JellyfinItem>, Option<starsync_core::JellyfinItem>)>,
+    /// Media id the adjacent fetch belongs to.
+    pub(crate) jf_adjacent_for: Option<i64>,
+    pub(crate) jf_adjacent_gen: u64,
+    pub(crate) jf_adjacent_loading: bool,
+    /// Poster image of the current Jellyfin item, when fetched.
+    pub(crate) jf_poster: Option<rune::Image>,
+    pub(crate) jf_poster_for: Option<i64>,
+    /// A track pick applied at open that may not have stuck yet:
+    /// re-applied once the track list settles (the
+    /// `waitForTracks` gate; see session_sink).
+    pub(crate) pending_track_pick: Option<(Option<i64>, Option<i64>, bool)>,
+    /// The ⋯ menu, a track menu or the chapter list is up.
+    pub(crate) more_menu_open: bool,
+    pub(crate) track_menu: Option<mpv_session::TrackKind>,
+    pub(crate) chapters_menu_open: bool,
+    /// The player settings panel (⚙) is open over the video.
+    pub(crate) player_panel_open: bool,
+    /// Folded player-panel sections (by key).
+    pub(crate) panel_folded: Vec<&'static str>,
+    /// Timeline hover fraction (the hover tip), if the pointer is there.
+    pub(crate) timeline_hover: Option<f32>,
+    /// Seconds left of the advance countdown, refreshed in poll.
+    pub(crate) countdown_secs: Option<i64>,
+    /// Start-card state: media id + whether playback started on it.
+    pub(crate) start_media_id: Option<i64>,
+    pub(crate) start_started: bool,
+    /// Skip-pill announce: kind seen last + 5 s window end (Tx clock).
+    pub(crate) skip_kind_seen: Option<starsync_core::SkipKind>,
+    pub(crate) skip_announce_until: f64,
+    /// Whether the announce window is currently open (polled).
+    pub(crate) skip_announce_active: bool,
+    /// The Up next panel (from the NEXT chip) is open.
+    pub(crate) queue_panel_open: bool,
     /// `Tx::clock` of the last pointer move over the session screen.
     pub(crate) last_pointer_at: Option<f64>,
-    pub(crate) transport_visible: bool,
     pub(crate) fullscreen: bool,
     /// Last fullscreen value actually applied via `Tx` (polled).
     pub(crate) fullscreen_applied: bool,
@@ -369,6 +412,29 @@ impl Default for State {
             seek_width: 0.0,
             last_pointer_at: None,
             transport_visible: true,
+            chapters: Vec::new(),
+            tracks: Vec::new(),
+            segments: Vec::new(),
+            jf_adjacent: None,
+            jf_adjacent_for: None,
+            jf_adjacent_gen: 0,
+            jf_adjacent_loading: false,
+            jf_poster: None,
+            jf_poster_for: None,
+            pending_track_pick: None,
+            more_menu_open: false,
+            track_menu: None,
+            chapters_menu_open: false,
+            player_panel_open: false,
+            panel_folded: vec!["troubleshooting"],
+            timeline_hover: None,
+            countdown_secs: None,
+            start_media_id: None,
+            start_started: false,
+            skip_kind_seen: None,
+            skip_announce_until: 0.0,
+            skip_announce_active: false,
+            queue_panel_open: false,
             fullscreen: false,
             fullscreen_applied: false,
             jellyfin_accounts: Some(Arc::new(std::sync::Mutex::new(AccountsStore::ephemeral()))),
@@ -1356,6 +1422,7 @@ impl State {
                     target,
                     waker: side.waker.clone(),
                     audio: side.audio,
+                    sharp: self.settings.sharp_video,
                 };
                 let mut sink = SessionSink::new(backend, &mut *side.opener, side.jellyfin.as_mut());
                 let now = crate::sync::now_ms();
@@ -2220,6 +2287,11 @@ impl State {
     pub(crate) fn update_transport_visibility(&mut self, now: f64) -> bool {
         let show = self.paused
             || self.scrub_pos.is_some()
+            || self.more_menu_open
+            || self.track_menu.is_some()
+            || self.chapters_menu_open
+            || self.player_panel_open
+            || self.queue_panel_open
             || self
                 .last_pointer_at
                 .is_none_or(|at| now - at < 3.0);

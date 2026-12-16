@@ -340,6 +340,14 @@ impl Session {
         }
     }
 
+    /// Reopen the current source from the top (Dart `reloadVideo`).
+    pub fn reload(&self) -> bool {
+        match &self.0 {
+            Backend::Exported(session) => session.reload(),
+            Backend::Sw(session) => session.reload(),
+        }
+    }
+
     /// Capture the current video frame to [path] (mpv
     /// `screenshot-to-file <path> video`): the frame mpv presents
     /// right now, encoded by mpv itself (`screenshot-format` /

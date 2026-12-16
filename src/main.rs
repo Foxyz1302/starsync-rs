@@ -21,7 +21,7 @@ mod state;
 mod sync;
 mod view;
 
-use mpv_session::{Session, SessionOptions, fit_render_size};
+use mpv_session::{Session, SessionOptions};
 use rune::{AppSpec, Tx, Waker};
 use starsync_core::InviteLink;
 
@@ -198,13 +198,14 @@ fn setup(s: &mut State, waker: Waker) {
     ));
     s.seed_jellyfin_env(&jellyfin_service);
     if let Some(source) = plan.clip.clone() {
-        let target = fit_render_size((1280, 720), None);
+        let target = (1280, 720);
         eprintln!(
             "starsync: audio={audio} (headless_tooling={headless}, STARSYNC_NO_AUDIO={no_audio_env})"
         );
         let options = SessionOptions { audio };
         match Session::open_exported(source, Vec::new(), target, waker.clone(), options) {
             Ok(mut session) => {
+                session.set_render_cap(!s.settings.sharp_video);
                 session.set_volume(s.volume);
                 session.set_muted(s.muted);
                 session.set_rate(s.rate);
@@ -271,12 +272,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if let Some(session) = &mut s.session {
         let scale = tx.scale();
-        let target = fit_render_size(
-            (
-                (s.video_size.0 * scale).round().max(0.0) as u32,
-                (s.video_size.1 * scale).round().max(0.0) as u32,
-            ),
-            None,
+        // Raw destination: the session fits its render size itself
+        // (capped, or screen-size when sharp video is on).
+        let target = (
+            (s.video_size.0 * scale).round().max(0.0) as u32,
+            (s.video_size.1 * scale).round().max(0.0) as u32,
         );
         session.set_target(target);
         if session.poll() {
@@ -310,11 +310,28 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if let Some((_, modifier, _)) = session.frame_info() {
                 s.modifier = Some(modifier);
             }
+            // Chapters/tracks resample with the meter (menus, marks,
+            // dots, badges); a change rebuilds the chrome.
+            let chapters = session.chapters();
+            if chapters != s.chapters {
+                s.chapters = chapters;
+                changed = true;
+            }
+            let tracks = session.tracks();
+            if tracks != s.tracks {
+                s.tracks = tracks;
+                changed = true;
+            }
             status_dirty = true;
         }
         if !s.paused {
             tx.wake_after(Duration::from_millis(250));
         }
+    }
+    // The open-time track pick re-applies once the list settles
+    // (waitForTracks gate).
+    if s.apply_pending_track() {
+        changed = true;
     }
     // Local-only watch tracking rides the same ~4 Hz sample.
     if s.local_play.is_some() {
@@ -355,11 +372,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 coord.set_jellyfin_servers(store.linked_server_ids());
                 conn.set_jellyfin_capability(store.has_usable_account());
             }
+            coord.set_auto_advance(s.settings.auto_advance);
             let backend = RealBackend {
                 session: &mut session_slot,
                 target,
                 waker: waker.clone(),
                 audio: *audio,
+                sharp: s.settings.sharp_video,
             };
             let mut sink = SessionSink::new(backend, &mut **opener, jellyfin.as_mut());
             // The dialled endpoint feeds the viewer plan (/m/, /j/,
@@ -382,6 +401,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             out_msgs.extend(tick_msgs);
             let opened = sink.take_opened();
             drop(sink);
+            if let Some(pb) = jellyfin.as_mut() {
+                if let Some(pick) = pb.take_pending_tracks() {
+                    s.pending_track_pick = Some(pick);
+                }
+            }
             if opened {
                 if let Some(session) = session_slot.as_mut() {
                     session.set_volume(s.volume);
@@ -411,6 +435,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         let _ = status_dirty;
     }
+    // Minimal-player state polls (countdown, start card, skip
+    // announce, jellyfin neighbourhood) ride every frame.
+    s.refresh_countdown(sync::now_ms());
+    s.poll_start_card();
+    s.poll_skip_announce(now);
+    if s.poll_jf_adjacent() {
+        changed = true;
+    }
     if refresh_status(s) {
         changed = true;
     }
@@ -426,8 +458,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 /// handler covers the nothing-focused case), ←/→ seek ∓10 s,
 /// Shift+→ skips 1:30 (+90 s, no Shift+← binding in Dart), ↑/↓ volume,
 /// M mute, Tab chat, F fullscreen, Esc closes person panel, then
-/// fullscreen, then chat. PgUp/PgDn chapter stepping stays deferred:
-/// mpv-session exposes no chapter list.
+/// fullscreen, then chat. PgUp/PgDn step chapters as mpv does.
 fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if tx.text_focused() {
         return false;
@@ -444,6 +475,10 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if matches!(key.key, rune::Key::Escape) {
         if s.join_open {
             s.close_join_popover();
+            return true;
+        }
+        if s.any_overlay_open() {
+            s.close_player_overlays();
             return true;
         }
         if s.local_play.is_some() {
@@ -483,6 +518,16 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
         rune::Key::Right => {
             s.keyboard_seek(10.0, tx.scale());
+            true
+        }
+        // PgUp/PgDn: chapter stepping as mpv steps them (Dart
+        // `stepChapter`, session_coordinator.dart:1485+).
+        rune::Key::PageUp => {
+            s.step_chapter(1, tx.scale());
+            true
+        }
+        rune::Key::PageDown => {
+            s.step_chapter(-1, tx.scale());
             true
         }
         rune::Key::Tab => {
@@ -571,6 +616,82 @@ fn scene_files_demo(s: &mut State) {
     s.library_source = state::LibrarySource::Files;
 }
 
+/// Demo seed for headless `--scene minimal-demo` snaps ONLY: the
+/// Minimal player over a paused demo frame (no real media; the
+/// video area is black, chapters/tracks are the sampled lists).
+/// Paused keeps the chrome up; position/duration mirror the owner
+/// reference screenshot's clock proportions.
+fn scene_minimal_demo(s: &mut State) {
+    s.local_clip_mode = true;
+    s.local_play = Some(state::files::LocalPlay {
+        path: "/demo/anime/ShowA/[Grp] ShowA - 01.mkv".to_owned(),
+        title: "[Grp] ShowA - 01.mkv".to_owned(),
+        watch: starsync_core::WatchSession::new(),
+        runtime: 1856.0,
+        resume_pending: None,
+        at_end: false,
+    });
+    // The snap window is 1280x720 minus the 60 px strip; seeding the
+    // laid-out size keeps the absolute chrome at the edges on frame 1.
+    s.video_size = (1280.0, 660.0);
+    s.paused = true;
+    s.duration = 1856.0;
+    s.position = 360.0;
+    s.buffered = 12.0;
+    s.chapters = vec![
+        mpv_session::Chapter { title: "OP".to_owned(), time: 0.0 },
+        mpv_session::Chapter { title: "Chapter 2".to_owned(), time: 300.0 },
+        mpv_session::Chapter { title: "Ending".to_owned(), time: 1650.0 },
+    ];
+    s.tracks = vec![
+        mpv_session::Track {
+            id: 1,
+            ty: mpv_session::TrackKind::Audio,
+            title: "Japanese".to_owned(),
+            lang: "jpn".to_owned(),
+            codec: "eac3".to_owned(),
+            channels: Some(2),
+            selected: true,
+            external: false,
+            is_default: true,
+            is_forced: false,
+            is_hearing_impaired: false,
+        },
+        mpv_session::Track {
+            id: 2,
+            ty: mpv_session::TrackKind::Audio,
+            title: "English".to_owned(),
+            lang: "eng".to_owned(),
+            codec: "aac".to_owned(),
+            channels: Some(2),
+            selected: false,
+            external: false,
+            is_default: false,
+            is_forced: false,
+            is_hearing_impaired: false,
+        },
+        mpv_session::Track {
+            id: 1,
+            ty: mpv_session::TrackKind::Sub,
+            title: "Full subs".to_owned(),
+            lang: "eng".to_owned(),
+            codec: "ass".to_owned(),
+            channels: None,
+            selected: true,
+            external: false,
+            is_default: false,
+            is_forced: false,
+            is_hearing_impaired: false,
+        },
+    ];
+    s.start_started = true;
+}
+
+fn scene_minimal_menu(s: &mut State) {
+    scene_minimal_demo(s);
+    s.more_menu_open = true;
+}
+
 fn scene_offer(s: &mut State) {
     s.offer_invite(starsync_core::InviteLink {
         host: "example.org".to_owned(),
@@ -595,6 +716,8 @@ fn main() {
             ("details-demo", scene_details_demo),
             ("offer", scene_offer),
             ("files-demo", scene_files_demo),
+            ("minimal-demo", scene_minimal_demo),
+            ("minimal-menu", scene_minimal_menu),
         ],
         ..AppSpec::new("Starsync", (1280.0, 720.0), State::default, view::view)
     })
@@ -692,6 +815,65 @@ mod tests {
     }
 
     #[test]
+    fn minimal_menus_and_panel_open_and_sharp_toggles() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        tap(&mut rt, "controls-more");
+        assert!(rt.find("controls-more-menu").is_some(), "⋯ menu mounted");
+        assert!(rt.find("more-reload").is_some());
+        assert!(rt.find("more-leave").is_some());
+        assert!(rt.find("more-change-video").is_some());
+        // Esc closes the menu (overlay precedence over fullscreen).
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(0.0);
+        assert!(!rt.state.more_menu_open, "Esc closed the ⋯ menu");
+        // Subtitles menu: Off row even with no tracks demuxed.
+        tap(&mut rt, "control-subtitles");
+        assert!(rt.find("subtitles-menu").is_some());
+        assert!(rt.find("track-off").is_some());
+        tap(&mut rt, "track-off");
+        assert!(rt.state.track_menu.is_none(), "pick closes the menu");
+        // Player panel + sharp-video toggle.
+        tap(&mut rt, "control-settings");
+        assert!(rt.find("player-panel").is_some(), "panel mounted");
+        assert!(!rt.state.settings.sharp_video);
+        tap(&mut rt, "panel-sharp-video");
+        assert!(rt.state.settings.sharp_video, "sharp toggle persisted in settings");
+        tap(&mut rt, "control-settings");
+        assert!(!rt.state.player_panel_open, "gear closes the panel");
+    }
+
+    #[test]
+    fn minimal_chapter_buttons_skip_pill_and_step() {
+        let mut rt = session_runtime();
+        rt.state.duration = 1400.0;
+        rt.state.position = 60.0;
+        rt.state.chapters = vec![
+            mpv_session::Chapter { title: "OP".to_owned(), time: 0.0 },
+            mpv_session::Chapter { title: "Main".to_owned(), time: 120.0 },
+            mpv_session::Chapter { title: "ED".to_owned(), time: 1300.0 },
+        ];
+        frames(&mut rt, 2);
+        assert!(rt.find("control-chapter-next").is_some(), "chapter buttons with chapters");
+        // Inside the OP chapter the skip pill offers Skip OP.
+        let offer = rt.state.skip_offer().expect("opening offer");
+        assert_eq!(offer.kind, starsync_core::SkipKind::Opening);
+        assert!(rt.find("skip-pill").is_some(), "skip pill mounted");
+        tap(&mut rt, "skip-pill");
+        assert_eq!(rt.state.position, 120.0, "skip OP lands at its end");
+        // Chapter step forward from Main (120) goes to ED (1300);
+        // back within 5 s of ED's start would go to Main — at 120
+        // exactly, back goes to OP's start (0).
+        tap(&mut rt, "control-chapter-previous");
+        assert_eq!(rt.state.position, 0.0, "back at a chapter start goes to the previous");
+        // The chapters menu lists with times and checks the current.
+        tap(&mut rt, "controls-more");
+        tap(&mut rt, "more-chapters");
+        assert!(rt.find("chapters-menu").is_some());
+        assert!(rt.find("chapter-1").is_some());
+    }
+
+    #[test]
     fn play_toggle_flips_state_without_needing_mpv() {
         let mut rt = session_runtime();
         assert!(!rt.state.paused);
@@ -703,9 +885,14 @@ mod tests {
 
     #[test]
     fn status_label_exists_and_view_builds_with_no_session() {
-        let rt = session_runtime();
+        let mut rt = session_runtime();
         assert!(rt.state.session.is_none());
-        assert!(rt.find("player-status").is_some(), "status label mounted");
+        // Minimal: the status pill only speaks when there is
+        // something to say (a player error here).
+        assert!(rt.find("player-status").is_none(), "nothing to say: no pill");
+        rt.state.error = Some("boom".to_owned());
+        frames(&mut rt, 2);
+        assert!(rt.find("player-status").is_some(), "error pill mounted");
         assert!(rt.find("video-area").is_some(), "video area mounted");
         assert!(rt.find("seek-bar").is_some(), "seek bar replaces the ±10s buttons");
     }
@@ -1408,8 +1595,8 @@ mod tests {
             "honest status: {}",
             rt.state.status
         );
-        assert!(rt.find("local-leave").is_some(), "back affordance");
-        assert!(rt.find("local-next").is_some(), "next affordance (ep 3 past the gap)");
+        assert!(rt.find("controls-more").is_some(), "back affordance lives in the ⋯ menu (Minimal)");
+        assert!(rt.find("control-next").is_some(), "next affordance (ep 3 past the gap)");
 
         // Simulate 300 s in (injected clocks) at a 1 h runtime.
         // Park the shell's own sampler at the same spot, paused, so
@@ -1425,7 +1612,8 @@ mod tests {
             s.paused = true;
         });
         frames(&mut rt, 2);
-        tap(&mut rt, "local-leave");
+        tap(&mut rt, "controls-more");
+        tap(&mut rt, "more-leave");
         frames(&mut rt, 2);
         assert!(rt.state.local_play.is_none(), "left local playback");
         assert!(rt.find("session-screen").is_none(), "back in the library");
@@ -1769,9 +1957,9 @@ mod tests {
             "seek-bar",
             "play-toggle",
             "volume-bar",
-            "mute-toggle",
+            "volume-icon",
             "chat-toggle",
-            "change-video",
+            "controls-more",
             "fullscreen-toggle",
             "leave",
             "player-status",
@@ -2045,7 +2233,8 @@ mod tests {
         use starsync_core::ClientMsg;
         let rec = RecordingLink::default();
         let mut rt = online_runtime(&rec);
-        tap(&mut rt, "change-video");
+        tap(&mut rt, "controls-more");
+        tap(&mut rt, "more-change-video");
         assert!(rt.find("swap-url").is_some());
         assert!(rt.find("open-file").is_some(), "the sanctioned Open file button in the swap row");
         tap(&mut rt, "open-file");
@@ -2128,7 +2317,8 @@ mod tests {
                 }],
             },
         ));
-        tap(&mut rt, "change-video");
+        tap(&mut rt, "controls-more");
+        tap(&mut rt, "more-change-video");
         assert!(rt.find("swap-url").is_some());
         rt.state.swap_url_text = rune::TextEdit::new("https://example.org/new-ep.mkv");
         tap(&mut rt, "swap-open");
