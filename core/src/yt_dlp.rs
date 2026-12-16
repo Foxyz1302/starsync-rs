@@ -86,10 +86,16 @@ pub struct YtDlpFormat {
     pub ext: String,
     /// yt-dlp's `downloader_options.http_chunk_size`.
     pub chunk_size: Option<i64>,
-    /// The format's byte size when yt-dlp reported one (`filesize`,
-    /// else `filesize_approx`): a relay's `info` size without a
-    /// range probe (the probe remains the fallback).
+    /// The format's exact byte size (`filesize`) when yt-dlp
+    /// reported one. Kept apart from the approximation below: only
+    /// an exact size may stand in for a range probe, and even then
+    /// only as fallback metadata (the serving side probes the
+    /// authoritative length itself, as Dart's `HttpRelayBytes.size`
+    /// does, relay.dart:148-160).
     pub filesize: Option<i64>,
+    /// The format's approximate byte size (`filesize_approx`):
+    /// metadata only, never an authoritative length.
+    pub filesize_approx: Option<i64>,
     /// yt-dlp's `protocol` (`https`, `m3u8_native`, ...).
     pub protocol: String,
     /// DASH fragments (`http_dash_segments` only).
@@ -131,7 +137,9 @@ impl YtDlpFormat {
             ext: f.get("ext").map(dart_str).unwrap_or_default(),
             chunk_size: chunk,
             filesize: num_field(f, "filesize")
-                .or_else(|| num_field(f, "filesize_approx"))
+                .filter(|n| *n > 0.0)
+                .map(|n| n as i64),
+            filesize_approx: num_field(f, "filesize_approx")
                 .filter(|n| *n > 0.0)
                 .map(|n| n as i64),
             protocol: f.get("protocol").map(dart_str).unwrap_or_default(),
@@ -1219,8 +1227,11 @@ mod tests {
             ],
         }));
         assert_eq!(f.formats["a"].filesize, Some(12345));
-        assert_eq!(f.formats["b"].filesize, Some(678));
+        assert_eq!(f.formats["a"].filesize_approx, None);
+        assert_eq!(f.formats["b"].filesize, None, "approx is not exact");
+        assert_eq!(f.formats["b"].filesize_approx, Some(678));
         assert_eq!(f.formats["c"].filesize, None);
+        assert_eq!(f.formats["c"].filesize_approx, None);
         let tracks = pick_tracks(&[
             json!({"format_id":"a","protocol":"https","vcodec":"avc1","acodec":"none","ext":"mp4","url":"https://cdn/a","filesize":12345}),
             json!({"format_id":"b","protocol":"https","vcodec":"none","acodec":"mp4a","ext":"m4a","url":"https://cdn/b","filesize_approx":678.0}),
