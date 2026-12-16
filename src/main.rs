@@ -310,13 +310,17 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-/// Session keyboard (Dart GUIDE "Keyboard shortcuts" + `space_key.dart`;
-/// keys never act while typing in a text field — `tx.text_focused()`):
-/// Space is the gesture (down here, up on the session root's
-/// `on_key_up`, holds ticked from `poll`), ←/→ seek ∓5 s, ↑/↓ volume,
-/// M mute, C chat, F fullscreen, Esc closes person panel, then
-/// fullscreen, then chat. Divergences from the GUIDE by task spec:
-/// arrows are 5 s (GUIDE: 10 s) and C toggles chat (GUIDE: Tab).
+/// Session keyboard (Dart GUIDE "Keyboard shortcuts", verified
+/// against `session_player.dart:420-458` + `space_key.dart`; keys
+/// never act while typing in a text field — `tx.text_focused()`, which
+/// also keeps Tab native there): Space is the gesture (down here, up
+/// on the session root's `on_key_up`, holds ticked from `poll`; the
+/// root's `on_key_preview` claims Tab before focus navigation, this
+/// handler covers the nothing-focused case), ←/→ seek ∓10 s,
+/// Shift+→ skips 1:30 (+90 s, no Shift+← binding in Dart), ↑/↓ volume,
+/// M mute, Tab chat, F fullscreen, Esc closes person panel, then
+/// fullscreen, then chat. PgUp/PgDn chapter stepping stays deferred:
+/// mpv-session exposes no chapter list.
 fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if tx.text_focused() {
         return false;
@@ -345,12 +349,20 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             tx.wake_after(Duration::from_millis(50));
             true
         }
+        rune::Key::Right if key.mods.shift => {
+            s.skip_forward_90(tx.scale());
+            true
+        }
         rune::Key::Left => {
-            s.keyboard_seek(-5.0, tx.scale());
+            s.keyboard_seek(-10.0, tx.scale());
             true
         }
         rune::Key::Right => {
-            s.keyboard_seek(5.0, tx.scale());
+            s.keyboard_seek(10.0, tx.scale());
+            true
+        }
+        rune::Key::Tab => {
+            s.toggle_chat();
             true
         }
         rune::Key::Up => {
@@ -367,10 +379,6 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             match text.chars().next().unwrap().to_ascii_lowercase() {
                 'm' => {
                     toggle_mute(s);
-                    true
-                }
-                'c' => {
-                    s.toggle_chat();
                     true
                 }
                 'f' => {
@@ -1030,22 +1038,56 @@ mod tests {
     #[test]
     fn keyboard_arrows_mute_and_chat_key() {
         let mut rt = online_runtime(&RecordingLink::default());
+        rt.state.position = 50.0;
         rt.key(rune::KeyEvent::from(rune::Key::Left));
         rt.frame(0.0);
-        assert_eq!(rt.state.position, 5.0, "← seeks back 5s");
+        assert_eq!(rt.state.position, 40.0, "← seeks back 10s (Dart nudge(-10))");
         rt.key(rune::KeyEvent::from(rune::Key::Right));
         rt.frame(0.0);
-        assert_eq!(rt.state.position, 10.0, "→ seeks forward 5s");
+        assert_eq!(rt.state.position, 50.0, "→ seeks forward 10s (Dart nudge(10))");
+        // Shift+→: Skip 1:30 (+90 s), clamped to the known duration.
+        let mut shift_right = rune::KeyEvent::from(rune::Key::Right);
+        shift_right.mods.shift = true;
+        rt.key(shift_right);
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 100.0, "Shift+→ skips 1:30, clamped to duration");
+        // Shift+← has no Dart binding: it is the plain -10 s nudge.
+        let mut shift_left = rune::KeyEvent::from(rune::Key::Left);
+        shift_left.mods.shift = true;
+        rt.key(shift_left);
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 90.0, "Shift+← is just the -10s nudge");
         rt.key(rune::KeyEvent::from(rune::Key::Text("m".to_owned())));
         rt.frame(0.0);
         assert!(rt.state.muted, "M mutes");
         rt.key(rune::KeyEvent::from(rune::Key::Text("c".to_owned())));
         rt.frame(0.0);
-        assert!(rt.state.chat_open, "C opens chat");
+        assert!(!rt.state.chat_open, "C no longer toggles chat");
+        rt.key(rune::KeyEvent::from(rune::Key::Tab));
+        rt.frame(0.0);
+        assert!(rt.state.chat_open, "Tab opens chat (GUIDE)");
         assert!(rt.find("chat-panel").is_some());
+        rt.key(rune::KeyEvent::from(rune::Key::Tab));
+        rt.frame(0.0);
+        assert!(!rt.state.chat_open, "Tab closes chat again");
+        rt.key(rune::KeyEvent::from(rune::Key::Tab));
+        rt.frame(0.0);
+        assert!(rt.state.chat_open);
         rt.key(rune::KeyEvent::from(rune::Key::Escape));
         rt.frame(0.0);
-        assert!(!rt.state.chat_open, "Esc closes chat first");
+        assert!(!rt.state.chat_open, "Esc closes chat");
+    }
+
+    #[test]
+    fn skip_forward_90_needs_a_known_duration() {
+        let mut rt = session_runtime();
+        rt.state.position = 10.0;
+        rt.state.duration = 0.0;
+        rt.state.skip_forward_90(1.0);
+        assert_eq!(rt.state.position, 10.0, "no known duration: no skip");
+        rt.state.duration = 200.0;
+        rt.state.skip_forward_90(1.0);
+        assert_eq!(rt.state.position, 100.0, "+90s once the duration is known");
     }
 
     #[test]

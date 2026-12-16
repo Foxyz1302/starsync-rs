@@ -30,6 +30,19 @@ fn fmt_time(secs: f64) -> String {
     }
 }
 
+/// Tab toggles chat anywhere in a server (GUIDE). Claimed in
+/// preview, before Rune's focus navigation can cycle behind it
+/// (runebooru `detail/input.rs` pattern); a focused text field keeps
+/// Tab native, and the nothing-focused case falls to `AppSpec::on_key`
+/// (same decision, no double fire: a claimed preview never reaches it).
+pub(crate) fn chat_tab_preview(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(key.key, Key::Tab) && !tx.text_focused() && s.in_session() {
+        s.toggle_chat();
+        return true;
+    }
+    false
+}
+
 /// `Space` key-up reaches the root handler (AppSpec has no key-up
 /// hook): a tap lands here, holds already fired from `poll`.
 pub(crate) fn space_key_up(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bool {
@@ -394,6 +407,7 @@ pub(crate) fn session_view(s: &State, _: &mut Cx<State>) -> El {
             s.note_pointer(tx.clock());
         })
         .on_key_up(space_key_up)
+        .on_key_preview(chat_tab_preview)
         .child(party_strip(s, &t));
     if let Some(panel) = person_panel(s, &t) {
         root = root.child(panel);

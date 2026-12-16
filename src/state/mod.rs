@@ -546,9 +546,30 @@ impl State {
         refresh_status(self);
     }
 
-    /// Arrow-key seek ∓5 s from what the bar shows now.
+    /// Arrow-key seek from what the bar shows now (Dart `nudge(±10)`,
+    /// `session_player.dart:449-458`).
     pub(crate) fn keyboard_seek(&mut self, delta: f64, scale: f32) {
         let target = self.display_position() + delta;
+        self.user_seek_to(target, scale);
+    }
+
+    /// Shift+→ "Skip 1:30" (Dart `skipForward`, `session_coordinator.dart`
+    /// — a +90 s nudge through the user-seek path, relative to any seek
+    /// in flight, so it starts from the displayed position). Off when
+    /// the duration is unknown or the media is live: there is no fixed
+    /// end to clamp to.
+    pub(crate) fn skip_forward_90(&mut self, scale: f32) {
+        let duration = self.effective_duration();
+        let live = self
+            .sync
+            .as_ref()
+            .and_then(|side| side.coord.last_state())
+            .and_then(|state| state.media.as_ref())
+            .is_some_and(|media| media.live);
+        if duration <= 0.0 || live {
+            return;
+        }
+        let target = (self.display_position() + 90.0).min(duration);
         self.user_seek_to(target, scale);
     }
 
