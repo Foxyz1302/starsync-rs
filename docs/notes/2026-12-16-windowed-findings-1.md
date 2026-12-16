@@ -69,3 +69,21 @@ conservative gains, A/B by ear is owner-windowed-gate.
 under-exercised surfaces (player panel, queue panel interactions,
 details panel scrolling, chat scroll). Fix slice includes a
 scroll/overflow sweep of every tab body and panel.
+
+## Addendum (owner windowed run #2, same day)
+
+- **Real-server join failed**: health probe OK (`online · 2
+  watching`) but WS join refused `connect failed: handshake
+  interrupted`. Root cause: 100 ms read timeout set before the
+  tungstenite handshake + `Interrupted` treated as terminal.
+  Server RTT measured 119 ms; upgrade itself verified healthy
+  (101) from this machine. Fixed on main (10 s handshake
+  timeout, retry `Interrupted` to a 10 s deadline, then 100 ms
+  poll timeout); build/test verification rides the fix slice.
+- **Scroll axes are per-surface in Flutter** (owner): Jellyfin
+  library = vertical page scroll primary (wheel), horizontal
+  rows secondary; Schedule = horizontal primary (drag), wheel
+  secondary. Schedule is a deferred extra; its axis convention is
+  recorded here for when it lands. Library fix must match:
+  vertical wheel page + horizontal drag rows with physics.
+- Jellyfin connection itself verified working by owner.
