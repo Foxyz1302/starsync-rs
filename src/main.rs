@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+mod media;
 mod state;
 mod sync;
 mod view;
@@ -23,9 +24,9 @@ use rune::{AppSpec, Tx, Waker};
 use starsync_core::InviteLink;
 
 use state::{State, SyncSide, refresh_status, toggle_mute};
-use sync::link::WsLink;
-use sync::session_sink::SessionSink;
-use sync::{ConnIntent, ConnectParams, IdentityStore};
+use sync::link::{Link, WsLink};
+use sync::session_sink::{RealBackend, SessionSink};
+use sync::{ConnIntent, ConnectParams, Connection, IdentityStore};
 
 /// Rune headless-tooling flags (`--snap`/`--tree`/`--frames`): checked
 /// in both process args and Rune's extra args (either may carry them).
@@ -120,15 +121,15 @@ pub(crate) fn startup_plan(
     }
 }
 
-fn apply_intents(side: &mut SyncSide, intents: Vec<ConnIntent>) {
+fn apply_intents(conn: &Connection, link: &mut dyn Link, intents: Vec<ConnIntent>) {
     for intent in intents {
         match intent {
             ConnIntent::Dial(msg) => {
-                if let Some(params) = side.conn.params() {
-                    side.link.connect(&params.host.clone(), params.port, &msg);
+                if let Some(params) = conn.params() {
+                    link.connect(&params.host.clone(), params.port, &msg);
                 }
             }
-            ConnIntent::Drop => side.link.disconnect(),
+            ConnIntent::Drop => link.disconnect(),
         }
     }
 }
@@ -268,18 +269,33 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let mut out_msgs: Vec<starsync_core::ClientMsg> = std::mem::take(&mut s.pending_out);
         let drain_changed;
         {
-            let side = s.sync.as_mut().expect("checked above");
-            let mut sink = SessionSink::new(&mut session_slot, side.waker.clone(), target, side.audio);
-            let events = side.link.poll_events();
+            // Disjoint field borrows: the sink holds the opener while
+            // the connection/coordinator borrow their own fields.
+            let SyncSide {
+                link,
+                conn,
+                coord,
+                waker,
+                audio,
+                opener,
+            } = s.sync.as_mut().expect("checked above");
+            let backend = RealBackend {
+                session: &mut session_slot,
+                target,
+                waker: waker.clone(),
+                audio: *audio,
+            };
+            let mut sink = SessionSink::new(backend, &mut **opener);
+            let events = link.poll_events();
             drain_changed = !events.is_empty();
             for event in &events {
-                let intents = side.conn.on_event(event, now);
-                apply_intents(side, intents);
-                let msgs = side.coord.on_link_event(event, now, &mut sink);
+                let intents = conn.on_event(event, now);
+                apply_intents(conn, &mut **link, intents);
+                let msgs = coord.on_link_event(event, now, &mut sink);
                 out_msgs.extend(msgs);
             }
-            let tick_intents = side.conn.tick(now, side.link.is_open());
-            let tick_msgs = side.coord.tick(now, &mut sink);
+            let tick_intents = conn.tick(now, link.is_open());
+            let tick_msgs = coord.tick(now, &mut sink);
             out_msgs.extend(tick_msgs);
             let opened = sink.take_opened();
             drop(sink);
@@ -290,11 +306,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     session.set_rate(s.rate);
                 }
             }
-            apply_intents(side, tick_intents);
+            apply_intents(conn, &mut **link, tick_intents);
             for msg in &out_msgs {
-                side.link.send(msg);
+                link.send(msg);
             }
-            s.chat_count = side.coord.chat_lines().len();
+            s.chat_count = coord.chat_lines().len();
         }
         s.session = session_slot;
         s.sync_chat_seen();
@@ -533,6 +549,7 @@ mod tests {
             coord: Coordinator::new(),
             waker,
             audio: false,
+            opener: Box::new(media::FakeOpener::new()),
         };
         side.conn.begin(0);
         s.sync = Some(side);
@@ -743,6 +760,7 @@ mod tests {
             coord: Coordinator::new(),
             waker: waker.clone(),
             audio: false,
+            opener: Box::new(media::FakeOpener::new()),
         };
         side.conn.begin(0);
         let welcome = starsync_core::ServerMsg::Welcome(WelcomeMessage {

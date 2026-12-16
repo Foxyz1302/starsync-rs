@@ -86,6 +86,9 @@ impl ExportSession {
             // alter hwdec/ao/cache/vo (crate docs). System fontconfig
             // fonts for subtitles are unaffected by config=no.
             .property("config", "no")
+            // Pages are resolved by the app's own yt-dlp, never by
+            // mpv's Lua hook (crate docs).
+            .property("ytdl", "no")
             .property("vo", "libmpv")
             .property("hwdec", "auto-safe")
             .property("keep-open", "always")

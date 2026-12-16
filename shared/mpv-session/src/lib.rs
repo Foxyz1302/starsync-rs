@@ -45,6 +45,11 @@
 //!   `~/.config/mpv/mpv.conf`. `config=no` only skips mpv's own
 //!   config directory; subtitle rendering via system fontconfig
 //!   fonts is unaffected.
+//! - Both backends always set mpv `ytdl=no`: mpv's own yt-dlp hook
+//!   never runs. Consumers resolve web pages themselves (the app's
+//!   yt-dlp subprocess) and hand the session stream URLs, an mpv
+//!   EDL, headers and all — one resolve path, no second resolver
+//!   hiding inside the player (the Flutter app pins this too).
 
 #![forbid(unsafe_code)]
 
@@ -56,9 +61,11 @@ use rune::{NativeSurface, Pixels, Waker};
 
 pub use size::fit_render_size;
 
-/// Streams (http/https) get the demuxer cache; local files do not.
+/// Streams get the demuxer cache; local files do not. An `edl://`
+/// source counts: its substreams are network streams the consumer
+/// resolved itself, headers included.
 pub fn is_stream_source(source: &str) -> bool {
-    source.starts_with("http://") || source.starts_with("https://")
+    source.starts_with("http://") || source.starts_with("https://") || source.starts_with("edl://")
 }
 
 /// Per-session open options.
@@ -318,6 +325,15 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn stream_sources_include_edl_not_files() {
+        assert!(is_stream_source("https://cdn.example/v.m4s"));
+        assert!(is_stream_source("http://cdn.example/v.mp4"));
+        assert!(is_stream_source("edl://!no_clip;%12%http://h/0/x;!new_stream;!no_clip;%12%http://h/1/x"));
+        assert!(!is_stream_source("/home/me/ep.mkv"));
+        assert!(!is_stream_source("ep.mkv"));
+    }
 
     /// Silent engine smoke test: a real exported session on a
     /// generated clip (with an audio track, so the audio chain

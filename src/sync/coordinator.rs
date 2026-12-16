@@ -7,12 +7,16 @@
 //! :1266-1293), transport/BRB/chat intents (:1298-1366, :1498-1505) and
 //! the seek-landed retry (:1238-1261, via core `SeekRetry`).
 //!
-//! Remainders (documented, next slices): the media pipeline (local
-//! files, yt-dlp links, Jellyfin/relay opening — a `url`-less media only
-//! sets the pending note), live-stream follow (`_applyLive`), relay
-//! recovery (`media.recover`), server-restart media restore
-//! (`_beginRestore`), out-member unload (`_holdForOut`), watch/Jellyfin
-//! progress reporters, AFK watching.
+//! Page-link resolution (yt-dlp) lives in the sink's media opener
+//! (`media/`), not here: the coordinator only hands the sink the
+//! media URL and resyncs when a late resolution opens (see `tick`).
+//!
+//! Remainders (documented, next slices): the rest of the media
+//! pipeline (local files, Jellyfin/relay opening — a `url`-less media
+//! only sets the pending note), live-stream follow (`_applyLive`),
+//! relay recovery (`media.recover`), server-restart media restore
+//! (`_beginRestore`), out-member unload (`_holdForOut`), watch/
+//! Jellyfin progress reporters, AFK watching.
 //!
 //! All clocks are injected local epoch ms; server-clock math goes
 //! through core `ClockSync`/`server_position_at`.
@@ -40,11 +44,21 @@ pub trait PlayerSink {
     fn pause(&mut self);
     fn seek(&mut self, secs: f64);
     fn set_rate(&mut self, rate: f64);
-    /// Open `url` from scratch (replacing whatever plays).
+    /// Open `url` from scratch (replacing whatever plays). A page
+    /// URL may only start resolving here; the open lands via
+    /// `poll_pending` (see `take_just_opened`).
     fn open(&mut self, url: &str);
     /// Drop the current media.
     fn stop(&mut self);
     fn take_error(&mut self) -> Option<String>;
+    /// Apply a finished page resolution, if any (the app sink opens
+    /// the resolved media; fakes and direct players have none).
+    fn poll_pending(&mut self) {}
+    /// A page resolution opened since the last tick: the tick
+    /// resyncs this player to the group's moment at once.
+    fn take_just_opened(&mut self) -> bool {
+        false
+    }
 }
 
 /// Chat lines kept for the (next slice's) chat panel.
@@ -451,6 +465,9 @@ impl Coordinator {
     ) -> Vec<starsync_core::ClientMsg> {
         use starsync_core::ClientMsg;
         let mut out = Vec::new();
+        // A finished page resolution opens now, before anything
+        // reads the player (report position, retry target below).
+        sink.poll_pending();
         if self.own_token.is_empty() {
             return out;
         }
@@ -475,6 +492,16 @@ impl Coordinator {
             let server_now = self.clock.server_now(now_ms);
             let holds = self.opened_media_id == Some(state.media_id);
             let target = server_position_at(&state, server_now);
+            // A page resolution just opened (after the coordinator's
+            // own open+seek): land at the group's moment at once;
+            // the next state diff keeps transport from there.
+            let just_opened = sink.take_just_opened();
+            if holds && just_opened {
+                sink.seek(target);
+                if state.transport == "playing" && local_play_allowed(&state, &self.own_member_id) {
+                    sink.play();
+                }
+            }
             let own = sink.position();
             let gate_holds = self.seek_gate.holds_player(now_ms);
             if let Some(retry_to) = self.seek_retry.check(
@@ -701,9 +728,9 @@ impl Coordinator {
         })]
     }
 
-    /// Put a direct-link media up ("Change video" minimal: the URL
-    /// goes to mpv as-is; yt-dlp resolution is a later slice, so page
-    /// URLs are the server's/media's problem, not ours).
+    /// Put a direct-link media up ("Change video": the URL goes up
+    /// as-is; each app's sink resolves page URLs through its own
+    /// yt-dlp when the state comes back).
     pub fn swap_url(&mut self, url: &str) -> Vec<starsync_core::ClientMsg> {
         use starsync_core::ClientMsg;
         let url = url.trim();
@@ -771,6 +798,8 @@ pub struct FakePlayer {
         pub stops: usize,
         pub plays: usize,
         pub pauses: usize,
+        /// Set by a test to stand in for a late page-resolution open.
+        pub just_opened: bool,
         error: Option<String>,
     }
 
@@ -812,6 +841,11 @@ impl PlayerSink for FakePlayer {
         }
         fn take_error(&mut self) -> Option<String> {
             self.error.take()
+        }
+        fn take_just_opened(&mut self) -> bool {
+            let just = self.just_opened;
+            self.just_opened = false;
+            just
         }
     }
 
@@ -1217,6 +1251,25 @@ mod tests {
             other => panic!("expected swap, got {other:?}"),
         }
         assert!(c.swap_url("   ").is_empty());
+    }
+
+    #[test]
+    fn late_page_open_resyncs_in_the_tick() {
+        // A page resolution lands after the coordinator's open: the
+        // tick seeks the fresh player to the extrapolated group
+        // position and plays when the group plays.
+        let mut c = welcomed();
+        let mut sink = FakePlayer::default();
+        let mut st = state(1, "playing", 10.0, 1);
+        st.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        sink.position_v = 0.0;
+        sink.playing = false;
+        sink.just_opened = true;
+        c.tick(t0() + 2_500, &mut sink);
+        assert!(sink.seeks.contains(&12.5), "resynced to the group: {:?}", sink.seeks);
+        assert!(sink.is_playing(), "playing group plays the late open");
+        assert!(!sink.just_opened, "flag consumed");
     }
 
     #[test]

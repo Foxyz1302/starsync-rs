@@ -9,6 +9,7 @@
 pub mod clock_sync;
 pub mod constants;
 pub mod invite;
+pub mod link_probe;
 pub mod presence;
 pub mod protocol;
 pub mod space_gesture;
@@ -18,6 +19,7 @@ pub mod time;
 pub mod user_seek;
 pub mod watch_session;
 pub mod whats_next;
+pub mod yt_dlp;
 
 pub use clock_sync::ClockSync;
 pub use invite::InviteLink;
@@ -29,6 +31,13 @@ pub use time::{parse_iso8601_utc_ms, parse_iso8601_utc_us};
 pub use user_seek::{SeekRetry, SettledSeek, UserSeekGate};
 pub use watch_session::{WatchOutcome, WatchSession, WatchVerdict};
 pub use whats_next::{QueueHow, QueuePerformer};
+pub use link_probe::{
+    html_title, is_page_url, looks_like_media_file, may_need_sign_in, play_error_text, with_cookie_note,
+};
+pub use yt_dlp::{
+    cookie_header_of, mpv_edl, pick_pieces, pick_single_file, pick_split, pick_tracks, yt_dlp_error_text, ResolvedMedia,
+    YtDlpFormat, YtDlpInfo, YtDlpPlay, YtDlpSubtitle, YtDlpTrack,
+};
 pub use protocol::{
     ArtMessage, Caps, ChatMessage, ChatNotice, ClientMsg, ContinueIntent, ErrCode, ErrorFrame,
     FeedMessage, Health, HelloMessage, HoldInfo, Media, Member, NudgeIntent, NudgeNotice,
