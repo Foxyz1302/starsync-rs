@@ -5,13 +5,14 @@
 //! Field-omission rules mirror the Dart `toJson` methods: a field the
 //! Dart side would not emit is `skip_serializing_if` here, and a field
 //! it defaults on parse is `#[serde(default)]` here. Open-ended maps
-//! (`jf`, queue items in `state`, the `jellyfin`/`relay`/`ref`/`art`
-//! media blobs) stay `serde_json::Value` for now, to be strong-typed
-//! when a second consumer needs fields out of them.
+//! (`jf`, queue items in `state`, the `ref`/`art` media blobs) stay
+//! `serde_json::Value` for now; `jellyfin`/`relay` are strong-typed
+//! ([`JellyfinRef`]/[`MediaRelay`]) with Dart's lenient parse rules.
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map as JsonMap, Value};
 
 use crate::constants::{
@@ -259,9 +260,370 @@ impl HelloMessage {
     }
 }
 
-/// What a media is (Dart `HelloMedia`). `jellyfin`, `relay`, `ref` and
-/// `art` are opaque for now (strong-typed later). `live` is omitted
-/// when false.
+/// A Jellyfin item the session plays, by reference: each viewer resolves
+/// it with its own account (or through the server's relay). Never carries
+/// a URL or a token (Dart `JellyfinRef`, protocol.dart:59-105). `title`
+/// is always sent (may be empty); the optional fields are omitted when
+/// absent, exactly as Dart's `toJson`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct JellyfinRef {
+    #[serde(rename = "serverId", default)]
+    pub server_id: String,
+    #[serde(rename = "itemId", default)]
+    pub item_id: String,
+    #[serde(rename = "mediaSourceId", default, skip_serializing_if = "Option::is_none")]
+    pub media_source_id: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(rename = "runtimeSecs", default, skip_serializing_if = "Option::is_none")]
+    pub runtime_secs: Option<f64>,
+}
+
+fn ref_str_field(json: &JsonMap<String, Value>, key: &str) -> Result<String, String> {
+    match json.get(key) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+fn ref_opt_str_field(json: &JsonMap<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match json.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+impl JellyfinRef {
+    /// Dart `JellyfinRef.fromJson` (protocol.dart:86): absent/null reads
+    /// empty/none; a non-string field or a non-finite `runtimeSecs`
+    /// (`finiteDouble`, protocol.dart:8-14) is an error, as Dart throws.
+    pub fn from_map(json: &JsonMap<String, Value>) -> Result<Self, String> {
+        let runtime_secs = match json.get("runtimeSecs") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => {
+                let value = n.as_f64().filter(|v| v.is_finite());
+                match value {
+                    Some(value) => Some(value),
+                    None => return Err("runtimeSecs must be finite".to_owned()),
+                }
+            }
+            Some(_) => return Err("runtimeSecs must be finite".to_owned()),
+        };
+        Ok(JellyfinRef {
+            server_id: ref_str_field(json, "serverId")?,
+            item_id: ref_str_field(json, "itemId")?,
+            media_source_id: ref_opt_str_field(json, "mediaSourceId")?,
+            title: ref_str_field(json, "title")?,
+            subtitle: ref_opt_str_field(json, "subtitle")?,
+            runtime_secs,
+        })
+    }
+
+    /// The viewer-side ref validity (Dart `refOfStateMedia`,
+    /// session_media.dart:53-60): parses and names a server and an item.
+    /// `state.media`'s jellyfin blob drops to `None` otherwise.
+    pub fn viewer_valid(json: &JsonMap<String, Value>) -> Option<Self> {
+        Self::from_map(json)
+            .ok()
+            .filter(|r| !r.server_id.is_empty() && !r.item_id.is_empty())
+    }
+}
+
+impl<'de> Deserialize<'de> for JellyfinRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        match &value {
+            Value::Object(map) => JellyfinRef::from_map(map).map_err(serde::de::Error::custom),
+            _ => Err(serde::de::Error::custom("jellyfin ref must be an object")),
+        }
+    }
+}
+
+/// `media.jellyfin` as viewers read it: a non-object, an unparseable
+/// ref, or one without server/item ids (Dart `refOfStateMedia`,
+/// session_media.dart:53-60) is `None`, never a failed frame.
+fn deserialize_jellyfin_ref<'de, D>(deserializer: D) -> Result<Option<JellyfinRef>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Object(map)) => JellyfinRef::viewer_valid(&map),
+        _ => None,
+    })
+}
+
+/// One track of a relayed media: `kind` is `video` or `audio`
+/// ([`MediaRelay::TRACK_KINDS`]), read as bytes unless
+/// `as: "pieces"`. Wire: `{"kind":"video"}`,
+/// `{"kind":"audio","as":"pieces"}` (Dart `RelayTrackSpec`,
+/// protocol.dart:265-285).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RelayTrackSpec {
+    pub kind: &'static str,
+    pub pieces: bool,
+}
+
+impl RelayTrackSpec {
+    /// `video`/`audio`, bytes unless pieces.
+    pub fn new(kind: &'static str, pieces: bool) -> Self {
+        Self { kind, pieces }
+    }
+
+    /// Dart `RelayTrackSpec.fromJson` (protocol.dart:274-279): null
+    /// when [value] is not a map, the kind is unknown, or `as` is
+    /// present and neither `bytes` nor `pieces`.
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let map = value.as_object()?;
+        let kind = match map.get("kind").and_then(Value::as_str) {
+            Some("video") => "video",
+            Some("audio") => "audio",
+            _ => return None,
+        };
+        let pieces = match map.get("as") {
+            None | Some(Value::Null) => false,
+            Some(Value::String(text)) if text.as_str() == "bytes" => false,
+            Some(Value::String(text)) if text.as_str() == "pieces" => true,
+            Some(_) => return None,
+        };
+        Some(Self { kind, pieces })
+    }
+}
+
+impl Serialize for RelayTrackSpec {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(if self.pieces { 2 } else { 1 }))?;
+        map.serialize_entry("kind", self.kind)?;
+        if self.pieces {
+            map.serialize_entry("as", "pieces")?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for RelayTrackSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        Self::from_value(&value).ok_or_else(|| serde::de::Error::custom("not a relay track"))
+    }
+}
+
+/// `media.jellyfin` as viewers read it, relayed side: a non-object is
+/// `None` (Dart `stateMediaRelay`, delivery.dart:10-13); any object
+/// parses leniently ([`MediaRelay::from_map`], Dart
+/// `MediaRelay.fromJson`, protocol.dart:371-389).
+fn deserialize_media_relay<'de, D>(deserializer: D) -> Result<Option<MediaRelay>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Object(map)) => Some(MediaRelay::from_map(&map)),
+        _ => None,
+    })
+}
+
+/// Relayed media: the bytes go through the server's buffer (`/r/...`).
+/// Either from the `source` member's machine, or with `fetch` the
+/// server reads the swap's link itself (Dart `MediaRelay`,
+/// protocol.dart:305-389). A swap sends `{}` or `{"fetch":true}`; the
+/// server fills in `source` and `live`. Serialization mirrors Dart's
+/// `toJson` exactly: `tracks` only when [`MediaRelay::valid_tracks`],
+/// `rate`/`need` only when known (> 0), `sourceGoneSince` only with
+/// `sourceGone`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MediaRelay {
+    pub source: String,
+    pub fetch: bool,
+    pub live: bool,
+    pub tracks: Vec<RelayTrackSpec>,
+    pub rate: i64,
+    pub need: i64,
+    pub queue_id: String,
+    pub source_gone: bool,
+    /// ISO-8601 server-clock string, kept raw; only set with
+    /// `source_gone` (and only when it parses, as Dart's
+    /// `DateTime.tryParse` would drop the rest, protocol.dart:387).
+    pub source_gone_since: Option<String>,
+}
+
+impl MediaRelay {
+    /// Track kinds a viewer knows (protocol.dart:340).
+    pub const TRACK_KINDS: [&'static str; 2] = ["video", "audio"];
+    /// Most tracks one relayed media carries (protocol.dart:341).
+    pub const MAX_TRACKS: usize = 4;
+
+    /// `[tracks]` as sent: several, or one pieces track; else one file
+    /// (protocol.dart:344-346).
+    pub fn valid_tracks(tracks: &[RelayTrackSpec]) -> bool {
+        tracks.len() <= Self::MAX_TRACKS
+            && (tracks.len() > 1 || (tracks.len() == 1 && tracks[0].pieces))
+    }
+
+    /// The source delivers slower than the media plays (both known):
+    /// below 85 % of `need`, so a rate close to it does not flicker
+    /// (protocol.dart:337).
+    pub fn slow(&self) -> bool {
+        self.rate > 0 && self.need > 0 && (self.rate as f64) < (self.need as f64) * 0.85
+    }
+
+    /// A bytes-per-second field: a finite, positive number rounded,
+    /// else 0 (protocol.dart:391-392).
+    fn byte_rate(value: Option<&Value>) -> i64 {
+        value
+            .and_then(Value::as_f64)
+            .filter(|n| *n > 0.0 && n.is_finite())
+            .map(|n| n.round() as i64)
+            .unwrap_or(0)
+    }
+
+    /// Dart `MediaRelay.fromJson` (protocol.dart:371-389): lenient
+    /// throughout — unknown kinds, a single byte track or too many
+    /// tracks make it one file; non-string `source`/`queueId` read
+    /// empty; flags are true only when sent `true`.
+    pub fn from_map(json: &JsonMap<String, Value>) -> Self {
+        let specs: Vec<Option<RelayTrackSpec>> = match json.get("tracks") {
+            Some(Value::Array(list)) => list.iter().map(RelayTrackSpec::from_value).collect(),
+            _ => Vec::new(),
+        };
+        let tracks: Vec<RelayTrackSpec> = if specs.iter().all(Option::is_some) {
+            let tracks: Vec<RelayTrackSpec> = specs.into_iter().map(Option::unwrap).collect();
+            if Self::valid_tracks(&tracks) {
+                tracks
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let source_gone = json.get("sourceGone") == Some(&Value::Bool(true));
+        let source_gone_since = if source_gone {
+            match json.get("sourceGoneSince").and_then(Value::as_str) {
+                Some(text) if crate::time::parse_iso8601_utc_ms(text).is_some() => {
+                    Some(text.to_owned())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        MediaRelay {
+            source: json
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            fetch: json.get("fetch") == Some(&Value::Bool(true)),
+            live: json.get("live") == Some(&Value::Bool(true)),
+            tracks,
+            rate: Self::byte_rate(json.get("rate")),
+            need: Self::byte_rate(json.get("need")),
+            queue_id: json
+                .get("queueId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            source_gone,
+            source_gone_since,
+        }
+    }
+}
+
+impl Serialize for MediaRelay {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut count = 0usize;
+        if !self.source.is_empty() {
+            count += 1;
+        }
+        if self.fetch {
+            count += 1;
+        }
+        if self.live {
+            count += 1;
+        }
+        if Self::valid_tracks(&self.tracks) {
+            count += 1;
+        }
+        if self.rate > 0 {
+            count += 1;
+        }
+        if self.need > 0 {
+            count += 1;
+        }
+        if !self.queue_id.is_empty() {
+            count += 1;
+        }
+        if self.source_gone {
+            count += 1;
+            if self.source_gone_since.is_some() {
+                count += 1;
+            }
+        }
+        let mut map = serializer.serialize_map(Some(count))?;
+        if !self.source.is_empty() {
+            map.serialize_entry("source", &self.source)?;
+        }
+        if self.fetch {
+            map.serialize_entry("fetch", &true)?;
+        }
+        if self.live {
+            map.serialize_entry("live", &true)?;
+        }
+        if Self::valid_tracks(&self.tracks) {
+            map.serialize_entry("tracks", &self.tracks)?;
+        }
+        if self.rate > 0 {
+            map.serialize_entry("rate", &self.rate)?;
+        }
+        if self.need > 0 {
+            map.serialize_entry("need", &self.need)?;
+        }
+        if !self.queue_id.is_empty() {
+            map.serialize_entry("queueId", &self.queue_id)?;
+        }
+        if self.source_gone {
+            map.serialize_entry("sourceGone", &true)?;
+            if let Some(since) = &self.source_gone_since {
+                map.serialize_entry("sourceGoneSince", since)?;
+            }
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for MediaRelay {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        match &value {
+            Value::Object(map) => Ok(Self::from_map(map)),
+            _ => Err(serde::de::Error::custom("relay must be an object")),
+        }
+    }
+}
+
+/// What a media is (Dart `HelloMedia`). `jellyfin` drops to `None` when
+/// it is not a viewer-valid ref (see [`JellyfinRef::viewer_valid`]) and
+/// `relay` when it is not an object; `ref` and `art` stay opaque for
+/// now. `live` is omitted when false.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Media {
     #[serde(default)]
@@ -272,10 +634,18 @@ pub struct Media {
     pub duration: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jellyfin: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay: Option<Value>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_jellyfin_ref"
+    )]
+    pub jellyfin: Option<JellyfinRef>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_media_relay"
+    )]
+    pub relay: Option<MediaRelay>,
     #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
     pub ref_: Option<Value>,
     #[serde(rename = "swapBy", default, skip_serializing_if = "Option::is_none")]
@@ -1376,11 +1746,225 @@ mod tests {
         )
         .unwrap();
         assert!(media.live);
+        let relay = media.relay.as_ref().expect("typed relay");
+        assert_eq!(relay.source, "m2");
+        assert!(relay.live);
         let out = serde_json::to_value(&media).unwrap();
         assert_eq!(out["live"], json!(true));
         assert_eq!(out["ref"]["kind"], json!("episode"));
+        assert_eq!(out["relay"], json!({"source": "m2", "live": true}));
         let plain: Media = serde_json::from_str(r#"{"name":"x","size":1,"duration":2.0}"#).unwrap();
         assert!(serde_json::to_value(&plain).unwrap().get("live").is_none());
+    }
+
+    #[test]
+    fn jellyfin_ref_literal_round_trips() {
+        // PROTOCOL.md "Jellyfin media" ref example (:461-463) and
+        // jellyfin_ref_test.dart's full ref.
+        let text = r#"{"serverId":"abc123","itemId":"0123456789abcdef0123456789abcdef","mediaSourceId":"fedcba9876543210fedcba9876543210","title":"Pilot","subtitle":"Show - S01E01","runtimeSecs":1440.5}"#;
+        let reference: JellyfinRef = serde_json::from_str(text).unwrap();
+        assert_eq!(reference.server_id, "abc123");
+        assert_eq!(reference.item_id, "0123456789abcdef0123456789abcdef");
+        assert_eq!(
+            reference.media_source_id.as_deref(),
+            Some("fedcba9876543210fedcba9876543210")
+        );
+        assert_eq!(reference.title, "Pilot");
+        assert_eq!(reference.subtitle.as_deref(), Some("Show - S01E01"));
+        assert_eq!(reference.runtime_secs, Some(1440.5));
+        let out = serde_json::to_value(&reference).unwrap();
+        let expected: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(out, expected);
+        // Inside a media, the same shape (swap media carries no url).
+        let media: Media = serde_json::from_str(&format!(
+            r#"{{"name":"Pilot","size":0,"duration":0.0,"jellyfin":{text}}}"#
+        ))
+        .unwrap();
+        assert_eq!(media.jellyfin, Some(reference));
+        assert_eq!(media.url, None);
+    }
+
+    #[test]
+    fn jellyfin_ref_minimal_omits_optionals() {
+        // jellyfin_ref_test.dart: title always sent, optionals omitted.
+        let minimal = JellyfinRef {
+            server_id: "s".to_owned(),
+            item_id: "i".to_owned(),
+            ..JellyfinRef::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&minimal).unwrap(),
+            json!({"serverId": "s", "itemId": "i", "title": ""})
+        );
+        let back: JellyfinRef = serde_json::from_str(r#"{"serverId":"s","itemId":"i","title":""}"#).unwrap();
+        assert_eq!(back, minimal);
+    }
+
+    #[test]
+    fn jellyfin_invalid_refs_drop_to_none_in_media() {
+        // Dart refOfStateMedia (session_media.dart:53-60): parse throw
+        // or empty server/item ids mean "no ref", never a failed frame.
+        let media_of = |jellyfin: &str| -> Media {
+            serde_json::from_str(&format!(
+                r#"{{"name":"x","size":0,"duration":0.0,"jellyfin":{jellyfin}}}"#
+            ))
+            .unwrap()
+        };
+        // Empty itemId / serverId.
+        assert_eq!(media_of(r#"{"serverId":"s","itemId":""}"#).jellyfin, None);
+        assert_eq!(media_of(r#"{"serverId":"","itemId":"i"}"#).jellyfin, None);
+        assert_eq!(media_of(r#"{"title":"x"}"#).jellyfin, None);
+        // Non-string field (Dart cast throws, caught there).
+        assert_eq!(media_of(r#"{"serverId":7,"itemId":"i"}"#).jellyfin, None);
+        assert_eq!(media_of(r#"{"serverId":"s","itemId":"i","subtitle":3}"#).jellyfin, None);
+        // Non-finite runtimeSecs is rejected (jellyfin_ref_test.dart):
+        // Dart's jsonDecode yields Infinity and finiteDouble throws;
+        // serde_json refuses the literal at parse time instead, so the
+        // frame never reaches the ref parser (asserted below).
+        assert_eq!(
+            media_of(r#"{"serverId":"s","itemId":"i","runtimeSecs":"soon"}"#).jellyfin,
+            None
+        );
+        assert!(
+            serde_json::from_str::<Value>(r#"{"runtimeSecs":1e400}"#).is_err(),
+            "serde_json rejects out-of-range numbers before any ref parse"
+        );
+        // Not an object at all.
+        assert_eq!(media_of(r#""abc""#).jellyfin, None);
+        assert_eq!(media_of(r#"42"#).jellyfin, None);
+        // Standalone fromJson throws on the same wrong-typed inputs.
+        assert!(JellyfinRef::from_map(
+            serde_json::from_str::<Value>(r#"{"serverId":"s","itemId":"i","runtimeSecs":"soon"}"#)
+                .unwrap()
+                .as_object()
+                .unwrap()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn relay_variants_round_trip_the_protocol_shapes() {
+        // PROTOCOL.md "Relay" literal state/swap shapes.
+        for text in [
+            r#"{}"#,
+            r#"{"fetch":true}"#,
+            r#"{"source":"m2","live":true}"#,
+            r#"{"fetch":true,"live":true}"#,
+            r#"{"fetch":true,"live":true,"tracks":[{"kind":"video"},{"kind":"audio"}]}"#,
+            r#"{"source":"m2","live":true,"rate":4100000,"need":2300000}"#,
+            r#"{"source":"m2","live":true,"queueId":"q3"}"#,
+            r#"{"source":"m2","live":true,"tracks":[{"kind":"video","as":"pieces"}]}"#,
+            r#"{"tracks":[{"kind":"video"},{"kind":"audio","as":"pieces"}]}"#,
+            r#"{"source":"m2","live":true,"sourceGone":true,"sourceGoneSince":"2026-01-01T00:00:00.000Z"}"#,
+        ] {
+            let relay: MediaRelay = serde_json::from_str(text).unwrap();
+            let out = serde_json::to_value(&relay).unwrap();
+            let expected: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(out, expected, "relay round-trip: {text}");
+            // …and inside a media, as state carries it.
+            let media: Media = serde_json::from_str(&format!(
+                r#"{{"name":"x","size":0,"duration":0.0,"relay":{text}}}"#
+            ))
+            .unwrap();
+            assert_eq!(media.relay, Some(relay), "media relay: {text}");
+        }
+        // Field access on the interesting shapes.
+        let relay: MediaRelay =
+            serde_json::from_str(r#"{"fetch":true,"live":true,"tracks":[{"kind":"video"},{"kind":"audio"}]}"#)
+                .unwrap();
+        assert!(relay.fetch && relay.live);
+        assert_eq!(
+            relay.tracks,
+            vec![
+                RelayTrackSpec::new("video", false),
+                RelayTrackSpec::new("audio", false)
+            ]
+        );
+        let gone: MediaRelay = serde_json::from_str(
+            r#"{"source":"m2","sourceGone":true,"sourceGoneSince":"2026-01-01T00:00:00.000Z"}"#,
+        )
+        .unwrap();
+        assert!(gone.source_gone);
+        assert_eq!(
+            gone.source_gone_since.as_deref(),
+            Some("2026-01-01T00:00:00.000Z")
+        );
+        // Absent relay is None; a non-object drops to None.
+        let plain: Media = serde_json::from_str(r#"{"name":"x","size":0,"duration":0.0}"#).unwrap();
+        assert_eq!(plain.relay, None);
+        let weird: Media =
+            serde_json::from_str(r#"{"name":"x","size":0,"duration":0.0,"relay":"m2"}"#).unwrap();
+        assert_eq!(weird.relay, None);
+    }
+
+    #[test]
+    fn relay_invalid_tracks_become_one_file() {
+        // Dart MediaRelay.fromJson + validTracks (protocol.dart:344-346,
+        // 371-379): an unknown kind/as, a single byte track, or more
+        // than four tracks all read as one file (no tracks field).
+        for text in [
+            r#"{"tracks":[{"kind":"subtitle"},{"kind":"audio"}]}"#,
+            r#"{"tracks":[{"kind":"video"}]}"#,
+            r#"{"tracks":[{"kind":"video","as":"zip"},{"kind":"audio"}]}"#,
+            r#"{"tracks":[{"kind":"video"},{"kind":"audio"},{"kind":"video"},{"kind":"audio"},{"kind":"video"}]}"#,
+            r#"{"tracks":"video"}"#,
+            r#"{"tracks":[42,{"kind":"audio"}]}"#,
+            r#"{"tracks":[{"as":"pieces"}]}"#,
+        ] {
+            let relay: MediaRelay = serde_json::from_str(text).unwrap();
+            assert!(relay.tracks.is_empty(), "{text}: {:?}", relay.tracks);
+            assert_eq!(
+                serde_json::to_value(&relay).unwrap(),
+                json!({}),
+                "{text} serializes as one file"
+            );
+        }
+        // `"as":"bytes"` is the explicit one-file spelling.
+        let relay: MediaRelay =
+            serde_json::from_str(r#"{"tracks":[{"kind":"video","as":"bytes"},{"kind":"audio"}]}"#).unwrap();
+        assert_eq!(relay.tracks.len(), 2);
+        assert!(!relay.tracks[0].pieces);
+    }
+
+    #[test]
+    fn relay_lenient_fields_and_rate_rules() {
+        // Dart fromJson never fails on a map: wrong-typed fields read
+        // as the defaults, rates are finite positives rounded.
+        let relay: MediaRelay = serde_json::from_str(
+            r#"{"source":7,"live":"yes","fetch":1,"queueId":null,"rate":-5,"need":2300000.4,"sourceGone":true,"sourceGoneSince":"garbage"}"#,
+        )
+        .unwrap();
+        assert_eq!(relay.source, "");
+        assert!(!relay.live && !relay.fetch);
+        assert_eq!(relay.queue_id, "");
+        assert_eq!(relay.rate, 0);
+        assert_eq!(relay.need, 2300000);
+        assert!(relay.source_gone);
+        assert_eq!(relay.source_gone_since, None, "unparseable since drops like tryParse");
+        // sourceGoneSince without sourceGone is dropped on parse…
+        let relay: MediaRelay =
+            serde_json::from_str(r#"{"sourceGoneSince":"2026-01-01T00:00:00.000Z"}"#).unwrap();
+        assert_eq!(relay.source_gone_since, None);
+        // …and never emitted without sourceGone either.
+        let manual = MediaRelay {
+            source_gone_since: Some("2026-01-01T00:00:00.000Z".to_owned()),
+            ..MediaRelay::default()
+        };
+        assert_eq!(serde_json::to_value(&manual).unwrap(), json!({}));
+        // slow(): below 85 % of need, both known (protocol.dart:337).
+        let slow = MediaRelay {
+            rate: 100,
+            need: 200,
+            ..MediaRelay::default()
+        };
+        assert!(slow.slow());
+        let fine = MediaRelay {
+            rate: 190,
+            need: 200,
+            ..MediaRelay::default()
+        };
+        assert!(!fine.slow());
+        assert!(!MediaRelay::default().slow(), "unknown rates are never slow");
     }
 
     #[test]

@@ -286,6 +286,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 audio: *audio,
             };
             let mut sink = SessionSink::new(backend, &mut **opener);
+            // The dialled endpoint feeds the viewer plan (/m/, /j/,
+            // /r/ URLs) and the sink's own-server page exclusion; the
+            // token half arrives with each welcome in the coordinator.
+            if let Some(params) = conn.params().map(|p| (p.host.clone(), p.port)) {
+                coord.set_server_endpoint(&params.0, params.1);
+                sink.set_server(&params.0, params.1);
+            }
             let events = link.poll_events();
             drain_changed = !events.is_empty();
             for event in &events {

@@ -17,6 +17,12 @@
 //! failures arrive already in plain words and ride the existing
 //! error path (`take_error` → the coordinator's report); the last
 //! resolved media is recorded here for the live slice.
+//!
+//! URLs on this session's own server (`/r/…`, `/j/…`, `/m/…` — set
+//! through [`SessionSink::set_server`]) always open directly, however
+//! page-shaped the name is: Dart's `_isPage` excludes the server's own
+//! host (media_pipeline.dart:201-207), so a relay URL whose name has no
+//! media extension is not handed to yt-dlp.
 
 use mpv_session::{Session, SessionOptions, fit_render_size};
 use rune::Waker;
@@ -134,6 +140,8 @@ pub struct SessionSink<'a, B: SessionBackend = RealBackend<'a>> {
     pending: Option<u64>,
     resolved: Option<ResolvedMedia>,
     just_opened: bool,
+    /// The dialled server's host:port; its own URLs open directly.
+    server: Option<(String, u16)>,
 }
 
 impl<'a, B: SessionBackend> SessionSink<'a, B> {
@@ -147,7 +155,15 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
             pending: None,
             resolved: None,
             just_opened: false,
+            server: None,
         }
+    }
+
+    /// The server this session dialled (host as dialled, brackets and
+    /// all): URLs on it are this server's own (`/r/`, `/j/`, `/m/`)
+    /// and never resolve as web pages.
+    pub fn set_server(&mut self, host: &str, port: u16) {
+        self.server = Some((host.to_owned(), port));
     }
 
     /// A fresh session was opened during this drain (the shell should
@@ -245,7 +261,18 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         self.pending = None;
         self.resolved = None;
         self.just_opened = false;
-        match self.opener.plan(url) {
+        // This server's own URL (a relay/file/Jellyfin-relay link the
+        // coordinator built): direct whatever its name looks like.
+        let own_server = self
+            .server
+            .as_ref()
+            .is_some_and(|(host, port)| url_is_on_server(url, host, *port));
+        let plan = if own_server {
+            OpenPlan::Direct
+        } else {
+            self.opener.plan(url)
+        };
+        match plan {
             OpenPlan::Direct => match self.backend.open(url, &[]) {
                 Ok(()) => {
                     self.opened = true;
@@ -288,6 +315,58 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         self.just_opened = false;
         just
     }
+}
+
+/// Whether [url] is an http(s) URL on [host]:[port] (the server this
+/// session dialled; Dart `_isPage`'s host+port check,
+/// media_pipeline.dart:204-205). Hosts compare unbracketed and
+/// case-insensitively; a missing port reads as the scheme default.
+pub fn url_is_on_server(url: &str, host: &str, port: u16) -> bool {
+    let (scheme, rest) = match url.split_once("://") {
+        Some(pair) => pair,
+        None => return false,
+    };
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return false,
+    };
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .rsplit('@')
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() {
+        return false;
+    }
+    let bare = |h: &str| {
+        h.strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(h)
+            .to_ascii_lowercase()
+    };
+    let (url_host, url_port) = match authority.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((inside, after)) => {
+                let port = after
+                    .strip_prefix(':')
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .unwrap_or(default_port);
+                (inside.to_owned(), port)
+            }
+            None => return false,
+        },
+        None => match authority.rsplit_once(':') {
+            Some((h, p)) => match p.parse::<u16>() {
+                Ok(port) => (h.to_owned(), port),
+                Err(_) => (authority.to_owned(), default_port),
+            },
+            None => (authority.to_owned(), default_port),
+        },
+    };
+    bare(&url_host) == bare(host) && url_port == port
 }
 
 #[cfg(test)]
@@ -468,6 +547,48 @@ mod tests {
         sink.poll_pending();
         assert_eq!(sink.backend.opens.len(), 1, "stopped page never opens");
         assert_eq!(sink.take_error(), None);
+    }
+
+    #[test]
+    fn own_server_url_opens_directly_even_when_page_shaped() {
+        // The relay URL's name ("p") has no media extension, so the
+        // opener would call it a page — but it is this server's own,
+        // and Dart's _isPage excludes the server's host. Even a
+        // scripted Page plan must not send it to the resolver.
+        let url = "http://127.0.0.1:18084/r/default/tok1/7/p";
+        let mut opener = FakeOpener::new().plan_url(url, OpenPlan::Page);
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener);
+        sink.set_server("127.0.0.1", 18084);
+        sink.open(url);
+        assert!(!sink.resolving(), "opened at once, not resolving");
+        assert_eq!(
+            sink.backend.opens,
+            vec![(url.to_owned(), Vec::new())],
+            "the /r/ URL itself opened"
+        );
+        drop(sink);
+        assert!(opener.started().is_empty(), "resolver never asked");
+
+        // Without set_server the same URL goes the opener's way.
+        let mut opener = FakeOpener::new().plan_url(url, OpenPlan::Page);
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener);
+        sink.open(url);
+        assert!(sink.resolving(), "page-shaped off-server URL resolves");
+        drop(sink);
+        assert_eq!(opener.started(), vec![url]);
+    }
+
+    #[test]
+    fn url_is_on_server_matches_host_and_port() {
+        assert!(url_is_on_server("http://127.0.0.1:18084/r/x", "127.0.0.1", 18084));
+        assert!(url_is_on_server("http://user@[::1]:18084/r", "[::1]", 18084));
+        assert!(url_is_on_server("http://[::1]:18084/r", "::1", 18084));
+        assert!(url_is_on_server("http://EXAMPLE.org:9/j/x", "example.org", 9));
+        assert!(!url_is_on_server("http://127.0.0.1:9999/r", "127.0.0.1", 18084));
+        assert!(!url_is_on_server("http://127.0.0.2:18084/r", "127.0.0.1", 18084));
+        assert!(!url_is_on_server("https://cdn.example/v.mkv", "127.0.0.1", 18084));
+        assert!(!url_is_on_server("edl://!no_clip;%3%a;b", "127.0.0.1", 18084));
+        assert!(url_is_on_server("http://h/m/x", "h", 80), "scheme default port");
     }
 
     #[test]

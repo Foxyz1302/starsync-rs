@@ -10,7 +10,9 @@ pub mod clock_sync;
 pub mod constants;
 pub mod invite;
 pub mod link_probe;
+pub mod media_plan;
 pub mod presence;
+pub mod relay;
 pub mod protocol;
 pub mod space_gesture;
 pub mod state_diff;
@@ -40,8 +42,13 @@ pub use yt_dlp::{
 };
 pub use protocol::{
     ArtMessage, Caps, ChatMessage, ChatNotice, ClientMsg, ContinueIntent, ErrCode, ErrorFrame,
-    FeedMessage, Health, HelloMessage, HoldInfo, Media, Member, NudgeIntent, NudgeNotice,
-    PingMessage, PongMessage, PresenceIntent, ProfileIntent, QueueAdvance, QueueIntent,
-    ReportMessage, SeekIntent, ServerMsg, StateBroadcast, SwapIntent, SwapRestore, User,
-    WelcomeMessage,
+    FeedMessage, Health, HelloMessage, HoldInfo, JellyfinRef, Media, MediaRelay, Member,
+    NudgeIntent, NudgeNotice, PingMessage, PongMessage, PresenceIntent, ProfileIntent,
+    QueueAdvance, QueueIntent, RelayTrackSpec, ReportMessage, SeekIntent, ServerMsg,
+    StateBroadcast, SwapIntent, SwapRestore, User, WelcomeMessage,
+};
+pub use media_plan::{ServerEndpoint, ViewerPlanInput, ViewerSource, plan_viewer_media, relay_waits_for_source};
+pub use relay::{
+    DEFAULT_SID, encode_component, hosted_file_url, jellyfin_relay_url, relay_track_url,
+    relay_url, relay_url_name, relay_viewer_url,
 };

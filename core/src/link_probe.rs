@@ -76,10 +76,12 @@ pub fn has_media_extension(url: &str) -> bool {
 
 /// Whether [url] is a web page to resolve through yt-dlp rather than
 /// a media file to open as-is: Dart's media-plan rule
-/// (`media_plan.dart:221`: http(s) and not named like a media file;
-/// the pipeline's `_isPage`, media_pipeline.dart:201, adds "not this
-/// server's own host" — the server-host exclusion lands with the
-/// relay slice, which plans `/r/`/`/m/` URLs before this point).
+/// (`media_plan.dart:221`: http(s) and not named like a media file).
+/// The pipeline's `_isPage` (media_pipeline.dart:201-207) also
+/// excludes this server's own host; that exclusion lives at the sink
+/// (`url_is_on_server`), and the coordinator's viewer plan
+/// (`media_plan::plan_viewer_media`) decides `/r/`/`/j/`/`/m/` URLs
+/// before a URL ever reaches classification as a page.
 pub fn is_page_url(url: &str) -> bool {
     matches!(scheme_of(url).as_deref(), Some("http" | "https")) && !has_media_extension(url)
 }

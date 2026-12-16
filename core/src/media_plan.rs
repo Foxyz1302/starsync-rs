@@ -1,0 +1,646 @@
+//! The plan step of the media pipeline, viewer side: from the server's
+//! state, this member's capabilities and where its server is, where
+//! this app reads the current media from. A pure port of the viewer
+//! branches of Dart `planMedia` (media_plan.dart:183-230) and its
+//! helpers (`relayWaitsForSource` :170-175, `linkResolvers` :177-180,
+//! `ServerAddress` :41-64); the table is Dart's `media_plan_test.dart`.
+//!
+//! Deliberately absent (the source slice): the *origin* branches —
+//! this member's file/link it passes on (`OwnFile`/`OwnLink`,
+//! media_plan.dart:203-210). A viewer plan here has no origin, so this
+//! member's own relay without one falls through to the relay branch,
+//! exactly Dart's forgotten-origin row (`media_plan_test.dart:86-88`).
+
+use crate::link_probe::{has_media_extension, scheme_of};
+use crate::protocol::{JellyfinRef, Media, MediaRelay, Member, RelayTrackSpec};
+use crate::relay::{DEFAULT_SID, hosted_file_url, jellyfin_relay_url, relay_url};
+
+/// Where this app's server is, as this member dialled it (Dart
+/// `ServerAddress`, media_plan.dart:41-64). `token` is this member's
+/// `welcome.token` (empty before welcome).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServerEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub token: String,
+}
+
+impl ServerEndpoint {
+    /// This viewer's `/m/…` URL of the hosted file [name]
+    /// (media_plan.dart:48-49).
+    pub fn file_url(&self, name: &str) -> String {
+        hosted_file_url(&self.host, self.port, DEFAULT_SID, &self.token, name)
+    }
+
+    /// This viewer's `/r/…` URL of a relay ([key]: the media id, or the
+    /// queue id of one started in Up next); with tracks, a pieces
+    /// playlist or an mpv EDL of every track (media_plan.dart:51-55).
+    pub fn relay_url(&self, name: &str, key: &str, tracks: &[RelayTrackSpec]) -> String {
+        relay_url(
+            &self.host,
+            self.port,
+            DEFAULT_SID,
+            &self.token,
+            key,
+            name,
+            tracks,
+        )
+    }
+
+    /// This member's `/j/…` URL of [ref]'s item (media_plan.dart:57-58).
+    pub fn jellyfin_url(&self, item_id: &str) -> String {
+        jellyfin_relay_url(&self.host, self.port, DEFAULT_SID, &self.token, item_id)
+    }
+}
+
+/// Where this app reads the current media from (Dart `SourcePlan`,
+/// viewer subset; `OwnFile`/`OwnLink` are the source slice's).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewerSource {
+    /// No media, or nothing this app can open (yet).
+    None,
+    /// A link everyone opens itself; `page`: a web page this app's
+    /// yt-dlp resolves (media_plan.dart:217-227).
+    Direct { url: String, page: bool },
+    /// A page link this app cannot resolve (no yt-dlp here):
+    /// [reason] names who can pass it on (media_plan.dart:138-146,222-225).
+    Unresolvable { reason: String },
+    /// The server's relay (`/r/…`): another member's relay or the
+    /// server's fetch. `waiting`: nobody feeds it yet, so it opens
+    /// once `relay.live` (media_pipeline.dart:451-462) — never open a
+    /// silent relay URL at once, mpv gives up on it after 5 s.
+    Relayed {
+        url: String,
+        fetch: bool,
+        source_id: String,
+        waiting: bool,
+    },
+    /// A Jellyfin item: this app's own account first (`own_account`,
+    /// the Jellyfin slice), then the server's login (`server_login`,
+    /// `/j/…`), then the member passing it on (`member_relay`, `/r/…`);
+    /// the resolve step decides (media_plan.dart:125-136,193-202;
+    /// session_media.dart `resolveJellyfinRef`).
+    Jellyfin {
+        ref_: JellyfinRef,
+        own_account: bool,
+        server_login: Option<String>,
+        member_relay: Option<String>,
+    },
+    /// Your server's own file (`/m/…`, media_plan.dart:228).
+    ServerFile { url: String },
+}
+
+/// What [`plan_viewer_media`] reads (Dart `PlanInput` without origins).
+pub struct ViewerPlanInput<'a> {
+    /// `state.media` (null: nothing up).
+    pub media: Option<&'a Media>,
+    /// `state.mediaId`; the relay key when the relay names no queue id.
+    pub media_id: i64,
+    /// `state.relay`: the server passes Jellyfin items on (`/j/…`).
+    pub state_relay: bool,
+    /// `state.members`.
+    pub members: &'a [Member],
+    /// This member's id (`welcome.memberId`).
+    pub self_id: &'a str,
+    /// Where this app's server is, as dialled (`welcome.token` inside).
+    pub server: &'a ServerEndpoint,
+    /// This app can resolve page links through yt-dlp
+    /// (`caps.resolve`, media_plan.dart:222).
+    pub can_resolve_pages: bool,
+    /// This app plays Jellyfin `<serverId>` with its own account
+    /// (`ownJellyfin`, media_plan.dart:159) — always false until the
+    /// Jellyfin slice lands accounts.
+    pub own_jellyfin: &'a dyn Fn(&str) -> bool,
+}
+
+/// A relay nobody feeds yet: the server's fetch before it is read, or a
+/// member's before its channel is up while that member is still here
+/// (once it is gone or left, the server's buffer is all there is: open
+/// that) (media_plan.dart:170-175).
+pub fn relay_waits_for_source(members: &[Member], relay: &MediaRelay) -> bool {
+    !relay.live
+        && !relay.source_gone
+        && (relay.fetch || members.iter().any(|m| m.id == relay.source))
+}
+
+/// Present members that can resolve a page link (`caps.resolve`),
+/// in list order (Dart `linkResolvers`, media_plan.dart:177-180;
+/// present is core's `isPresentMember`: not gone, not out).
+fn link_resolvers<'a>(members: &'a [Member], except: &str) -> impl Iterator<Item = &'a Member> {
+    members.iter().filter(move |m| {
+        m.caps.is_some_and(|c| c.resolve) && !m.gone() && !m.presence_parsed().is_out() && m.id != except
+    })
+}
+
+/// Where this app reads [input]'s media from. The precedence is Dart's
+/// (media_plan.dart:183-230), origin branches aside: a Jellyfin ref
+/// first (the server drops any `url` beside a ref), then a relay (the
+/// server broadcasts no `url` beside one either), then a direct link,
+/// then the hosted file by bare name.
+pub fn plan_viewer_media(input: &ViewerPlanInput<'_>) -> ViewerSource {
+    let Some(media) = input.media else {
+        return ViewerSource::None;
+    };
+    let name = media.name.as_str();
+    let relay = media.relay.as_ref();
+    let mine = relay.is_some_and(|r| !r.source.is_empty() && r.source == input.self_id);
+    let key = match relay {
+        Some(r) if !r.queue_id.is_empty() => r.queue_id.clone(),
+        _ => input.media_id.to_string(),
+    };
+    let server = input.server;
+
+    // media.jellyfin, viewer-valid (refOfStateMedia): parse already
+    // dropped invalid refs to None; a hand-built empty-id ref is no
+    // ref either.
+    if let Some(ref_) = media
+        .jellyfin
+        .as_ref()
+        .filter(|r| !r.server_id.is_empty() && !r.item_id.is_empty())
+    {
+        return ViewerSource::Jellyfin {
+            own_account: (input.own_jellyfin)(&ref_.server_id),
+            server_login: (input.state_relay && !server.token.is_empty())
+                .then(|| server.jellyfin_url(&ref_.item_id)),
+            member_relay: (relay.is_some() && !mine).then(|| server.relay_url(name, &key, &[])),
+            ref_: ref_.clone(),
+        };
+    }
+
+    // Another member's relay or the server's fetch; this member's own
+    // relay reads the server's buffer here (no origin in this slice).
+    if let Some(relay) = relay {
+        return ViewerSource::Relayed {
+            url: server.relay_url(name, &key, &relay.tracks),
+            fetch: relay.fetch,
+            source_id: relay.source.clone(),
+            waiting: !mine && relay_waits_for_source(input.members, relay),
+        };
+    }
+
+    if let Some(url) = media.url.as_deref().filter(|u| !u.is_empty()) {
+        let web = matches!(scheme_of(url).as_deref(), Some("http" | "https"));
+        let page = web && !has_media_extension(url);
+        if page && !input.can_resolve_pages {
+            let who = link_resolvers(input.members, input.self_id).next();
+            let via = match who {
+                Some(member) => format!("ask {}", member.name),
+                None => String::new(),
+            };
+            let reason = format!(
+                "This device can't open web pages; {} to pass it on (Through me)",
+                if via.is_empty() { "ask someone".to_owned() } else { via }
+            );
+            return ViewerSource::Unresolvable { reason };
+        }
+        return ViewerSource::Direct {
+            url: url.to_owned(),
+            page,
+        };
+    }
+
+    if !name.is_empty() && !server.token.is_empty() {
+        return ViewerSource::ServerFile {
+            url: server.file_url(name),
+        };
+    }
+    ViewerSource::None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Caps, JellyfinRef, Media, MediaRelay, Member, RelayTrackSpec};
+    use crate::relay::DEFAULT_SID;
+
+    fn server() -> ServerEndpoint {
+        ServerEndpoint {
+            host: "h".to_owned(),
+            port: 9,
+            token: "TOK".to_owned(),
+        }
+    }
+
+    fn member(id: &str) -> Member {
+        Member {
+            id: id.to_owned(),
+            name: id.to_uppercase(),
+            ..Member::default()
+        }
+    }
+
+    fn resolver_member(id: &str) -> Member {
+        Member {
+            id: id.to_owned(),
+            name: id.to_uppercase(),
+            caps: Some(Caps {
+                resolve: true,
+                ..Caps::default()
+            }),
+            ..Member::default()
+        }
+    }
+
+    fn jf_ref() -> JellyfinRef {
+        JellyfinRef {
+            server_id: "S1".to_owned(),
+            item_id: "I1".to_owned(),
+            title: "Ep".to_owned(),
+            ..JellyfinRef::default()
+        }
+    }
+
+    fn plan(
+        media: Option<Media>,
+        members: &[Member],
+        relay: bool,
+        can_resolve: bool,
+        accounts: &[&str],
+    ) -> ViewerSource {
+        plan_viewer_media(&ViewerPlanInput {
+            media: media.as_ref(),
+            media_id: 7,
+            state_relay: relay,
+            members,
+            self_id: "m1",
+            server: &server(),
+            can_resolve_pages: can_resolve,
+            own_jellyfin: &|id: &str| accounts.contains(&id),
+        })
+    }
+
+    fn described(source: &ViewerSource) -> String {
+        match source {
+            ViewerSource::None => "NoSource".to_owned(),
+            ViewerSource::ServerFile { url } => format!("ServerFile {url}"),
+            ViewerSource::Direct { url, page } => format!("DirectLink {url} page={page}"),
+            ViewerSource::Unresolvable { reason } => format!("Unresolvable {reason}"),
+            ViewerSource::Relayed {
+                url, waiting, ..
+            } => format!("RelayedSource {url} waiting={waiting}"),
+            ViewerSource::Jellyfin {
+                own_account,
+                server_login,
+                member_relay,
+                ..
+            } => format!(
+                "JellyfinSource own={own_account} login={} member={} origin=false",
+                server_login.as_deref().unwrap_or("null"),
+                member_relay.as_deref().unwrap_or("null")
+            ),
+        }
+    }
+
+    fn relay_media(relay: MediaRelay) -> Media {
+        Media {
+            name: "f.mkv".to_owned(),
+            relay: Some(relay),
+            ..Media::default()
+        }
+    }
+
+    #[test]
+    fn dart_media_plan_table_viewer_rows() {
+        // Dart media_plan_test.dart:51-102 (viewer rows; the origin
+        // rows are the source slice's). ServerAddress('h', 9, 'TOK'),
+        // self m1, mediaId 7 throughout.
+        let members = [member("m1"), member("m2")];
+        let rows: Vec<(&str, ViewerSource, &str)> = vec![
+            ("nothing up", plan(None, &members, false, true, &[]), "NoSource"),
+            (
+                "your server's file",
+                plan(
+                    Some(Media {
+                        name: "Ep 1.mkv".to_owned(),
+                        size: 5,
+                        ..Media::default()
+                    }),
+                    &members,
+                    false,
+                    true,
+                    &[],
+                ),
+                "ServerFile http://h:9/m/default/TOK/Ep%201.mkv",
+            ),
+            (
+                "a media file link",
+                plan(
+                    Some(Media {
+                        name: "v".to_owned(),
+                        url: Some("https://cdn/v.mkv".to_owned()),
+                        ..Media::default()
+                    }),
+                    &members,
+                    false,
+                    true,
+                    &[],
+                ),
+                "DirectLink https://cdn/v.mkv page=false",
+            ),
+            (
+                "a page link",
+                plan(
+                    Some(Media {
+                        name: "v".to_owned(),
+                        url: Some("https://site/watch?v=1".to_owned()),
+                        ..Media::default()
+                    }),
+                    &members,
+                    false,
+                    true,
+                    &[],
+                ),
+                "DirectLink https://site/watch?v=1 page=true",
+            ),
+            (
+                "a page link, no resolver here, m2 can",
+                plan(
+                    Some(Media {
+                        name: "v".to_owned(),
+                        url: Some("https://site/watch?v=1".to_owned()),
+                        ..Media::default()
+                    }),
+                    &[member("m1"), resolver_member("m2")],
+                    false,
+                    false,
+                    &[],
+                ),
+                "Unresolvable This device can't open web pages; ask M2 to pass it on (Through me)",
+            ),
+            (
+                "another member's relay, live",
+                plan(
+                    Some(relay_media(MediaRelay {
+                        source: "m2".to_owned(),
+                        live: true,
+                        ..MediaRelay::default()
+                    })),
+                    &members,
+                    false,
+                    true,
+                    &[],
+                ),
+                "RelayedSource http://h:9/r/default/TOK/7/f.mkv waiting=false",
+            ),
+            (
+                "another member's relay, not live yet: wait",
+                plan(
+                    Some(relay_media(MediaRelay {
+                        source: "m2".to_owned(),
+                        ..MediaRelay::default()
+                    })),
+                    &members,
+                    false,
+                    true,
+                    &[],
+                ),
+                "RelayedSource http://h:9/r/default/TOK/7/f.mkv waiting=true",
+            ),
+            (
+                "its source left: open what the server has",
+                plan(
+                    Some(relay_media(MediaRelay {
+                        source: "m9".to_owned(),
+                        ..MediaRelay::default()
+                    })),
+                    &members,
+                    false,
+                    true,
+                    &[],
+                ),
+                "RelayedSource http://h:9/r/default/TOK/7/f.mkv waiting=false",
+            ),
+            (
+                "its source gone: open what the server has",
+                plan(
+                    Some(relay_media(MediaRelay {
+                        source: "m2".to_owned(),
+                        source_gone: true,
+                        ..MediaRelay::default()
+                    })),
+                    &members,
+                    false,
+                    true,
+                    &[],
+                ),
+                "RelayedSource http://h:9/r/default/TOK/7/f.mkv waiting=false",
+            ),
+            (
+                "the server fetches, not read yet",
+                plan(
+                    Some(Media {
+                        name: "p".to_owned(),
+                        relay: Some(MediaRelay {
+                            fetch: true,
+                            ..MediaRelay::default()
+                        }),
+                        ..Media::default()
+                    }),
+                    &members,
+                    false,
+                    true,
+                    &[],
+                ),
+                "RelayedSource http://h:9/r/default/TOK/7/p waiting=true",
+            ),
+            (
+                "a warm relay promoted: its queue id in the URL",
+                plan(
+                    Some(relay_media(MediaRelay {
+                        source: "m2".to_owned(),
+                        live: true,
+                        queue_id: "q3".to_owned(),
+                        ..MediaRelay::default()
+                    })),
+                    &members,
+                    false,
+                    true,
+                    &[],
+                ),
+                "RelayedSource http://h:9/r/default/TOK/q3/f.mkv waiting=false",
+            ),
+            (
+                "your relay, origin forgotten (a restart): read the server's buffer",
+                plan(
+                    Some(relay_media(MediaRelay {
+                        source: "m1".to_owned(),
+                        live: true,
+                        ..MediaRelay::default()
+                    })),
+                    &members,
+                    false,
+                    true,
+                    &[],
+                ),
+                "RelayedSource http://h:9/r/default/TOK/7/f.mkv waiting=false",
+            ),
+            (
+                "Jellyfin, own account",
+                plan(
+                    Some(Media {
+                        name: "Ep".to_owned(),
+                        jellyfin: Some(jf_ref()),
+                        ..Media::default()
+                    }),
+                    &members,
+                    false,
+                    true,
+                    &["S1"],
+                ),
+                "JellyfinSource own=true login=null member=null origin=false",
+            ),
+            (
+                "Jellyfin, the server's login",
+                plan(
+                    Some(Media {
+                        name: "Ep".to_owned(),
+                        jellyfin: Some(jf_ref()),
+                        ..Media::default()
+                    }),
+                    &members,
+                    true,
+                    true,
+                    &[],
+                ),
+                "JellyfinSource own=false login=http://h:9/j/default/TOK/I1 member=null origin=false",
+            ),
+            (
+                "Jellyfin, a member passes it on",
+                plan(
+                    Some(Media {
+                        name: "Ep".to_owned(),
+                        jellyfin: Some(jf_ref()),
+                        relay: Some(MediaRelay {
+                            source: "m2".to_owned(),
+                            ..MediaRelay::default()
+                        }),
+                        ..Media::default()
+                    }),
+                    &members,
+                    false,
+                    true,
+                    &[],
+                ),
+                "JellyfinSource own=false login=null member=http://h:9/r/default/TOK/7/Ep origin=false",
+            ),
+        ];
+        for (what, got, want) in &rows {
+            assert_eq!(&described(got), want, "{what}");
+        }
+        assert_eq!(DEFAULT_SID, "default");
+    }
+
+    #[test]
+    fn relay_tracks_plan_to_edl_and_pieces_playlist() {
+        // Dart relayViewerUrl via planMedia (media_plan.dart:214):
+        // video+audio tracks open as one EDL; one pieces track as its
+        // .m3u8 playlist URL.
+        let members = [member("m1"), member("m2")];
+        let media = Media {
+            name: "Ep".to_owned(),
+            relay: Some(MediaRelay {
+                source: "m2".to_owned(),
+                live: true,
+                tracks: vec![
+                    RelayTrackSpec::new("video", false),
+                    RelayTrackSpec::new("audio", false),
+                ],
+                ..MediaRelay::default()
+            }),
+            ..Media::default()
+        };
+        match plan(Some(media), &members, false, true, &[]) {
+            ViewerSource::Relayed { url, waiting, .. } => {
+                assert!(!waiting);
+                assert!(url.starts_with("edl://!no_clip;%"), "{url}");
+                assert!(url.contains(";!new_stream;"), "{url}");
+                assert!(url.contains("/7/0/Ep"), "{url}");
+                assert!(url.contains("/7/1/Ep"), "{url}");
+            }
+            other => panic!("expected relayed, got {other:?}"),
+        }
+
+        let media = Media {
+            name: "Ep".to_owned(),
+            relay: Some(MediaRelay {
+                fetch: true,
+                live: true,
+                tracks: vec![RelayTrackSpec::new("video", true)],
+                ..MediaRelay::default()
+            }),
+            ..Media::default()
+        };
+        assert_eq!(
+            described(&plan(Some(media), &members, false, true, &[])),
+            "RelayedSource http://h:9/r/default/TOK/7/0/Ep.m3u8 waiting=false"
+        );
+    }
+
+    #[test]
+    fn tokenless_server_never_builds_login_or_hosted_urls() {
+        // Dart: serverLogin needs the token (media_plan.dart:198),
+        // ServerFile needs name + token (:228).
+        let endpoint = ServerEndpoint {
+            host: "h".to_owned(),
+            port: 9,
+            token: String::new(),
+        };
+        let members = [member("m1")];
+        let no_resolve = |_: &str| false;
+        let media = Media {
+            name: "Ep".to_owned(),
+            jellyfin: Some(jf_ref()),
+            ..Media::default()
+        };
+        let got = plan_viewer_media(&ViewerPlanInput {
+            media: Some(&media),
+            media_id: 7,
+            state_relay: true,
+            members: &members,
+            self_id: "m1",
+            server: &endpoint,
+            can_resolve_pages: true,
+            own_jellyfin: &no_resolve,
+        });
+        assert_eq!(
+            described(&got),
+            "JellyfinSource own=false login=null member=null origin=false"
+        );
+
+        let media = Media {
+            name: "Ep 1.mkv".to_owned(),
+            ..Media::default()
+        };
+        let got = plan_viewer_media(&ViewerPlanInput {
+            media: Some(&media),
+            media_id: 7,
+            state_relay: false,
+            members: &members,
+            self_id: "m1",
+            server: &endpoint,
+            can_resolve_pages: true,
+            own_jellyfin: &no_resolve,
+        });
+        assert_eq!(got, ViewerSource::None);
+    }
+
+    #[test]
+    fn unresolvable_without_any_resolver_asks_someone() {
+        let members = [member("m1"), member("m2")];
+        let got = plan(
+            Some(Media {
+                name: "v".to_owned(),
+                url: Some("https://site/watch".to_owned()),
+                ..Media::default()
+            }),
+            &members,
+            false,
+            false,
+            &[],
+        );
+        assert_eq!(
+            described(&got),
+            "Unresolvable This device can't open web pages; ask someone to pass it on (Through me)"
+        );
+    }
+}
