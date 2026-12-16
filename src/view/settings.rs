@@ -1,32 +1,278 @@
-//! The Settings tab interim page (Dart `shell/settings_tab.dart`;
-//! the full six pages are queue item 8): Jellyfin accounts
-//! (add/list/default/remove) and the Connection section (current
-//! server + recents management, reusing the join popover's data).
+//! The Settings tab: six pages under a left rail (Dart
+//! `shell/settings_tab.dart` + `screens/home/settings_page.dart`
+//! + `widgets/setting_rows.dart`). Layout mirrors Dart: a titled
+//! rounded panel per section, rows of label+help with the control
+//! at the right, common rows first and the rest folded under
+//! "More", page content capped at 760 px. Below 760 px the rail
+//! becomes top chips, as in Dart.
+//!
+//! Rune has no dropdown menu on Linux at this pin (`Tx::popup_menu`
+//! is a no-op there), so Dart's `AppSelect` dropdowns are buttons
+//! showing the current choice that cycle to the next on press —
+//! same rows, same labels, flagged in the slice report.
 
 use rune::tok::{self, type_};
-use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, text, text_input};
+use rune::{Color, Drag, El, ScrollSpec, TextStyle, Tx, col, el, row, text, text_input};
+use starsync_core::settings_schema::{
+    ControlsSize, HwdecMode, OptionalControl, ShaderPreset, ShaderQuality, WaitDisplay,
+};
 
-use crate::state::State;
+use crate::state::{SettingsSection, State, file_name_of};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::{primary, theme};
 
-fn section_title(t: &tok::Theme, label: &str, key: &str) -> El {
-    text(label.to_owned())
+const BOOST_COLOR: u32 = 0xFFB74DFF; // Dart vol.boostColor 0xFFFFB74D
+
+fn panel(key: &str, title: &str, t: &tok::Theme, child: El) -> El {
+    col()
         .key(key.to_owned())
-        .font(TextStyle::new(15.0, 600.0))
-        .color(t.text)
+        .w_full()
+        .px(18.0)
+        .pt(14.0)
+        .pb(12.0)
+        .gap(6.0)
+        .radius(16.0)
+        .fill(t.card)
+        .child(text(title.to_owned()).font(TextStyle::new(15.0, 700.0)).color(t.text))
+        .child(child)
 }
 
-fn field(
+/// A setting row: label + help at the left, control at the right,
+/// optional [below] line under the row (setting_rows.dart).
+fn setting_row(label: &str, help: Option<&str>, control: El, below: Option<El>, t: &tok::Theme) -> El {
+    let mut left = col().grow(1.0).gap(1.0)
+        .child(text(label.to_owned()).font(type_::BODY).color(t.text));
+    if let Some(help) = help {
+        left = left.child(
+            text(help.to_owned()).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).wrap(),
+        );
+    }
+    let mut outer = col().w_full().py(6.0)
+        .child(row().w_full().items_center().child(left).child(el().w(12.0).h_full().a11y_hidden()).child(control));
+    if let Some(below) = below {
+        outer = outer.child(below);
+    }
+    outer
+}
+
+fn switch_control(
+    key: &str,
+    on: bool,
+    label: &str,
+    t: &tok::Theme,
+    dark: bool,
+    press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    el().key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .a11y_selected(on)
+        .focusable(true)
+        .w(44.0)
+        .h(24.0)
+        .radius(12.0)
+        .fill(if on { primary(dark) } else { t.control_track })
+        .cursor(rune::Cursor::Pointer)
+        .on_press(press)
+        .child(
+            el().absolute(if on { 23.0 } else { 3.0 }, 3.0)
+                .size(18.0, 18.0)
+                .radius(9.0)
+                .fill(Color::WHITE)
+                .a11y_hidden(),
+        )
+}
+
+fn switch_row(
+    key: &str,
+    label: &str,
+    help: &str,
+    on: bool,
+    t: &tok::Theme,
+    dark: bool,
+    press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let control = switch_control(key, on, label, t, dark, press);
+    setting_row(label, Some(help), control, None, t)
+}
+
+/// Dart's AppSelect as a cycling button (see module docs).
+fn select_control(key: &str, current: &str, t: &tok::Theme, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    el().key(key.to_owned())
+        .role("button")
+        .label(current.to_owned())
+        .focusable(true)
+        .px(10.0)
+        .py(7.0)
+        .radius(8.0)
+        .fill(t.control_track)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(press)
+        .child(
+            row().gap(4.0).items_center()
+                .child(text(current.to_owned()).font(type_::LABEL).color(t.text))
+                .child(icon_text(glyphs::CHEVRON_DOWN, 14.0, t.text_secondary)),
+        )
+}
+
+type IndexSetter = fn(&mut State, usize, &mut Tx);
+
+fn cycle_select(
+    key: &str,
+    label: &str,
+    help: &str,
+    labels: &'static [&'static str],
+    current: usize,
+    t: &tok::Theme,
+    set: IndexSetter,
+) -> El {
+    let current_label = labels[current.min(labels.len() - 1)].to_owned();
+    let count = labels.len();
+    let at = current.min(count - 1);
+    let control = select_control(key, &current_label, t, move |s: &mut State, tx: &mut Tx| {
+        set(s, (at + 1) % count, tx);
+    });
+    setting_row(label, Some(help), control, None, t)
+}
+
+type ValueSetter = fn(&mut State, f64, &mut Tx);
+
+fn snap_value(value: f64, min: f64, max: f64, step: f64) -> f64 {
+    if step > 0.0 {
+        (value / step).round() * step
+    } else {
+        value
+    }
+    .clamp(min, max)
+}
+
+/// A slider row (SettingTrack): label+help left, a 260 px track with
+/// the readout at its right. Drag sets the value (snapped), arrow
+/// keys step it.
+#[allow(clippy::too_many_arguments)]
+fn slider_row(
+    key: &'static str,
+    label: &str,
+    help: &str,
+    readout: String,
+    readout_color: Option<Color>,
+    value: f64,
+    min: f64,
+    max: f64,
+    step: f64,
+    t: &tok::Theme,
+    dark: bool,
+    setter: ValueSetter,
+) -> El {
+    let fraction = ((value - min) / (max - min)).clamp(0.0, 1.0) as f32;
+    let track = row()
+        .w_full()
+        .h(5.0)
+        .radius(3.0)
+        .clip_rounded(3.0)
+        .fill(t.control_track)
+        .a11y_hidden()
+        .child(el().grow(fraction.max(0.0001)).h_full().fill(primary(dark)))
+        .child(el().grow((1.0 - fraction).max(0.0001)).h_full());
+    let slider = el().key(key)
+        .role("slider")
+        .label(label.to_owned())
+        .range_value(value, min, max)
+        .range_step(step)
+        .a11y_value(readout.clone())
+        .focusable(true)
+        .keyboard_focus_only()
+        .cursor(rune::Cursor::Pointer)
+        .w(208.0)
+        .h(16.0)
+        .items_center()
+        .on_step(move |s: &mut State, steps: i32, tx: &mut Tx| {
+            let now = snap_value(value, min, max, step);
+            setter(s, snap_value(now + f64::from(steps) * step, min, max, step), tx);
+        })
+        .on_set_value(move |s: &mut State, v: f64, tx: &mut Tx| {
+            setter(s, snap_value(v, min, max, step), tx);
+        })
+        .on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
+            if drag.w <= 0.0 {
+                return;
+            }
+            let frac = f64::from((drag.x / drag.w).clamp(0.0, 1.0));
+            setter(s, snap_value(min + frac * (max - min), min, max, step), tx);
+        })
+        .child(track);
+    let control = row().w(260.0).items_center().gap(8.0)
+        .child(slider)
+        .child(
+            text(readout)
+                .font(TextStyle::new(13.0, 400.0))
+                .color(readout_color.unwrap_or(t.text))
+                .w(52.0),
+        );
+    setting_row(label, Some(help), control, None, t)
+}
+
+fn fold(s: &State, id: &'static str, title: &str, t: &tok::Theme, content: El) -> El {
+    let open = s.settings_fold_open(id);
+    let mut out = col().w_full();
+    out = out.child(
+        row().key(format!("settings-fold-{id}"))
+            .role("button")
+            .label(title.to_owned())
+            .focusable(true)
+            .w_full()
+            .py(8.0)
+            .gap(6.0)
+            .items_center()
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut State| s.toggle_settings_fold(id))
+            .child(icon_text(
+                if open { glyphs::CHEVRON_DOWN } else { glyphs::CHEVRON_RIGHT },
+                18.0,
+                t.text_secondary,
+            ))
+            .child(text(title.to_owned()).font(TextStyle::new(13.0, 400.0)).color(t.text_secondary)),
+    );
+    if open {
+        out = out.child(content);
+    }
+    out
+}
+
+fn action_button(
+    key: &str,
+    label: &str,
+    filled: bool,
+    t: &tok::Theme,
+    dark: bool,
+    press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let (fill, fg) = if filled { (primary(dark), Color::WHITE) } else { (t.control_track, t.text) };
+    el().key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .px(14.0)
+        .py(7.0)
+        .radius(8.0)
+        .fill(fill)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(press)
+        .child(text(label.to_owned()).font(type_::LABEL).color(fg))
+}
+
+fn text_field(
     key: &'static str,
     placeholder: &str,
     edit: &rune::TextEdit,
     secure: bool,
     t: &tok::Theme,
     edit_lens: fn(&mut State) -> &mut rune::TextEdit,
+    on_submit: fn(&mut State, &mut Tx),
 ) -> El {
     let mut input = text_input(edit, type_::BODY)
         .key(key)
+        .w_full()
         .label(placeholder.to_owned())
         .placeholder(placeholder.to_owned(), t.text_secondary)
         .color(t.text)
@@ -37,256 +283,548 @@ fn field(
         .fill(t.control_track)
         .single_line()
         .on_edit(edit_lens)
-        .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_jellyfin_signin_form());
+        .on_submit(on_submit);
     if secure {
         input = input.secure();
     }
     input
 }
 
-fn small_action(key: String, label: &str, t: &tok::Theme, press: fn(&mut State)) -> El {
-    el().key(key)
-        .role("button")
-        .label(label.to_owned())
-        .focusable(true)
-        .px(10.0)
-        .py(5.0)
-        .radius(8.0)
-        .fill(t.control_track)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(press)
-        .child(text(label.to_owned()).font(type_::LABEL).color(t.text))
+fn muted_text(body: &str, t: &tok::Theme) -> El {
+    text(body.to_owned()).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).wrap()
 }
 
-pub(crate) fn settings_view(s: &State, dark: bool) -> El {
-    let t = theme(dark);
-    let prim = primary(dark);
-    // -- Jellyfin accounts -------------------------------------------
-    let mut accounts = col().key("settings-jellyfin").w_full().gap(10.0)
-        .child(section_title(&t, "Jellyfin accounts", "settings-jf-title"))
-        .child(field("settings-jf-url", "Server address (https://jelly.example.com)", &s.settings_jf_url, false, &t, |s: &mut State| &mut s.settings_jf_url))
-        .child(field("settings-jf-username", "Username", &s.settings_jf_username, false, &t, |s: &mut State| &mut s.settings_jf_username))
-        .child(field("settings-jf-password", "Password", &s.settings_jf_password, true, &t, |s: &mut State| &mut s.settings_jf_password))
-        .child(
-            row().gap(10.0).items_center()
-                .child(
-                    el().key("settings-jf-signin")
-                        .role("button")
-                        .label("Sign in".to_owned())
-                        .focusable(true)
-                        .px(16.0)
-                        .py(8.0)
-                        .radius(8.0)
-                        .fill(prim)
-                        .cursor(rune::Cursor::Pointer)
-                        .on_press(|s: &mut State| s.submit_jellyfin_signin_form())
-                        .child(text("Sign in").font(type_::LABEL).color(Color::WHITE)),
-                )
-                .child(text("Quick Connect sign-in arrives with the full settings page.").key("settings-qc-note").font(type_::LABEL).color(t.text_secondary)),
-        );
+// -- Player page -------------------------------------------------------
 
-    if let Some(note) = &s.settings_jf_note {
-        accounts = accounts.child(
-            el().key("settings-jf-note")
-                .w_full()
-                .padding(10.0)
-                .radius(8.0)
-                .fill(t.control_track)
-                .child(text(note.clone()).font(type_::LABEL).color(t.text)),
-        );
-    }
+fn set_volume_value(s: &mut State, value: f64, _tx: &mut Tx) {
+    s.set_volume_to(value);
+}
 
-    let (account_rows, default_id) = match &s.jellyfin_accounts {
-        Some(store) => {
-            let store = store.lock().unwrap_or_else(|e| e.into_inner());
-            let rows: Vec<_> = store.accounts().iter().map(|a| {
-                (
-                    a.server_id.clone(),
-                    a.display_name(),
-                    a.base_url().to_owned(),
-                    a.user_name.clone(),
-                    a.server_version.clone(),
-                    a.expired,
-                )
-            }).collect();
-            (rows, store.default_account().map(|a| a.server_id.clone()))
-        }
-        None => (Vec::new(), None),
-    };
+fn set_sub_scale_value(s: &mut State, value: f64, _tx: &mut Tx) {
+    s.set_sub_scale_live(value);
+}
 
-    if account_rows.is_empty() {
-        accounts = accounts.child(
-            text("No Jellyfin accounts linked yet.")
-                .key("settings-jf-empty")
-                .font(type_::BODY)
-                .color(t.text_secondary),
-        );
-    } else {
-        let mut list = col().key("settings-jf-list").w_full().gap(6.0);
-        for (server_id, name, url, user, version, expired) in &account_rows {
-            let is_default = default_id.as_deref() == Some(server_id.as_str());
-            let mut meta = row().gap(6.0).items_center()
-                .child(text(url.clone()).font(type_::LABEL).color(t.text_secondary));
-            if !user.is_empty() {
-                meta = meta.child(text(format!("· {user}")).font(type_::LABEL).color(t.text_secondary));
-            }
-            if !version.is_empty() {
-                meta = meta.child(text(format!("· Jellyfin {version}")).font(type_::LABEL).color(t.text_secondary));
-            }
-            if is_default {
-                meta = meta.child(
-                    el().key(format!("settings-account-default-marker-{server_id}"))
-                        .px(6.0)
-                        .py(1.0)
-                        .radius(6.0)
-                        .fill(prim.alpha(0.25))
-                        .child(text("Default").font(TextStyle::new(11.0, 600.0)).color(prim)),
-                );
-            }
-            let mut row_el = row()
-                .key(format!("settings-account-{server_id}"))
-                .w_full()
-                .px(12.0)
-                .py(10.0)
-                .gap(10.0)
-                .items_center()
-                .radius(10.0)
-                .fill(t.control_track)
-                .child(icon_text(glyphs::SERVER, 18.0, t.text_secondary))
-                .child(
-                    col().grow(1.0).gap(1.0)
-                        .child(text(name.clone()).font(TextStyle::new(13.0, 600.0)).color(t.text))
-                        .child(meta),
-                );
-            if *expired {
-                row_el = row_el.child(
-                    text("Session expired — sign in again")
-                        .key(format!("settings-account-expired-{server_id}"))
-                        .font(type_::LABEL)
-                        .color(Color { r: 0.9, g: 0.62, b: 0.25, a: 1.0 }),
-                );
-            }
-            if !is_default {
-                let sid = server_id.clone();
-                row_el = row_el.child(
-                    el().key(format!("settings-account-default-{server_id}"))
-                        .role("button")
-                        .label("Use as default".to_owned())
-                        .focusable(true)
-                        .px(10.0)
-                        .py(5.0)
-                        .radius(8.0)
-                        .fill(t.card)
-                        .cursor(rune::Cursor::Pointer)
-                        .on_press(move |s: &mut State| {
-                            if let Some(store) = &s.jellyfin_accounts {
-                                store.lock().unwrap_or_else(|e| e.into_inner()).set_default(&sid);
-                            }
-                        })
-                        .child(text("Use as default").font(type_::LABEL).color(t.text)),
-                );
-            }
-            let sid_remove = server_id.clone();
-            row_el = row_el.child(
-                el().key(format!("settings-account-remove-{server_id}"))
-                    .role("button")
-                    .label("Remove".to_owned())
-                    .focusable(true)
-                    .px(10.0)
-                    .py(5.0)
-                    .radius(8.0)
-                    .fill(t.card)
-                    .cursor(rune::Cursor::Pointer)
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        let id = sid_remove.clone();
-                        s.remove_jellyfin_account_at(&id, tx.clock());
-                    })
-                    .child(text("Remove").font(type_::LABEL).color(t.text)),
-            );
-            list = list.child(row_el);
-        }
-        accounts = accounts.child(list);
-    }
+fn set_brb_hold_value(s: &mut State, value: f64, _tx: &mut Tx) {
+    s.set_brb_hold_live(value.round() as i64);
+}
 
-    // -- Connection ----------------------------------------------------
-    let mut connection = col().key("settings-connection").w_full().gap(10.0)
-        .child(section_title(&t, "Connection", "settings-conn-title"));
-    match s.sync.as_ref().and_then(|side| side.conn.params().cloned()) {
-        Some(params) => {
-            let state_label = s.sync.as_ref().map(|side| side.conn.state().label()).unwrap_or_default();
-            connection = connection.child(
-                col().key("settings-conn-current").gap(2.0)
-                    .child(text(format!("{}:{}", params.host, params.port)).key("settings-conn-address").font(TextStyle::new(13.0, 600.0)).color(t.text))
-                    .child(text(format!("{state_label} · you join as {}", params.name)).font(type_::LABEL).color(t.text_secondary)),
-            );
-        }
-        None => {
-            connection = connection.child(
-                text("Not connected to a Starsync server.")
-                    .key("settings-conn-none")
-                    .font(type_::BODY)
-                    .color(t.text_secondary),
-            );
-        }
-    }
-    connection = connection.child(
-        row().gap(8.0)
-            .child(small_action("settings-open-join".to_owned(), "Join a server…", &t, |s: &mut State| s.open_join_popover())),
+fn set_continue_hold_value(s: &mut State, value: f64, _tx: &mut Tx) {
+    s.set_continue_hold_live(value.round() as i64);
+}
+
+fn seconds_text(ms: i64) -> String {
+    format!("{:.1} s", ms as f64 / 1000.0)
+}
+
+fn player_page(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let mut page = col().w_full().gap(16.0);
+    page = page.child(
+        text("Also in the player: ⚙ in the control bar opens these while you watch.")
+            .font(TextStyle::new(12.0, 400.0))
+            .color(t.text_secondary)
+            .wrap(),
     );
-    if !s.settings.recents.is_empty() {
-        let mut list = col().key("settings-recents").w_full().gap(4.0)
-            .child(text("Recent servers").font(type_::LABEL).color(t.text_secondary));
-        for (index, recent) in s.settings.recents.iter().enumerate() {
-            let title = if recent.name.is_empty() { recent.address.clone() } else { format!("{} · {}", recent.name, recent.address) };
-            let icon = if recent.password.is_empty() { glyphs::HISTORY } else { glyphs::LOCK };
-            list = list.child(
-                row().key(format!("settings-recent-{index}"))
+
+    // Sound (VideoVolumeSetting: the video's own volume, kept for
+    // every start; amber above 100 %).
+    let boost = s.volume > 100.0;
+    page = page.child(panel(
+        "player-sound",
+        "Sound",
+        t,
+        slider_row(
+            "video-volume",
+            "Volume",
+            "The video's, yours only; each start begins here. In the player M mutes, the wheel or ↑ / ↓ steps it",
+            format!("{:.0} %", s.volume),
+            boost.then(|| Color::srgba(BOOST_COLOR)),
+            s.volume,
+            0.0,
+            150.0,
+            1.0,
+            t,
+            dark,
+            set_volume_value,
+        ),
+    ));
+
+    // Subtitles.
+    let subtitles = col().w_full()
+        .child(slider_row(
+            "sub-scale",
+            "Subtitle size",
+            "Of what the file sets",
+            format!("{:.0} %", (s.settings.sub_scale * 100.0).round()),
+            None,
+            s.settings.sub_scale,
+            0.5,
+            2.0,
+            0.05,
+            t,
+            dark,
+            set_sub_scale_value,
+        ))
+        .child(switch_row(
+            "lift-subtitles",
+            "Subtitles above the controls",
+            "Bottom lines move up while the control bar shows; signs at the top stay. The chat box always moves them",
+            s.settings.lift_subtitles,
+            t,
+            dark,
+            |s: &mut State, _tx: &mut Tx| {
+                let on = !s.settings.lift_subtitles;
+                s.set_lift_subtitles_live(on);
+            },
+        ));
+    page = page.child(panel("player-subtitles", "Subtitles", t, subtitles));
+
+    // Picture: shader preset (+ quality under it), then More:
+    // custom files, sharp video, hardware decoding.
+    let mut picture = col().w_full();
+    picture = picture.child(shader_preset_row(s, t, dark));
+    let mut more = col().w_full();
+    more = more.child(custom_shader_files(s, t, dark));
+    more = more.child(switch_row(
+        "screen-res-video",
+        "Sharp video and subtitles",
+        "Scale the picture and draw subtitles at your screen's resolution, not the video's. Off: lighter on a weak GPU",
+        s.settings.screen_res_video,
+        t,
+        dark,
+        |s: &mut State, _tx: &mut Tx| {
+            let on = !s.settings.screen_res_video;
+            s.set_screen_res_video_live(on);
+        },
+    ));
+    more = more.child(hwdec_row(s, t, dark));
+    picture = picture.child(fold(s, "picture-more", "More", t, more));
+    page = page.child(panel("player-picture", "Picture", t, picture));
+
+    // Controls: design, waiting display, size, progress line; More:
+    // which bar buttons show.
+    let mut controls = col().w_full();
+    // Player design: Minimal is the only skin this build ships;
+    // Standard is shown with its note (flagged deviation).
+    let design_below = muted_text("Standard is not available in this build yet.", t);
+    let design = setting_row(
+        "Player design",
+        Some("Minimal has a thick timeline with chapters and what is downloaded yet"),
+        select_control("player-design", "Minimal", t, |_s: &mut State, _tx: &mut Tx| {}),
+        Some(design_below),
+        t,
+    );
+    controls = controls.child(design);
+    controls = controls.child(cycle_select(
+        "wait-display",
+        "Waiting display",
+        "How waiting for someone who is BRB shows over the paused video",
+        &["Pill", "Centre card", "Card that fades with the controls"],
+        WaitDisplay::ALL.iter().position(|d| *d == s.settings.wait_display).unwrap_or(0),
+        t,
+        |s: &mut State, i: usize, _tx: &mut Tx| s.settings.set_wait_display(WaitDisplay::ALL[i]),
+    ));
+    controls = controls.child(cycle_select(
+        "controls-size",
+        "Controls size",
+        "Large makes the bar and its buttons a quarter bigger",
+        &["Normal", "Large"],
+        ControlsSize::ALL.iter().position(|c| *c == s.settings.controls_size).unwrap_or(0),
+        t,
+        |s: &mut State, i: usize, _tx: &mut Tx| s.settings.set_controls_size(ControlsSize::ALL[i]),
+    ));
+    controls = controls.child(switch_row(
+        "progress-line",
+        "Progress line when hidden",
+        "A thin bar at the bottom of the video while the controls are hidden",
+        s.settings.progress_line,
+        t,
+        dark,
+        |s: &mut State, _tx: &mut Tx| {
+            let on = !s.settings.progress_line;
+            s.settings.set_progress_line(on);
+        },
+    ));
+    let mut buttons = col().w_full().gap(2.0)
+        .child(muted_text("Buttons in the bar (hidden ones are in the top bar's ⋯)", t));
+    for control in OptionalControl::ALL {
+        let shown = !s.settings.hidden_controls.contains(&control);
+        let name = control.wire();
+        buttons = buttons.child(switch_row(
+            &format!("bar-{name}"),
+            control.label(),
+            control.help(),
+            shown,
+            t,
+            dark,
+            move |s: &mut State, _tx: &mut Tx| {
+                let shown = !s.settings.hidden_controls.contains(&control);
+                s.settings.set_control_shown(control, !shown);
+            },
+        ));
+    }
+    controls = controls.child(fold(s, "controls-more", "More", t, buttons));
+    page = page.child(panel("player-controls", "Controls", t, controls));
+
+    // Playback: auto-next, then More: the Space holds.
+    let mut playback = col().w_full();
+    playback = playback.child(switch_row(
+        "auto-advance",
+        "Play the next episode automatically",
+        "When you put up an episode (Jellyfin, or a file of a show in Files), the next one continues it after a 10 s countdown everyone sees; anyone can cancel it",
+        s.settings.auto_advance,
+        t,
+        dark,
+        |s: &mut State, _tx: &mut Tx| {
+            let on = !s.settings.auto_advance;
+            s.settings.set_auto_advance(on);
+        },
+    ));
+    let holds = col().w_full()
+        .child(slider_row(
+            "brb-hold",
+            "BRB hold",
+            "How long to hold Space to go BRB; a shorter press plays or pauses",
+            seconds_text(s.settings.brb_hold_ms),
+            None,
+            s.settings.brb_hold_ms as f64,
+            400.0,
+            800.0,
+            100.0,
+            t,
+            dark,
+            set_brb_hold_value,
+        ))
+        .child(slider_row(
+            "continue-hold",
+            "Continue-without hold",
+            "While someone is BRB: how long to hold Space to go on without them; a tap makes you BRB too",
+            seconds_text(s.settings.continue_hold_ms),
+            None,
+            s.settings.continue_hold_ms as f64,
+            1500.0,
+            3000.0,
+            500.0,
+            t,
+            dark,
+            set_continue_hold_value,
+        ));
+    playback = playback.child(fold(s, "playback-more", "More", t, holds));
+    page = page.child(panel("player-playback", "Playback", t, playback));
+    page
+}
+
+fn shader_preset_row(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let preset = s.settings.shader_preset;
+    let has_custom = !s.settings.custom_shaders.is_empty();
+    // Dart hides "Custom shaders" until files are picked (or it is
+    // the current choice).
+    let options: Vec<ShaderPreset> = ShaderPreset::ALL
+        .iter()
+        .copied()
+        .filter(|p| *p != ShaderPreset::Custom || has_custom || preset == ShaderPreset::Custom)
+        .collect();
+    let labels: Vec<String> = options.iter().map(|p| p.label().to_owned()).collect();
+    let current = options.iter().position(|p| *p == preset).unwrap_or(0);
+    let current_label = labels[current].clone();
+    let mut below: Option<El> = None;
+    if preset.is_anime4k() {
+        let quality = s.settings.shader_quality;
+        let seg = |key: &str, label: &str, q: ShaderQuality| {
+            let selected = q == quality;
+            el().key(key.to_owned())
+                .role("button")
+                .label(label.to_owned())
+                .a11y_selected(selected)
+                .focusable(true)
+                .px(12.0)
+                .py(5.0)
+                .radius(8.0)
+                .fill(if selected { primary(dark) } else { t.control_track })
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut State, tx: &mut Tx| s.set_shader_quality_live(q, tx.clock()))
+                .child(text(label.to_owned()).font(type_::LABEL).color(if selected { Color::WHITE } else { t.text }))
+        };
+        below = Some(
+            row().key("shader-quality").w_full().pt(6.0).justify_end().gap(6.0)
+                .child(seg("shader-quality-hq", "HQ", ShaderQuality::Hq))
+                .child(seg("shader-quality-fast", "Fast", ShaderQuality::Fast)),
+        );
+    }
+    let control = select_control("shader-preset", &current_label, t, move |s: &mut State, tx: &mut Tx| {
+        let cur = options.iter().position(|p| *p == s.settings.shader_preset).unwrap_or(0);
+        let next = options[(cur + 1) % options.len()];
+        s.set_shader_preset_live(next, tx.clock());
+    });
+    setting_row(
+        "Upscaling shader",
+        Some("Anime4K sharpens anime on your GPU, only you see it. A for 1080p, B for 720p, C for 480p; HQ for strong GPUs · Ctrl+1…6, Ctrl+0 off"),
+        control,
+        below,
+        t,
+    )
+}
+
+fn custom_shader_files(s: &State, t: &tok::Theme, _dark: bool) -> El {
+    let mut below_col = col().w_full().gap(2.0);
+    if s.settings.custom_shaders.is_empty() {
+        below_col = below_col.child(muted_text("None picked.", t));
+    } else {
+        for (i, path) in s.settings.custom_shaders.iter().enumerate() {
+            below_col = below_col.child(
+                row().key(format!("custom-shader-{i}")).w_full().items_center()
+                    .child(text(file_name_of(path)).font(type_::BODY).color(t.text).min_w(0.0))
+                    .child(el().grow(1.0).h_full().a11y_hidden())
+                    .child(action_button(&format!("custom-shader-remove-{i}"), "Remove", false, t, _dark, move |s: &mut State, tx: &mut Tx| {
+                        s.remove_custom_shader_live(i, tx.clock());
+                    })),
+            );
+        }
+    }
+    let add = el().key("add-shaders")
+        .role("button")
+        .label("Add .glsl files".to_owned())
+        .focusable(true)
+        .px(10.0)
+        .py(6.0)
+        .radius(8.0)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(|_s: &mut State, tx: &mut Tx| {
+            let options = rune::FileDialogOptions {
+                title: "Pick mpv GLSL shaders".to_owned(),
+                ..Default::default()
+            }
+            .filter("GLSL shaders", &["glsl", "hook"]);
+            tx.open_files(options, |s: &mut State, result, tx| {
+                if let Ok(Some(paths)) = result {
+                    let picked: Vec<String> =
+                        paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                    s.add_custom_shader_files(picked, tx.clock());
+                }
+            });
+        })
+        .child(
+            row().gap(4.0).items_center()
+                .child(icon_text(glyphs::PLUS, 18.0, primary(_dark)))
+                .child(text("Add .glsl files").font(type_::LABEL).color(primary(_dark))),
+        );
+    setting_row(
+        "Custom shader files",
+        Some("Your own mpv shaders for the \"Custom shaders\" choice; they run in this order"),
+        add,
+        Some(below_col),
+        t,
+    )
+}
+
+fn hwdec_row(s: &State, t: &tok::Theme, _dark: bool) -> El {
+    let current = HwdecMode::ALL.iter().position(|m| *m == s.settings.hwdec_mode).unwrap_or(0);
+    let below = if s.settings.hwdec_mode == HwdecMode::Custom {
+        Some(
+            col().w_full().pt(8.0).child(text_field(
+                "hwdec-custom",
+                "e.g. vaapi, nvdec, d3d11va, auto-safe",
+                &s.hwdec_custom_text,
+                false,
+                t,
+                |s: &mut State| {
+                    s.on_hwdec_custom_edited();
+                    &mut s.hwdec_custom_text
+                },
+                |s: &mut State, _tx: &mut Tx| s.apply_hwdec_custom_live(),
+            )),
+        )
+    } else {
+        None
+    };
+    let control = select_control(
+        "hwdec",
+        HwdecMode::ALL[current].label(),
+        t,
+        move |s: &mut State, _tx: &mut Tx| {
+            let cur = HwdecMode::ALL.iter().position(|m| m == &s.settings.hwdec_mode).unwrap_or(0);
+            s.set_hwdec_mode_live(HwdecMode::ALL[(cur + 1) % HwdecMode::ALL.len()]);
+        },
+    );
+    setting_row(
+        "Hardware decoding",
+        Some("Decodes video on the GPU. Turn it off if the picture glitches or stays black"),
+        control,
+        below,
+        t,
+    )
+}
+
+// -- Updates page ------------------------------------------------------
+
+fn updates_page(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let channel = s.settings.update_channel.as_str();
+    let channel_label = if channel == "dev" { "Dev" } else { "Stable" };
+    let channel_help = format!(
+        "On {channel_label}, running {}. {}",
+        crate::sync::APP_VERSION,
+        if channel == "dev" {
+            "Test builds and releases, whichever is newer; stays on Dev after a release"
+        } else {
+            "Releases only"
+        }
+    );
+    let mut more = col().w_full();
+    more = more.child(setting_row(
+        "Update channel",
+        Some(&channel_help),
+        select_control("update-channel", channel_label, t, |s: &mut State, _tx: &mut Tx| {
+            let next = if s.settings.update_channel == "dev" { "stable" } else { "dev" };
+            s.settings.set_update_channel(next);
+        }),
+        None,
+        t,
+    ));
+    let config_invalid = !crate::state::config_address_valid(&s.config_address_text.text);
+    let mut config_col = col().w_full().pt(8.0).gap(4.0).child(text_field(
+        "config-address",
+        "https://…/starsync-config.json (Enter checks)",
+        &s.config_address_text,
+        false,
+        t,
+        |s: &mut State| {
+            s.on_config_address_edited();
+            &mut s.config_address_text
+        },
+        |s: &mut State, tx: &mut Tx| {
+            s.show_toast_at(tx.clock(), "Updates aren't available in this build");
+        },
+    ));
+    if config_invalid {
+        config_col = config_col.child(
+            text("Not a web address").font(TextStyle::new(12.0, 400.0)).color(Color { r: 0.9, g: 0.45, b: 0.4, a: 1.0 }),
+        );
+    }
+    more = more.child(setting_row(
+        "Config address",
+        Some("A mirror of where Starsync finds its updates, tried first. What it serves must still be signed by Starsync's developer. Leave empty if unsure"),
+        el().a11y_hidden(),
+        Some(config_col),
+        t,
+    ));
+    let body = col().w_full()
+        .child(
+            row().w_full().items_center().gap(8.0)
+                .child(
+                    text("Signed updates are not available in this build.")
+                        .font(type_::BODY)
+                        .color(t.text)
+                        .grow(1.0)
+                        .wrap(),
+                )
+                .child(action_button("updates-check-now", "Check now", false, t, dark, |s: &mut State, tx: &mut Tx| {
+                    s.show_toast_at(tx.clock(), "Updates aren't available in this build");
+                })),
+        )
+        .child(muted_text(
+            "The signed updater is a deferred extra in this Rust build; this page stores the channel and config choices for when it lands.",
+            t,
+        ))
+        .child(fold(s, "updates-more", "More", t, more));
+    panel("updates-panel", "Updates", t, body)
+}
+
+pub(crate) fn settings_view(s: &State, dark: bool, win_w: f32) -> El {
+    let t = theme(dark);
+    let narrow = win_w < 760.0;
+    let nav: El = if narrow {
+        let mut chips = row().key("settings-nav-chips").w_full().px(20.0).py(8.0).gap(8.0).items_center();
+        for section in SettingsSection::ALL {
+            let selected = s.settings_section == section;
+            let prim = primary(dark);
+            chips = chips.child(
+                el().key(format!("settings-{}", section.id()))
                     .role("button")
-                    .label(title.clone())
+                    .label(section.label().to_owned())
+                    .a11y_selected(selected)
+                    .focusable(true)
+                    .px(12.0)
+                    .py(7.0)
+                    .radius(10.0)
+                    .fill(if selected { prim.alpha(0.28) } else { t.control_track })
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut State| s.select_settings_section(section))
+                    .child(text(section.label().to_owned()).font(type_::LABEL).color(t.text)),
+            );
+        }
+        chips
+    } else {
+        let mut rail = col().key("settings-nav").w(280.0).h_full().px(16.0).py(20.0).gap(4.0);
+        for section in SettingsSection::ALL {
+            let selected = s.settings_section == section;
+            let prim = primary(dark);
+            rail = rail.child(
+                row().key(format!("settings-{}", section.id()))
+                    .role("button")
+                    .label(section.label().to_owned())
+                    .a11y_selected(selected)
                     .focusable(true)
                     .w_full()
-                    .px(10.0)
-                    .py(8.0)
-                    .gap(10.0)
+                    .px(12.0)
+                    .py(11.0)
+                    .gap(12.0)
                     .items_center()
-                    .radius(8.0)
-                    .fill(t.control_track)
+                    .radius(12.0)
+                    .fill(if selected { t.control_track } else { t.bg })
                     .cursor(rune::Cursor::Pointer)
-                    .on_press(move |s: &mut State| s.open_join_with_recent(index))
-                    .child(icon_text(icon, 16.0, t.text_secondary))
-                    .child(text(title).font(type_::BODY).color(t.text))
-                    .child(el().grow(1.0).h_full().a11y_hidden())
-                    .child(
-                        el().key(format!("settings-recent-remove-{index}"))
-                            .role("button")
-                            .label("Forget".to_owned())
-                            .focusable(true)
-                            .px(6.0)
-                            .py(4.0)
-                            .cursor(rune::Cursor::Pointer)
-                            .on_press(move |s: &mut State| s.forget_recent(index))
-                            .child(icon_text(glyphs::CLOSE, 15.0, t.text_secondary)),
-                    ),
+                    .on_press(move |s: &mut State| s.select_settings_section(section))
+                    .child(icon_text(section_icon(section), 20.0, if selected { prim } else { t.text_secondary }))
+                    .child(text(section.label().to_owned()).font(type_::BODY).color(if selected { prim } else { t.text })),
             );
         }
-        connection = connection.child(list);
-    }
+        rail
+    };
 
-    // Rebuild the scroll content with both sections appended.
+    let mut content = col().w_full().gap(16.0)
+        .child(text(s.settings_section.label().to_owned()).key("settings-title").font(type_::TITLE).color(t.text));
+    content = match s.settings_section {
+        SettingsSection::Player => content.child(player_page(s, &t, dark)),
+        SettingsSection::Updates => content.child(updates_page(s, &t, dark)),
+        // Filled by the following chunks of this slice (Party in the
+        // profile commit, Notifications + Library, Help & about).
+        SettingsSection::Party => content.child(crate::view::settings_party::party_page(s, &t, dark)),
+        SettingsSection::Notifications => content.child(crate::view::settings_party::notifications_page(s, &t, dark)),
+        SettingsSection::Library => content.child(crate::view::settings_party::library_page(s, &t, dark)),
+        SettingsSection::Help => content.child(crate::view::settings_party::help_page(s, &t, dark)),
+    };
+    content = content.child(
+        text(format!("Starsync {}", crate::sync::APP_VERSION))
+            .key("settings-version")
+            .font(TextStyle::new(11.0, 400.0))
+            .color(t.text_secondary),
+    );
+
     let scroll = col().key("settings-scroll")
         .w_full()
         .grow(1.0)
         .scroll(ScrollSpec { stick_bottom: false })
         .child(
-            col().w_full().padding(20.0).gap(20.0).max_w(720.0)
-                .child(text("Settings").key("settings-title").font(type_::TITLE).color(t.text))
-                .child(accounts)
-                .child(connection),
+            col().w_full().px(20.0).pt(20.0).pr(24.0).pb(24.0).max_w(760.0).child(content),
         );
-    col()
-        .key("settings-screen")
-        .w_full()
-        .h_full()
-        .fill(t.bg)
-        .child(scroll)
+
+    let mut root = col().key("settings-screen").w_full().h_full().fill(t.bg);
+    if narrow {
+        root = root.child(nav).child(scroll);
+    } else {
+        root = root.child(row().key("settings-layout").w_full().grow(1.0).child(nav).child(scroll));
+    }
+    root
+}
+
+fn section_icon(section: SettingsSection) -> &'static str {
+    // Dart's rail icons (play_circle/hub/bell/video-library/
+    // system-update/help) — the bundled lucide subset only carries
+    // these near equivalents (flagged in the slice report).
+    match section {
+        SettingsSection::Player => glyphs::PLAY,
+        SettingsSection::Party => glyphs::USERS,
+        SettingsSection::Notifications => glyphs::MESSAGE,
+        SettingsSection::Library => glyphs::LIBRARY,
+        SettingsSection::Updates => glyphs::REFRESH,
+        SettingsSection::Help => glyphs::INFO,
+    }
 }

@@ -615,6 +615,11 @@ impl ConnectSettings {
         self.persist();
     }
 
+    pub fn set_auto_advance(&mut self, on: bool) {
+        self.auto_advance = on;
+        self.persist();
+    }
+
     // -- schema setters (Dart AppSettings setters: clamp, store) -----
 
     pub fn set_player_volume(&mut self, volume: f64) {

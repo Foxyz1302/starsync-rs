@@ -2147,7 +2147,15 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
     let vw = if s.video_size.0 > 0.0 { s.video_size.0 } else { win_w };
     let vh = if s.video_size.1 > 0.0 { s.video_size.1 } else { (win_h - 60.0).max(1.0) };
     let visible = s.transport_visible;
-    let bottom_h = if visible { 90.0 } else { 3.0 };
+    // Progress line when hidden (Dart `progressLine`, default on):
+    // off collapses the hidden band entirely.
+    let bottom_h = if visible {
+        90.0
+    } else if s.settings.progress_line {
+        3.0
+    } else {
+        0.0
+    };
 
     let media: El = match &s.session {
         Some(session) if session.has_frame() => {
@@ -2205,11 +2213,15 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         );
     }
     // Timeline: the band while controls are up, else the 3 px line.
-    // On live the band keeps its height when hidden (blank).
-    let timeline_h = if visible || s.is_live() { 36.0 } else { 3.0 };
-    stack = stack.child(
-        timeline(s, dark, visible).absolute(0.0, (vh - timeline_h).max(0.0)).w_full(),
-    );
+    // On live the band keeps its height when hidden (blank). With
+    // "Progress line when hidden" off, no line renders at all.
+    let show_timeline = visible || s.is_live() || s.settings.progress_line;
+    if show_timeline {
+        let timeline_h = if visible || s.is_live() { 36.0 } else { 3.0 };
+        stack = stack.child(
+            timeline(s, dark, visible).absolute(0.0, (vh - timeline_h).max(0.0)).w_full(),
+        );
+    }
 
     // Status pill (centre above the bottom cluster) and the action
     // pills/card at the right (end card wins over the skip pill).

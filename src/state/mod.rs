@@ -116,6 +116,54 @@ impl ShellTab {
     }
 }
 
+/// The Settings tab's pages, in nav order (Dart `SettingsSection`,
+/// settings_tab.dart:31-42; Ctrl+, opens the one last shown, Player
+/// at first). Labels and keys mirror Dart's (`settings-<name>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SettingsSection {
+    #[default]
+    Player,
+    Party,
+    Notifications,
+    Library,
+    Updates,
+    Help,
+}
+
+impl SettingsSection {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            SettingsSection::Player => "Player",
+            SettingsSection::Party => "Party",
+            SettingsSection::Notifications => "Notifications & sounds",
+            SettingsSection::Library => "Library & accounts",
+            SettingsSection::Updates => "Updates",
+            SettingsSection::Help => "Help & about",
+        }
+    }
+
+    /// Dart's `ValueKey('settings-${s.name}')` suffix / section id.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            SettingsSection::Player => "player",
+            SettingsSection::Party => "party",
+            SettingsSection::Notifications => "notifications",
+            SettingsSection::Library => "library",
+            SettingsSection::Updates => "updates",
+            SettingsSection::Help => "help",
+        }
+    }
+
+    pub(crate) const ALL: [SettingsSection; 6] = [
+        SettingsSection::Player,
+        SettingsSection::Party,
+        SettingsSection::Notifications,
+        SettingsSection::Library,
+        SettingsSection::Updates,
+        SettingsSection::Help,
+    ];
+}
+
 /// The live connection side: transport + state machine + coordinator.
 /// Created in `setup` when auto-join env/argv say so (see `sync_target`
 /// in `main.rs`), or by the home screen's Connect action. The link is
@@ -428,6 +476,22 @@ pub(crate) struct State {
     /// Test seam: the next UI sign-in resolves with this instead of
     /// the worker service.
     pub(crate) jf_signin_fake: Option<Result<crate::jellyfin::client::AuthDone, crate::jellyfin::client::JellyfinError>>,
+    // -- settings pages (8a) -------------------------------------------
+    /// The open Settings page (Dart shell-owned `section`).
+    pub(crate) settings_section: SettingsSection,
+    /// Folded-under-"More" groups currently open, by fold id (Dart
+    /// `SettingFold` starts closed).
+    pub(crate) settings_open_folds: Vec<&'static str>,
+    /// `STARSYNC_NAME` when set: wins over the stored profile name
+    /// in `profile_name` (documented precedence, pinned by tests).
+    pub(crate) env_name: Option<String>,
+    /// `STARSYNC_COLOR` when set and a valid wire colour: wins over
+    /// the stored profile colour in hello.
+    pub(crate) env_color: Option<String>,
+    /// The hwdec Custom field's draft (committed to settings on edit).
+    pub(crate) hwdec_custom_text: TextEdit,
+    /// The config-address field's draft (committed when valid).
+    pub(crate) config_address_text: TextEdit,
 }
 
 impl Default for State {
@@ -590,6 +654,12 @@ impl Default for State {
             settings_jf_note: None,
             jf_signin_pending: None,
             jf_signin_fake: None,
+            settings_section: SettingsSection::Player,
+            settings_open_folds: Vec::new(),
+            env_name: None,
+            env_color: None,
+            hwdec_custom_text: TextEdit::new(""),
+            config_address_text: TextEdit::new(""),
         }
     }
 }
@@ -868,6 +938,12 @@ impl State {
             opener,
             jellyfin,
         };
+        // Hello carries the stored profile (name rides ConnectParams;
+        // picture + colour here, like Dart's every-hello profile) and
+        // the coordinator starts from the stored auto-advance.
+        side.conn
+            .set_hello_profile(&self.hello_avatar(), Some(self.hello_color()));
+        side.coord.set_auto_advance(self.settings.auto_advance);
         let now = crate::sync::now_ms();
         for intent in side.conn.begin(now) {
             apply_conn_intent(&mut side, intent);
@@ -1041,10 +1117,14 @@ impl State {
 
     // -- join popover --------------------------------------------------
 
-    /// The display name for a dial: the profile name (settings, else
-    /// the typed home name), else "Rune" (Dart's default; the join
-    /// card itself has no name field — D17).
+    /// The display name for a dial. Precedence (pinned by tests):
+    /// `STARSYNC_NAME` (env, when set) > the stored profile name >
+    /// the typed home name > "Rune" (Dart's default; the join card
+    /// itself has no name field — D17).
     pub(crate) fn profile_name(&self) -> String {
+        if let Some(env) = self.env_name.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            return env.chars().take(32).collect();
+        }
         let name = self.settings.name.trim();
         if !name.is_empty() {
             return name.to_owned();
@@ -1054,6 +1134,27 @@ impl State {
             return name.to_owned();
         }
         "Rune".to_owned()
+    }
+
+    /// The colour `hello.user` carries: `STARSYNC_COLOR` when set
+    /// and valid, else the stored profile colour.
+    pub(crate) fn hello_color(&self) -> String {
+        if let Some(env) = &self.env_color {
+            let cleaned = starsync_core::protocol::clean_member_color(env);
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+        self.settings.profile_color.clone()
+    }
+
+    /// The avatar `hello.user` carries: the stored picture as sent
+    /// (`avatarWireBase64`: as-is under the cap, else shrunk).
+    pub(crate) fn hello_avatar(&self) -> String {
+        match self.settings.avatar_png_bytes() {
+            Some(png) => crate::state::settings::avatar_wire_base64(&png).unwrap_or_default(),
+            None => String::new(),
+        }
     }
 
     /// Open the join popover, prefilling untouched fields from the
@@ -1435,9 +1536,17 @@ pub(crate) fn toggle_play(s: &mut State) {
 }
 
 pub(crate) fn adjust_volume(s: &mut State, delta: f64) {
+    let prev = s.volume;
     s.volume = (s.volume + delta).clamp(0.0, 150.0);
     if let Some(session) = &mut s.session {
         session.set_volume(s.volume);
+    }
+    // The video volume is kept (Dart `playerVolume`): every start
+    // begins there. Dart debounces the write 400 ms; here the write
+    // lands when the whole-percent value changes (a drag's
+    // sub-percent steps don't rewrite the file).
+    if s.volume.round() != prev.round() {
+        s.settings.set_player_volume(s.volume);
     }
 }
 
@@ -2212,6 +2321,122 @@ impl State {
         self.show_toast_at(now, "Account removed");
     }
 
+    // -- settings pages: navigation + live-apply setters --------------
+    // Every change applies right away (GUIDE Settings): these methods
+    // persist via the store and push the value onto the live session
+    // / gesture / coordinator where Dart does.
+
+    pub(crate) fn select_settings_section(&mut self, section: SettingsSection) {
+        self.settings_section = section;
+    }
+
+    pub(crate) fn toggle_settings_fold(&mut self, fold: &'static str) {
+        if let Some(at) = self.settings_open_folds.iter().position(|f| *f == fold) {
+            self.settings_open_folds.remove(at);
+        } else {
+            self.settings_open_folds.push(fold);
+        }
+    }
+
+    pub(crate) fn settings_fold_open(&self, fold: &'static str) -> bool {
+        self.settings_open_folds.contains(&fold)
+    }
+
+    /// Subtitle size (mpv `sub-scale`): stored and live.
+    pub(crate) fn set_sub_scale_live(&mut self, value: f64) {
+        self.settings.set_sub_scale(value);
+        if let Some(session) = &self.session {
+            session.set_sub_scale(self.settings.sub_scale);
+        }
+    }
+
+    /// Subtitles above the controls (mpv `sub-pos`): stored and live.
+    pub(crate) fn set_lift_subtitles_live(&mut self, on: bool) {
+        self.settings.set_lift_subtitles(on);
+        if let Some(session) = &self.session {
+            self.apply_sub_pos_to(session);
+        }
+    }
+
+    /// Hardware-decoding mode: stored and live (`SYNC_RELAY_HWDEC`
+    /// still wins, in `effective_hwdec`).
+    pub(crate) fn set_hwdec_mode_live(&mut self, mode: starsync_core::HwdecMode) {
+        self.settings.set_hwdec_mode(mode);
+        if let Some(session) = &self.session {
+            session.set_hwdec(&self.settings.effective_hwdec());
+        }
+    }
+
+    /// The hwdec Custom text on edit: stored (Dart stores on change;
+    /// Enter applies it live).
+    pub(crate) fn on_hwdec_custom_edited(&mut self) {
+        let value = self.hwdec_custom_text.text.clone();
+        self.settings.set_hwdec_custom(&value);
+    }
+
+    pub(crate) fn apply_hwdec_custom_live(&mut self) {
+        if let Some(session) = &self.session {
+            session.set_hwdec(&self.settings.effective_hwdec());
+        }
+    }
+
+    /// Shader preset/quality: stored and put on the running player
+    /// (Dart `applyShaderChoice` announces the result — the missing-
+    /// file toast when the custom files are gone).
+    pub(crate) fn set_shader_preset_live(&mut self, preset: starsync_core::ShaderPreset, now: f64) {
+        self.settings.set_shader_preset(preset);
+        self.apply_player_settings_live(now);
+    }
+
+    pub(crate) fn set_shader_quality_live(&mut self, quality: starsync_core::ShaderQuality, now: f64) {
+        self.settings.set_shader_quality(quality);
+        self.apply_player_settings_live(now);
+    }
+
+    /// Custom shader files picked (Dart `CustomShaderFiles._addFiles`):
+    /// appended deduped; when Custom is the choice they go on live.
+    pub(crate) fn add_custom_shader_files(&mut self, paths: Vec<String>, now: f64) {
+        self.settings.add_custom_shaders(&paths);
+        if self.settings.shader_preset == starsync_core::ShaderPreset::Custom {
+            self.apply_player_settings_live(now);
+        }
+    }
+
+    pub(crate) fn remove_custom_shader_live(&mut self, index: usize, now: f64) {
+        self.settings.remove_custom_shader(index);
+        if self.settings.shader_preset == starsync_core::ShaderPreset::Custom {
+            self.apply_player_settings_live(now);
+        }
+    }
+
+    /// BRB / continue-without holds: stored and into the gesture now
+    /// (Dart: the next press uses them).
+    pub(crate) fn set_brb_hold_live(&mut self, ms: i64) {
+        self.settings.set_brb_hold(ms);
+        self.space.timing = self.settings.space_timing();
+    }
+
+    pub(crate) fn set_continue_hold_live(&mut self, ms: i64) {
+        self.settings.set_continue_hold(ms);
+        self.space.timing = self.settings.space_timing();
+    }
+
+    /// Sharp video (screen-res rendering): stored and onto the live
+    /// session's render cap.
+    pub(crate) fn set_screen_res_video_live(&mut self, on: bool) {
+        self.set_screen_res_video(on);
+    }
+
+    /// The config-address field on edit: stored when it is a web
+    /// address (or empty); invalid text stays in the field with the
+    /// error line (Dart `ConfigAddressSetting`).
+    pub(crate) fn on_config_address_edited(&mut self) {
+        let value = self.config_address_text.text.clone();
+        if config_address_valid(&value) {
+            self.settings.set_config_address(&value);
+        }
+    }
+
     /// Land finished through-me probes (called from `poll`): a
     /// probed link goes up relayed (or direct when live, refused
     /// when nothing relayable or only pieces came back — pieces
@@ -2501,4 +2726,21 @@ impl State {
             false
         }
     }
+}
+
+/// Dart `_ConfigAddressSettingState._valid`: empty, or an http(s)
+/// URL with a host.
+pub(crate) fn config_address_valid(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() {
+        return true;
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    if scheme != "https" && scheme != "http" {
+        return false;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty()
 }

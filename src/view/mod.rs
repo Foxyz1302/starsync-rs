@@ -15,6 +15,7 @@ pub(crate) mod party;
 pub(crate) mod queue_panel;
 pub(crate) mod session;
 pub(crate) mod settings;
+pub(crate) mod settings_party;
 
 use leaf_ui::toast_pill;
 use rune::tok::Theme;
@@ -107,7 +108,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         match s.tab {
             ShellTab::Library => ("library", library::library_view(s, dark, win_w)),
-            ShellTab::Settings => ("settings", settings::settings_view(s, dark)),
+            ShellTab::Settings => ("settings", settings::settings_view(s, dark, win_w)),
         }
     };
     // Fade-through approximation: 360 ms fade + 0.985 scale, keyed by

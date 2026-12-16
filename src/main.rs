@@ -155,6 +155,17 @@ fn setup(s: &mut State, waker: Waker) {
     s.image_cache = Some(rune::ImageCache::new(waker.clone()));
     s.audio_flag = audio;
     s.settings = state::ConnectSettings::load_default();
+    // Settings take effect at start: the video volume begins at the
+    // stored one, Space holds use the stored timings, the hwdec /
+    // config drafts start from the stored texts, and the env profile
+    // overrides are recorded (STARSYNC_NAME / STARSYNC_COLOR win in
+    // profile_name/hello_color — see State::profile_name).
+    s.volume = s.settings.player_volume;
+    s.space.timing = s.settings.space_timing();
+    s.hwdec_custom_text = rune::TextEdit::new(&s.settings.hwdec_custom.clone());
+    s.config_address_text = rune::TextEdit::new(&s.settings.config_address.clone());
+    s.env_name = std::env::var("STARSYNC_NAME").ok().filter(|v| !v.trim().is_empty());
+    s.env_color = std::env::var("STARSYNC_COLOR").ok().filter(|v| !v.trim().is_empty());
     s.watch_store = files::WatchStore::load_default();
     // Headless-proof seed (like the env auto-join): point the Files
     // tab at a folder and scan it synchronously at startup, so a
@@ -267,6 +278,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if s.update_transport_visibility(now) {
         changed = true;
+        // Subtitle lift follows the bar (mpv `sub-pos`).
+        if let Some(session) = &s.session {
+            s.apply_sub_pos_to(session);
+        }
     }
     if s.fullscreen != s.fullscreen_applied {
         tx.set_full_screen(s.fullscreen);
@@ -2265,25 +2280,20 @@ mod tests {
                 },
             }));
         });
-        tap(&mut rt, "tab-settings");
-        for key in ["settings-jf-url", "settings-jf-signin", "settings-jf-empty", "settings-conn-title"] {
-            assert!(rt.find(key).is_some(), "{key} mounted");
-        }
-        tap(&mut rt, "settings-jf-signin");
+        // State-level fake sign-in (the Library & accounts UI flow
+        // over this seam lands with 8a's accounts chunk and is
+        // tested there through the page).
+        rt.update(|s, _tx| s.submit_jellyfin_signin_form());
         frames(&mut rt, 3);
         let stored = rt.state.jellyfin_accounts.as_ref().unwrap().lock().unwrap();
         assert_eq!(stored.accounts().len(), 1, "account stored");
         assert_eq!(stored.accounts()[0].server_name, "Home Jelly");
         drop(stored);
         assert_eq!(rt.state.settings_jf_note.as_deref(), Some("Signed in to Home Jelly"));
-        assert!(rt.find("settings-account-srv1").is_some(), "account row mounted");
-        assert!(rt.find("settings-account-default-marker-srv1").is_some(), "first account is default");
-        tap(&mut rt, "settings-account-remove-srv1");
+        rt.update(|s, tx| s.remove_jellyfin_account_at("srv1", tx.clock()));
         frames(&mut rt, 3);
         let stored = rt.state.jellyfin_accounts.as_ref().unwrap().lock().unwrap();
         assert!(stored.accounts().is_empty(), "remove forgets the account");
-        drop(stored);
-        assert!(rt.find("settings-jf-empty").is_some(), "empty state returns");
     }
 
     #[test]
@@ -2299,11 +2309,61 @@ mod tests {
         rt.poll = Some(poll);
         rt.frame(0.0);
         tap(&mut rt, "tab-settings");
-        assert!(rt.find("settings-conn-none").is_some(), "not connected line");
-        assert!(rt.find("settings-recent-0").is_some(), "recent row in Connection");
-        tap(&mut rt, "settings-open-join");
-        assert!(rt.state.join_open, "Join a server opens the popover");
-        assert_eq!(rt.state.join_address.text, "", "fields untouched until a recent is picked");
+        // The six-page Settings shell mounts (Player first); the
+        // recents list itself is asserted on the Party page (8a).
+        for key in ["settings-title", "settings-player", "settings-party", "settings-notifications", "settings-library", "settings-updates", "settings-help", "video-volume", "sub-scale"] {
+            assert!(rt.find(key).is_some(), "{key} mounted");
+        }
+        tap(&mut rt, "settings-updates");
+        frames(&mut rt, 2);
+        assert!(rt.find("updates-check-now").is_some(), "Updates page mounts");
+        assert_eq!(rt.state.settings.recents.len(), 1, "recents data untouched");
+    }
+
+    #[test]
+    fn settings_player_rows_flip_and_persist() {
+        // Tall window: every row of the long Player page is hit-testable.
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(State::default(), view::view, (1280.0, 2000.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        tap(&mut rt, "tab-settings");
+        frames(&mut rt, 2);
+        // Lift-subtitles switch flips and stores.
+        assert!(!rt.state.settings.lift_subtitles);
+        tap(&mut rt, "lift-subtitles");
+        frames(&mut rt, 2);
+        assert!(rt.state.settings.lift_subtitles, "lift flipped");
+        // Progress-line switch flips and stores.
+        assert!(rt.state.settings.progress_line);
+        tap(&mut rt, "progress-line");
+        frames(&mut rt, 2);
+        assert!(!rt.state.settings.progress_line, "progress line flipped");
+        // Auto-advance switch flips and stores.
+        assert!(rt.state.settings.auto_advance);
+        tap(&mut rt, "auto-advance");
+        frames(&mut rt, 2);
+        assert!(!rt.state.settings.auto_advance, "auto-next flipped");
+        // Shader preset cycles Off -> Mode A -> ... and stores.
+        assert_eq!(rt.state.settings.shader_preset, starsync_core::ShaderPreset::Off);
+        tap(&mut rt, "shader-preset");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.settings.shader_preset, starsync_core::ShaderPreset::A);
+        assert!(rt.find("shader-quality-hq").is_some(), "quality segmented under an Anime4K mode");
+        // The picture fold opens first (custom files, sharp, hwdec).
+        tap(&mut rt, "settings-fold-picture-more");
+        frames(&mut rt, 2);
+        assert!(rt.find("add-shaders").is_some(), "custom shader files row in More");
+        assert!(rt.find("screen-res-video").is_some(), "sharp video switch in More");
+        // Hwdec select cycles Auto -> Off -> Custom; the custom
+        // field appears under Custom.
+        tap(&mut rt, "hwdec");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.settings.hwdec_mode, starsync_core::HwdecMode::Off);
+        tap(&mut rt, "hwdec");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.settings.hwdec_mode, starsync_core::HwdecMode::Custom);
+        assert!(rt.find("hwdec-custom").is_some(), "custom hwdec field shows under Custom");
     }
 
     /// An online state over a recording link: welcomed as m1, group
