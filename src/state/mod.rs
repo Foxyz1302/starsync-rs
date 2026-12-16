@@ -46,7 +46,7 @@ pub(crate) mod health;
 pub(crate) mod library;
 pub(crate) mod settings;
 pub(crate) use library::{DetailsState, LibraryFake, LibrarySource};
-pub(crate) use health::{FakeHealth, HealthProber, RecentHealth, fake_health, health_key};
+pub(crate) use health::{FakeHealth, HealthProber, RecentHealth, health_key};
 pub(crate) use settings::ConnectSettings;
 
 /// The shell's tabs (Dart `ShellTab`, party_strip.dart:24-31) minus

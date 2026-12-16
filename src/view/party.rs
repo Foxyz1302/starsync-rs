@@ -179,7 +179,7 @@ fn strip_tab(s: &State, t: &tok::Theme, dark: bool, tab: ShellTab, compact: bool
 /// `State::invite_pressed`. Dart shows Invite on your own server;
 /// ours has none, so online it copies the joined server's link and
 /// sits beside Leave (flagged deviation).
-fn invite_button(t: &tok::Theme, dark: bool) -> El {
+fn invite_button(_t: &tok::Theme, dark: bool) -> El {
     el().key("strip-invite")
         .role("button")
         .label("Invite".to_owned())

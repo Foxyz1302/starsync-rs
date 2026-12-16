@@ -156,6 +156,17 @@ replaced by the library-shell and Minimal-player slices.
 - Compiler cache: `kache` wraps rustc machine-globally (do not run
   `kache init`; `KACHE_DISABLED=1` bypasses). Check `df` before builds.
 
+## Gotchas
+
+- Rune layout (pin-verified by snap): `el()` lays children out in a
+  **row** — card roots that stack poster-over-text need `col()`.
+  `text_input` in a row context collapses without `.w_full()`
+  (col children stretch for free), and long `text` needs `.wrap()`
+  or it overflows its container at intrinsic width. Headless
+  `--scene` seeds apply at init; `setup()` then reloads persisted
+  settings/accounts over them (library fake fields survive,
+  settings/recents do not).
+
 ## Boundaries
 
 - Don't modify the Flutter original, runebooru, or `~/sources/rune`.

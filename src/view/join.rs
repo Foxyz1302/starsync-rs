@@ -38,10 +38,12 @@ fn join_field(
 ) -> El {
     let mut input = text_input(edit, type_::BODY)
         .key(key)
+        .w_full()
         .label(placeholder.to_owned())
         .placeholder(placeholder.to_owned(), t.text_secondary)
         .color(t.text)
         .h(36.0)
+        .py(9.0)
         .px(12.0)
         .radius(12.0)
         .fill(t.control_track)
@@ -287,6 +289,8 @@ pub(crate) fn join_card(s: &State, t: &tok::Theme, dark: bool) -> El {
     card.child(
         text("Paste your friend's invite link (it carries the password), or their address and password. No account or Jellyfin needed. Your own server stays as it is.")
             .key("join-footer")
+            .w_full()
+            .wrap()
             .font(TextStyle::new(12.0, 400.0))
             .color(t.text_secondary),
     )

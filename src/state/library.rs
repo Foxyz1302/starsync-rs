@@ -1074,3 +1074,66 @@ pub(crate) fn new_image_cache() -> ImageCache {
 pub(crate) fn fake_library(home: HomeData) -> Arc<LibraryFake> {
     Arc::new(LibraryFake { home, ..LibraryFake::default() })
 }
+
+/// Demo seed for headless `--scene` snaps ONLY (AppSpec scenes in
+/// main.rs): plausible-looking items so populated-library surfaces
+/// can be compared against the Flutter reference without a server.
+/// Never wired into any release path.
+pub(crate) fn demo_fake_library() -> LibraryFake {
+    let ticks = |mins: i64| mins * 60 * 10_000_000;
+    let mut item = |id: &str, name: &str, ty: &str| {
+        let mut it = JellyfinItem::default();
+        it.id = id.to_owned();
+        it.name = name.to_owned();
+        it.item_type = ty.to_owned();
+        it
+    };
+    let mut ep = item("ep1", "The Crossing", "Episode");
+    ep.series_id = Some("series1".to_owned());
+    ep.series_name = Some("Star Show".to_owned());
+    ep.season_id = Some("season2".to_owned());
+    ep.parent_index_number = Some(2);
+    ep.index_number = Some(9);
+    ep.run_time_ticks = Some(ticks(24));
+    ep.user_data = JfUserData { playback_position_ticks: ticks(12), ..JfUserData::default() };
+
+    let mut ep2 = ep.clone();
+    ep2.id = "ep2".to_owned();
+    ep2.name = "The Return".to_owned();
+    ep2.index_number = Some(10);
+    ep2.user_data = JfUserData { played: true, ..JfUserData::default() };
+
+    let mut series = item("series1", "Star Show", "Series");
+    series.production_year = Some(2024);
+    series.child_count = Some(2);
+    series.recursive_item_count = Some(21);
+    series.overview = Some("A crew charting the quiet routes between stars, one crossing at a time.".to_owned());
+
+    let mut season = item("season2", "Season 2", "Season");
+    season.child_count = Some(12);
+
+    let mut movie = item("movie1", "A Film", "Movie");
+    movie.production_year = Some(2023);
+    movie.run_time_ticks = Some(ticks(105));
+    movie.overview = Some("Two strangers share the last train home.".to_owned());
+
+    let mut view = item("view1", "Shows", "CollectionFolder");
+    view.collection_type = Some("tvshows".to_owned());
+    let mut movies_view = item("view2", "Movies", "CollectionFolder");
+    movies_view.collection_type = Some("movies".to_owned());
+
+    LibraryFake {
+        home: HomeData {
+            views: vec![view, movies_view],
+            resume: vec![ep.clone()],
+            next_up: vec![],
+            latest: vec![
+                ("view1".to_owned(), "Shows".to_owned(), vec![ep.clone(), series.clone()]),
+                ("view2".to_owned(), "Movies".to_owned(), vec![movie]),
+            ],
+        },
+        details: DetailsData { item: series, seasons: vec![season], next: Some(ep.clone()) },
+        episodes: vec![ep, ep2],
+        ..LibraryFake::default()
+    }
+}

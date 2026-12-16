@@ -31,6 +31,7 @@ fn field(
         .placeholder(placeholder.to_owned(), t.text_secondary)
         .color(t.text)
         .h(36.0)
+        .py(9.0)
         .px(12.0)
         .radius(12.0)
         .fill(t.control_track)

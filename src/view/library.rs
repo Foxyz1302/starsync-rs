@@ -148,15 +148,17 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool) -> El {
         )
         .child(
             el().grow(1.0).min_w(0.0).child(
-                row().gap(8.0).items_center()
+                row().w_full().gap(8.0).items_center()
                     .child(icon_text(glyphs::SEARCH, 16.0, t.text_secondary))
                     .child(
                         text_input(&s.library_search, type_::BODY)
                             .key("library-search")
+                            .w_full()
                             .label("Search".to_owned())
                             .placeholder("Search  ( / )".to_owned(), t.text_secondary)
                             .color(t.text)
                             .h(36.0)
+                            .py(9.0)
                             .px(4.0)
                             .grow(1.0)
                             .min_w(0.0)
@@ -370,7 +372,7 @@ fn card_el(
     let sub = subtitle.unwrap_or_else(|| crate::state::library::card_subtitle(item, false));
     let item_id = item.id.clone();
     let server = server_id.to_owned();
-    el().key(format!("jf-card-{}", item.id))
+    col().key(format!("jf-card-{}", item.id))
         .role("button")
         .label(item.name.clone())
         .focusable(true)
@@ -399,6 +401,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool) -> El {
                             .placeholder("https://…".to_owned(), t.text_secondary)
                             .color(t.text)
                             .h(36.0)
+                            .py(9.0)
                             .px(12.0)
                             .grow(1.0)
                             .min_w(0.0)
@@ -426,6 +429,8 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool) -> El {
         .child(
             text("Paste a video page or direct link. In a room, Open puts it up for everyone — through you when others are watching, direct when you're alone.")
                 .key("link-help")
+                .w_full()
+                .wrap()
                 .font(type_::BODY)
                 .color(t.text_secondary),
         );
@@ -501,7 +506,7 @@ fn files_body(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .radius(8.0)
                         .fill(prim)
                         .cursor(rune::Cursor::Pointer)
-                        .on_press(|s: &mut State, tx: &mut Tx| {
+                        .on_press(|_s: &mut State, tx: &mut Tx| {
                             let options = rune::FileDialogOptions {
                                 title: "Add folder".to_owned(),
                                 ..Default::default()
@@ -523,6 +528,8 @@ fn files_body(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .child(
                     text("Add a folder to browse your files here. Scanning and thumbnails arrive with the local library slice.")
                         .key("files-empty-note")
+                        .w_full()
+                        .wrap()
                         .font(type_::BODY)
                         .color(t.text_secondary),
                 ),

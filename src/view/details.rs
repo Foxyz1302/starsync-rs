@@ -142,7 +142,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         if !overview.is_empty() {
             content = content.child(
                 col().px(16.0).child(
-                    text(overview.clone()).key("details-overview").font(type_::BODY).color(t.text),
+                    text(overview.clone()).key("details-overview").w_full().wrap().font(type_::BODY).color(t.text),
                 ),
             );
         }
@@ -150,7 +150,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
 
     if is_series || d.item.kind() == ItemKind::Episode {
         let mut section = col().w_full().px(16.0).gap(8.0);
-        let mut header = row().w_full().items_center().gap(8.0)
+        let header = row().w_full().items_center().gap(8.0)
             .child(text("Episodes").key("details-episodes-title").font(TextStyle::new(14.0, 600.0)).color(t.text));
         section = section.child(header);
         if d.seasons.len() > 1 {

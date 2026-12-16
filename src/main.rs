@@ -484,6 +484,34 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+/// Snap-only scene seeds (`--scene <name>` headless tooling):
+/// populated surfaces without a server, labeled demo data.
+fn scene_join_popover(s: &mut State) {
+    s.settings.recents = vec![
+        state::settings::Recent { name: "Bob's server".to_owned(), address: "example.org:9000".to_owned(), password: "pw".to_owned() },
+        state::settings::Recent { name: String::new(), address: "offline.example:8080".to_owned(), password: String::new() },
+    ];
+    s.open_join_popover();
+}
+
+fn scene_library_demo(s: &mut State) {
+    s.library_fake = Some(std::sync::Arc::new(state::library::demo_fake_library()));
+}
+
+fn scene_details_demo(s: &mut State) {
+    scene_library_demo(s);
+    s.open_details("demo-server", "ep1");
+}
+
+fn scene_offer(s: &mut State) {
+    s.offer_invite(starsync_core::InviteLink {
+        host: "example.org".to_owned(),
+        port: 9000,
+        name: Some("Bob's server".to_owned()),
+        password: Some("hunter2".to_owned()),
+    });
+}
+
 fn main() {
     // Flutter's default window is 1280×720 (audit D2); the 60 px
     // own-frame titlebar is the party strip band, with Rune drawing
@@ -493,6 +521,12 @@ fn main() {
         poll: Some(poll),
         on_key: Some(on_key),
         fonts: &[include_bytes!("assets/lucide.ttf")],
+        scenes: &[
+            ("join-popover", scene_join_popover),
+            ("library-demo", scene_library_demo),
+            ("details-demo", scene_details_demo),
+            ("offer", scene_offer),
+        ],
         ..AppSpec::new("Starsync", (1280.0, 720.0), State::default, view::view)
     })
     .titlebar(rune::Titlebar::new(60.0).own_frame(true))
@@ -995,7 +1029,7 @@ mod tests {
             state::settings::Recent { name: "Bob".to_owned(), address: "example.org:9000".to_owned(), password: "pw".to_owned() },
             state::settings::Recent { name: String::new(), address: "offline.example:8080".to_owned(), password: String::new() },
         ];
-        state.health_fake = Some(state::fake_health(&[(
+        state.health_fake = Some(state::health::fake_health(&[(
             "example.org:9000",
             Ok(starsync_core::Health { ok: true, name: "Bob's server".to_owned(), version: "1.2.0".to_owned(), viewers: 2, ..Default::default() }),
         )]));
