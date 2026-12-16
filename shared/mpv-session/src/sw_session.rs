@@ -130,6 +130,8 @@ pub(crate) struct SwSession {
     /// A `reopen_live` is in flight: restore the usual
     /// `live_start_index` once the reopened media reports a position.
     live_restore: std::cell::Cell<bool>,
+    /// The source opened (load + headers).
+    opened: Option<(String, Vec<(String, String)>)>,
 }
 
 impl SwSession {
@@ -236,6 +238,7 @@ impl SwSession {
             rate: 1.0,
             error: None,
             live_restore: std::cell::Cell::new(false),
+            opened: Some((source.clone(), headers.clone())),
         };
         session.set_volume(100.0);
         session.set_target(target);
@@ -359,6 +362,10 @@ impl SwSession {
             }
             TrackKind::Sub => self.set_subtitle_track(id),
         }
+    }
+
+    pub fn opened_load(&self) -> Option<&(String, Vec<(String, String)>)> {
+        self.opened.as_ref()
     }
 
     pub fn set_property_str(&self, name: &str, value: &str) {

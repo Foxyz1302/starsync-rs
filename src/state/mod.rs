@@ -1441,6 +1441,7 @@ impl State {
                     waker: side.waker.clone(),
                     audio: side.audio,
                     sharp: self.settings.sharp_video,
+                    live: false,
                 };
                 let mut sink = SessionSink::new(backend, &mut *side.opener, side.jellyfin.as_mut());
                 let now = crate::sync::now_ms();

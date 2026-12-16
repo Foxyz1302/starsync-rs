@@ -380,6 +380,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 waker: waker.clone(),
                 audio: *audio,
                 sharp: s.settings.sharp_video,
+                live: false,
             };
             let mut sink = SessionSink::new(backend, &mut **opener, jellyfin.as_mut());
             // The dialled endpoint feeds the viewer plan (/m/, /j/,

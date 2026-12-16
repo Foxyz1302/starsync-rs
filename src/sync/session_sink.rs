@@ -69,6 +69,31 @@ pub trait SessionBackend {
     /// [subtitles_off] `true` turns subtitles off. `None` fields
     /// without off keep the player's choice. Default: no-op.
     fn set_track_ids(&mut self, _aid: Option<i64>, _sid: Option<i64>, _subtitles_off: bool) {}
+    // -- live streams --------------------------------------------------
+    /// The stream time of the player's 0 (`demuxer-start-time`).
+    fn stream_start(&self) -> Option<f64> {
+        None
+    }
+    /// Whether the player stopped at the end of what it had.
+    fn completed(&self) -> bool {
+        false
+    }
+    /// What mpv's cache holds, in player time.
+    fn cached_ranges(&self) -> mpv_session::CacheRanges {
+        mpv_session::CacheRanges::default()
+    }
+    /// Reload the current source from the top.
+    fn reload(&mut self) {}
+    /// Reopen the current source [segments] behind its live edge.
+    fn reopen_live(&mut self, _segments: i64) -> bool {
+        false
+    }
+    /// The next open is a live stream's (opened live).
+    fn set_live(&mut self, _live: bool) {}
+    /// The load currently open (URL + headers), if any.
+    fn live_load(&self) -> Option<(String, Vec<(String, String)>)> {
+        None
+    }
 }
 
 /// The real backend: the shell's session slot, opened exported.
@@ -80,6 +105,9 @@ pub struct RealBackend<'a> {
     /// Sharp video (screen-size rendering); the session caps its
     /// render size unless this is on.
     pub sharp: bool,
+    /// The next open is a live stream's (opened live: never
+    /// cache-paused at its edge).
+    pub live: bool,
 }
 
 impl SessionBackend for RealBackend<'_> {
@@ -130,7 +158,7 @@ impl SessionBackend for RealBackend<'_> {
         // Raw destination: the session fits its render size itself
         // (capped, or screen-size when sharp video is on).
         let target = self.target;
-        let options = SessionOptions { audio: self.audio, live: false };
+        let options = SessionOptions { audio: self.audio, live: self.live };
         match Session::open_exported(
             load.to_owned(),
             headers.to_vec(),
@@ -170,6 +198,38 @@ impl SessionBackend for RealBackend<'_> {
                 session.set_subtitle_track(Some(sid));
             }
         }
+    }
+
+    fn stream_start(&self) -> Option<f64> {
+        self.session.as_ref().and_then(|s| s.stream_start())
+    }
+
+    fn completed(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.completed())
+    }
+
+    fn cached_ranges(&self) -> mpv_session::CacheRanges {
+        self.session.as_ref().map_or_else(mpv_session::CacheRanges::default, |s| s.cached_ranges())
+    }
+
+    fn reload(&mut self) {
+        if let Some(session) = self.session.as_ref() {
+            session.reload();
+        }
+    }
+
+    fn reopen_live(&mut self, segments: i64) -> bool {
+        self.session.as_ref().is_some_and(|s| s.reopen_live(segments))
+    }
+
+    fn set_live(&mut self, live: bool) {
+        self.live = live;
+    }
+
+    fn live_load(&self) -> Option<(String, Vec<(String, String)>)> {
+        // The session remembers its open across drains (the shell
+        // hands the slot over for one drain at a time).
+        self.session.as_ref().and_then(|s| s.opened_load().cloned())
     }
 }
 
@@ -606,6 +666,10 @@ pub struct SessionSink<'a, B: SessionBackend = RealBackend<'a>> {
     /// here per drain). `None`: Jellyfin refs fall back to their
     /// relay URLs or block, as before this slice.
     jellyfin: Option<&'a mut JellyfinPlayback>,
+    /// The media being opened is a live stream (the coordinator's
+    /// hint for the drain; a resolved page's own `is_live` also
+    /// counts at its open).
+    live_hint: bool,
 }
 
 impl<'a, B: SessionBackend> SessionSink<'a, B> {
@@ -621,6 +685,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
             just_opened: false,
             server: None,
             jellyfin,
+            live_hint: false,
         }
     }
 
@@ -668,7 +733,9 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
                     self.pending = None;
                     let load = media.load.clone();
                     let headers = media.headers.clone();
+                    let resolved_live = media.is_live;
                     self.resolved = Some(media);
+                    self.backend.set_live(self.live_hint || resolved_live);
                     match self.backend.open(&load, &headers) {
                         Ok(()) => {
                             self.opened = true;
@@ -741,14 +808,17 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
             self.opener.plan(url)
         };
         match plan {
-            OpenPlan::Direct => match self.backend.open(url, &[]) {
-                Ok(()) => {
-                    self.opened = true;
+            OpenPlan::Direct => {
+                self.backend.set_live(self.live_hint);
+                match self.backend.open(url, &[]) {
+                    Ok(()) => {
+                        self.opened = true;
+                    }
+                    Err(error) => {
+                        self.pending_error = Some(error);
+                    }
                 }
-                Err(error) => {
-                    self.pending_error = Some(error);
-                }
-            },
+            }
             OpenPlan::Page => {
                 // Nobody sees the previous media while the page
                 // resolves (Dart's pipeline stops it at once).
@@ -808,6 +878,8 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         self.pending = None;
         self.resolved = None;
         self.just_opened = false;
+        // A Jellyfin item is never a live stream.
+        self.backend.set_live(false);
         if let Some(jf) = self.jellyfin.as_deref_mut() {
             match jf.start(&mut self.backend, ref_, server_login, member_relay, origin_link) {
                 JfStart::ResolvingOwn => {
@@ -860,6 +932,95 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
             jf.resumed(&self.backend);
         }
     }
+
+    fn stream_start(&self) -> Option<f64> {
+        self.backend.stream_start()
+    }
+
+    fn completed(&self) -> bool {
+        self.backend.completed()
+    }
+
+    fn cached_ranges(&self) -> starsync_core::CachedRanges {
+        let ranges = self.backend.cached_ranges();
+        starsync_core::CachedRanges { ranges: ranges.ranges, to_end: ranges.to_end }
+    }
+
+    fn reload_video(&mut self) {
+        self.backend.reload();
+    }
+
+    fn reopen_live(&mut self, segments: i64) -> bool {
+        self.backend.reopen_live(segments)
+    }
+
+    fn live_load(&self) -> Option<(String, Vec<(String, String)>)> {
+        self.backend.live_load()
+    }
+
+    fn fetch_live_window(
+        &mut self,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Option<starsync_core::HlsWindow> {
+        fetch_live_window(url, headers)
+    }
+
+    fn set_live_hint(&mut self, live: bool) {
+        self.live_hint = live;
+        self.backend.set_live(live);
+    }
+}
+
+/// The window of the live playlist at [url] (a master playlist's
+/// first variant); `None` when it is not one or cannot be read
+/// (Dart `fetchHlsWindow`, live_window.dart:143-165: at most two
+/// hops, a non-200 answer is none). The body read is capped — a
+/// playlist is small, and an unending body must not grow without
+/// bound. Blocking, once per URL per media (the coordinator's
+/// `LiveWindow` caches the answer), on the drain that first needs
+/// it — Dart reads asynchronously; the difference is a brief stall
+/// on live opens only.
+pub fn fetch_live_window(url: &str, headers: &[(String, String)]) -> Option<starsync_core::HlsWindow> {
+    use std::io::Read;
+    use std::str::FromStr;
+    let agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(5)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(5)))
+        .timeout_recv_body(Some(std::time::Duration::from_secs(5)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let mut uri = url.to_owned();
+    for _ in 0..2 {
+        if !uri.starts_with("http://") && !uri.starts_with("https://") {
+            return None;
+        }
+        let mut req = agent.get(&uri);
+        for (name, value) in headers {
+            if ureq::http::HeaderName::from_str(name).is_ok()
+                && ureq::http::HeaderValue::from_str(value).is_ok()
+            {
+                req = req.header(name.as_str(), value.as_str());
+            }
+        }
+        let mut resp = req.call().ok()?;
+        if resp.status().as_u16() != 200 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take(256 * 1024)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        match starsync_core::hls_variant_of(&body, &uri) {
+            Some(variant) => uri = variant,
+            None => return starsync_core::parse_hls_window(&body),
+        }
+    }
+    None
 }
 
 /// Whether [url] is an http(s) URL on [host]:[port] (the server this

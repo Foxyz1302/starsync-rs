@@ -29,10 +29,11 @@
 //!
 //! Remainders (documented, next slices): serving a Jellyfin origin
 //! to viewers without an account (the relay-feeder seam),
-//! live-stream follow (`_applyLive`), relay recovery
+//! relay recovery
 //! (`media.recover` beyond the source-gone note), server-restart
 //! media restore (`_beginRestore`), out-member unload
-//! (`_holdForOut`), AFK watching. Own-account Jellyfin resolve,
+//! (`_holdForOut`), AFK watching. Live-stream follow (`_applyLive`,
+//! `_tickLive`, `seekLive`) is ported below. Own-account Jellyfin resolve,
 //! `report.jf` and the progress heartbeat are wired here; the
 //! resolve/open/report work itself is the app sink's
 //! (`session_sink::JellyfinPlayback`).
@@ -135,6 +136,48 @@ pub trait PlayerSink {
     /// Transport left `finished` (seeked back from the end): the
     /// reporter restarts its Playing.
     fn jellyfin_resumed(&mut self) {}
+    // -- live streams (Dart playback.liveWindow/streamStart/…) -------
+    /// The stream time of the player's 0 (`demuxer-start-time`),
+    /// once read; `None` until the media is in.
+    fn stream_start(&self) -> Option<f64> {
+        None
+    }
+    /// Whether the player stopped at the end of what it had (a live
+    /// stream: the stream ended, or the player lost it).
+    fn completed(&self) -> bool {
+        false
+    }
+    /// What mpv's cache holds, in player time (live follow + bar).
+    fn cached_ranges(&self) -> starsync_core::CachedRanges {
+        starsync_core::CachedRanges::default()
+    }
+    /// Reload the current video (Dart `reloadVideo`).
+    fn reload_video(&mut self) {}
+    /// Open the live stream again in the same player, [segments]
+    /// behind its edge (Dart `reopenLive`); false when there is
+    /// nothing to open again.
+    fn reopen_live(&mut self, _segments: i64) -> bool {
+        false
+    }
+    /// The load mpv currently has open (URL + headers), for reading
+    /// a live playlist's window; `None` when nothing is open.
+    fn live_load(&self) -> Option<(String, Vec<(String, String)>)> {
+        None
+    }
+    /// Read the live playlist at [url] (a master playlist's first
+    /// variant): its window, or `None` when it has none / cannot be
+    /// read (Dart `LiveWindow.read`'s fetch).
+    fn fetch_live_window(
+        &mut self,
+        _url: &str,
+        _headers: &[(String, String)],
+    ) -> Option<starsync_core::HlsWindow> {
+        None
+    }
+    /// The media about to open is (or is not) a live stream: the
+    /// backend opens it live (Dart pins the live-start option on the
+    /// player and never cache-pauses a live open).
+    fn set_live_hint(&mut self, _live: bool) {}
 }
 
 /// Chat lines kept for the (next slice's) chat panel.
@@ -236,6 +279,67 @@ pub struct Coordinator {
     continuation_pending: Option<i64>,
     /// Who paused last (feed `pause` actor; Dart `pausedBy`).
     paused_by: Option<String>,
+    // -- Live streams (session_coordinator _applyLive/_tickLive) -----
+    /// Keeps this player on the group's live point (Dart `_liveFollow`).
+    live_follow: starsync_core::LiveFollow,
+    /// Media id the follower is for (Dart `_liveFor`).
+    live_for: i64,
+    /// Last broadcast event the follower saw (Dart `_liveEventSeen`).
+    live_event_seen: i64,
+    /// When the last fresh-open reload was asked (Dart `_liveReloadAt`).
+    live_reload_at: Option<i64>,
+    /// Media/event/time of the last live reopen (Dart `_liveReopen`).
+    live_reopen: Option<(i64, i64, i64)>,
+    /// This player opens the live stream again at a seek's moment
+    /// (Dart `liveLoading`, the status pill).
+    live_loading: bool,
+    live_loading_since: Option<i64>,
+    /// "Back at live" note expiry (Dart `liveBackAtLive` + 5 s timer).
+    live_back_at_live_until: Option<i64>,
+    /// This member's live seek until its player is there (Dart
+    /// `_liveSeekTarget`): stream-time [at] when made, running on
+    /// while the group plays, for the broadcast it answers.
+    live_seek_target: Option<LiveSeekTarget>,
+    /// The live seek not yet sent while seeks keep coming (Dart
+    /// `_liveSeekNext`), flushed by the tick once they stop.
+    live_seek_next: Option<LiveSeekNext>,
+    live_seek_sent_at: Option<i64>,
+    /// The stream time of this player's 0, read once per open (Dart
+    /// `PlaybackController.streamStart`, cached there; here per media).
+    live_start: Option<f64>,
+    /// How far back this player can rewind the live stream (Dart
+    /// `playback.liveWindow`).
+    live_window: starsync_core::LiveWindow,
+    /// The open media's length keeps growing like a live stream's
+    /// (Dart `PlaybackController.growing`); sampled here per tick.
+    growing: bool,
+    lengths: Vec<f64>,
+    lengths_for: i64,
+}
+
+/// This member's live seek in flight (Dart `_liveSeekTarget`,
+/// session_coordinator.dart:264).
+#[derive(Debug, Clone, Copy)]
+struct LiveSeekTarget {
+    at: f64,
+    since_ms: i64,
+    running: bool,
+    event_id: i64,
+}
+
+/// A live seek queued behind the debounce gap (Dart `_liveSeekNext`,
+/// :268; the queueing instant doubles as the stop timer's start).
+#[derive(Debug, Clone, Copy)]
+struct LiveSeekNext {
+    at: f64,
+    since_ms: i64,
+    running: bool,
+}
+
+/// Whether [state] plays a live stream (`media.live`; Dart
+/// `SessionCoordinator._isLive`, session_coordinator.dart:324).
+fn is_live_state(state: &StateBroadcast) -> bool {
+    state.media.as_ref().is_some_and(|m| m.live)
 }
 
 impl Default for Coordinator {
@@ -283,6 +387,22 @@ impl Coordinator {
             auto_advance: true,
             continuation_pending: None,
             paused_by: None,
+            live_follow: starsync_core::LiveFollow::new(),
+            live_for: -1,
+            live_event_seen: -1,
+            live_reload_at: None,
+            live_reopen: None,
+            live_loading: false,
+            live_loading_since: None,
+            live_back_at_live_until: None,
+            live_seek_target: None,
+            live_seek_next: None,
+            live_seek_sent_at: None,
+            live_start: None,
+            live_window: starsync_core::LiveWindow::new(),
+            growing: false,
+            lengths: Vec::new(),
+            lengths_for: -1,
         }
     }
 
@@ -590,6 +710,18 @@ impl Coordinator {
             self.own_presence = me.presence_parsed();
         }
 
+        // Live resume note + per-media live tracking reset (Dart
+        // `_noteLiveResume(_liveBefore, r)`; a new media starts the
+        // growing-length watch and the stream-start cache over).
+        let before = self.last_state.clone();
+        self.note_live_resume(before.as_ref(), state, now_ms);
+        if before.as_ref().is_some_and(|p| p.media_id != state.media_id) {
+            self.growing = false;
+            self.lengths.clear();
+            self.lengths_for = -1;
+            self.live_start = None;
+        }
+
         // Up next (queue_controller.dart `_onState` :397-415): prune,
         // put up what the server asks of us, decide the continuation.
         // (The countdown and warm-preload are display/app concerns.)
@@ -611,6 +743,9 @@ impl Coordinator {
         // media stops what plays.
         match &state.media {
             Some(media) => {
+                // The backend opens a live media live (never
+                // cache-paused at its edge).
+                sink.set_live_hint(media.live);
                 // Claim a pending origin when the state names this
                 // member as the relay's source (media_pipeline.dart
                 // plan(), :400-405); the claimed (media id, origin)
@@ -786,7 +921,11 @@ impl Coordinator {
                         self.pending_media_id = None;
                         // Land at the group's moment at once; the diff's
                         // first-broadcast branch below sets transport.
-                        sink.seek(server_pos);
+                        // Live positions are stream time, not player
+                        // time: the follow step below seeks instead.
+                        if !media.live {
+                            sink.seek(server_pos);
+                        }
                     }
                 }
                 // The opened relay's source went gone mid-play: keep
@@ -832,6 +971,15 @@ impl Coordinator {
 
         self.seek_gate.observe(state, &self.own_member_id.clone());
 
+        // A live stream: no diff; the player plays or pauses with the
+        // group, kept on the group's point in stream time (Dart
+        // `_applyLive`, session_coordinator.dart:888-980).
+        if is_live_state(state) {
+            self.apply_live(state, now_ms, sink);
+            self.last_state = Some(state.clone());
+            return queue_out;
+        }
+
         // The diff, with Dart _applyState's allowance/gate stripping
         // (:850-876). Relay recovery and the out-member hold are the
         // documented remainders.
@@ -876,6 +1024,191 @@ impl Coordinator {
         queue_out
     }
 
+    /// A live stream in a state (Dart `_applyLive`,
+    /// session_coordinator.dart:888-980): no diff; the player plays or
+    /// pauses with the group, kept on the group's point in stream
+    /// time ([`LiveFollow`]); at `finished` it stops where it is.
+    fn apply_live(&mut self, state: &StateBroadcast, now_ms: i64, sink: &mut dyn PlayerSink) {
+        // Whatever comes after it starts from a fresh diff.
+        self.diff.reset();
+        self.was_play_allowed = false;
+        if self.live_for != state.media_id {
+            self.live_for = state.media_id;
+            self.live_follow.reset();
+            self.live_seek_target = None;
+            self.set_live_loading(false, now_ms);
+        }
+        if self.opened_media_id != Some(state.media_id) {
+            return;
+        }
+        if state.transport == "finished" {
+            if sink.is_playing() {
+                sink.pause();
+            }
+            return;
+        }
+        // At the stream's end the player stays there (its reports say
+        // so; a play would start the now finished playlist over).
+        if sink.completed() {
+            return;
+        }
+        if self.live_start.is_none() {
+            self.live_start = sink.stream_start();
+        }
+        // Not read yet (an open just loaded): nothing to compare.
+        let Some(start) = self.live_start else {
+            return;
+        };
+        let playing = state.transport == "playing";
+        // Held at 0: no live point yet (the first report sets it), so
+        // it plays to report one.
+        let no_point = !playing && state.position <= 0.0;
+        // This member's own seek the server has not echoed yet: the
+        // player stays where it went.
+        let server_now = self.clock.server_now(now_ms);
+        let group = match self.live_seek_target {
+            Some(target) if state.event_id <= target.event_id => {
+                self.live_seek_now(now_ms)
+            }
+            _ if playing => Some(server_position_at(state, server_now)),
+            _ if no_point => None,
+            _ => Some(state.position),
+        };
+        // A new point that is not this member's own seek (its player
+        // is there already): followed at once, whatever an earlier
+        // seek still settles.
+        if state.event_id != self.live_event_seen {
+            self.live_event_seen = state.event_id;
+            if state.seek_by.as_deref() != Some(self.own_member_id.as_str()) {
+                self.live_follow.moved();
+            }
+        }
+        self.live_window_maybe_read(sink);
+        let clock = now_ms as f64 / 1000.0;
+        let rewind = self.live_window.from_at(clock).is_some();
+        let step = self.live_follow.step(
+            group,
+            sink.position() + start,
+            start,
+            &sink.cached_ranges(),
+            now_ms,
+            rewind,
+            !playing && !no_point,
+        );
+        // Out of what mpv holds, and the stream can be rewound: opened
+        // again at the group's point in this player (no new resolve),
+        // once per point, then every 30 s at most.
+        if step.reload && rewind && group.is_some() {
+            let due = match &self.live_reopen {
+                None => true,
+                Some((media_id, event_id, at)) => {
+                    *media_id != state.media_id
+                        || *event_id != state.event_id
+                        || now_ms - at > 30_000
+                }
+            };
+            if due {
+                if let Some(back) = self.live_window.segments_back(group.unwrap(), clock) {
+                    self.live_reopen = Some((state.media_id, state.event_id, now_ms));
+                    self.live_follow.reset();
+                    self.set_live_loading(true, now_ms);
+                    self.reopen_live_here(sink, back);
+                }
+            } else {
+                // Opened again for this point already (this member's
+                // own seek): the seek there once it loads need not wait.
+                self.live_follow.moved();
+            }
+            return;
+        }
+        if step.reload {
+            let due = self.live_reload_at.is_none_or(|at| now_ms - at > 30_000);
+            if due {
+                self.live_reload_at = Some(now_ms);
+                self.live_start = None;
+                sink.reload_video();
+                return;
+            }
+        }
+        let play = playing || no_point;
+        if sink.is_playing() != play {
+            if play {
+                sink.play();
+            } else {
+                sink.pause();
+            }
+        }
+        self.apply_live_actions(&step.actions, sink);
+    }
+
+    /// Live-follow actions to the player (Dart `playback.apply`'s
+    /// seek guard, playback_controller.dart:638: a seek already
+    /// landed within half a second is not sent again).
+    fn apply_live_actions(&self, actions: &[PlayerAction], sink: &mut dyn PlayerSink) {
+        for action in actions {
+            match action {
+                PlayerAction::Seek(pos) => {
+                    if (sink.position() - pos).abs() >= 0.5 {
+                        sink.seek(*pos);
+                    }
+                }
+                PlayerAction::Transport { playing } => {
+                    if *playing {
+                        sink.play();
+                    } else {
+                        sink.pause();
+                    }
+                }
+                PlayerAction::Rate(rate) => sink.set_rate(*rate),
+            }
+        }
+    }
+
+    /// Every second on a live stream (Dart `_tickLive`,
+    /// session_coordinator.dart:990-1008): this member's seek and the
+    /// loading state end once the player is there (or after a while).
+    /// (The paused live point running on needs no clock here: every
+    /// live read takes `now_ms` explicitly.)
+    fn tick_live(&mut self, now_ms: i64, sink: &mut dyn PlayerSink) {
+        if self.live_back_at_live_until.is_some_and(|until| now_ms >= until) {
+            self.live_back_at_live_until = None;
+        }
+        let Some(state) = self.last_state.clone() else {
+            return;
+        };
+        if !is_live_state(&state) {
+            return;
+        }
+        if self.live_start.is_none() && self.opened_media_id == Some(state.media_id) {
+            self.live_start = sink.stream_start();
+        }
+        let own = match self.live_start {
+            Some(start) if self.opened_media_id == Some(state.media_id) => {
+                Some(sink.position() + start)
+            }
+            _ => None,
+        };
+        if let Some(target) = self.live_seek_target {
+            let pending = self.live_seek_now(now_ms).unwrap_or(target.at);
+            let landed = own.is_some_and(|o| (o - pending).abs() < 1.5);
+            if landed || now_ms - target.since_ms > 15_000 {
+                self.live_seek_target = None;
+            }
+        }
+        if self.live_loading && self.live_seek_target.is_none() {
+            let group = if state.transport == "playing" {
+                server_position_at(&state, self.clock.server_now(now_ms))
+            } else {
+                state.position
+            };
+            let landed = own.is_some_and(|o| (o - group).abs() < 1.5);
+            let since = self.live_loading_since.unwrap_or(now_ms);
+            if landed || now_ms - since > 15_000 {
+                self.set_live_loading(false, now_ms);
+            }
+        }
+    }
+
     /// The 1 s heartbeat (Dart's coordinator ticker + connection ping):
     /// clock ping, position report, user-seek settle, seek-landed retry.
     pub fn tick(
@@ -885,6 +1218,12 @@ impl Coordinator {
     ) -> Vec<starsync_core::ClientMsg> {
         use starsync_core::ClientMsg;
         let mut out = Vec::new();
+        // A live media opens live when its resolution lands (the
+        // hint rides the drain; the sink also reads a resolved
+        // page's own `is_live`).
+        if let Some(state) = &self.last_state {
+            sink.set_live_hint(is_live_state(state));
+        }
         // A finished page resolution opens now, before anything
         // reads the player (report position, retry target below).
         sink.poll_pending();
@@ -947,15 +1286,41 @@ impl Coordinator {
             }));
         }
 
+        self.tick_live(now_ms, sink);
+        // A queued live seek flushes once the seeks stopped for the
+        // gap (Dart's `_liveSeekTimer`): the moment run on since
+        // while the group plays.
+        if self
+            .live_seek_next
+            .is_some_and(|next| now_ms - next.since_ms >= starsync_core::constants::SEEK_DEBOUNCE_MS)
+        {
+            let next = self.live_seek_next.take().expect("checked above");
+            let position = if next.running {
+                next.at + (now_ms - next.since_ms).max(0) as f64 / 1000.0
+            } else {
+                next.at
+            };
+            self.live_seek_sent_at = Some(now_ms);
+            out.push(ClientMsg::Seek(SeekIntent {
+                position,
+                seq: 0,
+                extra: Default::default(),
+            }));
+        }
+
         if let Some(state) = self.last_state.clone() {
             let server_now = self.clock.server_now(now_ms);
+            // Live positions are stream time; the player-time retry
+            // and just-opened landings below are VOD only (a live
+            // open lands through the follow step).
+            let live = is_live_state(&state);
             let holds = self.opened_media_id == Some(state.media_id);
             let target = server_position_at(&state, server_now);
             // A page resolution just opened (after the coordinator's
             // own open+seek): land at the group's moment at once;
             // the next state diff keeps transport from there.
             let just_opened = sink.take_just_opened();
-            if holds && just_opened {
+            if holds && just_opened && !live {
                 sink.seek(target);
                 if state.transport == "playing" && local_play_allowed(&state, &self.own_member_id) {
                     sink.play();
@@ -971,7 +1336,7 @@ impl Coordinator {
                 own,
                 target,
             ) {
-                if holds {
+                if holds && !live {
                     sink.seek(retry_to);
                 }
             }
@@ -987,22 +1352,83 @@ impl Coordinator {
                         .collect::<String>()
                 });
                 let duration = sink.duration();
-                out.push(ClientMsg::Report(ReportMessage {
-                    position: if holds { sink.position() } else { 0.0 },
-                    buffered: if holds {
-                        sink.buffered_secs().max(0.0)
-                    } else {
-                        0.0
-                    },
-                    event_id: state.event_id,
-                    duration: (holds && duration > 0.0).then_some(duration),
-                    media_id: Some(if holds { state.media_id } else { 0 }),
-                    jf: self.jf_access_for(&state, sink.jellyfin_access()),
-                    error,
-                    edge: None,
-                    from: None,
-                    extra: Default::default(),
-                }));
+                let buffered = if holds {
+                    sink.buffered_secs().max(0.0)
+                } else {
+                    0.0
+                };
+                // A length that keeps growing is live (Dart
+                // `PlaybackController.growing` on the duration
+                // stream; sampled here on the 1 s report tick, at
+                // most 64 like Dart).
+                if holds && duration > 0.0 && !self.growing {
+                    if self.lengths_for != state.media_id {
+                        self.lengths_for = state.media_id;
+                        self.lengths.clear();
+                    }
+                    if self.lengths.len() < 64 {
+                        self.lengths.push(duration);
+                        if starsync_core::grows_like_live(&self.lengths) {
+                            self.growing = true;
+                        }
+                    }
+                }
+                // A live stream (or one this player found growing):
+                // positions in stream time with this player's edge; a
+                // length only once the player reached the end
+                // (Dart `_sendReport`, :1110-1133; PROTOCOL "Live").
+                let live = is_live_state(&state);
+                let mut live_reported = false;
+                if holds && (live || self.growing) {
+                    if self.live_start.is_none() {
+                        self.live_start = sink.stream_start();
+                    }
+                    if let Some(start) = self.live_start {
+                        let own = sink.position() + start;
+                        let ended = sink.completed();
+                        let edge = if ended { 0.0 } else { duration + start };
+                        self.live_window_maybe_read(sink);
+                        let clock = now_ms as f64 / 1000.0;
+                        self.live_window.note_edge(edge, own, clock);
+                        let from = if ended {
+                            None
+                        } else {
+                            self.live_window.from_at(clock).filter(|f| *f > 0.0)
+                        };
+                        out.push(ClientMsg::Report(ReportMessage {
+                            position: own,
+                            buffered,
+                            event_id: state.event_id,
+                            duration: (ended && own > 0.0).then_some(own),
+                            media_id: Some(state.media_id),
+                            jf: self.jf_access_for(&state, sink.jellyfin_access()),
+                            error: error.clone(),
+                            edge: (edge > 0.0).then_some(edge),
+                            from,
+                            extra: Default::default(),
+                        }));
+                        live_reported = true;
+                    }
+                    // No stream start read yet: fall through to the
+                    // plain report below (its duration stays
+                    // suppressed while live/growing, as in Dart).
+                }
+                if !live_reported {
+                    out.push(ClientMsg::Report(ReportMessage {
+                        position: if holds { sink.position() } else { 0.0 },
+                        buffered,
+                        event_id: state.event_id,
+                        // A live stream's growing length is no end.
+                        duration: (holds && duration > 0.0 && !live && !self.growing)
+                            .then_some(duration),
+                        media_id: Some(if holds { state.media_id } else { 0 }),
+                        jf: self.jf_access_for(&state, sink.jellyfin_access()),
+                        error,
+                        edge: None,
+                        from: None,
+                        extra: Default::default(),
+                    }));
+                }
             }
         }
         out
@@ -1050,10 +1476,182 @@ impl Coordinator {
         if self.last_state.is_none() || self.opened_media_id.is_none() {
             return Vec::new();
         }
+        // Live: the player time is no group time; rewinds go through
+        // [`Coordinator::seek_live`] (Dart `_userSeek`, :1269-1270).
+        if self.last_state.as_ref().is_some_and(is_live_state) {
+            return Vec::new();
+        }
         self.seek_gate.request(position, now_ms);
         self.seek_retry.clear();
         sink.seek(position);
         Vec::new()
+    }
+
+    /// Seeks the live stream for everyone to [stream_time] (the
+    /// stream's own time, within `state.liveFrom` and the live
+    /// point; at or past the live point the group goes back to live,
+    /// and plays). This player goes there at once when its cache
+    /// holds that moment, else it opens the stream again there at
+    /// once (a brief loading state); the server hears it at once,
+    /// and while it keeps moving (a drag) the last once it stops.
+    /// The wire value is [stream_time] as given (Dart `_sendLiveSeek`
+    /// sends the unclamped time; the server clamps to `liveFrom`).
+    /// Dart `seekLive`, session_coordinator.dart:1375-1385.
+    pub fn seek_live(
+        &mut self,
+        stream_time: f64,
+        now_ms: i64,
+        sink: &mut dyn PlayerSink,
+    ) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        let Some(state) = self.last_state.clone() else {
+            return Vec::new();
+        };
+        if !is_live_state(&state) || state.transport == "finished" {
+            return Vec::new();
+        }
+        let server_now = self.clock.server_now(now_ms);
+        let Some(target) = starsync_core::clamp_live_seek(&state, stream_time, server_now) else {
+            return Vec::new();
+        };
+        self.seek_live_here(&state, target, now_ms, sink);
+        let running = starsync_core::seek_goes_live(&state, stream_time, server_now)
+            || state.transport == "playing";
+        self.send_live_seek(stream_time, running, now_ms)
+    }
+
+    /// This player to [target] (stream time) now, ahead of the
+    /// server (Dart `_seekLiveHere`, :1388-1418). Structural note:
+    /// Dart waits for the reopen to load, then re-applies the state
+    /// so the follow step seeks in the new cache; here the next
+    /// state/tick follow step does the same on its own.
+    fn seek_live_here(
+        &mut self,
+        state: &StateBroadcast,
+        target: f64,
+        now_ms: i64,
+        sink: &mut dyn PlayerSink,
+    ) {
+        if self.live_start.is_none() {
+            self.live_start = sink.stream_start();
+        }
+        let Some(start) = self.live_start else {
+            return;
+        };
+        if self.opened_media_id != Some(state.media_id) || sink.completed() {
+            return;
+        }
+        let server_now = self.clock.server_now(now_ms);
+        let to_live = target >= starsync_core::live_top_of(state, server_now) - 1.0;
+        // Go live plays; a seek keeps the group's play or pause.
+        self.live_seek_target = Some(LiveSeekTarget {
+            at: target,
+            since_ms: now_ms,
+            running: to_live || state.transport == "playing",
+            event_id: state.event_id,
+        });
+        let at = target - start;
+        if starsync_core::LiveFollow::holds(&sink.cached_ranges(), at) {
+            self.live_follow.note_seek(now_ms);
+            sink.seek(at);
+            return;
+        }
+        self.live_window_maybe_read(sink);
+        let clock = now_ms as f64 / 1000.0;
+        let Some(back) = self.live_window.segments_back(target, clock) else {
+            return;
+        };
+        // The state that follows (this seek's) finds the cache holding it.
+        self.live_reopen = Some((state.media_id, state.event_id + 1, now_ms));
+        self.live_follow.reset();
+        self.set_live_loading(true, now_ms);
+        self.reopen_live_here(sink, back);
+    }
+
+    /// [stream_time] to the server: at once, or, while seeks keep
+    /// coming (a drag), the last once they stop for the gap
+    /// (`SEEK_DEBOUNCE_MS`); [running]: the moment runs on since
+    /// (the group plays), flushed by the tick (Dart `_sendLiveSeek`,
+    /// :1423-1442).
+    fn send_live_seek(
+        &mut self,
+        stream_time: f64,
+        running: bool,
+        now_ms: i64,
+    ) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        if self.live_seek_next.is_none()
+            && self
+                .live_seek_sent_at
+                .is_none_or(|last| now_ms - last >= starsync_core::constants::SEEK_DEBOUNCE_MS)
+        {
+            self.live_seek_sent_at = Some(now_ms);
+            return vec![ClientMsg::Seek(SeekIntent {
+                position: stream_time,
+                seq: 0,
+                extra: Default::default(),
+            })];
+        }
+        self.live_seek_next = Some(LiveSeekNext { at: stream_time, since_ms: now_ms, running });
+        Vec::new()
+    }
+
+    /// Go live: the group back to the live point (and playing)
+    /// (Dart `goLive`, :1444-1449 — a seek past the top, which the
+    /// server reads as back-to-live).
+    pub fn go_live(
+        &mut self,
+        now_ms: i64,
+        sink: &mut dyn PlayerSink,
+    ) -> Vec<starsync_core::ClientMsg> {
+        let Some(state) = self.last_state.clone() else {
+            return Vec::new();
+        };
+        if !is_live_state(&state) || state.transport == "finished" {
+            return Vec::new();
+        }
+        let top = starsync_core::live_top_of(&state, self.clock.server_now(now_ms));
+        self.seek_live(top + 60.0, now_ms, sink)
+    }
+
+    /// Arrow keys: relative to a seek still in flight, so repeated
+    /// presses add up. Live: within the window everyone can rewind
+    /// (Dart `nudge`, :1453-1469).
+    pub fn nudge(
+        &mut self,
+        delta_secs: f64,
+        now_ms: i64,
+        sink: &mut dyn PlayerSink,
+    ) -> Vec<starsync_core::ClientMsg> {
+        let Some(state) = self.last_state.clone() else {
+            return Vec::new();
+        };
+        if self.opened_media_id.is_none() {
+            return Vec::new();
+        }
+        if is_live_state(&state) {
+            if state.live_from > 0.0 && state.transport != "finished" {
+                let base = self
+                    .live_seek_now(now_ms)
+                    .unwrap_or(server_position_at(&state, self.clock.server_now(now_ms)));
+                let target = base + delta_secs;
+                return self.seek_live(
+                    if target < state.live_from { state.live_from } else { target },
+                    now_ms,
+                    sink,
+                );
+            }
+            return Vec::new();
+        }
+        let base = self
+            .seek_gate
+            .target()
+            .unwrap_or(server_position_at(&state, self.clock.server_now(now_ms)));
+        let target = base + delta_secs;
+        if target.is_nan() {
+            return Vec::new();
+        }
+        self.user_seek(if target < 0.0 { 0.0 } else { target }, now_ms, sink)
     }
 
     /// Self BRB on/off (Dart `brb`/`back`, :1325-1341). `resume` rides
@@ -1436,6 +2034,118 @@ impl Coordinator {
     /// `pausedBy`).
     pub fn paused_by(&self) -> Option<&str> {
         self.paused_by.as_deref()
+    }
+
+    // -- Live streams (Dart `live`/`liveBehind`/`liveLoading`/…) -----
+
+    /// What plays is a live stream (`media.live`).
+    pub fn is_live(&self) -> bool {
+        self.last_state.as_ref().is_some_and(is_live_state)
+    }
+
+    /// This player opens the live stream again at a seek's moment.
+    pub fn live_loading(&self) -> bool {
+        self.live_loading
+    }
+
+    /// A paused live stream nobody can rewind just went on at the
+    /// live point (the pill says so for a few seconds).
+    pub fn live_back_at_live(&self, now_ms: i64) -> bool {
+        self.live_back_at_live_until.is_some_and(|until| now_ms < until)
+    }
+
+    /// Whether this player found the open media's length growing
+    /// like a live stream's (Dart `PlaybackController.growing`).
+    pub fn growing(&self) -> bool {
+        self.growing
+    }
+
+    /// The live point of the last state at [now_ms] (Dart
+    /// `_liveTopOf`): where the group would be without a rewind or a
+    /// pause. `None` when nothing plays.
+    pub fn live_top(&self, now_ms: i64) -> Option<f64> {
+        self.last_state
+            .as_ref()
+            .map(|s| starsync_core::live_top_of(s, self.clock.server_now(now_ms)))
+    }
+
+    /// Stream time of this member's live seek now, running on while
+    /// the group plays (Dart `_liveSeekNow`); `None` without one.
+    pub fn live_seek_now(&self, now_ms: i64) -> Option<f64> {
+        self.live_seek_target.map(|t| {
+            if t.running {
+                t.at + (now_ms - t.since_ms).max(0) as f64 / 1000.0
+            } else {
+                t.at
+            }
+        })
+    }
+
+    /// How far the group watches the live stream behind its live
+    /// point (a rewind, a pause), seconds; 0 at live or not live
+    /// (Dart `liveBehind`; a seek of this member counts at once).
+    pub fn live_behind(&self, now_ms: i64) -> f64 {
+        let Some(state) = &self.last_state else {
+            return 0.0;
+        };
+        if !is_live_state(state) || state.transport == "finished" {
+            return 0.0;
+        }
+        let server_now = self.clock.server_now(now_ms);
+        match self.live_seek_now(now_ms) {
+            None => starsync_core::sync_rules::live_behind_at(state, server_now),
+            Some(at) => (starsync_core::live_top_of(state, server_now) - at).max(0.0),
+        }
+    }
+
+    fn set_live_loading(&mut self, on: bool, now_ms: i64) {
+        self.live_loading = on;
+        self.live_loading_since = on.then_some(now_ms);
+    }
+
+    /// Read the live playlist's window once per URL (Dart
+    /// `_applyLive`'s `window.read(...)`; the fetch is the sink's).
+    fn live_window_maybe_read(&mut self, sink: &mut dyn PlayerSink) {
+        let Some((url, headers)) = sink.live_load() else {
+            return;
+        };
+        let url = starsync_core::playlist_url_of(&url);
+        if self.live_window.needs_read(&url) {
+            let window = sink.fetch_live_window(&url, &headers);
+            self.live_window.note_read(&url, window);
+        }
+    }
+
+    /// Open the live stream again in this player [back] segments
+    /// behind its edge (Dart `playback.reopenLive`): the new open
+    /// reads its stream start afresh, the window is kept.
+    fn reopen_live_here(&mut self, sink: &mut dyn PlayerSink, back: i64) {
+        if sink.reopen_live(back) {
+            self.live_start = None;
+            self.lengths.clear();
+            self.lengths_for = -1;
+        }
+    }
+
+    /// A paused live stream nobody can rewind went on at the live
+    /// point: the pill says so for a few seconds (Dart
+    /// `_noteLiveResume`, session_coordinator.dart:1012-1020).
+    fn note_live_resume(&mut self, before: Option<&StateBroadcast>, state: &StateBroadcast, now_ms: i64) {
+        let Some(before) = before else { return };
+        if !is_live_state(state) || before.media_id != state.media_id {
+            return;
+        }
+        if before.transport != "held" || before.position <= 0.0 || state.transport != "playing" {
+            return;
+        }
+        if state.live_from > 0.0 || state.behind > 0.0 {
+            return;
+        }
+        let server_now = self.clock.server_now(now_ms);
+        if starsync_core::sync_rules::live_behind_at(before, server_now) < 2.0 {
+            return;
+        }
+        self.live_back_at_live_until = Some(now_ms + 5_000);
     }
 
     /// The origin this member serves for the current media, when
@@ -1830,6 +2540,18 @@ pub struct FakePlayer {
         pub jf_finished: Vec<f64>,
         /// Count of `jellyfin_resumed` calls.
         pub jf_resumed: usize,
+        // -- live streams (scripted) ----------------------------------
+        pub stream_start_v: Option<f64>,
+        pub completed_v: bool,
+        pub cached_v: starsync_core::CachedRanges,
+        pub live_load_v: Option<(String, Vec<(String, String)>)>,
+        /// Scripted playlist-window answer for `fetch_live_window`.
+        pub window_v: Option<starsync_core::HlsWindow>,
+        /// Segments handed to `reopen_live`, in order.
+        pub reopened: Vec<i64>,
+        pub reloads: usize,
+        /// `set_live_hint` calls, in order.
+        pub live_hints: Vec<bool>,
     }
 
 #[cfg(test)]
@@ -1899,6 +2621,35 @@ impl PlayerSink for FakePlayer {
         }
         fn jellyfin_resumed(&mut self) {
             self.jf_resumed += 1;
+        }
+        fn stream_start(&self) -> Option<f64> {
+            self.stream_start_v
+        }
+        fn completed(&self) -> bool {
+            self.completed_v
+        }
+        fn cached_ranges(&self) -> starsync_core::CachedRanges {
+            self.cached_v.clone()
+        }
+        fn reload_video(&mut self) {
+            self.reloads += 1;
+        }
+        fn reopen_live(&mut self, segments: i64) -> bool {
+            self.reopened.push(segments);
+            true
+        }
+        fn live_load(&self) -> Option<(String, Vec<(String, String)>)> {
+            self.live_load_v.clone()
+        }
+        fn fetch_live_window(
+            &mut self,
+            _url: &str,
+            _headers: &[(String, String)],
+        ) -> Option<starsync_core::HlsWindow> {
+            self.window_v
+        }
+        fn set_live_hint(&mut self, live: bool) {
+            self.live_hints.push(live);
         }
     }
 
@@ -3332,5 +4083,243 @@ mod tests {
         };
         c.on_server_msg(&ServerMsg::Feed(play), t0(), &mut sink);
         assert_eq!(c.paused_by(), None);
+    }
+
+    // -- Live streams ---------------------------------------------------
+
+    fn live_state(
+        event_id: i64,
+        transport: &str,
+        position: f64,
+        live_from: f64,
+        behind: f64,
+    ) -> StateBroadcast {
+        let mut st = state(event_id, transport, position, 3);
+        let mut media = url_media();
+        media.live = true;
+        media.duration = 0.0;
+        media.size = 0;
+        st.media = Some(media);
+        st.live_from = live_from;
+        st.behind = behind;
+        st
+    }
+
+    /// A fake live player at stream time 1010 (position 10, its 0 is
+    /// stream time 1000, duration 40), caching player time 0..40.
+    fn live_sink() -> FakePlayer {
+        FakePlayer {
+            position_v: 10.0,
+            duration_v: 40.0,
+            buffered_v: 5.0,
+            stream_start_v: Some(1000.0),
+            cached_v: starsync_core::CachedRanges { ranges: vec![(0.0, 40.0)], to_end: false },
+            ..FakePlayer::default()
+        }
+    }
+
+    fn reports(msgs: &[ClientMsg]) -> Vec<&ReportMessage> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ClientMsg::Report(r) => Some(r),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn live_report_carries_stream_time_edge_and_no_duration() {
+        let mut c = welcomed();
+        let mut sink = live_sink();
+        c.on_server_msg(&ServerMsg::State(live_state(1, "playing", 1010.0, 0.0, 0.0)), t0(), &mut sink);
+        assert!(c.is_live());
+        assert!(sink.live_hints.contains(&true), "live media opens live: {:?}", sink.live_hints);
+        // The open reset the fake's position; the follow step seeked
+        // it to the group's point in player time.
+        assert_eq!(sink.seeks, vec![10.0]);
+        sink.position_v = 10.0;
+        let msgs = c.tick(t0() + 1_000, &mut sink);
+        let reps = reports(&msgs);
+        assert_eq!(reps.len(), 1);
+        let r = reps[0];
+        assert_eq!(r.position, 1010.0, "time-pos + demuxer-start-time");
+        assert_eq!(r.edge, Some(1040.0), "duration + demuxer-start-time");
+        assert_eq!(r.duration, None, "a live player never sends its growing length");
+        assert_eq!(r.from, None, "no window read: it cannot rewind");
+        assert_eq!(r.media_id, Some(3));
+    }
+
+    #[test]
+    fn live_report_with_window_carries_from_and_the_end_sends_duration() {
+        let mut c = welcomed();
+        let mut sink = live_sink();
+        sink.live_load_v = Some(("https://cdn/x/index.m3u8".to_owned(), Vec::new()));
+        sink.window_v = Some(starsync_core::HlsWindow { secs: 900.0, count: 450 });
+        c.on_server_msg(&ServerMsg::State(live_state(1, "playing", 1010.0, 0.0, 0.0)), t0(), &mut sink);
+        sink.position_v = 10.0;
+        let msgs = c.tick(t0() + 1_000, &mut sink);
+        let r = reports(&msgs)[0].clone();
+        // Edge 1040 noted at the tick; from = edge - 900 + 3 segments (6 s).
+        assert_eq!(r.from, Some(146.0));
+        assert_eq!(r.edge, Some(1040.0));
+        // Reached the end: duration says so, without edge/from.
+        sink.completed_v = true;
+        let msgs = c.tick(t0() + 2_000, &mut sink);
+        let r = reports(&msgs)[0].clone();
+        assert_eq!(r.duration, Some(1010.0));
+        assert_eq!(r.edge, None);
+        assert_eq!(r.from, None);
+    }
+
+    #[test]
+    fn a_length_that_keeps_growing_turns_the_reports_live() {
+        let mut c = welcomed();
+        let mut sink = live_sink();
+        let mut st = state(1, "held", 10.0, 3);
+        st.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        sink.position_v = 10.0;
+        let mut last = Vec::new();
+        for (i, dur) in [10.0, 12.0, 14.0, 16.0].into_iter().enumerate() {
+            sink.duration_v = dur;
+            last = c.tick(t0() + 1_000 * (i as i64 + 1), &mut sink);
+            if i < 3 {
+                assert_eq!(reports(&last)[0].duration, Some(dur), "still a file at tick {i}");
+                assert!(!c.growing());
+            }
+        }
+        assert!(c.growing());
+        let r = reports(&last)[0];
+        assert_eq!(r.position, 1010.0, "growing: stream time from here on");
+        assert_eq!(r.edge, Some(1016.0));
+        assert_eq!(r.duration, None);
+    }
+
+    #[test]
+    fn live_seek_clamps_to_live_from_and_go_live_targets_the_top() {
+        let mut c = welcomed();
+        let mut sink = live_sink();
+        let st = live_state(1, "playing", 3000.0, 2500.0, 0.0);
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        sink.position_v = 2000.0;
+        sink.cached_v = starsync_core::CachedRanges { ranges: vec![(0.0, 4000.0)], to_end: false };
+        sink.seeks.clear();
+        // A rewind below the window: this player goes to liveFrom at
+        // once (player time); the wire carries the asked time (the
+        // server clamps it there too).
+        let msgs = c.seek_live(2400.0, t0(), &mut sink);
+        assert_eq!(sink.seeks, vec![1500.0]);
+        assert_eq!(
+            msgs,
+            vec![ClientMsg::Seek(SeekIntent { position: 2400.0, seq: 0, extra: Default::default() })]
+        );
+        // Rapid repeat seeks queue behind the gap and flush run-on.
+        assert!(c.seek_live(100.0, t0(), &mut sink).is_empty());
+        let msgs = c.tick(t0() + 300, &mut sink);
+        let seeks: Vec<f64> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                ClientMsg::Seek(s) => Some(s.position),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seeks.len(), 1);
+        assert!((seeks[0] - 100.3).abs() < 1e-9, "run on while playing: {seeks:?}");
+        // Go live: a seek past the top (3010 at t0+10s) at once here,
+        // the top on the wire + 60, as Dart sends it.
+        let msgs = c.go_live(t0() + 10_000, &mut sink);
+        assert_eq!(sink.seeks.last(), Some(&2010.0));
+        assert_eq!(
+            msgs,
+            vec![ClientMsg::Seek(SeekIntent { position: 3070.0, seq: 0, extra: Default::default() })]
+        );
+    }
+
+    #[test]
+    fn live_without_a_window_only_go_live_moves_anyone() {
+        let mut c = welcomed();
+        let mut sink = live_sink();
+        // 120 s behind live, no window everyone can rewind in.
+        c.on_server_msg(&ServerMsg::State(live_state(1, "playing", 3000.0, 0.0, 120.0)), t0(), &mut sink);
+        sink.position_v = 2000.0;
+        sink.cached_v = starsync_core::CachedRanges { ranges: vec![(0.0, 4000.0)], to_end: false };
+        sink.seeks.clear();
+        assert!(c.seek_live(2000.0, t0(), &mut sink).is_empty());
+        assert!(sink.seeks.is_empty());
+        let msgs = c.go_live(t0(), &mut sink);
+        assert_eq!(sink.seeks, vec![2120.0], "the live top (3120) in player time");
+        assert_eq!(
+            msgs,
+            vec![ClientMsg::Seek(SeekIntent { position: 3180.0, seq: 0, extra: Default::default() })]
+        );
+    }
+
+    #[test]
+    fn apply_live_rates_near_the_point_plays_at_zero_and_stops_at_finished() {
+        let mut c = welcomed();
+        let mut sink = live_sink();
+        c.on_server_msg(&ServerMsg::State(live_state(1, "playing", 1010.0, 0.0, 0.0)), t0(), &mut sink);
+        // Past the settle, 0.6 s behind the (run-on) group point:
+        // the rate goes up 3 %.
+        sink.position_v = 11.5;
+        c.on_server_msg(
+            &ServerMsg::State(live_state(1, "playing", 1010.0, 0.0, 0.0)),
+            t0() + 2_100,
+            &mut sink,
+        );
+        assert!(
+            sink.rates.iter().any(|r| (r - 1.03).abs() < 1e-12),
+            "rates: {:?}",
+            sink.rates
+        );
+        // Finished: a playing player pauses where it is.
+        sink.playing = true;
+        c.on_server_msg(
+            &ServerMsg::State(live_state(2, "finished", 1010.0, 0.0, 0.0)),
+            t0() + 2_000,
+            &mut sink,
+        );
+        assert!(!sink.is_playing());
+
+        // Held at 0 (no live point yet): it plays to report one.
+        let mut c = welcomed();
+        let mut sink = live_sink();
+        c.on_server_msg(&ServerMsg::State(live_state(1, "held", 0.0, 0.0, 0.0)), t0(), &mut sink);
+        assert!(sink.is_playing(), "held at 0 plays");
+    }
+
+    #[test]
+    fn user_seek_is_inert_on_live_and_nudge_rewinds_in_the_window() {
+        let mut c = welcomed();
+        let mut sink = live_sink();
+        c.on_server_msg(&ServerMsg::State(live_state(1, "playing", 3000.0, 2500.0, 0.0)), t0(), &mut sink);
+        sink.position_v = 2000.0;
+        sink.cached_v = starsync_core::CachedRanges { ranges: vec![(0.0, 4000.0)], to_end: false };
+        sink.seeks.clear();
+        assert!(c.user_seek(123.0, t0(), &mut sink).is_empty());
+        assert!(sink.seeks.is_empty());
+        let msgs = c.nudge(-60.0, t0(), &mut sink);
+        assert_eq!(sink.seeks, vec![1940.0]);
+        assert_eq!(
+            msgs,
+            vec![ClientMsg::Seek(SeekIntent { position: 2940.0, seq: 0, extra: Default::default() })]
+        );
+    }
+
+    #[test]
+    fn a_point_out_of_the_cache_reopens_the_stream_there() {
+        let mut c = welcomed();
+        let mut sink = live_sink();
+        sink.live_load_v = Some(("https://cdn/x/index.m3u8".to_owned(), Vec::new()));
+        sink.window_v = Some(starsync_core::HlsWindow { secs: 900.0, count: 450 });
+        c.on_server_msg(&ServerMsg::State(live_state(1, "playing", 1010.0, 0.0, 0.0)), t0(), &mut sink);
+        sink.position_v = 10.0;
+        // The report tick notes the edge the window runs on with.
+        let _ = c.tick(t0() + 1_000, &mut sink);
+        // The group rewinds to before this player's cache: it opens
+        // the stream again there (loading state on the pill).
+        c.on_server_msg(&ServerMsg::State(live_state(2, "held", 900.0, 146.0, 0.0)), t0() + 1_500, &mut sink);
+        assert_eq!(sink.reopened, vec![73], "segments back to open just before 900");
+        assert!(c.live_loading());
     }
 }

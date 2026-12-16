@@ -395,6 +395,16 @@ impl Session {
         }
     }
 
+    /// The source this session opened (load string + headers), for
+    /// consumers that must re-read or reopen it (a live playlist's
+    /// window; Dart `_MkPlayer._lastOpen`).
+    pub fn opened_load(&self) -> Option<&(String, Vec<(String, String)>)> {
+        match &self.0 {
+            Backend::Exported(session) => session.opened_load(),
+            Backend::Sw(session) => session.opened_load(),
+        }
+    }
+
     /// Reopen the current source from the top (Dart `reloadVideo`).
     pub fn reload(&self) -> bool {
         match &self.0 {
