@@ -316,6 +316,20 @@ impl SwSession {
         )
     }
 
+    pub fn set_property_str(&self, name: &str, value: &str) {
+        let _ = self.engine.set_property(name, value);
+    }
+
+    pub fn screenshot_to_file(&self, path: &str) -> bool {
+        self.engine
+            .command("screenshot-to-file", &[path, "video"])
+            .is_ok()
+    }
+
+    pub fn seeking(&self) -> bool {
+        self.engine.get_property::<bool>("seeking").unwrap_or(false)
+    }
+
     pub fn position(&self) -> Option<f64> {
         self.engine
             .get_property::<f64>("time-pos")

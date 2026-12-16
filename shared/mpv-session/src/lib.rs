@@ -291,6 +291,40 @@ impl Session {
         }
     }
 
+    /// Set a string mpv property at runtime (`name=value`).
+    /// Best-effort (errors dropped): frame-grabbers use it for
+    /// `vf`/`screenshot-*` setup mirroring Dart's thumbnail player.
+    pub fn set_property_str(&self, name: &str, value: &str) {
+        match &self.0 {
+            Backend::Exported(session) => session.set_property_str(name, value),
+            Backend::Sw(session) => session.set_property_str(name, value),
+        }
+    }
+
+    /// Capture the current video frame to [path] (mpv
+    /// `screenshot-to-file <path> video`): the frame mpv presents
+    /// right now, encoded by mpv itself (`screenshot-format` /
+    /// `screenshot-jpeg-quality` properties apply). Synchronous
+    /// enough for grabbers: the file may still be flushing when
+    /// this returns `true` — callers poll for it (Dart's loop does).
+    pub fn screenshot_to_file(&self, path: &str) -> bool {
+        match &self.0 {
+            Backend::Exported(session) => session.screenshot_to_file(path),
+            Backend::Sw(session) => session.screenshot_to_file(path),
+        }
+    }
+
+    /// Whether mpv is currently seeking (`seeking` property).
+    /// Frame-grabbers use it to not mistake a pre-seek frame for
+    /// the seek's result (Dart's thumbnail loop waits the same way:
+    /// `seeking != 'yes'` before `screenshot-to-file`).
+    pub fn seeking(&self) -> bool {
+        match &self.0 {
+            Backend::Exported(session) => session.seeking(),
+            Backend::Sw(session) => session.seeking(),
+        }
+    }
+
     pub fn position(&self) -> Option<f64> {
         match &self.0 {
             Backend::Exported(session) => session.position(),

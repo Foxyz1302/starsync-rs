@@ -191,6 +191,11 @@ fn setup(s: &mut State, waker: Waker) {
     )));
     let jellyfin_service = jellyfin::JellyfinService::new(waker.clone());
     s.jellyfin_service = Some(jellyfin_service.clone());
+    s.thumb_service = Some(files::ThumbService::new(
+        files::thumbnails::default_cache_dir(),
+        Box::new(files::thumbnails::MpvGrabber),
+        waker.clone(),
+    ));
     s.seed_jellyfin_env(&jellyfin_service);
     if let Some(source) = plan.clip.clone() {
         let target = fit_render_size((1280, 720), None);

@@ -281,8 +281,9 @@ impl WatchStore {
     }
 }
 
-/// Reads at most [cap] bytes of [path] (never an unbounded read).
-pub(crate) fn read_bounded(path: &std::path::Path, cap: u64) -> Option<String> {
+/// Reads at most [cap] bytes of [path] (never an unbounded read);
+/// `None` when the file is missing, unreadable, or over the cap.
+pub(crate) fn read_bounded_bytes(path: &std::path::Path, cap: u64) -> Option<Vec<u8>> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut buf = Vec::new();
     std::io::Read::by_ref(&mut file)
@@ -292,7 +293,17 @@ pub(crate) fn read_bounded(path: &std::path::Path, cap: u64) -> Option<String> {
     if buf.len() as u64 > cap {
         return None;
     }
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    Some(buf)
+}
+
+/// [`read_bounded_bytes`] as lossy text.
+pub(crate) fn read_bounded_str(path: &std::path::Path, cap: u64) -> Option<String> {
+    read_bounded_bytes(path, cap).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Reads at most [cap] bytes of [path] as text (never unbounded).
+pub(crate) fn read_bounded(path: &std::path::Path, cap: u64) -> Option<String> {
+    read_bounded_str(path, cap)
 }
 
 #[cfg(test)]

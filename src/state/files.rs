@@ -12,7 +12,8 @@
 //! entering the Files tab starts scans for folders not yet scanned
 //! (plus an explicit Rescan), it does not rescan every visit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
 use starsync_core::library::{LocalEpisode, LocalKind, LocalLibrary, LocalShow, group_local};
@@ -46,6 +47,16 @@ impl FilesPlace {
 
 /// One finished scan landing from a worker thread: (generation, folder, scan).
 pub(crate) type ScanLanding = (u64, String, FolderScan);
+
+/// A landed poster frame for a file (disk cache entry + duration;
+/// the decoded image rides the shared poster cache under
+/// `thumb:<path>`).
+#[derive(Debug, Clone)]
+pub(crate) struct ThumbEntry {
+    pub key: String,
+    pub jpg_path: PathBuf,
+    pub duration_ms: i64,
+}
 
 impl State {
     // -- place -------------------------------------------------------
@@ -148,8 +159,9 @@ impl State {
 
     /// Drain finished scans (called from `poll_library` each frame):
     /// land current-generation results, drop stale ones, rebuild
-    /// the grouped library when anything changed.
-    pub(crate) fn poll_files(&mut self) -> bool {
+    /// the grouped library when anything changed, then service
+    /// thumbnails for the place's tiles.
+    pub(crate) fn poll_files(&mut self, scale: f32) -> bool {
         let mut changed = false;
         self.ensure_files_scans();
         if let Some(rx) = &self.files_scan_rx {
@@ -169,6 +181,117 @@ impl State {
         }
         if self.files_lib_dirty {
             self.rebuild_files_library();
+            // A new library view supersedes queued thumbnail work
+            // (Dart's cancelled-tile rule, at rescan granularity).
+            if let Some(svc) = &self.thumb_service {
+                svc.bump_generation();
+            }
+            changed = true;
+        }
+        self.request_thumbs();
+        changed |= self.poll_thumbs(scale);
+        changed
+    }
+
+    // -- thumbnails --------------------------------------------------
+
+    pub(crate) fn thumb_for(&self, path: &str) -> Option<&ThumbEntry> {
+        self.thumbs.get(path)
+    }
+
+    /// The decoded poster image for [path], if landed and usable.
+    pub(crate) fn thumb_image(&self, path: &str) -> Option<&rune::Image> {
+        self.poster(&format!("thumb:{path}"))
+    }
+
+    pub(crate) fn thumb_duration_ms(&self, path: &str) -> Option<i64> {
+        self.thumbs.get(path).map(|t| t.duration_ms)
+    }
+
+    /// Queue posters for the current place's tiles: each show's
+    /// first-episode frame and each standalone movie/other video
+    /// (Dart's card frames), plus every file of the open show
+    /// (its episode rows) and the file-details subject.
+    /// Approximation of Dart's lazy per-tile requests (see report).
+    fn request_thumbs(&mut self) {
+        if self.thumb_service.is_none() {
+            return;
+        }
+        let Some(lib) = self.files_library().cloned() else { return };
+        let mut wanted: Vec<(String, u64, i64)> = Vec::new();
+        let mut add = |e: &LocalEpisode, wanted: &mut Vec<(String, u64, i64)>| {
+            wanted.push((e.file.path.clone(), e.file.size, e.file.modified_ms));
+        };
+        for show in &lib.shows {
+            if let Some(first) = show.episodes().first() {
+                add(first, &mut wanted);
+            }
+        }
+        for m in &lib.movies {
+            add(m, &mut wanted);
+        }
+        for o in &lib.other {
+            add(o, &mut wanted);
+        }
+        if let Some(key) = self.files_open_show_key() {
+            if let Some(show) = lib.show(key) {
+                for e in show.files() {
+                    add(e, &mut wanted);
+                }
+            }
+        }
+        if let Some(open) = &self.file_details_path_cache {
+            if let Some(e) = lib.by_path(open) {
+                add(e, &mut wanted);
+            }
+        }
+        let Some(svc) = &self.thumb_service else { return };
+        let generation = svc.generation();
+        for (path, size, modified_ms) in wanted {
+            if self.thumbs_inflight.contains(&path) {
+                continue;
+            }
+            let key = crate::files::thumbnails::thumbnail_key(&path, size, modified_ms);
+            let fresh = self
+                .thumbs
+                .get(&path)
+                .is_some_and(|t| t.key == key && self.images.contains_key(&format!("thumb:{path}")));
+            if fresh {
+                continue;
+            }
+            self.thumbs.remove(&path);
+            self.thumbs_inflight.insert(path.clone());
+            svc.request(&path, size, modified_ms, generation);
+        }
+    }
+
+    fn poll_thumbs(&mut self, scale: f32) -> bool {
+        let Some(svc) = &self.thumb_service else { return false };
+        let outcomes = svc.poll_results();
+        if outcomes.is_empty() {
+            return false;
+        }
+        let current = svc.generation();
+        let mut changed = false;
+        for outcome in outcomes {
+            self.thumbs_inflight.remove(&outcome.path);
+            if outcome.generation != current {
+                continue; // superseded by a rescan/rebuild
+            }
+            let Some(result) = outcome.result else { continue };
+            let path = outcome.path.clone();
+            if let Some(cache) = &self.image_cache {
+                let image = cache.load_scaled(result.bytes.clone(), 480.0, scale);
+                self.insert_image(format!("thumb:{path}"), image);
+            }
+            self.thumbs.insert(
+                path,
+                ThumbEntry {
+                    key: result.key,
+                    jpg_path: result.jpg_path,
+                    duration_ms: result.duration_ms,
+                },
+            );
             changed = true;
         }
         changed
@@ -327,6 +450,79 @@ fn lock_fake_scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::thumbnails::{GrabbedPoster, ThumbGrabber};
+
+    struct OneFrameGrabber;
+    impl ThumbGrabber for OneFrameGrabber {
+        fn grab(&mut self, _path: &str) -> Option<GrabbedPoster> {
+            let rgb = image::RgbImage::from_pixel(32, 24, image::Rgb([10, 200, 10]));
+            let mut out: Vec<u8> = Vec::new();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                std::io::Cursor::new(&mut out),
+                85,
+            );
+            encoder
+                .encode(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    image::ExtendedColorType::Rgb8,
+                )
+                .ok()?;
+            Some(GrabbedPoster {
+                jpeg: out,
+                duration_ms: 90_000,
+            })
+        }
+    }
+
+    #[test]
+    fn thumbs_requested_for_tiles_and_landed_with_duration() {
+        let dir = std::env::temp_dir().join(format!(
+            "starsync-state-thumbs-{}",
+            std::process::id()
+        ));
+        let mut s = State::default();
+        s.library_source = LibrarySource::Files;
+        s.settings.folders = vec!["/lib".to_owned()];
+        let mut fake = HashMap::new();
+        fake.insert(
+            "/lib".to_owned(),
+            FolderScan {
+                videos: vec![starsync_core::library::LocalFile::new(
+                    "/lib/[Grp] Show - 01.mkv",
+                    10,
+                    7,
+                )],
+                ..FolderScan::default()
+            },
+        );
+        s.files_scan_fake = Some(Arc::new(Mutex::new(fake)));
+        let waker: rune::Waker = Arc::new(|| {});
+        s.thumb_service = Some(crate::files::ThumbService::new(
+            dir.clone(),
+            Box::new(OneFrameGrabber),
+            waker,
+        ));
+        // Drive polls (real worker thread) until the poster lands.
+        let mut landed = false;
+        for _ in 0..200 {
+            s.poll_files(1.0);
+            if s.thumb_for("/lib/[Grp] Show - 01.mkv").is_some() {
+                landed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(landed, "poster landed");
+        assert_eq!(
+            s.thumb_duration_ms("/lib/[Grp] Show - 01.mkv"),
+            Some(90_000)
+        );
+        // Dekeyed by path; the library rebuilt from the fake scan.
+        assert!(s.files_library().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn scan_with(names: &[&str]) -> FolderScan {
         FolderScan {
@@ -351,7 +547,7 @@ mod tests {
         tx.send((6, "/lib".to_owned(), scan_with(&["/lib/old.mkv"]))).unwrap();
         // Generation 7 landing: current, lands.
         tx.send((7, "/lib".to_owned(), scan_with(&["/lib/new.mkv"]))).unwrap();
-        s.poll_files();
+        s.poll_files(1.0);
         let scan = s.files_scans.get("/lib").expect("landed");
         assert_eq!(scan.videos[0].path, "/lib/new.mkv");
         assert!(s.files_scan_inflight.is_empty());

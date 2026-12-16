@@ -834,7 +834,7 @@ impl State {
         }
         // Files scans land here too (the Files tab's share of the
         // per-frame library work).
-        changed |= self.poll_files();
+        changed |= self.poll_files(tx.scale());
         changed
     }
 
@@ -951,7 +951,7 @@ impl State {
     }
 
     /// Bounded poster cache insert (cap 128 entries, FIFO evict).
-    fn insert_image(&mut self, url: String, image: Image) {
+    pub(crate) fn insert_image(&mut self, url: String, image: Image) {
         const CAP: usize = 128;
         if !self.images.contains_key(&url) {
             self.image_order.push_back(url.clone());

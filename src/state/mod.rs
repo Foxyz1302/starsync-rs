@@ -286,6 +286,14 @@ pub(crate) struct State {
     pub(crate) files_lib_dirty: bool,
     /// Device watch history for local files (persisted after setup).
     pub(crate) watch_store: crate::files::WatchStore,
+    /// The thumbnail worker (created in `setup`; tests inject fakes).
+    pub(crate) thumb_service: Option<crate::files::ThumbService>,
+    /// Landed posters by file path.
+    pub(crate) thumbs: std::collections::HashMap<String, files::ThumbEntry>,
+    /// Poster requests queued/running (per path).
+    pub(crate) thumbs_inflight: std::collections::HashSet<String>,
+    /// The file-details subject's path (its poster is requested too).
+    pub(crate) file_details_path_cache: Option<String>,
     // -- settings: jellyfin accounts ----------------------------------
     pub(crate) settings_jf_url: TextEdit,
     pub(crate) settings_jf_username: TextEdit,
@@ -410,6 +418,10 @@ impl Default for State {
             files_libs: std::collections::HashMap::new(),
             files_lib_dirty: true,
             watch_store: crate::files::WatchStore::ephemeral(),
+            thumb_service: None,
+            thumbs: std::collections::HashMap::new(),
+            thumbs_inflight: std::collections::HashSet::new(),
+            file_details_path_cache: None,
             settings_jf_url: TextEdit::new(""),
             settings_jf_username: TextEdit::new(""),
             settings_jf_password: TextEdit::new(""),
