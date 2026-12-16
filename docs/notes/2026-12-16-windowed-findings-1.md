@@ -109,6 +109,29 @@ and hit:
   source-size learned late) vs genuinely low-res source.
   Fix slice: log render size vs display size at open/layout,
   ensure `set_target` tracks actual surface rect × scale.
+- **Duplicate-instance takeover loop**: relaunching while the
+  first instance runs spawns a rival window sharing the identity
+  file; each dial takes over the member from the other, the loser
+  shows `loading failed (-13)` (its relay token died with the
+  takeover) and windows appear to reopen as focus flips. Packaging
+  slice's single-instance lock+forwarding is the fix (in flight).
+  Owner also saw self stuck at `Reconnecting (5 min)` on the
+  person card after trying to disconnect — consistent with the
+  takeover fight (replaced-handling code itself looks terminal-
+  correct: err `replaced`/4013 → `ConnState::Replaced`, no retry;
+  verify in fix slice with two-instance test once single-instance
+  lands: second launch must forward+exit, never dial).
+- **Suspected agent window launches**: during packaging
+  verification the owner saw windows repeatedly open/close after
+  killing the app. Standing rule reinforced: agents never launch
+  windowed instances on the owner's desktop; verification is
+  offscreen (`--snap`, Runtime tests, in-process fakes) only.
+- **Centering** (tabs underline, volume slider): owner reports
+  agents consistently miss centering first try; runebooru had the
+  same class of fixes. Research agent dispatched to find the
+  runebooru fix commits + assess pin APIs; report destined for
+  upstream Rune issue draft. See fix slice for the app-side
+  centering corrections themselves.
 - **Hover controls never disappear**: Minimal auto-hide (3s) not
   firing windowed (pointer-move stamps from poll/root handler
   suspect — possibly continuous synthetic moves or stale clock).
