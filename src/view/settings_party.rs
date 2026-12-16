@@ -899,6 +899,206 @@ pub(crate) fn library_page(s: &State, t: &tok::Theme, dark: bool) -> El {
         .child(web_links_panel(s, t, dark))
 }
 
-pub(crate) fn help_page(_s: &State, _t: &tok::Theme, _dark: bool) -> El {
-    col().key("settings-help-page").w_full()
+// -- Help & about --------------------------------------------------------
+
+const PLAYER_SHORTCUTS: [(&str, &str); 19] = [
+    ("Space", "Play / pause for everyone; hold: BRB (anywhere in a server)"),
+    ("Hold Space", "While someone is BRB: continue without them (a tap: BRB too, or back)"),
+    ("Right button", "On the video: the menu (BRB, skip ahead, Out); Esc closes it"),
+    ("← / →", "Seek back / forward 10 s"),
+    ("↑ / ↓, wheel", "Volume up / down (up to 150 %)"),
+    ("M", "Mute / unmute"),
+    ("Shift+→", "Skip 1:30 (for everyone)"),
+    ("PgDn / PgUp", "Previous / next chapter"),
+    ("F", "Toggle fullscreen"),
+    ("Enter", "Quick chat box (Enter sends, Esc closes)"),
+    ("Tab", "Open / close chat & activity (anywhere in a server)"),
+    ("Ctrl+R", "Reload the video"),
+    ("S", "Screenshot of an area: drag over the frozen frame, click for all of it (T: subtitles, Esc: cancel)"),
+    ("Shift+S", "Screenshot of the whole frame at once (saved to Pictures/Starsync and copied)"),
+    ("> or Shift+N", "Play what is next: Up next, else the next episode"),
+    ("< or Shift+P", "Put up the previous episode"),
+    ("Ctrl+1…6", "Shaders: Anime4K mode A, B, C, A+A, B+B, C+A"),
+    ("Ctrl+0", "Shaders off"),
+    ("Esc", "Close a menu, the player settings panel, the chat or fullscreen, shrink the player, then ask to leave"),
+];
+
+const ANYWHERE_SHORTCUTS: [(&str, &str); 3] = [
+    ("Ctrl+,", "Settings"),
+    ("Ctrl+V", "Open a pasted link, file or invite (outside a text field)"),
+    ("Ctrl+Shift+B", "Mark a problem in the session log"),
+];
+
+const LIBRARY_SHORTCUTS: [(&str, &str); 3] = [
+    ("/ or Ctrl+F", "Search"),
+    ("Esc", "Clear the search, then go back"),
+    ("Backspace, Alt+←", "Back"),
+];
+
+fn shortcut_row(key_text: &str, action: &str, t: &tok::Theme) -> El {
+    row().w_full().py(4.0).items_start()
+        .child(
+            el().w(152.0).px(8.0).py(3.0).radius(6.0).fill(t.control_track)
+                .child(text(key_text.to_owned()).font(TextStyle::new(13.0, 400.0)).color(t.text)),
+        )
+        .child(el().w(10.0).a11y_hidden())
+        .child(text(action.to_owned()).font(type_::BODY).color(t.text).grow(1.0).wrap())
+}
+
+fn shortcut_heading(heading: &str, t: &tok::Theme) -> El {
+    text(heading.to_owned()).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).pt(6.0).pb(4.0)
+}
+
+fn diagnostics_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let mut body = col().w_full().gap(8.0);
+    body = body.child(text(
+        "Copy diagnostics and send them to whoever helps you: versions and the last hours of the log, passwords, tokens and cookies left out. In a session it can add the server's session log, everyone's lines merged. Mark a problem (Ctrl+Shift+B) when it happens so the spot is easy to find.",
+    )
+    .font(TextStyle::new(12.0, 400.0))
+    .color(t.text_secondary)
+    .wrap());
+    body = body.child(text_field(
+        "problem-note",
+        "What happened? (optional)",
+        &s.diag_note,
+        false,
+        t,
+        |s: &mut State| &mut s.diag_note,
+        |s: &mut State, tx: &mut Tx| {
+            let note = s.diag_note.text.clone();
+            s.mark_problem(&note, tx.clock());
+            s.diag_note = rune::TextEdit::new("");
+        },
+    ));
+    body = body.child(
+        row().gap(8.0).items_center()
+            .child(action_button("copy-diagnostics", "Copy diagnostics", true, t, dark, |s: &mut State, tx: &mut Tx| {
+                s.copy_diagnostics(tx);
+            }))
+            .child(action_button("mark-problem", "Mark a problem", false, t, dark, |s: &mut State, tx: &mut Tx| {
+                let note = s.diag_note.text.clone();
+                s.mark_problem(&note, tx.clock());
+                s.diag_note = rune::TextEdit::new("");
+            }))
+            .child(action_button("open-logs-folder", "Open logs folder", false, t, dark, |s: &mut State, tx: &mut Tx| {
+                s.open_logs_folder(tx);
+            })),
+    );
+    body = body.child(crate::view::settings::switch_row(
+        "share-diagnostics",
+        "Share diagnostics with the server",
+        "In a session, this app's log goes to the server's session log, merged with everyone's, so a problem can be read afterwards. Never chat; passwords and tokens left out. Off: no log lines go, only a note that sharing is off and the problems you mark.",
+        s.settings.share_diagnostics,
+        t,
+        dark,
+        |s: &mut State, _tx: &mut Tx| {
+            let on = !s.settings.share_diagnostics;
+            s.settings.set_share_diagnostics(on);
+        },
+    ));
+    panel("diagnostics-panel", "Something wrong?", t, body)
+}
+
+fn shortcuts_panel(s: &State, t: &tok::Theme) -> El {
+    let mut body = col().w_full();
+    body = body.child(shortcut_heading("While the player fills the window", t));
+    for (key, action) in PLAYER_SHORTCUTS {
+        body = body.child(shortcut_row(key, action, t));
+    }
+    let mut fold_body = col().w_full();
+    fold_body = fold_body.child(shortcut_heading("Anywhere", t));
+    for (key, action) in ANYWHERE_SHORTCUTS {
+        fold_body = fold_body.child(shortcut_row(key, action, t));
+    }
+    fold_body = fold_body.child(shortcut_heading("Jellyfin library", t));
+    for (key, action) in LIBRARY_SHORTCUTS {
+        fold_body = fold_body.child(shortcut_row(key, action, t));
+    }
+    body = body.child(crate::view::settings::fold(s, "shortcuts-more", "Anywhere, and in the library", t, fold_body));
+    panel("shortcuts-panel", "Keyboard shortcuts", t, body)
+}
+
+const THIRD_PARTY_BRIEF: [&str; 6] = [
+    "Starsync itself: MIT (this Rust port; the Flutter original is MIT too).",
+    "Rune (the UI framework, pinned rev in Cargo.toml): MIT / Apache-2.0 — see its LICENSE at the pin.",
+    "libmpv & FFmpeg: LGPL-2.1-or-later / GPL as built. On Linux this build uses your system's libmpv; neither is included in Starsync. Their licenses come with your system's packages.",
+    "Anime4K v4.0.1 shaders (assets/shaders/anime4k): MIT, copyright bloc97 — vendored file-for-file, license retained beside them.",
+    "Player timeline and controls inspired by uosc by tomasklaen, LGPL-2.1 (github.com/tomasklaen/uosc). No uosc code is included in Starsync.",
+    "Lucide icons: ISC (see src/assets/LUCIDE-LICENSE.txt). Networking/media crates: ureq, rustls, webpki-roots, image, sha1 (MIT/Apache-2.0 families).",
+];
+
+fn about_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let prim = primary(dark);
+    let mut body = col().w_full().gap(4.0);
+    body = body.child(text("Starsync").font(TextStyle::new(20.0, 700.0)).color(t.text));
+    body = body.child(
+        text(format!("Version {}", crate::sync::APP_VERSION)).font(TextStyle::new(14.0, 400.0)).color(t.text_secondary),
+    );
+    body = body.child(muted_text("Signed updates are not available in this build.", t));
+    body = body.child(el().h(12.0).a11y_hidden());
+    body = body.child(
+        row().w_full().gap(8.0).items_center()
+            .child(text("https://github.com/Foxyz1302/starsync").font(TextStyle::new(12.0, 400.0)).color(t.text).grow(1.0))
+            .child(
+                el().key("about-copy-link")
+                    .role("button")
+                    .label("Copy link".to_owned())
+                    .focusable(true)
+                    .px(8.0)
+                    .py(6.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.pasteboard.copy_text(tx, "https://github.com/Foxyz1302/starsync".to_owned(), Box::new(|s: &mut State, res, tx| {
+                            let text = if res.is_ok() { "Link copied" } else { "Couldn't copy the link" };
+                            s.show_toast_at(tx.clock(), text);
+                        }));
+                    })
+                    .child(icon_text(glyphs::COPY, 18.0, t.text_secondary)),
+            )
+            .child(action_button("about-source", "Source", false, t, dark, |s: &mut State, tx: &mut Tx| {
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = std::process::Command::new("xdg-open")
+                        .arg("https://github.com/Foxyz1302/starsync")
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = s;
+                    let _ = tx;
+                }
+                let _ = prim;
+            })),
+    );
+    body = body.child(setting_row(
+        "Open-source licenses",
+        Some("Starsync is open source (MIT); this lists what it is built on, with their licenses"),
+        action_button("open-source-licenses", "Show", false, t, dark, move |s: &mut State, _tx: &mut Tx| {
+            s.about_licenses_open = !s.about_licenses_open;
+        }),
+        None,
+        t,
+    ));
+    if s.about_licenses_open {
+        let mut licenses = col().key("licenses-block").w_full().gap(6.0).pt(4.0);
+        for entry in THIRD_PARTY_BRIEF {
+            licenses = licenses.child(muted_text(entry, t));
+        }
+        body = body.child(licenses);
+    }
+    body = body.child(muted_text(
+        "Player timeline and controls inspired by uosc by tomasklaen, LGPL-2.1 (github.com/tomasklaen/uosc).",
+        t,
+    ));
+    panel("about-panel", "About", t, body)
+}
+
+pub(crate) fn help_page(s: &State, t: &tok::Theme, dark: bool) -> El {
+    col().key("settings-help-page").w_full().gap(16.0)
+        .child(diagnostics_panel(s, t, dark))
+        .child(shortcuts_panel(s, t))
+        .child(about_panel(s, t, dark))
 }

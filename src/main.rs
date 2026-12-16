@@ -305,6 +305,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.fullscreen_applied = s.fullscreen;
         changed = true;
     }
+    let mut player_error_diag: Option<String> = None;
     if let Some(session) = &mut s.session {
         let scale = tx.scale();
         // Raw destination: the session fits its render size itself
@@ -321,8 +322,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // player error to the server; don't steal it here.
         if s.sync.is_none() {
             if let Some(error) = session.take_error() {
+                let diag_line = format!("player error: {error}");
                 s.error = Some(error);
                 status_dirty = true;
+                player_error_diag = Some(diag_line);
             }
         }
         s.paused = session.is_paused();
@@ -364,6 +367,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if !s.paused {
             tx.wake_after(Duration::from_millis(250));
         }
+    }
+    if let Some(line) = player_error_diag {
+        s.diag(&line);
     }
     // The open-time track pick re-applies once the list settles
     // (waitForTracks gate).
@@ -492,6 +498,20 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         let _ = status_dirty;
     }
+    // Connection-state changes land in the diagnostics ring.
+    {
+        let label = s
+            .sync
+            .as_ref()
+            .map(|side| side.conn.state().label())
+            .unwrap_or_default();
+        if label != s.last_conn_diag_label {
+            if !label.is_empty() && label != "closed" {
+                s.diag(&format!("connection: {label}"));
+            }
+            s.last_conn_diag_label = label;
+        }
+    }
     // Minimal-player state polls (countdown, start card, skip
     // announce, jellyfin neighbourhood) ride every frame.
     s.refresh_countdown(sync::now_ms());
@@ -520,6 +540,22 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if tx.text_focused() {
         return false;
+    }
+    // Anywhere keys (GUIDE "Keyboard shortcuts"): Ctrl+, opens the
+    // last-shown Settings page; Ctrl+Shift+B marks a problem.
+    if key.mods.ctrl && matches!(&key.key, rune::Key::Text(text) if text == ",") {
+        if !s.player_open() {
+            s.tab = state::ShellTab::Settings;
+            return true;
+        }
+        return false;
+    }
+    if key.mods.ctrl
+        && key.mods.shift
+        && matches!(&key.key, rune::Key::Text(text) if text.eq_ignore_ascii_case("b"))
+    {
+        s.mark_problem("", tx.clock());
+        return true;
     }
     // `/` focuses library search (the field's `Search  ( / )` hint).
     if matches!(&key.key, rune::Key::Text(text) if text == "/")
@@ -601,6 +637,26 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             let next = (s.volume - 5.0).clamp(0.0, 150.0);
             s.set_volume_to(next);
             true
+        }
+        // Ctrl+1…6 / Ctrl+0: shader presets (Dart player keys).
+        rune::Key::Text(text) if key.mods.ctrl && !key.mods.shift && !key.mods.alt => {
+            let preset = match text.as_str() {
+                "0" => Some(starsync_core::ShaderPreset::Off),
+                "1" => Some(starsync_core::ShaderPreset::A),
+                "2" => Some(starsync_core::ShaderPreset::B),
+                "3" => Some(starsync_core::ShaderPreset::C),
+                "4" => Some(starsync_core::ShaderPreset::Aa),
+                "5" => Some(starsync_core::ShaderPreset::Bb),
+                "6" => Some(starsync_core::ShaderPreset::Ca),
+                _ => None,
+            };
+            match preset {
+                Some(preset) => {
+                    s.set_shader_preset_live(preset, tx.clock());
+                    true
+                }
+                None => false,
+            }
         }
         rune::Key::Text(text) if text.chars().count() == 1 && !key.mods.cmd && !key.mods.ctrl && !key.mods.alt => {
             match text.chars().next().unwrap().to_ascii_lowercase() {
@@ -2773,6 +2829,83 @@ mod tests {
             s.preview_sfx("join");
         });
         assert!(rt.state.sfx_player.is_none(), "volume 0 plays nothing");
+    }
+
+    #[test]
+    fn help_page_mounts_marks_and_ctrl_shift_b_marks() {
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(State::default(), view::view, (1280.0, 2000.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        tap(&mut rt, "tab-settings");
+        tap(&mut rt, "settings-help");
+        frames(&mut rt, 2);
+        assert!(rt.find("diagnostics-panel").is_some(), "Something wrong? panel mounted");
+        assert!(rt.find("copy-diagnostics").is_some());
+        assert!(rt.find("mark-problem").is_some());
+        assert!(rt.find("open-logs-folder").is_some());
+        assert!(rt.find("share-diagnostics").is_some());
+        assert!(rt.find("shortcuts-panel").is_some());
+        assert!(rt.find("about-panel").is_some());
+        assert!(rt.find("open-source-licenses").is_some());
+        // Mark a problem with a note: ring line + toast, field clears.
+        rt.update(|s, _tx| s.diag_note = rune::TextEdit::new("the glitch at 12:03"));
+        tap(&mut rt, "mark-problem");
+        frames(&mut rt, 2);
+        assert!(rt.state.diag_ring.text().contains("*** PROBLEM MARKED: the glitch at 12:03 ***"));
+        assert_eq!(rt.state.diag_note.text, "");
+        assert_eq!(rt.state.toasts.current().map(|t| t.text.as_str()), Some("Problem marked"));
+        // Ctrl+Shift+B marks with no note.
+        let mut ev = rune::KeyEvent::from(rune::Key::Text("B".to_owned()));
+        ev.mods.ctrl = true;
+        ev.mods.shift = true;
+        rt.key(ev);
+        rt.frame(0.0);
+        assert!(rt.state.diag_ring.text().contains("*** PROBLEM MARKED ***"), "ctrl+shift+b marks");
+        // Licenses expand.
+        tap(&mut rt, "open-source-licenses");
+        frames(&mut rt, 2);
+        assert!(rt.find("licenses-block").is_some());
+    }
+
+    #[test]
+    fn diagnostics_text_redacts_passwords_tokens_and_invites() {
+        let mut s = State::default();
+        s.audio_flag = false;
+        s.settings.password = "hunter2secret".to_owned();
+        s.settings.host_secret = "serverpw-1234".to_owned();
+        s.settings.recents = vec![state::settings::Recent {
+            name: "Bob".to_owned(),
+            address: "example.org:9000".to_owned(),
+            password: "recentpw99".to_owned(),
+        }];
+        // A linked Jellyfin token rides the literal scrub too.
+        if let Some(store) = &s.jellyfin_accounts {
+            store.lock().unwrap().upsert(crate::jellyfin::JellyfinAccount {
+                server_id: "srv1".to_owned(),
+                server_name: "Home".to_owned(),
+                server_version: "10.11".to_owned(),
+                urls: vec!["http://jelly.example.com".to_owned()],
+                user_id: "u1".to_owned(),
+                user_name: "alice".to_owned(),
+                user_image_tag: None,
+                token: "jellytoken-777".to_owned(),
+                expired: false,
+            });
+        }
+        s.diag("connecting with password=hunter2secret and pw=hunter2secret");
+        s.diag("join starsync://example.org:9000/?pw=hunter2secret&name=Bob");
+        s.diag("token jellytoken-777 at /a/default/0123456789abcdef0123456789abcdef/x.png");
+        s.diag("server password is serverpw-1234, recent is recentpw99");
+        s.diag("plain line stays");
+        let text = s.diagnostics_text();
+        for secret in ["hunter2secret", "serverpw-1234", "recentpw99", "jellytoken-777", "0123456789abcdef0123456789abcdef"] {
+            assert!(!text.contains(secret), "diagnostics must not contain {secret}:\n{text}");
+        }
+        assert!(text.contains("plain line stays"));
+        assert!(text.contains("Starsync 0.1.0-rune"), "version header:\n{text}");
+        assert!(text.contains("--- recent log ---"));
     }
 
     /// An online state over a recording link: welcomed as m1, group

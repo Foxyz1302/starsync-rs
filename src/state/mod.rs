@@ -93,6 +93,7 @@ fn short_error(message: &str) -> String {
 }
 
 pub(crate) mod avatars;
+pub(crate) mod diag;
 pub(crate) mod sfx;
 pub(crate) mod files;
 pub(crate) mod health;
@@ -621,6 +622,16 @@ pub(crate) struct State {
     pub(crate) cookies_browser_open: bool,
     pub(crate) cookies_browser_pick: String,
     pub(crate) cookies_profile_text: TextEdit,
+    // -- diagnostics (Help & about) -------------------------------------
+    /// The recent-log ring behind Copy diagnostics (redacted at
+    /// push; fed by connection/sign-in/resolver/player error paths).
+    pub(crate) diag_ring: diag::DiagRing,
+    /// The Mark-a-problem note field.
+    pub(crate) diag_note: TextEdit,
+    /// The About licenses block is expanded.
+    pub(crate) about_licenses_open: bool,
+    /// Last connection label diagged (change detection in poll).
+    pub(crate) last_conn_diag_label: String,
 }
 
 impl Default for State {
@@ -820,6 +831,10 @@ impl Default for State {
             cookies_browser_open: false,
             cookies_browser_pick: String::new(),
             cookies_profile_text: TextEdit::new(""),
+            diag_ring: diag::DiagRing::new(),
+            diag_note: TextEdit::new(""),
+            about_licenses_open: false,
+            last_conn_diag_label: String::new(),
         }
     }
 }
@@ -1122,6 +1137,9 @@ impl State {
         side.conn
             .set_hello_profile(&self.hello_avatar(), Some(self.hello_color()));
         side.coord.set_auto_advance(self.settings.auto_advance);
+        if let Some(params) = side.conn.params() {
+            self.diag(&format!("connecting to {}:{} as {}", params.host, params.port, params.name));
+        }
         let now = crate::sync::now_ms();
         for intent in side.conn.begin(now) {
             apply_conn_intent(&mut side, intent);
@@ -2479,6 +2497,7 @@ impl State {
     }
 
     fn jf_flow_error(&mut self, message: &str, step: JfSignInStep) {
+        self.diag(&format!("jellyfin sign-in: {message}"));
         if let Some(flow) = &mut self.jf_flow {
             flow.error = Some(message.to_owned());
             flow.step = step;
@@ -3011,6 +3030,147 @@ impl State {
         }
     }
 
+    // -- diagnostics (Help & about) -------------------------------------
+
+    /// Every secret this build holds, for scrubbing log lines
+    /// (passwords, tokens, the client id rides `hello.client` —
+    /// covered by the name rules; literals here are belt-and-braces).
+    fn diag_secrets(&self) -> Vec<String> {
+        let mut secrets = vec![
+            self.settings.password.clone(),
+            self.settings.host_secret.clone(),
+        ];
+        for recent in &self.settings.recents {
+            secrets.push(recent.password.clone());
+        }
+        if let Some(side) = &self.sync {
+            if let Some(params) = side.conn.params() {
+                secrets.push(params.secret.clone());
+            }
+            secrets.push(side.conn.token().to_owned());
+        }
+        if let Some(store) = &self.jellyfin_accounts {
+            for account in lock(store).accounts() {
+                secrets.push(account.token.clone());
+            }
+        }
+        secrets
+    }
+
+    /// Append one redacted line to the diagnostics ring.
+    pub(crate) fn diag(&mut self, line: &str) {
+        let secrets = self.diag_secrets();
+        self.diag_ring.push(line, &secrets);
+    }
+
+    /// Mark a problem (Ctrl+Shift+B / Help & about): a starred line
+    /// in the ring at this moment, with the optional note.
+    pub(crate) fn mark_problem(&mut self, note: &str, now: f64) {
+        let note = note.trim();
+        if note.is_empty() {
+            self.diag("*** PROBLEM MARKED ***");
+        } else {
+            self.diag(&format!("*** PROBLEM MARKED: {note} ***"));
+        }
+        self.show_toast_at(now, "Problem marked");
+    }
+
+    /// The Copy-diagnostics text (Dart `diagnosticsText`, app_log.dart):
+    /// versions, then the recent ring, redacted as a whole. The
+    /// server-session-log half and on-disk log files are the 8b
+    /// diagnostics depth (flagged in the slice report).
+    pub(crate) fn diagnostics_text(&self) -> String {
+        let os = if cfg!(target_os = "linux") {
+            "linux"
+        } else if cfg!(target_os = "windows") {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "macos"
+        } else {
+            "unknown"
+        };
+        let mpv = match &self.session {
+            Some(session) => {
+                let hwdec = session.hwdec_current();
+                if hwdec.is_empty() {
+                    "no player yet".to_owned()
+                } else {
+                    format!("system libmpv (hwdec: {hwdec})")
+                }
+            }
+            None => "no player yet".to_owned(),
+        };
+        let cookies = if self.settings.ytdlp_cookies_file.trim().is_empty()
+            && self.settings.ytdlp_cookies_browser.trim().is_empty()
+        {
+            "none"
+        } else {
+            "set"
+        };
+        let ytdlp = match &self.ytdlp_version {
+            Some(version) => format!("{version}, cookies: {cookies}"),
+            None => format!("not ready, cookies: {cookies}"),
+        };
+        let log_dir = self
+            .settings
+            .dir()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "none (console only)".to_owned());
+        let mut text = format!(
+            "Starsync {}\nOS: {os}\nmpv: {mpv}\nyt-dlp: {ytdlp}\nLog: {log_dir}\n--- recent log ---\n{}",
+            crate::sync::APP_VERSION,
+            self.diag_ring.text()
+        );
+        text = diag::scrub_secrets(&text, &self.diag_secrets());
+        diag::redact_log(&text)
+    }
+
+    /// Copy diagnostics to the clipboard (toast on settle).
+    pub(crate) fn copy_diagnostics(&mut self, tx: &mut Tx) {
+        let text = self.diagnostics_text();
+        self.pasteboard.copy_text(
+            tx,
+            text,
+            Box::new(|s: &mut State, res, tx| {
+                let text = if res.is_ok() {
+                    "Diagnostics copied"
+                } else {
+                    "Couldn't copy the diagnostics"
+                };
+                s.show_toast_at(tx.clock(), text);
+            }),
+        );
+    }
+
+    /// Open the logs/data folder (Linux `xdg-open` the data dir;
+    /// elsewhere the path is copied with Dart's fallback words).
+    pub(crate) fn open_logs_folder(&mut self, tx: &mut Tx) {
+        let Some(dir) = self.settings.dir().map(|d| d.to_path_buf()) else {
+            return;
+        };
+        #[cfg(target_os = "linux")]
+        {
+            if std::process::Command::new("xdg-open")
+                .arg(&dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let path = dir.to_string_lossy().into_owned();
+        self.pasteboard.copy_text(
+            tx,
+            path,
+            Box::new(|s: &mut State, _res, tx| {
+                s.show_toast_at(tx.clock(), "Couldn't open it — folder path copied");
+            }),
+        );
+    }
+
     /// Land finished through-me probes (called from `poll`): a
     /// probed link goes up relayed (or direct when live, refused
     /// when nothing relayable or only pieces came back — pieces
@@ -3090,7 +3250,10 @@ impl State {
         for item in landed {
             match item {
                 Landed::Send(msgs) => self.send_msgs(msgs),
-                Landed::Note(note) => self.source_note = Some(note),
+                Landed::Note(note) => {
+                    self.diag(&format!("link probe: {note}"));
+                    self.source_note = Some(note);
+                }
             }
         }
     }
