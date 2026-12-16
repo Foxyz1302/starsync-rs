@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+mod jellyfin;
 mod media;
 mod state;
 mod sync;

@@ -1,0 +1,1697 @@
+//! Blocking Jellyfin REST client on ureq 3 (rustls + webpki-roots —
+//! the feature posture of `src/media/source.rs` and
+//! `docs/notes/2026-12-16-rust-libs-net.md`), plus the worker-thread
+//! service the app talks to. A port of Dart
+//! `packages/core/lib/src/jellyfin/client.dart` call shapes and
+//! `http.dart` transport behaviour:
+//!
+//! - Every request carries `Authorization: MediaBrowser Client=...,
+//!   Device=..., DeviceId=..., Version=...` (+ `Token=...` when
+//!   signed in) and `Accept: application/json` (client.dart:620-628);
+//!   unauthenticated calls still send the four client fields with no
+//!   token (client_info.dart:1-10 — Jellyfin 10.11 rejects a 400 on
+//!   sign-in without them).
+//! - A POST always carries a Content-Length, even an empty one
+//!   (http.dart:61-68: Jellyfin behind nginx 400s a body-less POST
+//!   without one).
+//! - Failures are `JellyfinException`s in Dart's words: HTTP errors
+//!   `'<METHOD> <path> -> <status> <body…>'` (body cut at 200 chars,
+//!   client.dart:630-632), non-JSON `'<METHOD> <path>: response is
+//!   not JSON'`, network errors `'<METHOD> <path>: <error>'`
+//!   (http.dart:73), and `'not signed in'` with status 401 for
+//!   token/user-scoped calls made anonymously.
+//! - Timeouts default to 20 s per stage (http.dart:48); the worker
+//!   jobs tighten them per Dart call sites (probe 6 s
+//!   session_media.dart:81, resolve 15 s :254, reports 10 s
+//!   progress.dart:204).
+//!
+//! TLS policy — mirrors Dart exactly, by evidence: Dart's transport
+//! is a plain `HttpClient()` (http.dart:49) with no `SecurityContext`
+//! override and no `onBadCertificate` callback anywhere in the
+//! Jellyfin or desktop-session code (searched 2026-12-17), i.e.
+//! system-root verification with hostname checks, self-signed
+//! certificates rejected. This client does the same with ureq's
+//! rustls + webpki-roots stack: a user-entered server with a
+//! self-signed cert fails the same way it does in the Flutter app.
+//! No danger-accept mode is offered; the tradeoff is that LAN
+//! self-signed Jellyfin servers need a real certificate (or http),
+//! in both apps alike.
+
+use std::io::Read as _;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use rune::Waker;
+use serde_json::{Map as JsonMap, Value};
+use starsync_core::jellyfin::links::{encode_query_component, normalize_server_url};
+use starsync_core::jellyfin::{filter, item_type, sort_by};
+use starsync_core::{
+    AuthResult, ImageRef, ImageType, ItemPage, ItemQuery, JellyfinClientInfo, JellyfinItem, JellyfinUser,
+    MediaSegment, MediaSource, PlaybackInfo, PlaybackReport, QuickConnectSession, ServerInfo, UserData,
+    episode_after, episode_before,
+};
+
+use super::progress::ReportKind;
+
+/// Fields requested for list items (client.dart:185-186).
+pub const LIST_FIELDS: &str =
+    "PrimaryImageAspectRatio,Overview,ChildCount,RecursiveItemCount,DateCreated,ProviderIds";
+/// Image params on list calls (client.dart:187-190).
+const IMAGE_PARAMS: &[(&str, &str)] = &[
+    ("enableImageTypes", "Primary,Backdrop,Thumb,Logo"),
+    ("imageTypeLimit", "1"),
+];
+
+/// A failed Jellyfin request (Dart `JellyfinException`, http.dart:7-17).
+/// `status` is `None` for network errors. The message never carries
+/// the access token (tokens ride the Authorization header and the
+/// `api_key` stream parameter, neither of which is logged here).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JellyfinError {
+    pub message: String,
+    pub status: Option<u16>,
+}
+
+impl JellyfinError {
+    pub fn new(message: impl Into<String>, status: Option<u16>) -> Self {
+        Self {
+            message: message.into(),
+            status,
+        }
+    }
+
+    pub fn not_signed_in() -> Self {
+        Self::new("not signed in", Some(401))
+    }
+
+    /// 401: the token is missing, expired or was revoked.
+    pub fn is_unauthorized(&self) -> bool {
+        self.status == Some(401)
+    }
+}
+
+impl std::fmt::Display for JellyfinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.status {
+            Some(status) => write!(f, "JellyfinException {status}: {}", self.message),
+            None => write!(f, "JellyfinException: {}", self.message),
+        }
+    }
+}
+
+impl std::error::Error for JellyfinError {}
+
+type JResult<T> = Result<T, JellyfinError>;
+
+fn agent_with_timeout(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(timeout))
+        .timeout_send_request(Some(timeout))
+        .timeout_recv_response(Some(timeout))
+        .timeout_recv_body(Some(timeout))
+        .max_redirects(5)
+        .http_status_as_error(false)
+        .user_agent("Starsync/0.1")
+        .build()
+        .new_agent()
+}
+
+/// Jellyfin REST client for one server and (once signed in) one user
+/// (client.dart:176-199). Synchronous: callers run it on worker
+/// threads (see [`JellyfinService`]); the browse API is ready for the
+/// library-shell slice to consume the same way.
+pub struct JellyfinClient {
+    /// Normalised server base URL, no trailing slash.
+    pub base_url: String,
+    pub client_info: JellyfinClientInfo,
+    pub access_token: Option<String>,
+    pub user_id: Option<String>,
+    agent: ureq::Agent,
+}
+
+impl JellyfinClient {
+    pub fn new(base_url: &str, client_info: JellyfinClientInfo) -> Self {
+        Self::with_auth(base_url, client_info, None, None, Duration::from_secs(20))
+    }
+
+    pub fn with_auth(
+        base_url: &str,
+        client_info: JellyfinClientInfo,
+        access_token: Option<String>,
+        user_id: Option<String>,
+        timeout: Duration,
+    ) -> Self {
+        let base = normalize_server_url(base_url)
+            .unwrap_or_else(|| base_url.trim_end_matches('/').to_owned());
+        Self {
+            base_url: base,
+            client_info,
+            access_token,
+            user_id,
+            agent: agent_with_timeout(timeout),
+        }
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.access_token.is_some() && self.user_id.is_some()
+    }
+
+    fn uid(&self) -> JResult<&str> {
+        self.user_id.as_deref().ok_or_else(JellyfinError::not_signed_in)
+    }
+
+    fn build_url(&self, path: &str, query: &[(String, String)]) -> String {
+        let mut url = format!("{}{}", self.base_url, path);
+        if !query.is_empty() {
+            let encoded: Vec<String> = query
+                .iter()
+                .map(|(k, v)| format!("{}={}", encode_query_component(k), encode_query_component(v)))
+                .collect();
+            url.push('?');
+            url.push_str(&encoded.join("&"));
+        }
+        url
+    }
+
+    /// One JSON request (client.dart `_json`, :612-640).
+    fn request_json(
+        &self,
+        method: &str,
+        path: &str,
+        query: &[(String, String)],
+        body: Option<&Value>,
+        auth: bool,
+    ) -> JResult<Value> {
+        let url = self.build_url(path, query);
+        let authorization = self.client_info.authorization_header(if auth {
+            self.access_token.as_deref()
+        } else {
+            None
+        });
+        let body_text = body.map(|b| serde_json::to_string(b).unwrap_or_default());
+        let result = match method {
+            "GET" => self
+                .agent
+                .get(&url)
+                .header("Authorization", &authorization)
+                .header("Accept", "application/json")
+                .call(),
+            "POST" => self
+                .agent
+                .post(&url)
+                .header("Authorization", &authorization)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                // Always a body, even empty: Content-Length rides
+                // along (http.dart:65-68).
+                .send(body_text.as_deref().unwrap_or("")),
+            "DELETE" => self
+                .agent
+                .delete(&url)
+                .header("Authorization", &authorization)
+                .header("Accept", "application/json")
+                .call(),
+            other => {
+                return Err(JellyfinError::new(format!("{other} {path}: unsupported method"), None));
+            }
+        };
+        let mut resp = result.map_err(|e| JellyfinError::new(format!("{method} {path}: {e}"), None))?;
+        let status = resp.status().as_u16();
+        let mut bytes = Vec::new();
+        let _ = resp.body_mut().as_reader().read_to_end(&mut bytes);
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if !(200..300).contains(&status) {
+            let detail: String = text.chars().take(200).collect();
+            let message = format!("{method} {path} -> {status} {detail}");
+            return Err(JellyfinError::new(message.trim(), Some(status)));
+        }
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text)
+            .map_err(|_| JellyfinError::new(format!("{method} {path}: response is not JSON"), Some(status)))
+    }
+
+    fn get_map(
+        &self,
+        method: &str,
+        path: &str,
+        query: &[(String, String)],
+        body: Option<&Value>,
+        auth: bool,
+    ) -> JResult<JsonMap<String, Value>> {
+        let value = self.request_json(method, path, query, body, auth)?;
+        Ok(match value {
+            Value::Object(map) => map,
+            _ => JsonMap::new(),
+        })
+    }
+
+    fn apply_auth(&mut self, result: AuthResult) -> AuthResult {
+        self.access_token = Some(result.access_token.clone());
+        self.user_id = Some(result.user.id.clone());
+        result
+    }
+
+    // ------------------------------------------------------------- server
+
+    /// `GET /System/Info/Public` (no auth) (client.dart:209-210).
+    pub fn public_info(&self) -> JResult<ServerInfo> {
+        Ok(ServerInfo::from_json(
+            &self.get_map("GET", "/System/Info/Public", &[], None, false)?,
+        ))
+    }
+
+    // --------------------------------------------------------------- auth
+
+    /// Whether the server has Quick Connect turned on
+    /// (client.dart:215-216).
+    pub fn quick_connect_enabled(&self) -> JResult<bool> {
+        Ok(self.request_json("GET", "/QuickConnect/Enabled", &[], None, false)? == Value::Bool(true))
+    }
+
+    /// `POST /QuickConnect/Initiate` (client.dart:222-223).
+    pub fn quick_connect_initiate(&mut self) -> JResult<QuickConnectSession> {
+        Ok(QuickConnectSession::from_json(
+            &self.get_map("POST", "/QuickConnect/Initiate", &[], None, false)?,
+        ))
+    }
+
+    /// `GET /QuickConnect/Connect?secret=` (client.dart:227-229).
+    pub fn quick_connect_check(&self, secret: &str) -> JResult<QuickConnectSession> {
+        Ok(QuickConnectSession::from_json(&self.get_map(
+            "GET",
+            "/QuickConnect/Connect",
+            &[("secret".to_owned(), secret.to_owned())],
+            None,
+            false,
+        )?))
+    }
+
+    /// `POST /Users/AuthenticateWithQuickConnect` (client.dart:233-236).
+    pub fn authenticate_with_quick_connect(&mut self, secret: &str) -> JResult<AuthResult> {
+        let body = serde_json::json!({"Secret": secret});
+        let result = AuthResult::from_json(
+            &self.get_map("POST", "/Users/AuthenticateWithQuickConnect", &[], Some(&body), false)?,
+        );
+        Ok(self.apply_auth(result))
+    }
+
+    /// `POST /Users/AuthenticateByName` (client.dart:262-265). Wrong
+    /// credentials give a 401 error.
+    pub fn authenticate_by_name(&mut self, username: &str, password: &str) -> JResult<AuthResult> {
+        let body = serde_json::json!({"Username": username, "Pw": password});
+        let result = AuthResult::from_json(
+            &self.get_map("POST", "/Users/AuthenticateByName", &[], Some(&body), false)?,
+        );
+        Ok(self.apply_auth(result))
+    }
+
+    /// `GET /Users/Me` (client.dart:268-272).
+    pub fn current_user(&mut self) -> JResult<JellyfinUser> {
+        let user = JellyfinUser::from_json(&self.get_map("GET", "/Users/Me", &[], None, true)?);
+        self.user_id = Some(user.id.clone());
+        Ok(user)
+    }
+
+    /// Checks a saved token: the user, or `None` on 401; other
+    /// failures throw (client.dart:277-284).
+    pub fn validate_token(&mut self) -> JResult<Option<JellyfinUser>> {
+        match self.current_user() {
+            Ok(user) => Ok(Some(user)),
+            Err(e) if e.is_unauthorized() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `POST /Sessions/Logout`: revokes the token server-side, then
+    /// forgets it locally either way (client.dart:287-294).
+    pub fn logout(&mut self) -> JResult<()> {
+        let result = self.request_json("POST", "/Sessions/Logout", &[], None, true);
+        self.access_token = None;
+        self.user_id = None;
+        result.map(|_| ())
+    }
+
+    // ----------------------------------------------------------- browsing
+
+    fn page_items(&self, value: &Value) -> Vec<JellyfinItem> {
+        match value.as_object() {
+            Some(map) => ItemPage::from_json(map).items,
+            None => Vec::new(),
+        }
+    }
+
+    /// The user's libraries (`GET /UserViews`) (client.dart:306-307).
+    pub fn user_views(&self) -> JResult<Vec<JellyfinItem>> {
+        let uid = self.uid()?.to_owned();
+        Ok(self.page_items(&self.request_json("GET", "/UserViews", &[("userId".into(), uid)], None, true)?))
+    }
+
+    /// Continue Watching (client.dart:310-318).
+    pub fn resume(&self, limit: i64, parent_id: Option<&str>) -> JResult<Vec<JellyfinItem>> {
+        let uid = self.uid()?.to_owned();
+        let mut query: Vec<(String, String)> = vec![
+            ("userId".into(), uid),
+            ("mediaTypes".into(), "Video".into()),
+            ("limit".into(), limit.to_string()),
+        ];
+        if let Some(parent) = parent_id {
+            query.push(("parentId".into(), parent.to_owned()));
+        }
+        query.push(("fields".into(), LIST_FIELDS.into()));
+        query.extend(IMAGE_PARAMS.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        Ok(self.page_items(&self.request_json("GET", "/UserItems/Resume", &query, None, true)?))
+    }
+
+    /// Next Up (client.dart:323-337).
+    pub fn next_up(
+        &self,
+        limit: i64,
+        series_id: Option<&str>,
+        parent_id: Option<&str>,
+        enable_resumable: bool,
+    ) -> JResult<Vec<JellyfinItem>> {
+        let uid = self.uid()?.to_owned();
+        let mut query: Vec<(String, String)> = vec![
+            ("userId".into(), uid),
+            ("limit".into(), limit.to_string()),
+        ];
+        if let Some(series) = series_id {
+            query.push(("seriesId".into(), series.to_owned()));
+        }
+        if let Some(parent) = parent_id {
+            query.push(("parentId".into(), parent.to_owned()));
+        }
+        query.push(("enableResumable".into(), enable_resumable.to_string()));
+        query.push(("fields".into(), LIST_FIELDS.into()));
+        query.extend(IMAGE_PARAMS.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        Ok(self.page_items(&self.request_json("GET", "/Shows/NextUp", &query, None, true)?))
+    }
+
+    /// Recently added in one library (client.dart:341-354).
+    pub fn latest(&self, parent_id: &str, limit: i64, group_items: bool) -> JResult<Vec<JellyfinItem>> {
+        let uid = self.uid()?.to_owned();
+        let mut query: Vec<(String, String)> = vec![
+            ("userId".into(), uid),
+            ("parentId".into(), parent_id.to_owned()),
+            ("limit".into(), limit.to_string()),
+            ("groupItems".into(), group_items.to_string()),
+            ("fields".into(), LIST_FIELDS.into()),
+        ];
+        query.extend(IMAGE_PARAMS.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let value = self.request_json("GET", "/Items/Latest", &query, None, true)?;
+        Ok(match &value {
+            Value::Array(list) => list
+                .iter()
+                .filter_map(Value::as_object)
+                .map(JellyfinItem::from_json)
+                .collect(),
+            _ => Vec::new(),
+        })
+    }
+
+    /// Episodes and movies the user finished, most recently played
+    /// first (client.dart:360-370).
+    pub fn recently_played(&self, limit: i64) -> JResult<Vec<JellyfinItem>> {
+        let query = ItemQuery {
+            include_item_types: vec![item_type::EPISODE.into(), item_type::MOVIE.into()],
+            recursive: true,
+            filters: vec![filter::IS_PLAYED.into()],
+            sort_by: vec![sort_by::DATE_PLAYED.into()],
+            descending: true,
+            limit: Some(limit),
+            ..ItemQuery::default()
+        };
+        Ok(self.items(&query)?.items)
+    }
+
+    /// A page of library items (client.dart:373-392).
+    pub fn items(&self, q: &ItemQuery) -> JResult<ItemPage> {
+        let uid = self.uid()?.to_owned();
+        let mut query: Vec<(String, String)> = vec![("userId".into(), uid)];
+        if let Some(parent) = &q.parent_id {
+            query.push(("parentId".into(), parent.clone()));
+        }
+        if !q.include_item_types.is_empty() {
+            query.push(("includeItemTypes".into(), q.include_item_types.join(",")));
+        }
+        query.push(("recursive".into(), q.recursive.to_string()));
+        if let Some(term) = &q.search_term {
+            if !term.is_empty() {
+                query.push(("searchTerm".into(), term.clone()));
+            }
+        }
+        if !q.sort_by.is_empty() {
+            query.push(("sortBy".into(), q.sort_by.join(",")));
+        }
+        query.push((
+            "sortOrder".into(),
+            if q.descending { "Descending" } else { "Ascending" }.into(),
+        ));
+        if !q.filters.is_empty() {
+            query.push(("filters".into(), q.filters.join(",")));
+        }
+        query.push(("startIndex".into(), q.start_index.to_string()));
+        if let Some(limit) = q.limit {
+            query.push(("limit".into(), limit.to_string()));
+        }
+        query.push(("enableTotalRecordCount".into(), "true".into()));
+        query.push(("fields".into(), LIST_FIELDS.into()));
+        query.extend(IMAGE_PARAMS.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let page = ItemPage::from_json(&self.get_map("GET", "/Items", &query, None, true)?);
+        // Jellyfin echoes StartIndex; older servers omit it — the
+        // query's own start wins (client.dart:389-391).
+        Ok(ItemPage {
+            start_index: q.start_index,
+            ..page
+        })
+    }
+
+    /// Every series in the user's libraries, light (client.dart:397-405).
+    pub fn all_series(&self) -> JResult<Vec<JellyfinItem>> {
+        let uid = self.uid()?.to_owned();
+        let query = vec![
+            ("userId".into(), uid),
+            ("includeItemTypes".into(), item_type::SERIES.into()),
+            ("recursive".into(), "true".into()),
+            ("fields".into(), "ProviderIds,OriginalTitle".into()),
+            ("enableImages".into(), "false".into()),
+            ("enableUserData".into(), "false".into()),
+        ];
+        Ok(self.page_items(&self.request_json("GET", "/Items", &query, None, true)?))
+    }
+
+    /// Search movies, series and episodes by name (client.dart:408-423).
+    pub fn search(&self, term: &str, limit: i64, types: &[&str]) -> JResult<Vec<JellyfinItem>> {
+        let query = ItemQuery {
+            search_term: Some(term.to_owned()),
+            recursive: true,
+            include_item_types: types.iter().map(|t| t.to_string()).collect(),
+            limit: Some(limit),
+            ..ItemQuery::default()
+        };
+        Ok(self.items(&query)?.items)
+    }
+
+    /// Full item (detail page) (client.dart:426-427).
+    pub fn item(&self, item_id: &str) -> JResult<JellyfinItem> {
+        let uid = self.uid()?.to_owned();
+        Ok(JellyfinItem::from_json(&self.get_map(
+            "GET",
+            &format!("/Items/{item_id}"),
+            &[("userId".into(), uid)],
+            None,
+            true,
+        )?))
+    }
+
+    /// Seasons of a series, with user data (client.dart:430-436).
+    pub fn seasons(&self, series_id: &str) -> JResult<Vec<JellyfinItem>> {
+        let uid = self.uid()?.to_owned();
+        let mut query: Vec<(String, String)> = vec![
+            ("userId".into(), uid),
+            ("enableUserData".into(), "true".into()),
+            ("fields".into(), LIST_FIELDS.into()),
+        ];
+        query.extend(IMAGE_PARAMS.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        Ok(self.page_items(&self.request_json(
+            "GET",
+            &format!("/Shows/{series_id}/Seasons"),
+            &query,
+            None,
+            true,
+        )?))
+    }
+
+    /// Episodes of a series in airing order (client.dart:441-450).
+    pub fn episodes(
+        &self,
+        series_id: &str,
+        season_id: Option<&str>,
+        with_media_streams: bool,
+    ) -> JResult<Vec<JellyfinItem>> {
+        let uid = self.uid()?.to_owned();
+        let mut query: Vec<(String, String)> = vec![("userId".into(), uid)];
+        if let Some(season) = season_id {
+            query.push(("seasonId".into(), season.to_owned()));
+        }
+        query.push(("isMissing".into(), "false".into()));
+        query.push(("enableUserData".into(), "true".into()));
+        let fields = if with_media_streams {
+            format!("{LIST_FIELDS},MediaStreams")
+        } else {
+            LIST_FIELDS.to_owned()
+        };
+        query.push(("fields".into(), fields));
+        query.extend(IMAGE_PARAMS.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        Ok(self.page_items(&self.request_json(
+            "GET",
+            &format!("/Shows/{series_id}/Episodes"),
+            &query,
+            None,
+            true,
+        )?))
+    }
+
+    /// The episode after [episode] in its series, or `None` for the
+    /// last one (client.dart:454-459).
+    pub fn next_episode(&self, episode: &JellyfinItem, with_media_streams: bool) -> JResult<Option<JellyfinItem>> {
+        let Some(series_id) = &episode.series_id else {
+            return Ok(None);
+        };
+        let list = self.episodes(series_id, None, with_media_streams)?;
+        Ok(episode_after(&list, &episode.id).cloned())
+    }
+
+    /// The episodes before and after [episode] (client.dart:463-469).
+    pub fn adjacent_episodes(&self, episode: &JellyfinItem) -> JResult<(Option<JellyfinItem>, Option<JellyfinItem>)> {
+        let Some(series_id) = &episode.series_id else {
+            return Ok((None, None));
+        };
+        let list = self.episodes(series_id, None, false)?;
+        Ok((
+            episode_before(&list, &episode.id).cloned(),
+            episode_after(&list, &episode.id).cloned(),
+        ))
+    }
+
+    // -------------------------------------------------------------- images
+
+    /// Image URL for caching and display; images need no token
+    /// (client.dart:476-484).
+    pub fn image_url(&self, image_ref: &ImageRef, max_width: Option<i64>, max_height: Option<i64>, quality: i64) -> String {
+        let idx = if image_ref.image_type == ImageType::Backdrop {
+            format!("/{}", image_ref.index)
+        } else {
+            String::new()
+        };
+        let mut query: Vec<(String, String)> = vec![("tag".into(), image_ref.tag.clone())];
+        if let Some(w) = max_width {
+            query.push(("maxWidth".into(), w.to_string()));
+        }
+        if let Some(h) = max_height {
+            query.push(("maxHeight".into(), h.to_string()));
+        }
+        query.push(("quality".into(), quality.to_string()));
+        self.build_url(
+            &format!("/Items/{}/Images/{}{}", image_ref.item_id, image_ref.image_type.api_name(), idx),
+            &query,
+        )
+    }
+
+    /// User avatar URL, or `None` if the user has none
+    /// (client.dart:487-489).
+    pub fn user_image_url(&self, user: &JellyfinUser) -> Option<String> {
+        let tag = user.primary_image_tag.as_ref()?;
+        Some(self.build_url(
+            &format!("/Users/{}/Images/Primary", user.id),
+            &[("tag".into(), tag.clone()), ("maxWidth".into(), "96".into())],
+        ))
+    }
+
+    // ------------------------------------------------------------ playback
+
+    /// `POST /Items/{id}/PlaybackInfo` asking for direct play only
+    /// (client.dart:496-506).
+    pub fn playback_info(&self, item_id: &str, media_source_id: Option<&str>) -> JResult<PlaybackInfo> {
+        let uid = self.uid()?.to_owned();
+        let mut query = vec![("userId".to_owned(), uid.clone())];
+        let mut body = serde_json::json!({
+            "UserId": uid,
+            "EnableDirectPlay": true,
+            "EnableDirectStream": true,
+            "EnableTranscoding": false,
+        });
+        if let Some(source) = media_source_id {
+            query.push(("mediaSourceId".into(), source.to_owned()));
+            body["MediaSourceId"] = Value::String(source.to_owned());
+        }
+        Ok(PlaybackInfo::from_json(&self.get_map(
+            "POST",
+            &format!("/Items/{item_id}/PlaybackInfo"),
+            &query,
+            Some(&body),
+            true,
+        )?))
+    }
+
+    /// The original file, byte-range capable, for mpv WITHOUT the
+    /// token: `/Videos/{id}/stream?static=true&mediaSourceId=...`
+    /// (client.dart:517-521). Send this to the relay/server; add the
+    /// token with [`Self::authorize_url`] (or [`Self::stream_url`])
+    /// for our own player. The token must never be logged.
+    pub fn shareable_stream_url(&self, item_id: &str, media_source_id: Option<&str>) -> String {
+        self.build_url(
+            &format!("/Videos/{item_id}/stream"),
+            &[
+                ("static".into(), "true".into()),
+                ("mediaSourceId".into(), media_source_id.unwrap_or(item_id).to_owned()),
+            ],
+        )
+    }
+
+    /// [url] plus this client's token as `api_key` (replacing any
+    /// present) (client.dart:524-528).
+    pub fn authorize_url(&self, url: &str) -> JResult<String> {
+        let token = self.access_token.as_deref().ok_or_else(JellyfinError::not_signed_in)?;
+        let (base, query) = match url.split_once('?') {
+            Some((base, query)) => (base, query),
+            None => (url, ""),
+        };
+        let kept: Vec<&str> = query
+            .split('&')
+            .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some("api_key"))
+            .collect();
+        let mut out = format!("{base}?");
+        if !kept.is_empty() {
+            out.push_str(&kept.join("&"));
+            out.push('&');
+        }
+        out.push_str(&format!("api_key={}", encode_query_component(token)));
+        Ok(out)
+    }
+
+    /// [`Self::shareable_stream_url`] with this client's `api_key`
+    /// (client.dart:512-513). The token is in the URL: do not log or
+    /// share it. (Dart's own playback passes the token in an
+    /// `Authorization` http-header instead, session_media.dart:282-283;
+    /// mpv's `http-header-fields` cannot carry that header's commas
+    /// through mpv-session's header filter, so this port puts the
+    /// token in the URL like Dart's `streamUrl` does — a documented
+    /// divergence; the server sees the same authentication.)
+    pub fn stream_url(&self, item_id: &str, media_source_id: Option<&str>) -> JResult<String> {
+        let shareable = self.shareable_stream_url(item_id, media_source_id);
+        self.authorize_url(&shareable)
+    }
+
+    /// Headers that authenticate a request without a token in the URL
+    /// (client.dart:531-532).
+    pub fn auth_headers(&self) -> Vec<(String, String)> {
+        vec![(
+            "Authorization".to_owned(),
+            self.client_info.authorization_header(self.access_token.as_deref()),
+        )]
+    }
+
+    /// `GET /MediaSegments/{itemId}` (client.dart:538-553): ranges
+    /// in start order; empty on servers without the endpoint (404).
+    pub fn media_segments(&self, item_id: &str) -> JResult<Vec<MediaSegment>> {
+        let value = match self.request_json("GET", &format!("/MediaSegments/{item_id}"), &[], None, true) {
+            Ok(value) => value,
+            Err(e) if e.status == Some(404) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut segments: Vec<MediaSegment> = match value.as_object().and_then(|m| m.get("Items")) {
+            Some(Value::Array(list)) => list
+                .iter()
+                .filter_map(Value::as_object)
+                .map(MediaSegment::from_json)
+                .collect(),
+            _ => Vec::new(),
+        };
+        segments.sort_by_key(|s| s.start_ticks);
+        Ok(segments)
+    }
+
+    // ------------------------------------------------------------ progress
+
+    /// `POST /Sessions/Playing` (client.dart:560-561).
+    pub fn report_playback_start(&self, report: &PlaybackReport) -> JResult<()> {
+        self.request_json("POST", "/Sessions/Playing", &[], Some(&report.to_progress_json()), true)
+            .map(|_| ())
+    }
+
+    /// `POST /Sessions/Playing/Progress` (client.dart:567-568).
+    pub fn report_playback_progress(&self, report: &PlaybackReport) -> JResult<()> {
+        self.request_json("POST", "/Sessions/Playing/Progress", &[], Some(&report.to_progress_json()), true)
+            .map(|_| ())
+    }
+
+    /// `POST /Sessions/Playing/Stopped` (client.dart:575-576).
+    pub fn report_playback_stopped(&self, report: &PlaybackReport) -> JResult<()> {
+        self.request_json("POST", "/Sessions/Playing/Stopped", &[], Some(&report.to_stopped_json()), true)
+            .map(|_| ())
+    }
+
+    /// The user's state for one item (client.dart:579-580).
+    pub fn user_data(&self, item_id: &str) -> JResult<UserData> {
+        let uid = self.uid()?.to_owned();
+        Ok(UserData::from_json(&self.get_map(
+            "GET",
+            &format!("/UserItems/{item_id}/UserData"),
+            &[("userId".into(), uid)],
+            None,
+            true,
+        )?))
+    }
+
+    /// Marks an item watched (client.dart:583-584).
+    pub fn mark_played(&self, item_id: &str) -> JResult<UserData> {
+        let uid = self.uid()?.to_owned();
+        Ok(UserData::from_json(&self.get_map(
+            "POST",
+            &format!("/UserPlayedItems/{item_id}"),
+            &[("userId".into(), uid)],
+            None,
+            true,
+        )?))
+    }
+
+    /// Marks an item unwatched (client.dart:588-589).
+    pub fn mark_unplayed(&self, item_id: &str) -> JResult<UserData> {
+        let uid = self.uid()?.to_owned();
+        Ok(UserData::from_json(&self.get_map(
+            "DELETE",
+            &format!("/UserPlayedItems/{item_id}"),
+            &[("userId".into(), uid)],
+            None,
+            true,
+        )?))
+    }
+
+    /// Sets the resume position without a playback session
+    /// (client.dart:592-594).
+    pub fn set_resume_position(&self, item_id: &str, position_ticks: i64) -> JResult<()> {
+        let uid = self.uid()?.to_owned();
+        let body = serde_json::json!({"PlaybackPositionTicks": position_ticks});
+        self.request_json(
+            "POST",
+            &format!("/UserItems/{item_id}/UserData"),
+            &[("userId".into(), uid)],
+            Some(&body),
+            true,
+        )
+        .map(|_| ())
+    }
+
+    /// Removes the item from Continue Watching (client.dart:597).
+    pub fn clear_resume_position(&self, item_id: &str) -> JResult<()> {
+        self.set_resume_position(item_id, 0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The worker service. One thread runs blocking ureq jobs FIFO (the
+// progress reporter's chain semantics fall out of the ordering);
+// results land on per-kind channels the app drains without blocking,
+// waking the UI through the Rune Waker as they arrive — the same
+// shape as the yt-dlp resolver (src/media/ytdlp.rs).
+
+/// A snapshot of one linked account for worker jobs. Carries the
+/// token — never logged, redacted in `Debug`.
+#[derive(Clone)]
+pub struct AccountSnap {
+    pub server_id: String,
+    pub base_url: String,
+    pub token: String,
+    pub user_id: String,
+    pub client_info: JellyfinClientInfo,
+}
+
+impl std::fmt::Debug for AccountSnap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountSnap")
+            .field("server_id", &self.server_id)
+            .field("base_url", &self.base_url)
+            .field("token", &"<redacted>")
+            .field("user_id", &self.user_id)
+            .field("client_info", &self.client_info)
+            .finish()
+    }
+}
+
+/// What a finished resolve learned (Dart `OwnPlay` fields the player
+/// and the progress reporter need, session_media.dart:191-212).
+#[derive(Debug, Clone)]
+pub struct ResolvedOwn {
+    pub play_session_id: String,
+    pub source: MediaSource,
+    /// Full item (series, episode numbers); `None` if that call failed.
+    pub item: Option<JellyfinItem>,
+    /// Resume/played state before this open; `None` if that call failed.
+    pub user_data: Option<UserData>,
+    /// Direct stream URL with this account's `api_key`.
+    pub stream_url: String,
+}
+
+/// A finished authentication (sign-in or startup validate).
+pub enum AuthEvent {
+    Authenticated {
+        id: u64,
+        result: Result<AuthDone, JellyfinError>,
+    },
+    Validated {
+        server_id: String,
+        result: Result<ValidateDone, JellyfinError>,
+    },
+}
+
+pub struct AuthDone {
+    /// The normalised base URL the sign-in went through.
+    pub base_url: String,
+    pub server: ServerInfo,
+    pub auth: AuthResult,
+}
+
+pub struct ValidateDone {
+    /// The URL that answered, when the token was accepted.
+    pub url_used: Option<String>,
+    /// `None` = the server said 401 (expired).
+    pub user: Option<JellyfinUser>,
+}
+
+pub enum ResolveEvent {
+    Resolved {
+        generation: u64,
+        result: Result<ResolvedOwn, JellyfinError>,
+    },
+}
+
+pub enum ReportEvent {
+    Done {
+        kind: ReportKind,
+        server_id: String,
+        result: Result<(), JellyfinError>,
+    },
+}
+
+enum Job {
+    Authenticate {
+        id: u64,
+        base_url: String,
+        username: String,
+        password: String,
+        info: JellyfinClientInfo,
+    },
+    Validate {
+        server_id: String,
+        urls: Vec<String>,
+        token: String,
+        user_id: String,
+        info: JellyfinClientInfo,
+    },
+    ProbePublic {
+        generation: u64,
+        base_url: String,
+        info: JellyfinClientInfo,
+    },
+    ResolveOwn {
+        generation: u64,
+        account: AccountSnap,
+        item_id: String,
+        media_source_id: Option<String>,
+    },
+    Report {
+        account: AccountSnap,
+        kind: ReportKind,
+        report: PlaybackReport,
+    },
+}
+
+struct Inner {
+    cmd_tx: Mutex<Option<mpsc::Sender<Job>>>,
+    auth_rx: Mutex<mpsc::Receiver<AuthEvent>>,
+    probe_rx: Mutex<mpsc::Receiver<(u64, Result<ServerInfo, JellyfinError>)>>,
+    resolve_rx: Mutex<mpsc::Receiver<ResolveEvent>>,
+    report_rx: Mutex<mpsc::Receiver<ReportEvent>>,
+    shutdown: Arc<AtomicBool>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// The app's Jellyfin worker: blocking HTTP off the UI thread, FIFO.
+/// Cloneable (shared into the player sink); dropping the last clone
+/// joins the thread.
+#[derive(Clone)]
+pub struct JellyfinService {
+    inner: Arc<Inner>,
+}
+
+impl JellyfinService {
+    pub fn new(waker: Waker) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Job>();
+        let (auth_tx, auth_rx) = mpsc::channel::<AuthEvent>();
+        let (probe_tx, probe_rx) = mpsc::channel::<(u64, Result<ServerInfo, JellyfinError>)>();
+        let (resolve_tx, resolve_rx) = mpsc::channel::<ResolveEvent>();
+        let (report_tx, report_rx) = mpsc::channel::<ReportEvent>();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = Arc::clone(&shutdown);
+        let join = std::thread::Builder::new()
+            .name("starsync-jellyfin".to_owned())
+            .spawn(move || {
+                worker_loop(
+                    cmd_rx,
+                    JobOut {
+                        auth_tx,
+                        probe_tx,
+                        resolve_tx,
+                        report_tx,
+                    },
+                    waker,
+                    thread_shutdown,
+                )
+            })
+            .ok();
+        Self {
+            inner: Arc::new(Inner {
+                cmd_tx: Mutex::new((join.is_some()).then_some(cmd_tx)),
+                auth_rx: Mutex::new(auth_rx),
+                probe_rx: Mutex::new(probe_rx),
+                resolve_rx: Mutex::new(resolve_rx),
+                report_rx: Mutex::new(report_rx),
+                shutdown,
+                join: Mutex::new(join),
+            }),
+        }
+    }
+
+    fn send(&self, job: Job) -> bool {
+        let guard = self.inner.cmd_tx.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            Some(tx) => tx.send(job).is_ok(),
+            None => false,
+        }
+    }
+
+    /// `POST /Users/AuthenticateByName` (+ best-effort public info
+    /// for the account's server name/version), off-thread.
+    pub fn start_authenticate(&self, id: u64, base_url: &str, username: &str, password: &str, info: JellyfinClientInfo) {
+        let _ = self.send(Job::Authenticate {
+            id,
+            base_url: base_url.to_owned(),
+            username: username.to_owned(),
+            password: password.to_owned(),
+            info,
+        });
+    }
+
+    /// Validate a saved token against each known URL in order
+    /// (Dart `validate`, accounts.dart:334-369).
+    pub fn start_validate(&self, server_id: &str, urls: &[String], token: &str, user_id: &str, info: JellyfinClientInfo) {
+        let _ = self.send(Job::Validate {
+            server_id: server_id.to_owned(),
+            urls: urls.to_vec(),
+            token: token.to_owned(),
+            user_id: user_id.to_owned(),
+            info,
+        });
+    }
+
+    /// Probe `/System/Info/Public` for a pasted link's ServerId
+    /// (6 s, mediaForLink's timeout).
+    pub fn start_probe(&self, generation: u64, base_url: &str, info: JellyfinClientInfo) {
+        let _ = self.send(Job::ProbePublic {
+            generation,
+            base_url: base_url.to_owned(),
+            info,
+        });
+    }
+
+    /// Resolve a ref with [account] (PlaybackInfo + item + user
+    /// data, 15 s stages — resolveJellyfinRef's timeout).
+    pub fn start_resolve(&self, generation: u64, account: AccountSnap, item_id: &str, media_source_id: Option<&str>) {
+        let _ = self.send(Job::ResolveOwn {
+            generation,
+            account,
+            item_id: item_id.to_owned(),
+            media_source_id: media_source_id.map(str::to_owned),
+        });
+    }
+
+    /// Queue one progress report (Playing/Progress/Stopped/mark/
+    /// clear). FIFO with every other job, so a Stopped queued before
+    /// a later resolve still goes out first.
+    pub fn enqueue_report(&self, account: AccountSnap, kind: ReportKind, report: PlaybackReport) {
+        let _ = self.send(Job::Report {
+            account,
+            kind,
+            report,
+        });
+    }
+
+    pub fn poll_auth(&self) -> Vec<AuthEvent> {
+        drain(&self.inner.auth_rx)
+    }
+
+    pub fn poll_probes(&self) -> Vec<(u64, Result<ServerInfo, JellyfinError>)> {
+        drain(&self.inner.probe_rx)
+    }
+
+    pub fn poll_resolves(&self) -> Vec<ResolveEvent> {
+        drain(&self.inner.resolve_rx)
+    }
+
+    pub fn poll_reports(&self) -> Vec<ReportEvent> {
+        drain(&self.inner.report_rx)
+    }
+}
+
+impl Drop for JellyfinService {
+    fn drop(&mut self) {
+        // Only the last clone stops the thread; Arc strong-count
+        // check via the inner: if others live, they keep the worker.
+        if Arc::strong_count(&self.inner) == 1 {
+            self.inner.shutdown.store(true, Ordering::Release);
+            if let Ok(mut tx) = self.inner.cmd_tx.lock() {
+                tx.take();
+            }
+            if let Ok(mut join) = self.inner.join.lock() {
+                if let Some(join) = join.take() {
+                    let _ = join.join();
+                }
+            }
+        }
+    }
+}
+
+fn drain<T>(rx: &Mutex<mpsc::Receiver<T>>) -> Vec<T> {
+    let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    while let Ok(item) = guard.try_recv() {
+        out.push(item);
+    }
+    out
+}
+
+struct JobOut {
+    auth_tx: mpsc::Sender<AuthEvent>,
+    probe_tx: mpsc::Sender<(u64, Result<ServerInfo, JellyfinError>)>,
+    resolve_tx: mpsc::Sender<ResolveEvent>,
+    report_tx: mpsc::Sender<ReportEvent>,
+}
+
+fn worker_loop(cmd_rx: mpsc::Receiver<Job>, out: JobOut, waker: Waker, shutdown: Arc<AtomicBool>) {
+    while !shutdown.load(Ordering::Acquire) {
+        match cmd_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(job) => {
+                run_job(job, &out);
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                waker();
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn run_job(job: Job, out: &JobOut) {
+    match job {
+        Job::Authenticate {
+            id,
+            base_url,
+            username,
+            password,
+            info,
+        } => {
+            let result = (|| {
+                let mut client = JellyfinClient::new(&base_url, info);
+                let auth = client.authenticate_by_name(&username, &password)?;
+                // Best effort: a sign-in that worked stores fewer
+                // pretty fields if the probe then fails.
+                let server = client.public_info().unwrap_or_default();
+                Ok(AuthDone {
+                    base_url: client.base_url.clone(),
+                    server,
+                    auth,
+                })
+            })();
+            let _ = out.auth_tx.send(AuthEvent::Authenticated { id, result });
+        }
+        Job::Validate {
+            server_id,
+            urls,
+            token,
+            user_id,
+            info,
+        } => {
+            let result = run_validate(&server_id, &urls, &token, &user_id, info);
+            let _ = out.auth_tx.send(AuthEvent::Validated { server_id, result });
+        }
+        Job::ProbePublic {
+            generation,
+            base_url,
+            info,
+        } => {
+            let client = JellyfinClient::with_auth(&base_url, info, None, None, Duration::from_secs(6));
+            let result = client.public_info();
+            let _ = out.probe_tx.send((generation, result));
+        }
+        Job::ResolveOwn {
+            generation,
+            account,
+            item_id,
+            media_source_id,
+        } => {
+            let result = run_resolve(&account, &item_id, media_source_id.as_deref());
+            let _ = out.resolve_tx.send(ResolveEvent::Resolved { generation, result });
+        }
+        Job::Report {
+            account,
+            kind,
+            report,
+        } => {
+            let result = run_report(&account, kind, &report);
+            let _ = out.report_tx.send(ReportEvent::Done {
+                kind,
+                server_id: account.server_id.clone(),
+                result,
+            });
+        }
+    }
+}
+
+fn run_validate(
+    server_id: &str,
+    urls: &[String],
+    token: &str,
+    user_id: &str,
+    info: JellyfinClientInfo,
+) -> JResult<ValidateDone> {
+    let _ = server_id;
+    let mut last_error: Option<JellyfinError> = None;
+    for url in urls {
+        let mut client = JellyfinClient::with_auth(
+            url,
+            info.clone(),
+            Some(token.to_owned()),
+            Some(user_id.to_owned()),
+            Duration::from_secs(20),
+        );
+        match client.validate_token() {
+            Ok(user) => {
+                return Ok(ValidateDone {
+                    url_used: Some(url.clone()),
+                    user,
+                });
+            }
+            Err(e) => last_error = Some(e),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| JellyfinError::new("no address to validate", None)))
+}
+
+fn run_resolve(account: &AccountSnap, item_id: &str, media_source_id: Option<&str>) -> JResult<ResolvedOwn> {
+    let client = JellyfinClient::with_auth(
+        &account.base_url,
+        account.client_info.clone(),
+        Some(account.token.clone()),
+        Some(account.user_id.clone()),
+        Duration::from_secs(15),
+    );
+    // PlaybackInfo + item in Dart run concurrently; the item is
+    // best-effort either way (session_media.dart:264-268).
+    let info = client.playback_info(item_id, media_source_id)?;
+    let item = client.item(item_id).ok();
+    let user_data = client.user_data(item_id).ok();
+    let source = media_source_id
+        .and_then(|want| info.media_sources.iter().find(|s| s.id == want))
+        .or_else(|| info.primary_source())
+        .ok_or_else(|| JellyfinError::new("no playable source", None))?
+        .clone();
+    let stream_url = client.stream_url(item_id, Some(&source.id))?;
+    Ok(ResolvedOwn {
+        play_session_id: info.play_session_id.clone(),
+        source,
+        item,
+        user_data,
+        stream_url,
+    })
+}
+
+fn run_report(account: &AccountSnap, kind: ReportKind, report: &PlaybackReport) -> JResult<()> {
+    let client = JellyfinClient::with_auth(
+        &account.base_url,
+        account.client_info.clone(),
+        Some(account.token.clone()),
+        Some(account.user_id.clone()),
+        Duration::from_secs(10),
+    );
+    match kind {
+        ReportKind::Playing => client.report_playback_start(report),
+        ReportKind::Progress => client.report_playback_progress(report),
+        ReportKind::Stopped => client.report_playback_stopped(report),
+        ReportKind::MarkPlayed => client.mark_played(&report.item_id).map(|_| ()),
+        ReportKind::ClearResume => client.clear_resume_position(&report.item_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    /// A loopback stub Jellyfin: records each request (head + body)
+    /// on a channel and answers routes keyed by `METHOD path`.
+    struct Stub {
+        base: String,
+        requests: mpsc::Receiver<(String, String, String)>,
+        stop: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    fn make_stub(routes: HashMap<String, (u16, String)>) -> Stub {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let join = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut head = String::new();
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let done = line == "\r\n" || line == "\n";
+                                    head.push_str(&line);
+                                    if done {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let mut length = 0usize;
+                        for line in head.lines() {
+                            if line.to_ascii_lowercase().starts_with("content-length:") {
+                                length = line.split(':').nth(1).unwrap_or("0").trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut body = vec![0u8; length];
+                        let _ = reader.read_exact(&mut body);
+                        let _ = tx.send((head.clone(), String::from_utf8_lossy(&body).into_owned(), String::new()));
+                        let first = head.lines().next().unwrap_or("");
+                        let mut parts = first.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let target = parts.next().unwrap_or("");
+                        let path = target.split('?').next().unwrap_or(target);
+                        let (status, payload) = routes
+                            .get(&format!("{method} {path}"))
+                            .cloned()
+                            .unwrap_or((404, String::new()));
+                        let reason = match status {
+                            200 => "OK",
+                            204 => "No Content",
+                            401 => "Unauthorized",
+                            404 => "Not Found",
+                            _ => "Error",
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Stub {
+            base: format!("http://{addr}"),
+            requests: rx,
+            stop,
+            join: Some(join),
+        }
+    }
+
+    impl Drop for Stub {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    impl Stub {
+        fn next(&self) -> (String, String) {
+            let (head, body, _) = self
+                .requests
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a request reached the stub");
+            (head, body)
+        }
+        fn header(&self, head: &str, name: &str) -> Option<String> {
+            head.lines()
+                .find(|l| l.to_ascii_lowercase().starts_with(&format!("{name}:")))
+                .map(|l| l.split_once(':').unwrap().1.trim().to_owned())
+        }
+    }
+
+    fn info() -> JellyfinClientInfo {
+        JellyfinClientInfo {
+            client: "Watch Together".into(),
+            device: "Test PC".into(),
+            device_id: "dev-1".into(),
+            version: "1.2.3".into(),
+        }
+    }
+
+    const UID: &str = "95b50af4ac466551c3887fd2f9f3e785";
+    const AUTH_BODY: &str = r#"{"User":{"Name":"testuser","ServerId":"sid1","Id":"95b50af4ac466551c3887fd2f9f3e785","Policy":{"IsAdministrator":false}},"AccessToken":"TEST_ACCESS_TOKEN","ServerId":"a3c3646f1fc722c7a34e0e47e5450b05"}"#;
+
+    fn routes(pairs: &[(&str, u16, &str)]) -> HashMap<String, (u16, String)> {
+        pairs
+            .iter()
+            .map(|(k, s, b)| (k.to_string(), (*s, b.to_string())))
+            .collect()
+    }
+
+    #[test]
+    fn public_info_sends_client_fields_without_token() {
+        // jellyfin_client_test.dart:56-63.
+        let stub = make_stub(routes(&[(
+            "GET /System/Info/Public",
+            200,
+            r#"{"Id":"a3c3646f1fc722c7a34e0e47e5450b05","ServerName":"Example Server","Version":"10.11.11"}"#,
+        )]));
+        let client = JellyfinClient::with_auth(&stub.base, info(), Some("TOK".into()), Some(UID.into()), Duration::from_secs(5));
+        let server = client.public_info().unwrap();
+        assert_eq!(server.id, "a3c3646f1fc722c7a34e0e47e5450b05");
+        assert_eq!(server.version, "10.11.11");
+        let (head, _) = stub.next();
+        let auth = stub.header(&head, "authorization").unwrap();
+        assert!(
+            auth.starts_with("MediaBrowser Client=\"Watch%20Together\", Device=\"Test%20PC\", DeviceId=\"dev-1\", Version=\"1.2.3\""),
+            "{auth}"
+        );
+        assert!(!auth.contains("Token="), "public info carries no token: {auth}");
+        assert_eq!(stub.header(&head, "accept").as_deref(), Some("application/json"));
+    }
+
+    #[test]
+    fn authenticate_by_name_posts_credentials_and_stores_token() {
+        // jellyfin_client_test.dart:103-109.
+        let stub = make_stub(routes(&[("POST /Users/AuthenticateByName", 200, AUTH_BODY)]));
+        let mut client = JellyfinClient::new(&stub.base, info());
+        let auth = client.authenticate_by_name("testuser", "pw \"x\"").unwrap();
+        assert_eq!(auth.access_token, "TEST_ACCESS_TOKEN");
+        assert_eq!(auth.user.name, "testuser");
+        assert_eq!(auth.server_id, "a3c3646f1fc722c7a34e0e47e5450b05");
+        assert_eq!(client.access_token.as_deref(), Some("TEST_ACCESS_TOKEN"));
+        assert!(client.is_authenticated());
+        let (head, body) = stub.next();
+        assert!(head.starts_with("POST /Users/AuthenticateByName"), "{head}");
+        let sent: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sent, serde_json::json!({"Username": "testuser", "Pw": "pw \"x\""}));
+        assert_eq!(stub.header(&head, "content-type").as_deref(), Some("application/json"));
+    }
+
+    #[test]
+    fn authenticate_failure_is_401_with_status() {
+        let stub = make_stub(routes(&[("POST /Users/AuthenticateByName", 401, "")]));
+        let mut client = JellyfinClient::new(&stub.base, info());
+        let err = client.authenticate_by_name("testuser", "wrong").unwrap_err();
+        assert_eq!(err.status, Some(401));
+        assert!(err.is_unauthorized());
+        assert!(err.message.starts_with("POST /Users/AuthenticateByName -> 401"), "{}", err.message);
+        assert!(!client.is_authenticated());
+        let _ = stub.next();
+    }
+
+    #[test]
+    fn validate_token_user_on_200_none_on_401_throws_otherwise() {
+        // jellyfin_client_test.dart:111-119.
+        let stub = make_stub(routes(&[
+            ("GET /Users/Me", 200, r#"{"Name":"testuser","Id":"95b50af4ac466551c3887fd2f9f3e785","ServerId":"sid1"}"#),
+        ]));
+        let mut client = JellyfinClient::with_auth(&stub.base, info(), Some("TOK".into()), Some(UID.into()), Duration::from_secs(5));
+        assert_eq!(client.validate_token().unwrap().unwrap().name, "testuser");
+        let (head, _) = stub.next();
+        assert!(stub.header(&head, "authorization").unwrap().contains("Token=\"TOK\""));
+        drop(stub);
+
+        let stub = make_stub(routes(&[("GET /Users/Me", 401, "")]));
+        let mut client = JellyfinClient::with_auth(&stub.base, info(), Some("TOK".into()), Some(UID.into()), Duration::from_secs(5));
+        assert_eq!(client.validate_token().unwrap(), None);
+        drop(stub);
+
+        let stub = make_stub(routes(&[("GET /Users/Me", 502, "bad gateway")]));
+        let mut client = JellyfinClient::with_auth(&stub.base, info(), Some("TOK".into()), Some(UID.into()), Duration::from_secs(5));
+        let err = client.validate_token().unwrap_err();
+        assert_eq!(err.status, Some(502));
+    }
+
+    #[test]
+    fn search_and_items_query_params_mirror_dart() {
+        // jellyfin_client_test.dart:189-221.
+        let stub = make_stub(routes(&[(
+            "GET /Items",
+            200,
+            r#"{"Items":[{"Id":"s1","Name":"Lanternfall","Type":"Series"}],"TotalRecordCount":218,"StartIndex":0}"#,
+        )]));
+        let client = JellyfinClient::with_auth(&stub.base, info(), Some("TOK".into()), Some(UID.into()), Duration::from_secs(5));
+        let found = client.search("lanternfall", 30, &[item_type::MOVIE, item_type::SERIES, item_type::EPISODE]).unwrap();
+        assert_eq!(found.len(), 1);
+        let (head, _) = stub.next();
+        let target = head.lines().next().unwrap();
+        assert!(target.contains("searchTerm=lanternfall"), "{target}");
+        assert!(target.contains("includeItemTypes=Movie%2CSeries%2CEpisode"), "{target}");
+        assert!(target.contains(&format!("userId={UID}")), "{target}");
+        assert!(target.contains("recursive=true"), "{target}");
+
+        let page = client
+            .items(
+                &ItemQuery {
+                    parent_id: Some("lib1".into()),
+                    include_item_types: vec![item_type::SERIES.into()],
+                    recursive: true,
+                    filters: vec![filter::IS_UNPLAYED.into()],
+                    ..ItemQuery::default()
+                }
+                .page(0, 5),
+            )
+            .unwrap();
+        assert_eq!(page.total_record_count, 218);
+        assert!(page.has_more());
+        let (head, _) = stub.next();
+        let target = head.lines().next().unwrap();
+        for want in [
+            "parentId=lib1",
+            "includeItemTypes=Series",
+            "sortBy=SortName",
+            "sortOrder=Ascending",
+            "filters=IsUnplayed",
+            "startIndex=0",
+            "limit=5",
+            "enableTotalRecordCount=true",
+        ] {
+            assert!(target.contains(want), "{want} in {target}");
+        }
+    }
+
+    #[test]
+    fn user_scoped_calls_need_a_user_id() {
+        // jellyfin_client_test.dart:463-467.
+        let client = JellyfinClient::new("http://127.0.0.1:1", info());
+        let err = client.user_views().unwrap_err();
+        assert_eq!(err.status, Some(401));
+        assert_eq!(err.message, "not signed in");
+        let err = client.stream_url("item1", None).unwrap_err();
+        assert_eq!(err.status, Some(401));
+    }
+
+    #[test]
+    fn stream_url_shapes_and_api_key_replacement() {
+        // jellyfin_client_test.dart:383-394.
+        let client = JellyfinClient::with_auth("https://example.invalid/", info(), Some("TOK".into()), Some(UID.into()), Duration::from_secs(5));
+        assert_eq!(client.base_url, "https://example.invalid");
+        let shared = client.shareable_stream_url("item1", Some("src1"));
+        assert_eq!(shared, "https://example.invalid/Videos/item1/stream?static=true&mediaSourceId=src1");
+        assert_eq!(
+            client.stream_url("item1", Some("src1")).unwrap(),
+            "https://example.invalid/Videos/item1/stream?static=true&mediaSourceId=src1&api_key=TOK"
+        );
+        assert!(client.stream_url("item1", None).unwrap().contains("mediaSourceId=item1"));
+        let other = JellyfinClient::with_auth("https://example.invalid", info(), Some("OTHER".into()), None, Duration::from_secs(5));
+        assert!(
+            other.authorize_url(&client.stream_url("item1", None).unwrap()).unwrap().ends_with("api_key=OTHER"),
+            "existing api_key replaced"
+        );
+        assert!(client.auth_headers()[0].1.contains("Token=\"TOK\""));
+        // Base path kept (jellyfin_client_test.dart:314-319).
+        let sub = JellyfinClient::new("https://example.invalid/jf/web/", info());
+        assert_eq!(sub.base_url, "https://example.invalid/jf");
+        assert!(sub
+            .image_url(&ImageRef::new("a", ImageType::Logo, "t"), None, None, 90)
+            .starts_with("https://example.invalid/jf/Items/a/Images/Logo?tag=t"));
+    }
+
+    #[test]
+    fn playback_info_body_and_progress_posts_captured() {
+        // jellyfin_client_test.dart:355-363,407-431.
+        let stub = make_stub(routes(&[
+            (
+                "POST /Items/abc/PlaybackInfo",
+                200,
+                r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src1","SupportsDirectPlay":true,"DefaultAudioStreamIndex":1}]}"#,
+            ),
+            ("POST /Sessions/Playing", 204, ""),
+            ("POST /Sessions/Playing/Progress", 204, ""),
+            ("POST /Sessions/Playing/Stopped", 204, ""),
+            ("POST /UserPlayedItems/x", 200, r#"{"Played":true,"PlayCount":1}"#),
+            ("POST /UserItems/x/UserData", 200, r#"{"Played":false,"PlaybackPositionTicks":0,"PlayCount":0}"#),
+        ]));
+        let client = JellyfinClient::with_auth(&stub.base, info(), Some("TOK".into()), Some(UID.into()), Duration::from_secs(5));
+        let pi = client.playback_info("abc", None).unwrap();
+        assert_eq!(pi.play_session_id, "ps1");
+        assert_eq!(pi.primary_source().unwrap().id, "src1");
+        let (head, body) = stub.next();
+        assert!(head.starts_with("POST /Items/abc/PlaybackInfo"), "{head}");
+        let sent: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({"UserId": UID, "EnableDirectPlay": true, "EnableDirectStream": true, "EnableTranscoding": false})
+        );
+
+        let mut report = PlaybackReport::new("i", "m", "p");
+        report.position_ticks = Some(300_000_000);
+        report.audio_stream_index = Some(1);
+        report.subtitle_stream_index = Some(3);
+        client.report_playback_start(&report).unwrap();
+        let (head, body) = stub.next();
+        assert!(head.starts_with("POST /Sessions/Playing "), "{head}");
+        let sent: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({"ItemId":"i","MediaSourceId":"m","PlaySessionId":"p","PositionTicks":300000000,"IsPaused":false,"CanSeek":true,"PlayMethod":"DirectPlay","AudioStreamIndex":1,"SubtitleStreamIndex":3})
+        );
+        client.report_playback_progress(&report).unwrap();
+        let (head, _) = stub.next();
+        assert!(head.starts_with("POST /Sessions/Playing/Progress"), "{head}");
+        client.report_playback_stopped(&report).unwrap();
+        let (head, body) = stub.next();
+        assert!(head.starts_with("POST /Sessions/Playing/Stopped"), "{head}");
+        let sent: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sent, serde_json::json!({"ItemId":"i","MediaSourceId":"m","PlaySessionId":"p","PositionTicks":300000000}));
+
+        let played = client.mark_played("x").unwrap();
+        assert!(played.played);
+        let (head, _) = stub.next();
+        assert!(head.lines().next().unwrap().contains(&format!("userId={UID}")), "{head}");
+        client.set_resume_position("x", 42).unwrap();
+        let (_, body) = stub.next();
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), serde_json::json!({"PlaybackPositionTicks": 42}));
+    }
+
+    #[test]
+    fn http_error_carries_status_and_body_detail() {
+        // jellyfin_client_test.dart:454-461.
+        let stub = make_stub(routes(&[("GET /Items/zzz", 404, "Not found")]));
+        let client = JellyfinClient::with_auth(&stub.base, info(), Some("TOK".into()), Some(UID.into()), Duration::from_secs(5));
+        let err = client.item("zzz").unwrap_err();
+        assert_eq!(err.status, Some(404));
+        assert!(!err.is_unauthorized());
+        assert_eq!(err.message, "GET /Items/zzz -> 404 Not found");
+        let _ = stub.next();
+    }
+
+    #[test]
+    fn worker_auth_resolve_and_report_round_trip() {
+        let stub = make_stub(routes(&[
+            ("POST /Users/AuthenticateByName", 200, AUTH_BODY),
+            (
+                "GET /System/Info/Public",
+                200,
+                r#"{"Id":"a3c3646f1fc722c7a34e0e47e5450b05","ServerName":"Example Server","Version":"10.11.11"}"#,
+            ),
+            (
+                "POST /Items/ep1/PlaybackInfo",
+                200,
+                r#"{"PlaySessionId":"ps9","MediaSources":[{"Id":"ep1","SupportsDirectPlay":true,"MediaStreams":[{"Index":1,"Type":"Audio","Language":"jpn"}]}]}"#,
+            ),
+            ("GET /Items/ep1", 200, r#"{"Id":"ep1","Name":"Pilot","Type":"Episode"}"#),
+            ("GET /UserItems/ep1/UserData", 200, r#"{"Played":true,"PlaybackPositionTicks":50000000,"PlayCount":1}"#),
+            ("POST /Sessions/Playing", 204, ""),
+        ]));
+        let waker: Waker = Arc::new(|| {});
+        let service = JellyfinService::new(waker);
+        service.start_authenticate(7, &stub.base, "testuser", "pw", info());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut auth_done = None;
+        while Instant::now() < deadline {
+            for event in service.poll_auth() {
+                if let AuthEvent::Authenticated { id, result } = event {
+                    assert_eq!(id, 7);
+                    auth_done = Some(result.unwrap());
+                }
+            }
+            if auth_done.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let done = auth_done.expect("auth event");
+        assert_eq!(done.auth.access_token, "TEST_ACCESS_TOKEN");
+        assert_eq!(done.server.name, "Example Server");
+
+        let snap = AccountSnap {
+            server_id: done.auth.server_id.clone(),
+            base_url: stub.base.clone(),
+            token: done.auth.access_token.clone(),
+            user_id: done.auth.user.id.clone(),
+            client_info: info(),
+        };
+        assert!(!format!("{snap:?}").contains("TEST_ACCESS_TOKEN"));
+        service.start_resolve(3, snap.clone(), "ep1", None);
+        let mut resolved = None;
+        while Instant::now() < deadline {
+            for event in service.poll_resolves() {
+                if let ResolveEvent::Resolved { generation, result } = event {
+                    assert_eq!(generation, 3);
+                    resolved = Some(result.unwrap());
+                }
+            }
+            if resolved.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let resolved = resolved.expect("resolve event");
+        assert_eq!(resolved.play_session_id, "ps9");
+        assert_eq!(resolved.source.id, "ep1");
+        assert_eq!(resolved.item.unwrap().name, "Pilot");
+        assert!(resolved.user_data.unwrap().played);
+        assert!(
+            resolved.stream_url.ends_with("api_key=TEST_ACCESS_TOKEN"),
+            "{}",
+            resolved.stream_url
+        );
+
+        let report = PlaybackReport::new("ep1", "ep1", "ps9");
+        service.enqueue_report(snap, ReportKind::Playing, report);
+        let mut reported = false;
+        while Instant::now() < deadline {
+            for event in service.poll_reports() {
+                if let ReportEvent::Done { kind, result, .. } = event {
+                    assert_eq!(kind, ReportKind::Playing);
+                    result.unwrap();
+                    reported = true;
+                }
+            }
+            if reported {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(reported, "report event");
+    }
+}
