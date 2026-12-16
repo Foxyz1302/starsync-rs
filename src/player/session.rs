@@ -1,0 +1,432 @@
+//! One libmpv session on the exported-frame backend: engine, hidden GL
+//! render thread inside mpv-engine, and the DMA-BUF -> Rune
+//! `NativeSurface` handoff. There is no render worker thread of ours:
+//! `attach_exported_render`'s callback fires after each publish on
+//! mpv-engine's own thread, and `poll` (UI thread) drains the newest
+//! published frame with `acquire_frame` (latest-wins inside the pool).
+
+use std::collections::HashMap;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
+use std::sync::{Arc, Mutex};
+
+use mpv_engine::{Engine, ExportOptions, ExportedFrame};
+use rune::native_surface::linux::{Dmabuf, DmabufBuffer, DmabufPlane, import_target};
+use rune::{NativeSurface, Waker};
+
+use super::{fit_render_size, is_stream_source};
+
+/// Identity of one pool buffer, for caching its `Arc<DmabufBuffer>` so
+/// Rune's importer imports each pool allocation once instead of per
+/// frame. Keyed on the pool fd's live identity (raw fd + dev/inode of
+/// the dmabuf) plus the full layout tuple: the fd and inode stay stable
+/// while the pool buffer lives, and the layout fields make a recycled
+/// fd number after a resize harmless (the cache is also cleared on
+/// resize).
+type BufferKey = (i32, u64, u64, u32, u32, u32, u64, u32, u32);
+
+fn buffer_key(frame: &ExportedFrame) -> BufferKey {
+    let raw = frame.dma_buf_fd().as_raw_fd();
+    let (dev, ino) = std::fs::metadata(format!("/proc/self/fd/{raw}"))
+        .map(|m| (m.dev(), m.ino()))
+        .unwrap_or((u64::MAX, 0));
+    (
+        raw,
+        dev,
+        ino,
+        frame.width(),
+        frame.height(),
+        frame.fourcc(),
+        frame.modifier(),
+        frame.stride(),
+        frame.plane_offset(),
+    )
+}
+
+/// One playing source. `poll` moves the newest exported frame into the
+/// `NativeSurface`; transport calls go straight to mpv.
+pub struct Session {
+    engine: Arc<Engine>,
+    surface: NativeSurface,
+    buffers: HashMap<BufferKey, Arc<DmabufBuffer>>,
+    frame_id: u64,
+    size: (u32, u32),
+    /// (fourcc, modifier, stride) of the newest pushed frame.
+    frame_info: Option<(u32, u64, u32)>,
+    source_size: Option<(u32, u32)>,
+    target: (u32, u32),
+    export_size: (u32, u32),
+    paused: bool,
+    volume: f64,
+    muted: bool,
+    rate: f64,
+    error: Option<String>,
+    import_target_seen: Option<String>,
+    logged_first_frame: bool,
+}
+
+impl Session {
+    /// Build the engine, attach the exported renderer, load `source`.
+    /// No software fallback: an export attach failure is an error the
+    /// caller shows in the status line (owner's GPU-mandatory spike).
+    pub fn open(
+        source: String,
+        headers: Vec<(String, String)>,
+        target: (u32, u32),
+        waker: Waker,
+    ) -> Result<Self, String> {
+        let is_stream = is_stream_source(&source);
+        let mut builder = Engine::video()
+            .property("vo", "libmpv")
+            .property("hwdec", "auto-safe")
+            .property("keep-open", "always")
+            // No display link drives the exported renderer; desync lets
+            // the playback clock follow wall time (fallback spike's
+            // software-renderer setup).
+            .property("video-sync", "desync")
+            // mpv caps `volume` at `volume-max` (130 by default); the
+            // transport exposes 0..=150.
+            .property("volume-max", "150")
+            .property("cache-secs", "30")
+            .property("demuxer-max-bytes", "64MiB");
+        if is_stream {
+            builder = builder
+                .property("cache", "yes")
+                .property("cache-pause", "yes")
+                .property("cache-pause-wait", "0.5")
+                .property("cache-pause-initial", "yes");
+        } else {
+            builder = builder.property("cache", "no");
+        }
+        let engine = Arc::new(
+            builder
+                .build()
+                .map_err(|e| format!("mpv init failed: {e}"))?,
+        );
+        let surface = NativeSurface::new();
+        surface.set_waker(waker.clone());
+        let ui_wake = Arc::new(Mutex::new(Some(waker)));
+        let initial = if target.0 >= 2 && target.1 >= 2 {
+            target
+        } else {
+            (1280, 720)
+        };
+        engine
+            .attach_exported_render(
+                ExportOptions::new(initial.0, initial.1).pool_size(4),
+                move || {
+                    let wake = ui_wake
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(wake) = wake {
+                        wake();
+                    }
+                },
+            )
+            .map_err(|e| format!("mpv export attach failed: {e}"))?;
+        if is_stream {
+            let _ = engine.set_property("user-agent", "Starsync/0.1");
+            let fields = headers
+                .iter()
+                .filter(|(name, value)| !name.contains(',') && !value.contains(','))
+                .map(|(name, value)| format!("{name}: {value}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            if !fields.is_empty() {
+                let _ = engine.set_property("http-header-fields", fields);
+            }
+        }
+        engine
+            .load(&source)
+            .map_err(|_| "mpv load failed".to_owned())?;
+
+        let mut session = Self {
+            engine,
+            surface,
+            buffers: HashMap::new(),
+            frame_id: 0,
+            size: (0, 0),
+            frame_info: None,
+            source_size: None,
+            target: (0, 0),
+            export_size: initial,
+            paused: false,
+            volume: 100.0,
+            muted: false,
+            rate: 1.0,
+            error: None,
+            import_target_seen: None,
+            logged_first_frame: false,
+        };
+        session.set_volume(100.0);
+        session.set_target(target);
+        Ok(session)
+    }
+
+    pub fn surface(&self) -> &NativeSurface {
+        &self.surface
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    pub fn has_frame(&self) -> bool {
+        self.size().0 > 0
+    }
+
+    /// `(fourcc, modifier, stride)` of the newest pushed frame, if any.
+    pub fn frame_info(&self) -> Option<(u32, u64, u32)> {
+        self.frame_info
+    }
+
+    pub fn play(&mut self) {
+        self.paused = false;
+        let _ = self.engine.set_paused(false);
+    }
+
+    pub fn pause(&mut self) {
+        self.paused = true;
+        let _ = self.engine.set_paused(true);
+    }
+
+    #[allow(dead_code)]
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Absolute seek in seconds.
+    pub fn seek(&self, secs: f64) {
+        let _ = self.engine.seek_absolute(secs.max(0.0));
+    }
+
+    pub fn set_rate(&mut self, rate: f64) {
+        self.rate = rate.clamp(0.25, 4.0);
+        let _ = self.engine.set_property("speed", self.rate);
+    }
+
+    #[allow(dead_code)]
+    pub fn rate(&self) -> f64 {
+        self.rate
+    }
+
+    /// Volume 0..=150 (percent; above 100 boosts, `volume-max=150` above).
+    pub fn set_volume(&mut self, volume: f64) {
+        self.volume = volume.clamp(0.0, 150.0);
+        let _ = self.engine.set_volume(self.volume);
+    }
+
+    #[allow(dead_code)]
+    pub fn volume(&self) -> f64 {
+        self.volume
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        let _ = self.engine.set_muted(muted);
+    }
+
+    #[allow(dead_code)]
+    pub fn muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn position(&self) -> Option<f64> {
+        self.engine
+            .get_property::<f64>("time-pos")
+            .ok()
+            .filter(|value| value.is_finite())
+    }
+
+    pub fn duration(&self) -> Option<f64> {
+        self.engine
+            .get_property::<f64>("duration")
+            .ok()
+            .filter(|value| value.is_finite() && *value > 0.0)
+    }
+
+    /// Seconds of demuxer cache ahead of the playhead:
+    /// `max(0, demuxer-cache-time - position)`, 0 when either is unavailable.
+    pub fn buffered_secs(&self) -> f64 {
+        let (Some(position), Ok(cache_time)) = (
+            self.position(),
+            self.engine.get_property::<f64>("demuxer-cache-time"),
+        ) else {
+            return 0.0;
+        };
+        if cache_time.is_finite() {
+            (cache_time - position).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// The decoder mpv actually engaged (`hwdec-current`); empty until
+    /// the first frame configures the video chain.
+    pub fn hwdec_current(&self) -> String {
+        self.engine
+            .get_property::<String>("hwdec-current")
+            .unwrap_or_default()
+    }
+
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
+
+    pub fn set_target(&mut self, destination: (u32, u32)) {
+        if destination == self.target {
+            return;
+        }
+        self.target = destination;
+        self.recompute_size();
+    }
+
+    fn recompute_size(&mut self) {
+        let size = fit_render_size(self.target, self.source_size);
+        if size == self.export_size || size.0 < 2 || size.1 < 2 {
+            return;
+        }
+        self.export_size = size;
+        // Old-size pool buffers retire inside mpv-engine; dropping our
+        // cached DmabufBuffers lets stale fd->buffer entries die with
+        // them (frames already pushed keep their own Arc alive).
+        self.buffers.clear();
+        if let Err(e) = self.engine.set_export_size(size.0, size.1) {
+            self.error = Some(format!("mpv export resize failed: {e}"));
+        }
+    }
+
+    /// Drain the newest published frame into the surface. True when a
+    /// frame was pushed (the picture changed). Errors (dmabuf rejected
+    /// by Rune, push failure) land in `error` for the status line and
+    /// are logged; the frame is dropped back to the pool either way.
+    pub fn poll(&mut self) -> bool {
+        for event in self.engine.pump_events() {
+            if let mpv_engine::PlaybackEvent::Failed { message, .. } = event {
+                self.error = Some(message);
+            }
+        }
+        if self.source_size.is_none() {
+            if let Ok(width) = self.engine.get_property::<i64>("dwidth") {
+                if let Ok(height) = self.engine.get_property::<i64>("dheight") {
+                    if width > 0 && height > 0 {
+                        self.source_size = Some((width as u32, height as u32));
+                        self.recompute_size();
+                    }
+                }
+            }
+        }
+        // Evidence trail for the headless/windowed device question:
+        // log import_target once per change (None before Rune's Vulkan
+        // device is noted, Some(render_node) after).
+        let target_now = format!("{:?}", import_target());
+        if self.import_target_seen.as_deref() != Some(target_now.as_str()) {
+            eprintln!("starsync: import_target={target_now}");
+            self.import_target_seen = Some(target_now);
+        }
+        // Latest-wins: intermediates return to the pool unpushed.
+        let mut newest: Option<ExportedFrame> = None;
+        loop {
+            match self.engine.acquire_frame() {
+                Ok(Some(frame)) => newest = Some(frame),
+                Ok(None) => break,
+                Err(e) => {
+                    self.error = Some(format!("mpv acquire_frame failed: {e}"));
+                    break;
+                }
+            }
+        }
+        let Some(frame) = newest else {
+            return false;
+        };
+        let (width, height) = (frame.width(), frame.height());
+        let info = (frame.fourcc(), frame.modifier(), frame.stride());
+        let key = buffer_key(&frame);
+        let cached = self.buffers.contains_key(&key);
+        let buffer = match self.buffers.get(&key) {
+            Some(buffer) => Arc::clone(buffer),
+            None => {
+                let dup = match frame.dma_buf_fd().try_clone_to_owned() {
+                    Ok(fd) => fd,
+                    Err(e) => {
+                        self.error = Some(format!("dup dmabuf fd failed: {e}"));
+                        return false;
+                    }
+                };
+                let plane = DmabufPlane {
+                    fd: dup,
+                    offset: frame.plane_offset(),
+                    stride: frame.stride(),
+                    modifier: frame.modifier(),
+                };
+                match DmabufBuffer::new(plane, [width, height], frame.fourcc()) {
+                    Ok(buffer) => {
+                        let buffer = Arc::new(buffer);
+                        self.buffers.insert(key, Arc::clone(&buffer));
+                        buffer
+                    }
+                    Err(e) => {
+                        let msg = format!(
+                            "dmabuf rejected by Rune: {e} \
+                             (fourcc={:#x} modifier={:#x} stride={} offset={} {width}x{height})",
+                            info.0, info.1, info.2,
+                            frame.plane_offset()
+                        );
+                        eprintln!("starsync: {msg}");
+                        self.error = Some(msg);
+                        return false;
+                    }
+                }
+            }
+        };
+        if !self.logged_first_frame {
+            self.logged_first_frame = true;
+            eprintln!(
+                "starsync: export frame {width}x{height} fourcc={:#x} modifier={:#x} \
+                 stride={} offset={} buffer_key={key:?} cached={cached} import_target={:?}",
+                info.0,
+                info.1,
+                info.2,
+                frame.plane_offset(),
+                import_target()
+            );
+        }
+        self.frame_id += 1;
+        let frame_id = self.frame_id;
+        // The ExportedFrame moves into on_read: the pool slot is only
+        // released (presented) after Rune's GPU read of the dmabuf
+        // completes. If Rune never draws this frame (replaced first),
+        // the callback is dropped without running and the frame's own
+        // Drop returns the slot instead.
+        let dmabuf = Dmabuf::new(buffer).on_read(move |read: Result<(), String>| {
+            if let Err(e) = &read {
+                eprintln!("starsync: dmabuf on_read error: {e}");
+            }
+            frame.presented();
+        });
+        match self.surface.push_dmabuf(dmabuf, frame_id) {
+            Ok(()) => {
+                self.size = (width, height);
+                self.frame_info = Some(info);
+                true
+            }
+            Err(e) => {
+                let msg = format!("push_dmabuf failed: {e}");
+                eprintln!("starsync: {msg}");
+                self.error = Some(msg);
+                false
+            }
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Release the surface's frame first (its on_read closure holds
+        // an ExportedFrame), then detach: dropping the engine joins
+        // mpv-engine's render thread with its GL context current.
+        self.surface.clear();
+        self.engine.detach_render();
+    }
+}
