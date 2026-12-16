@@ -95,6 +95,11 @@ pub trait MediaOpener {
     /// Never blocks the caller.
     fn start_probe(&mut self, url: &str, generation: u64);
 
+    /// Settings → Web links cookies witness (8a): a cookies file
+    /// and/or a `--cookies-from-browser` spec (`browser[:profile]`)
+    /// for subsequent resolutions. Default: ignored (fakes).
+    fn set_cookies(&mut self, _file: Option<std::path::PathBuf>, _browser: Option<String>) {}
+
     /// Drain finished probes (generation, outcome). Default: none
     /// (an opener with no probe support never answers; the swapper
     /// treats a probe it started through its own impls only).

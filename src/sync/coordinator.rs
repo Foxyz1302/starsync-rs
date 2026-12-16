@@ -234,6 +234,10 @@ pub struct Coordinator {
     last_event_id: i64,
     chat_lines: Vec<ChatNotice>,
     notices: Vec<String>,
+    /// App-sound kinds queued by feed/chat/nudge actions (`sfxForFeedAction`,
+    /// sfx.dart:33-42), drained by the app each poll into
+    /// `State::play_sfx` (Settings → Notifications & sounds).
+    sfx_pending: Vec<&'static str>,
     pending_media_note: Option<String>,
     feed_after: i64,
     last_ping_at: Option<i64>,
@@ -367,6 +371,7 @@ impl Coordinator {
             was_play_allowed: false,
             last_event_id: -1,
             chat_lines: Vec::new(),
+            sfx_pending: Vec::new(),
             notices: Vec::new(),
             pending_media_note: None,
             feed_after: 0,
@@ -476,6 +481,11 @@ impl Coordinator {
 
     pub fn pending_media_note(&self) -> Option<&str> {
         self.pending_media_note.as_deref()
+    }
+
+    /// Drain queued app-sound kinds (see `sfx_pending`).
+    pub fn take_sfx(&mut self) -> Vec<&'static str> {
+        std::mem::take(&mut self.sfx_pending)
     }
 
     pub fn feed_after(&self) -> i64 {
@@ -614,6 +624,21 @@ impl Coordinator {
                         self.hidden_for = state.media_id;
                     }
                 }
+                // App sounds for newsy actions (sfx.dart
+                // `sfxForFeedAction`): back/brb/continue/join/leave/
+                // swap. Chat rides its own frame below.
+                let sfx_kind = match feed.action.as_str() {
+                    "back" => Some("ready"),
+                    "brb" => Some("unready"),
+                    "continue" => Some("forceReady"),
+                    "join" => Some("join"),
+                    "leave" => Some("leave"),
+                    "swap" => Some("swap"),
+                    _ => None,
+                };
+                if let Some(kind) = sfx_kind {
+                    self.sfx_pending.push(kind);
+                }
                 // The textless chat dup is dropped (sync_client.dart:188:
                 // chat text arrives on the chat frame).
                 if feed.action != "chat" {
@@ -638,6 +663,7 @@ impl Coordinator {
                 Vec::new()
             }
             ServerMsg::Chat(chat) => {
+                self.sfx_pending.push("chat");
                 self.chat_lines.push(chat.clone());
                 if self.chat_lines.len() > CHAT_CAP {
                     let excess = self.chat_lines.len() - CHAT_CAP;
@@ -646,6 +672,7 @@ impl Coordinator {
                 Vec::new()
             }
             ServerMsg::Nudge(nudge) => {
+                self.sfx_pending.push("nudge");
                 let who = if nudge.name.is_empty() {
                     "Someone".to_owned()
                 } else {
@@ -2941,6 +2968,46 @@ mod tests {
             other => panic!("expected chat, got {other:?}"),
         }
         assert!(c.send_chat("   ").is_empty(), "blank chat dropped");
+    }
+
+    #[test]
+    fn feed_chat_and_nudge_queue_app_sounds() {
+        let mut c = Coordinator::new();
+        let mut sink = FakePlayer::default();
+        let feed = |action: &str| {
+            starsync_core::ServerMsg::Feed(starsync_core::FeedMessage {
+                seq: 1,
+                actor: "Bob".to_owned(),
+                action: action.to_owned(),
+                ..starsync_core::FeedMessage::default()
+            })
+        };
+        for action in ["join", "brb", "back", "continue", "leave", "swap", "pause"] {
+            c.on_server_msg(&feed(action), t0(), &mut sink);
+        }
+        c.on_server_msg(
+            &starsync_core::ServerMsg::Chat(starsync_core::ChatNotice {
+                text: "hi".to_owned(),
+                from: "Bob".to_owned(),
+                ..starsync_core::ChatNotice::default()
+            }),
+            t0(),
+            &mut sink,
+        );
+        c.on_server_msg(
+            &starsync_core::ServerMsg::Nudge(starsync_core::NudgeNotice {
+                name: "Bob".to_owned(),
+                ..starsync_core::NudgeNotice::default()
+            }),
+            t0(),
+            &mut sink,
+        );
+        // pause has no cue; the rest map like sfxForFeedAction.
+        assert_eq!(
+            c.take_sfx(),
+            vec!["join", "unready", "ready", "forceReady", "leave", "swap", "chat", "nudge"]
+        );
+        assert!(c.take_sfx().is_empty(), "drained");
     }
 
     #[test]

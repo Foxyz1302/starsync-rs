@@ -35,12 +35,14 @@ enum ResolveCmd {
         url: String,
         exe: PathBuf,
         cookies: Option<PathBuf>,
+        cookies_browser: Option<String>,
     },
     Probe {
         generation: u64,
         url: String,
         exe: PathBuf,
         cookies: Option<PathBuf>,
+        cookies_browser: Option<String>,
     },
 }
 
@@ -55,6 +57,7 @@ pub struct YtDlpResolver {
     ready_probes: VecDeque<(u64, ProbeOutcome)>,
     exe: Option<Option<PathBuf>>,
     cookies: Option<PathBuf>,
+    cookies_browser: Option<String>,
     resolved: Option<ResolvedMedia>,
     shutdown: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -87,6 +90,7 @@ impl YtDlpResolver {
             ready_probes: VecDeque::new(),
             exe: exe.map(Some),
             cookies,
+            cookies_browser: None,
             resolved: None,
             shutdown,
             join,
@@ -120,6 +124,11 @@ impl YtDlpResolver {
 }
 
 impl MediaOpener for YtDlpResolver {
+    fn set_cookies(&mut self, file: Option<PathBuf>, browser: Option<String>) {
+        self.cookies = file;
+        self.cookies_browser = browser;
+    }
+
     fn start(&mut self, url: &str, generation: u64) {
         let Some(exe) = self.binary() else {
             self.fail_now(generation, NOT_FOUND_TEXT.to_owned());
@@ -132,6 +141,7 @@ impl MediaOpener for YtDlpResolver {
                     url: url.to_owned(),
                     exe,
                     cookies: self.cookies.clone(),
+                        cookies_browser: self.cookies_browser.clone(),
                 })
                 .is_ok(),
             None => false,
@@ -170,6 +180,7 @@ impl MediaOpener for YtDlpResolver {
                     url: url.to_owned(),
                     exe,
                     cookies: self.cookies.clone(),
+                        cookies_browser: self.cookies_browser.clone(),
                 })
                 .is_ok(),
             None => false,
@@ -263,12 +274,13 @@ fn worker_loop(
                 url,
                 exe,
                 cookies,
+                cookies_browser,
             }) => {
-                let outcome = run_resolve(&exe, &url, cookies.as_deref(), &shutdown);
+                let outcome = run_resolve(&exe, &url, cookies.as_deref(), cookies_browser.as_deref(), &shutdown);
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                let outcome = plain_outcome(outcome, cookies.as_deref().is_some());
+                let outcome = plain_outcome(outcome, &cookie_note(cookies.as_deref(), cookies_browser.as_deref()));
                 if event_tx.send((generation, outcome)).is_ok() {
                     waker();
                 }
@@ -278,17 +290,15 @@ fn worker_loop(
                 url,
                 exe,
                 cookies,
+                cookies_browser,
             }) => {
-                let outcome = match run_probe(&exe, &url, cookies.as_deref(), &shutdown) {
+                let outcome = match run_probe(&exe, &url, cookies.as_deref(), cookies_browser.as_deref(), &shutdown) {
                     Ok(link) => ProbeOutcome::Probed(link),
                     Err(text) => {
                         let plain = starsync_core::play_error_text(&text);
+                        let note_text = cookie_note(cookies.as_deref(), cookies_browser.as_deref());
                         let note = if starsync_core::may_need_sign_in(&text) {
-                            Some(if cookies.is_some() {
-                                "used the cookies file"
-                            } else {
-                                "no cookies were used"
-                            })
+                            Some(note_text.as_str())
                         } else {
                             None
                         };
@@ -315,19 +325,13 @@ fn worker_loop(
 /// note attached when the error may be about signing in (Dart
 /// :717-721; the note here is only "which source" — counting the
 /// file's cookies for the site is the settings slice's job).
-fn plain_outcome(raw: Result<ResolvedMedia, String>, has_cookies: bool) -> ResolveOutcome {
+fn plain_outcome(raw: Result<ResolvedMedia, String>, cookies_note: &str) -> ResolveOutcome {
     match raw {
         Ok(media) => ResolveOutcome::Resolved(media),
         Err(text) => {
             let plain = starsync_core::play_error_text(&text);
             let note = if starsync_core::may_need_sign_in(&text) {
-                Some(if has_cookies {
-                    // Dart cookieNoteText for a cookies file whose
-                    // count is unknown (cookies.dart:190).
-                    "used the cookies file"
-                } else {
-                    "no cookies were used"
-                })
+                Some(cookies_note)
             } else {
                 None
             };
@@ -336,8 +340,33 @@ fn plain_outcome(raw: Result<ResolvedMedia, String>, has_cookies: bool) -> Resol
     }
 }
 
-fn run_resolve(exe: &std::path::Path, url: &str, cookies: Option<&std::path::Path>, shutdown: &AtomicBool) -> Result<ResolvedMedia, String> {
-    let parsed = run_dump(exe, url, cookies, shutdown)?;
+/// Which cookies a run used, in Dart `cookieNoteText`'s with-count-
+/// unknown forms (cookies.dart:190-201): the file, or the browser's
+/// ("used Firefox's cookies").
+fn cookie_note(file: Option<&std::path::Path>, browser: Option<&str>) -> String {
+    if let Some(browser) = browser.filter(|b| !b.trim().is_empty()) {
+        let name = browser.split(':').next().unwrap_or(browser);
+        let mut chars = name.chars();
+        let capitalized = match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        };
+        format!("used {capitalized}'s cookies")
+    } else if file.is_some() {
+        "used the cookies file".to_owned()
+    } else {
+        "no cookies were used".to_owned()
+    }
+}
+
+fn run_resolve(
+    exe: &std::path::Path,
+    url: &str,
+    cookies: Option<&std::path::Path>,
+    cookies_browser: Option<&str>,
+    shutdown: &AtomicBool,
+) -> Result<ResolvedMedia, String> {
+    let parsed = run_dump(exe, url, cookies, cookies_browser, shutdown)?;
     ResolvedMedia::from_dump(&parsed)
 }
 
@@ -348,7 +377,13 @@ fn run_resolve(exe: &std::path::Path, url: &str, cookies: Option<&std::path::Pat
 /// info and its picked relay tracks, each size from the format's
 /// `filesize` when given, else the same range probe. Pieces
 /// tracks are reported (the swapper refuses them this slice).
-fn run_probe(exe: &std::path::Path, url: &str, cookies: Option<&std::path::Path>, shutdown: &AtomicBool) -> Result<ProbedLink, String> {
+fn run_probe(
+    exe: &std::path::Path,
+    url: &str,
+    cookies: Option<&std::path::Path>,
+    cookies_browser: Option<&str>,
+    shutdown: &AtomicBool,
+) -> Result<ProbedLink, String> {
     if !starsync_core::is_page_url(url) {
         // A media file: its size is the range probe's answer
         // (Dart's LinkProbe.file size, link_probe.dart:234-236).
@@ -368,7 +403,7 @@ fn run_probe(exe: &std::path::Path, url: &str, cookies: Option<&std::path::Path>
             }],
         });
     }
-    let parsed = run_dump(exe, url, cookies, shutdown)?;
+    let parsed = run_dump(exe, url, cookies, cookies_browser, shutdown)?;
     let obj = parsed
         .as_object()
         .ok_or_else(|| "unreadable yt-dlp output: not an object".to_owned())?;
@@ -414,8 +449,20 @@ fn run_probe(exe: &std::path::Path, url: &str, cookies: Option<&std::path::Path>
     })
 }
 
-fn run_dump(exe: &std::path::Path, url: &str, cookies: Option<&std::path::Path>, shutdown: &AtomicBool) -> Result<serde_json::Value, String> {
-    let args = resolve_args(url, cookies);
+fn run_dump(
+    exe: &std::path::Path,
+    url: &str,
+    cookies: Option<&std::path::Path>,
+    cookies_browser: Option<&str>,
+    shutdown: &AtomicBool,
+) -> Result<serde_json::Value, String> {
+    let mut args = resolve_args(url, cookies);
+    if let Some(browser) = cookies_browser.filter(|b| !b.trim().is_empty()) {
+        // --cookies-from-browser rides before the `--` separator.
+        let at = args.iter().rposition(|a| a == "--").unwrap_or(args.len());
+        args.insert(at, browser.to_owned());
+        args.insert(at, "--cookies-from-browser".to_owned());
+    }
     let mut child: Child = Command::new(exe)
         .args(&args)
         .stdin(Stdio::null())
@@ -510,20 +557,20 @@ mod tests {
         // /bin/false exits 1 with no stderr: ytDlpErrorText's
         // fallback text, then plain-words passthrough.
         let shutdown = AtomicBool::new(false);
-        let err = run_resolve(std::path::Path::new("/bin/false"), "https://x/y", None, &shutdown).unwrap_err();
+        let err = run_resolve(std::path::Path::new("/bin/false"), "https://x/y", None, None, &shutdown).unwrap_err();
         assert_eq!(err, "yt-dlp failed");
-        let outcome = plain_outcome(Err(err), false);
+        let outcome = plain_outcome(Err(err), "no cookies were used");
         assert!(matches!(outcome, ResolveOutcome::Failed(t) if t == "yt-dlp failed"));
     }
 
     #[test]
     fn sign_in_errors_carry_the_cookie_note() {
-        let outcome = plain_outcome(Err("HTTP Error 412: Precondition Failed".to_owned()), false);
+        let outcome = plain_outcome(Err("HTTP Error 412: Precondition Failed".to_owned()), "no cookies were used");
         assert!(matches!(
             outcome,
             ResolveOutcome::Failed(t) if t == "This site needs cookies (no cookies were used) — Settings → Library & accounts → Web links → Cookies"
         ));
-        let outcome = plain_outcome(Err("[x] 1: No video formats found!".to_owned()), true);
+        let outcome = plain_outcome(Err("[x] 1: No video formats found!".to_owned()), "used the cookies file");
         assert!(matches!(
             outcome,
             ResolveOutcome::Failed(t) if t == "No video found: it may need signing in (used the cookies file)"
@@ -585,7 +632,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
             flag.store(true, Ordering::Release);
         });
-        let err = run_resolve(&exe, "https://x/y", None, &shutdown).unwrap_err();
+        let err = run_resolve(&exe, "https://x/y", None, None, &shutdown).unwrap_err();
         let _ = killer.join();
         assert_eq!(err, "yt-dlp interrupted");
     }

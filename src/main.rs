@@ -171,6 +171,9 @@ fn setup(s: &mut State, waker: Waker) {
     s.host_port_text = rune::TextEdit::new(&s.settings.host_port.clone());
     s.host_secret_text = rune::TextEdit::new(&s.settings.host_secret.clone());
     s.avatar_fetcher = Some(state::avatars::AvatarFetcher::start(waker.clone()));
+    s.refresh_cookies_summary();
+    // Web links: which yt-dlp this build will run (path + version).
+    s.refresh_ytdlp_probe();
     s.watch_store = files::WatchStore::load_default();
     // Headless-proof seed (like the env auto-join): point the Files
     // tab at a folder and scan it synchronously at startup, so a
@@ -274,6 +277,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // Jellyfin auth outcomes land whether or not a sync session is
     // up (env seeding/validate run from startup).
     s.poll_jellyfin_auth();
+    if s.poll_jellyfin_signin_at(now, tx) {
+        changed = true;
+    }
     if s.poll_avatars(tx) {
         changed = true;
     }
@@ -384,6 +390,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let mut session_slot = s.session.take();
         let mut out_msgs: Vec<starsync_core::ClientMsg> = std::mem::take(&mut s.pending_out);
         let sub_pos_now = s.current_sub_pos();
+        let mut sfx_kinds: Vec<&'static str> = Vec::new();
         let drain_changed;
         {
             // Disjoint field borrows: the sink holds the opener while
@@ -456,6 +463,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 link.send(msg);
             }
             s.chat_count = coord.chat_lines().len();
+            sfx_kinds.extend(coord.take_sfx());
+        }
+        // App sounds for feed/chat/nudge news (gated by the sound
+        // settings inside play_sfx).
+        for kind in sfx_kinds {
+            s.play_sfx(kind);
         }
         s.session = session_slot;
         s.sync_chat_seen();
@@ -2517,6 +2530,249 @@ mod tests {
         });
         assert!(!rt.state.member_avatars.contains_key("hash2"));
         assert!(rt.state.avatar_failed_at.contains_key("hash2"), "failure remembered for the 10 s retry");
+    }
+
+    fn jf_auth_done() -> crate::jellyfin::client::AuthDone {
+        use starsync_core::{AuthResult, JellyfinUser, ServerInfo};
+        crate::jellyfin::client::AuthDone {
+            base_url: "http://jelly.example.com".to_owned(),
+            server: ServerInfo { id: "srv1".to_owned(), name: "Home Jelly".to_owned(), version: "10.11.0".to_owned() },
+            auth: AuthResult {
+                access_token: "tok1".to_owned(),
+                server_id: "srv1".to_owned(),
+                user: JellyfinUser { id: "u1".to_owned(), name: "alice".to_owned(), ..JellyfinUser::default() },
+            },
+        }
+    }
+
+    fn jf_probe_ok() -> Result<crate::jellyfin::ProbeDoneData, crate::jellyfin::client::JellyfinError> {
+        use starsync_core::ServerInfo;
+        Ok(crate::jellyfin::ProbeDoneData {
+            base_url: "http://jelly.example.com".to_owned(),
+            server: ServerInfo { id: "srv1".to_owned(), name: "Home Jelly".to_owned(), version: "10.11.0".to_owned() },
+            quick_connect: true,
+        })
+    }
+
+    #[test]
+    fn jellyfin_quick_connect_poll_loop_success_cancel_expiry() {
+        use starsync_core::QuickConnectSession;
+        // --- success: probe -> initiate -> code -> approve -> linked
+        let mut rt = runtime();
+        rt.update(|s, _tx| {
+            s.open_jf_add();
+            if let Some(flow) = &mut s.jf_flow {
+                flow.address = rune::TextEdit::new("jelly.example.com");
+            }
+            s.jf_probe_fake = Some(jf_probe_ok());
+            s.jf_probe();
+        });
+        assert_eq!(rt.state.jf_flow.as_ref().unwrap().step, state::JfSignInStep::Method);
+        assert!(rt.state.jf_flow.as_ref().unwrap().qc_available);
+        rt.update(|s, _tx| s.start_qc());
+        let generation = rt.state.jf_flow.as_ref().unwrap().generation;
+        assert_eq!(rt.state.jf_flow.as_ref().unwrap().step, state::JfSignInStep::QcWaiting);
+        rt.update(|s, tx| {
+            s.jf_signin_fake_events.push_back(crate::jellyfin::SignInEvent::QcInitiated {
+                generation,
+                result: Ok(QuickConnectSession { code: "1234".to_owned(), secret: "s3cr3t".to_owned(), authenticated: false }),
+            });
+            s.poll_jellyfin_signin_at(100.0, tx);
+        });
+        let flow = rt.state.jf_flow.as_ref().unwrap();
+        assert_eq!(flow.step, state::JfSignInStep::QcPolling);
+        assert_eq!(flow.qc_code.as_deref(), Some("1234"));
+        // Approved on the next check (due immediately at t=100).
+        rt.update(|s, tx| {
+            s.jf_signin_fake_events.push_back(crate::jellyfin::SignInEvent::QcChecked {
+                generation,
+                result: Ok(QuickConnectSession { code: "1234".to_owned(), secret: "s3cr3t".to_owned(), authenticated: true }),
+            });
+            s.poll_jellyfin_signin_at(100.0, tx);
+            s.jf_signin_fake_events.push_back(crate::jellyfin::SignInEvent::QcAuthenticated {
+                generation,
+                result: Ok(jf_auth_done()),
+            });
+            s.poll_jellyfin_signin_at(100.0, tx);
+        });
+        assert!(rt.state.jf_flow.is_none(), "flow closes on link");
+        assert!(!rt.state.jf_adding);
+        let stored = rt.state.jellyfin_accounts.as_ref().unwrap().lock().unwrap();
+        assert_eq!(stored.accounts().len(), 1, "QC sign-in stored the account");
+        drop(stored);
+
+        // --- cancel: late answers are dropped by generation.
+        let mut rt = runtime();
+        rt.update(|s, _tx| {
+            s.open_jf_add();
+            if let Some(flow) = &mut s.jf_flow {
+                flow.address = rune::TextEdit::new("jelly.example.com");
+            }
+            s.jf_probe_fake = Some(jf_probe_ok());
+            s.jf_probe();
+            s.start_qc();
+        });
+        let generation = rt.state.jf_flow.as_ref().unwrap().generation;
+        rt.update(|s, tx| {
+            s.cancel_qc();
+            s.jf_signin_fake_events.push_back(crate::jellyfin::SignInEvent::QcInitiated {
+                generation,
+                result: Ok(QuickConnectSession { code: "9999".to_owned(), secret: "late".to_owned(), authenticated: false }),
+            });
+            s.poll_jellyfin_signin_at(50.0, tx);
+        });
+        let flow = rt.state.jf_flow.as_ref().unwrap();
+        assert_eq!(flow.step, state::JfSignInStep::Method, "cancel returns to method");
+        assert_eq!(flow.qc_code, None, "late code dropped");
+
+        // --- expiry: 10 minutes without approval.
+        let mut rt = runtime();
+        rt.update(|s, _tx| {
+            s.open_jf_add();
+            if let Some(flow) = &mut s.jf_flow {
+                flow.address = rune::TextEdit::new("jelly.example.com");
+            }
+            s.jf_probe_fake = Some(jf_probe_ok());
+            s.jf_probe();
+            s.start_qc();
+        });
+        let generation = rt.state.jf_flow.as_ref().unwrap().generation;
+        rt.update(|s, tx| {
+            s.jf_signin_fake_events.push_back(crate::jellyfin::SignInEvent::QcInitiated {
+                generation,
+                result: Ok(QuickConnectSession { code: "1234".to_owned(), secret: "s3cr3t".to_owned(), authenticated: false }),
+            });
+            s.poll_jellyfin_signin_at(100.0, tx);
+            // Past the 600 s deadline: the code expires.
+            s.poll_jellyfin_signin_at(701.0, tx);
+        });
+        let flow = rt.state.jf_flow.as_ref().unwrap();
+        assert_eq!(flow.step, state::JfSignInStep::Method);
+        assert_eq!(flow.error.as_deref(), Some("The code expired. Try again."));
+
+        // --- probe failure + QC-off error texts.
+        let mut rt = runtime();
+        rt.update(|s, _tx| {
+            s.open_jf_add();
+            if let Some(flow) = &mut s.jf_flow {
+                flow.address = rune::TextEdit::new("nope.example.com");
+            }
+            s.jf_probe_fake = Some(Err(crate::jellyfin::client::JellyfinError::new("connect failed", Some(404))));
+            s.jf_probe();
+        });
+        let flow = rt.state.jf_flow.as_ref().unwrap();
+        assert_eq!(flow.step, state::JfSignInStep::Address);
+        assert!(flow.error.as_deref().unwrap_or("").starts_with("No Jellyfin server at"), "{:?}", flow.error);
+        rt.update(|s, _tx| {
+            if let Some(flow) = &mut s.jf_flow {
+                flow.address = rune::TextEdit::new("jelly.example.com");
+            }
+            s.jf_probe_fake = Some(jf_probe_ok());
+            s.jf_probe();
+            s.start_qc();
+        });
+        let generation = rt.state.jf_flow.as_ref().unwrap().generation;
+        rt.update(|s, tx| {
+            s.jf_signin_fake_events.push_back(crate::jellyfin::SignInEvent::QcInitiated {
+                generation,
+                result: Err(crate::jellyfin::client::JellyfinError::new("unauthorized", Some(401))),
+            });
+            s.poll_jellyfin_signin_at(10.0, tx);
+        });
+        let flow = rt.state.jf_flow.as_ref().unwrap();
+        assert_eq!(flow.error.as_deref(), Some("Quick Connect is turned off on this server. Use your password."));
+        assert_eq!(flow.step, state::JfSignInStep::Method);
+    }
+
+    #[test]
+    fn jellyfin_library_page_password_flow_and_signout() {
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(State::default(), view::view, (1280.0, 2000.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        tap(&mut rt, "tab-settings");
+        tap(&mut rt, "settings-library");
+        frames(&mut rt, 2);
+        assert!(rt.find("jf-accounts").is_some(), "accounts panel mounted");
+        assert!(rt.find("jf-add-server").is_some());
+        assert!(rt.find("web-links").is_some(), "Web links panel mounted");
+        tap(&mut rt, "jf-add-server");
+        frames(&mut rt, 2);
+        assert!(rt.find("jf-address").is_some(), "address step mounted");
+        rt.update(|s, _tx| {
+            if let Some(flow) = &mut s.jf_flow {
+                flow.address = rune::TextEdit::new("jelly.example.com");
+            }
+            s.jf_probe_fake = Some(jf_probe_ok());
+        });
+        tap(&mut rt, "jf-connect");
+        frames(&mut rt, 2);
+        assert!(rt.find("jf-quick-connect").is_some(), "method step offers Quick Connect");
+        assert!(rt.find("jf-server-name").is_some(), "server line shows");
+        tap(&mut rt, "jf-use-password");
+        frames(&mut rt, 2);
+        assert!(rt.find("jf-username").is_some());
+        assert!(rt.find("jf-password").is_some());
+        rt.update(|s, _tx| {
+            s.settings_jf_username = rune::TextEdit::new("alice");
+            s.settings_jf_password = rune::TextEdit::new("secret");
+            s.jf_signin_fake = Some(Ok(jf_auth_done()));
+        });
+        tap(&mut rt, "jf-sign-in-submit");
+        frames(&mut rt, 3);
+        assert!(!rt.state.jf_adding, "panel closes on link");
+        let stored = rt.state.jellyfin_accounts.as_ref().unwrap().lock().unwrap();
+        assert_eq!(stored.accounts().len(), 1, "password sign-in stored");
+        drop(stored);
+        assert!(rt.find("jf-account-srv1").is_some(), "account tile mounted");
+        // Sign out: first press arms the confirmation, confirm unlinks.
+        tap(&mut rt, "jf-sign-out-srv1");
+        frames(&mut rt, 2);
+        assert!(rt.find("jf-sign-out-confirm").is_some(), "confirmation shown");
+        tap(&mut rt, "jf-sign-out-confirm");
+        frames(&mut rt, 3);
+        let stored = rt.state.jellyfin_accounts.as_ref().unwrap().lock().unwrap();
+        assert!(stored.accounts().is_empty(), "sign-out unlinked");
+    }
+
+    #[test]
+    fn notifications_page_rows_and_sound_gating() {
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(State::default(), view::view, (1280.0, 2000.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        tap(&mut rt, "tab-settings");
+        tap(&mut rt, "settings-notifications");
+        frames(&mut rt, 2);
+        assert!(rt.find("over-the-video").is_some());
+        assert!(rt.find("notify-style").is_some());
+        assert!(rt.find("chat-popups").is_some());
+        assert!(rt.find("sound-volume").is_some());
+        assert!(rt.find("sound-preset").is_some());
+        // Danmaku stores (playback stays toasts in this build).
+        tap(&mut rt, "notify-style");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.settings.notify_style, starsync_core::settings_schema::NotifyStyle::Danmaku);
+        // Each-sound fold: rows mount; nudge has no switch.
+        tap(&mut rt, "settings-fold-sounds-each");
+        frames(&mut rt, 2);
+        assert!(rt.find("sound-on-join").is_some());
+        assert!(rt.find("sound-on-nudge").is_none(), "a nudge always plays: no switch");
+        assert!(rt.find("sound-play-join").is_some());
+        // Sound gating: silent/headless and volume-0 never open a device.
+        rt.update(|s, _tx| {
+            s.audio_flag = false;
+            s.preview_sfx("join");
+            s.play_sfx("join");
+        });
+        assert!(rt.state.sfx_player.is_none());
+        rt.update(|s, _tx| {
+            s.audio_flag = true;
+            s.settings.set_sound_volume(0.0);
+            s.play_sfx("nudge");
+            s.preview_sfx("join");
+        });
+        assert!(rt.state.sfx_player.is_none(), "volume 0 plays nothing");
     }
 
     /// An online state over a recording link: welcomed as m1, group

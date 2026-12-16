@@ -93,6 +93,7 @@ fn short_error(message: &str) -> String {
 }
 
 pub(crate) mod avatars;
+pub(crate) mod sfx;
 pub(crate) mod files;
 pub(crate) mod health;
 pub(crate) mod player;
@@ -200,6 +201,66 @@ struct JfLinkPending {
     url: String,
     link: starsync_core::JellyfinLink,
     server_id: Option<String>,
+}
+
+/// The Jellyfin sign-in flow's steps (Dart `JellyfinSignInStep`,
+/// sign_in.dart:8-20, minus Done — a finished flow closes the panel
+/// like Dart's `onDone`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JfSignInStep {
+    Address,
+    Probing,
+    Method,
+    QcWaiting,
+    QcPolling,
+    Password,
+    SigningIn,
+}
+
+/// One add-server / reconnect flow in flight (Dart `JellyfinSignIn`:
+/// address -> probe -> Quick Connect poll or username/password ->
+/// linked). The username/password drafts live in the legacy
+/// `settings_jf_username/password` fields (shared with the interim
+/// form's submit path); the address draft lives here.
+pub(crate) struct JfFlow {
+    pub(crate) step: JfSignInStep,
+    /// Reconnecting an expired account (server id): the address is
+    /// prefilled and a different server is refused.
+    pub(crate) reconnect: Option<String>,
+    pub(crate) address: TextEdit,
+    /// The probed server (shown on the method/password/QC steps).
+    pub(crate) server: Option<starsync_core::ServerInfo>,
+    pub(crate) base_url: String,
+    pub(crate) probe_url: String,
+    pub(crate) qc_available: bool,
+    pub(crate) qc_code: Option<String>,
+    pub(crate) qc_secret: Option<String>,
+    pub(crate) generation: u64,
+    /// Tx-clock seconds: next Quick Connect check + the 10 min code
+    /// deadline (Dart `waitForQuickConnect`'s defaults).
+    pub(crate) qc_next_poll: Option<f64>,
+    pub(crate) qc_deadline: Option<f64>,
+    pub(crate) error: Option<String>,
+}
+
+impl JfFlow {
+    fn new(reconnect: Option<String>, address: &str, generation: u64) -> Self {
+        Self {
+            step: JfSignInStep::Address,
+            reconnect,
+            address: TextEdit::new(address),
+            server: None,
+            base_url: String::new(),
+            probe_url: String::new(),
+            qc_available: false,
+            qc_code: None,
+            qc_secret: None,
+            generation,
+            qc_next_poll: None,
+            qc_deadline: None,
+            error: None,
+        }
+    }
 }
 
 pub(crate) struct State {
@@ -369,6 +430,9 @@ pub(crate) struct State {
     pub(crate) join_open: bool,
     /// Transient toasts (copy/join feedback), from `leaf-ui`.
     pub(crate) toasts: ToastState<()>,
+    /// The app-sound player holding the current cue (replaced per
+    /// cue; dropped when the next one plays).
+    pub(crate) sfx_player: Option<rune::AudioClipPlayer>,
     /// Clipboard copies with honest sizes, from `leaf-pasteboard`.
     pub(crate) pasteboard: Pasteboard<State>,
     // -- join popover -------------------------------------------------
@@ -535,6 +599,28 @@ pub(crate) struct State {
     /// Test seam: synchronous fetch results drained before the
     /// worker's.
     pub(crate) avatar_fake_results: std::collections::VecDeque<(u64, Result<Vec<u8>, String>)>,
+    // -- jellyfin sign-in flow (Library & accounts) ---------------------
+    /// The add-server panel is open (Dart `JellyfinAccountsPanel._adding`).
+    pub(crate) jf_adding: bool,
+    /// The in-flight add/reconnect flow (Dart `JellyfinSignIn`).
+    pub(crate) jf_flow: Option<JfFlow>,
+    /// Flow generation counter (stale answers are dropped).
+    pub(crate) jf_flow_gen: u64,
+    /// Test seam: the next probe resolves with this synchronously.
+    pub(crate) jf_probe_fake: Option<Result<crate::jellyfin::ProbeDoneData, crate::jellyfin::client::JellyfinError>>,
+    /// Test seam: sign-in events drained before the worker's.
+    pub(crate) jf_signin_fake_events: std::collections::VecDeque<crate::jellyfin::SignInEvent>,
+    /// Sign-out awaiting its inline confirmation (server id).
+    pub(crate) signout_confirm: Option<String>,
+    /// yt-dlp as found at startup (Web links panel).
+    pub(crate) ytdlp_path: Option<String>,
+    pub(crate) ytdlp_version: Option<String>,
+    /// The cookies summary line ("N cookies for …" / browser / none).
+    pub(crate) cookies_summary: String,
+    /// The browser-cookies dialog's browser pick (inline expander).
+    pub(crate) cookies_browser_open: bool,
+    pub(crate) cookies_browser_pick: String,
+    pub(crate) cookies_profile_text: TextEdit,
 }
 
 impl Default for State {
@@ -633,6 +719,7 @@ impl Default for State {
             tab: ShellTab::Library,
             join_open: false,
             toasts: ToastState::new(),
+            sfx_player: None,
             pasteboard: Pasteboard::default(),
             join_address: TextEdit::new(""),
             join_port: TextEdit::new(""),
@@ -721,6 +808,18 @@ impl Default for State {
             avatar_failed_at: std::collections::HashMap::new(),
             avatar_gen: 0,
             avatar_fake_results: std::collections::VecDeque::new(),
+            jf_adding: false,
+            jf_flow: None,
+            jf_flow_gen: 0,
+            jf_probe_fake: None,
+            jf_signin_fake_events: std::collections::VecDeque::new(),
+            signout_confirm: None,
+            ytdlp_path: None,
+            ytdlp_version: None,
+            cookies_summary: String::new(),
+            cookies_browser_open: false,
+            cookies_browser_pick: String::new(),
+            cookies_profile_text: TextEdit::new(""),
         }
     }
 }
@@ -975,10 +1074,28 @@ impl State {
             .take()
             .unwrap_or_else(IdentityStore::ephemeral);
         let audio = self.audio_flag;
-        let opener: Box<dyn MediaOpener> = match self.inject_opener.take() {
+        let mut opener: Box<dyn MediaOpener> = match self.inject_opener.take() {
             Some(opener) => opener,
             None => Box::new(crate::media::YtDlpResolver::new(waker.clone())),
         };
+        // Settings → Library & accounts → Web links cookies ride
+        // every resolver this connect builds (the env
+        // STARSYNC_YTDLP_COOKIES stands until a setting replaces it).
+        {
+            let file = self.settings.ytdlp_cookies_file.trim();
+            let file = (!file.is_empty() && std::path::Path::new(file).is_file())
+                .then(|| std::path::PathBuf::from(file));
+            let browser = self.settings.ytdlp_cookies_browser.trim();
+            let browser = (!browser.is_empty()).then(|| {
+                let profile = self.settings.ytdlp_cookies_profile.trim();
+                if profile.is_empty() {
+                    browser.to_owned()
+                } else {
+                    format!("{browser}:{profile}")
+                }
+            });
+            opener.set_cookies(file, browser);
+        }
         let jellyfin = self.jellyfin_service.clone().map(|service| {
             JellyfinPlayback::new(
                 service,
@@ -2262,28 +2379,32 @@ impl State {
     pub(crate) fn poll_jellyfin_auth(&mut self) {
         let Some(service) = self.jellyfin_service.clone() else { return };
         let events = service.poll_auth();
-        if events.is_empty() {
-            return;
-        }
-        let Some(store_arc) = self.jellyfin_accounts.clone() else { return };
-        let mut store = lock(&store_arc);
         for event in events {
             match event {
                 AuthEvent::Authenticated { id, result } => match result {
                     Ok(done) => {
-                        match Self::store_authenticated(&mut store, done) {
+                        let flow_active = self.jf_flow.as_ref().is_some_and(|f| f.step == JfSignInStep::SigningIn);
+                        match self.link_done(done) {
                             Some(display) => {
                                 if self.jf_signin_pending == Some(id) {
                                     self.jf_signin_pending = None;
-                                    self.settings_jf_note = Some(format!("Signed in to {display}"));
-                                    self.settings_jf_password = TextEdit::new("");
+                                    if flow_active {
+                                        self.finish_jf_flow();
+                                    } else {
+                                        self.settings_jf_note = Some(format!("Signed in to {display}"));
+                                        self.settings_jf_password = TextEdit::new("");
+                                    }
                                 }
                             }
                             None => {
                                 eprintln!("starsync: jellyfin sign-in gave no server id");
                                 if self.jf_signin_pending == Some(id) {
                                     self.jf_signin_pending = None;
-                                    self.settings_jf_note = Some("That sign-in didn't come back with a server. Try again.".to_owned());
+                                    if flow_active {
+                                        self.jf_flow_error("Sign-in failed: no token in the answer", JfSignInStep::Password);
+                                    } else {
+                                        self.settings_jf_note = Some("That sign-in didn't come back with a server. Try again.".to_owned());
+                                    }
                                 }
                             }
                         }
@@ -2292,35 +2413,93 @@ impl State {
                         eprintln!("starsync: jellyfin sign-in failed: {}", short_error(&e.message));
                         if self.jf_signin_pending == Some(id) {
                             self.jf_signin_pending = None;
-                            self.settings_jf_note = Some(short_error(&e.message));
+                            let flow_active = self.jf_flow.as_ref().is_some_and(|f| f.step == JfSignInStep::SigningIn);
+                            if flow_active {
+                                let message = if e.is_unauthorized() {
+                                    "Wrong username or password".to_owned()
+                                } else {
+                                    format!("Sign-in failed: {}", short_error(&e.message))
+                                };
+                                self.jf_flow_error(&message, JfSignInStep::Password);
+                            } else {
+                                self.settings_jf_note = Some(short_error(&e.message));
+                            }
                         }
                     }
                 },
-                AuthEvent::Validated { server_id, result } => match result {
-                    Ok(done) => match done.user {
-                        Some(user) => {
-                            if let Some(url) = done.url_used {
-                                store.apply_validated(
-                                    &server_id,
-                                    &url,
-                                    Some(&user.name.clone()),
-                                    user.primary_image_tag.clone(),
-                                );
+                AuthEvent::Validated { server_id, result } => {
+                    let Some(store_arc) = self.jellyfin_accounts.clone() else { continue };
+                    let mut store = lock(&store_arc);
+                    match result {
+                        Ok(done) => match done.user {
+                            Some(user) => {
+                                if let Some(url) = done.url_used {
+                                    store.apply_validated(
+                                        &server_id,
+                                        &url,
+                                        Some(&user.name.clone()),
+                                        user.primary_image_tag.clone(),
+                                    );
+                                }
                             }
-                        }
-                        None => store.mark_expired(&server_id),
-                    },
-                    Err(_) => {}
-                },
+                            None => store.mark_expired(&server_id),
+                        },
+                        Err(_) => {}
+                    }
+                }
             }
         }
     }
 
-    /// The Settings form's Sign in: authenticate on the worker
-    /// (`poll_jellyfin_auth` lands the note); the fake seam applies
-    /// synchronously. Quick Connect's UI poll loop is deferred
-    /// (client methods exist; full settings is queue item 8).
+    /// Link a finished sign-in (Dart `JellyfinAccounts.link`): store
+    /// the account, and best-effort revoke the replaced token on the
+    /// server. Returns the display name.
+    pub(crate) fn link_done(&mut self, done: crate::jellyfin::client::AuthDone) -> Option<String> {
+        let server_id = if !done.auth.server_id.is_empty() {
+            done.auth.server_id.clone()
+        } else {
+            done.server.id.clone()
+        };
+        let new_token = done.auth.access_token.clone();
+        let old_snap = self.account_snap(&server_id);
+        let old_token = old_snap.as_ref().map(|s| s.token.clone());
+        let display = {
+            let store_arc = self.jellyfin_accounts.as_ref()?;
+            let mut store = lock(store_arc);
+            Self::store_authenticated(&mut store, done)?
+        };
+        if let (Some(snap), Some(old)) = (old_snap, old_token) {
+            if old != new_token {
+                if let Some(service) = &self.jellyfin_service {
+                    service.start_logout(snap);
+                }
+            }
+        }
+        Some(display)
+    }
+
+    fn jf_flow_error(&mut self, message: &str, step: JfSignInStep) {
+        if let Some(flow) = &mut self.jf_flow {
+            flow.error = Some(message.to_owned());
+            flow.step = step;
+        }
+    }
+
+    /// A finished sign-in flow: the panel closes (Dart `onDone`).
+    fn finish_jf_flow(&mut self) {
+        self.jf_flow = None;
+        self.jf_adding = false;
+        self.settings_jf_password = TextEdit::new("");
+    }
+
+    /// The interim Settings form's Sign in (kept for the env/legacy
+    /// path and its tests): without an open sign-in flow it reads the
+    /// legacy fields; with one it submits the flow's password step.
     pub(crate) fn submit_jellyfin_signin_form(&mut self) {
+        if self.jf_flow.is_some() {
+            self.submit_jf_password();
+            return;
+        }
         let url = self.settings_jf_url.text.trim().to_owned();
         let username = self.settings_jf_username.text.trim().to_owned();
         let password = self.settings_jf_password.text.clone();
@@ -2328,44 +2507,94 @@ impl State {
             self.settings_jf_note = Some("Add the server address and username first.".to_owned());
             return;
         }
+        self.begin_password_signin(&url, &username, &password);
+    }
+
+    /// The flow's password step (Dart `JellyfinSignIn.signIn`): an
+    /// empty username is its own error; outcomes land in the flow
+    /// (poll_jellyfin_auth) or synchronously through the fake seam.
+    pub(crate) fn submit_jf_password(&mut self) {
+        let Some(flow) = &self.jf_flow else { return };
+        let username = self.settings_jf_username.text.trim().to_owned();
+        if username.is_empty() {
+            self.jf_flow_error("Enter your Jellyfin username", JfSignInStep::Password);
+            return;
+        }
+        let url = flow.base_url.clone();
+        let password = self.settings_jf_password.text.clone();
+        self.begin_password_signin(&url, &username, &password);
+    }
+
+    /// Start a username/password sign-in against [url] (worker job;
+    /// the fake seam resolves synchronously). With an open flow the
+    /// outcome lands in the flow; without one, in the legacy note.
+    fn begin_password_signin(&mut self, url: &str, username: &str, password: &str) {
+        let flow_active = self.jf_flow.is_some();
         if let Some(fake) = self.jf_signin_fake.take() {
             match fake {
-                Ok(done) => {
-                    if let Some(store_arc) = &self.jellyfin_accounts {
-                        let mut store = lock(store_arc);
-                        match Self::store_authenticated(&mut store, done) {
-                            Some(display) => {
-                                self.settings_jf_note = Some(format!("Signed in to {display}"));
-                                self.settings_jf_password = TextEdit::new("");
-                            }
-                            None => {
-                                self.settings_jf_note = Some("That sign-in didn't come back with a server. Try again.".to_owned());
-                            }
+                Ok(done) => match self.link_done(done) {
+                    Some(display) => {
+                        if flow_active {
+                            self.finish_jf_flow();
+                        } else {
+                            self.settings_jf_note = Some(format!("Signed in to {display}"));
+                            self.settings_jf_password = TextEdit::new("");
                         }
                     }
-                }
+                    None => {
+                        if flow_active {
+                            self.jf_flow_error("Sign-in failed: no token in the answer", JfSignInStep::Password);
+                        } else {
+                            self.settings_jf_note = Some("That sign-in didn't come back with a server. Try again.".to_owned());
+                        }
+                    }
+                },
                 Err(e) => {
-                    self.settings_jf_note = Some(short_error(&e.message));
+                    if flow_active {
+                        let message = if e.is_unauthorized() {
+                            "Wrong username or password".to_owned()
+                        } else {
+                            format!("Sign-in failed: {}", short_error(&e.message))
+                        };
+                        self.jf_flow_error(&message, JfSignInStep::Password);
+                    } else {
+                        self.settings_jf_note = Some(short_error(&e.message));
+                    }
                 }
             }
             return;
         }
         let Some(service) = self.jellyfin_service.clone() else {
-            self.settings_jf_note = Some("Sign-in isn't available right now.".to_owned());
+            if flow_active {
+                self.jf_flow_error("Sign-in isn't available right now.", JfSignInStep::Password);
+            } else {
+                self.settings_jf_note = Some("Sign-in isn't available right now.".to_owned());
+            }
             return;
         };
         let info = match &self.jellyfin_accounts {
             Some(store) => lock(store).client_info(),
             None => {
-                self.settings_jf_note = Some("Sign-in isn't available right now.".to_owned());
+                if flow_active {
+                    self.jf_flow_error("Sign-in isn't available right now.", JfSignInStep::Password);
+                } else {
+                    self.settings_jf_note = Some("Sign-in isn't available right now.".to_owned());
+                }
                 return;
             }
         };
         self.jf_auth_seq += 1;
         let id = self.jf_auth_seq;
         self.jf_signin_pending = Some(id);
-        self.settings_jf_note = Some("Signing in…".to_owned());
-        service.start_authenticate(id, &url, &username, &password, info);
+        if flow_active {
+            if let Some(flow) = &mut self.jf_flow {
+                flow.step = JfSignInStep::SigningIn;
+                flow.error = None;
+            }
+        } else {
+            self.settings_jf_note = Some("Signing in…".to_owned());
+        }
+        service.start_authenticate(id, url, username, password, info);
     }
 
     /// Remove a linked account (Settings): forgets it locally; if
@@ -2382,7 +2611,695 @@ impl State {
         self.show_toast_at(now, "Account removed");
     }
 
-    // -- settings pages: navigation + live-apply setters --------------
+    // -- jellyfin sign-in flow (Dart JellyfinSignIn) --------------------
+
+    fn next_jf_generation(&mut self) -> u64 {
+        self.jf_flow_gen += 1;
+        self.jf_flow_gen
+    }
+
+    fn jf_client_info(&self) -> Option<starsync_core::JellyfinClientInfo> {
+        self.jellyfin_accounts.as_ref().map(|store| lock(store).client_info())
+    }
+
+    /// Open the add-server panel (a fresh flow at the address step).
+    pub(crate) fn open_jf_add(&mut self) {
+        let generation = self.next_jf_generation();
+        self.jf_flow = Some(JfFlow::new(None, "", generation));
+        self.jf_adding = true;
+    }
+
+    /// Close the panel; in-flight answers are dropped (generation).
+    pub(crate) fn close_jf_add(&mut self) {
+        self.next_jf_generation();
+        self.jf_flow = None;
+        self.jf_adding = false;
+    }
+
+    /// Reconnect an expired account: address + username prefilled
+    /// and probed at once (Dart's panel does the same on open).
+    pub(crate) fn open_jf_reconnect(&mut self, server_id: &str) {
+        let Some(account) = self
+            .jellyfin_accounts
+            .as_ref()
+            .and_then(|store| lock(store).account(server_id).cloned())
+        else {
+            return;
+        };
+        let generation = self.next_jf_generation();
+        self.settings_jf_username = TextEdit::new(&account.user_name);
+        self.jf_flow = Some(JfFlow::new(Some(server_id.to_owned()), &account.base_url(), generation));
+        self.jf_adding = true;
+        self.jf_probe();
+    }
+
+    /// Probe the typed address (Dart `probe`): normalize, ask the
+    /// server who it is and whether Quick Connect is on.
+    pub(crate) fn jf_probe(&mut self) {
+        let Some(flow) = &self.jf_flow else { return };
+        let input = flow.address.text.clone();
+        let Some(url) = starsync_core::normalize_server_url(&input) else {
+            self.jf_flow_error("Enter the server address, e.g. jellyfin.example.com", JfSignInStep::Address);
+            return;
+        };
+        let generation = self.next_jf_generation();
+        if let Some(flow) = &mut self.jf_flow {
+            flow.generation = generation;
+            flow.probe_url = url.clone();
+            flow.step = JfSignInStep::Probing;
+            flow.error = None;
+        }
+        if let Some(fake) = self.jf_probe_fake.take() {
+            self.handle_probe_done(generation, fake, wall_secs());
+            return;
+        }
+        let (Some(service), Some(info)) = (self.jellyfin_service.clone(), self.jf_client_info()) else {
+            self.jf_flow_error("Sign-in isn't available right now.", JfSignInStep::Address);
+            return;
+        };
+        service.start_signin_probe(generation, &url, info);
+    }
+
+    fn handle_probe_done(
+        &mut self,
+        generation: u64,
+        result: Result<crate::jellyfin::ProbeDoneData, crate::jellyfin::client::JellyfinError>,
+        _now: f64,
+    ) {
+        let Some(flow) = &self.jf_flow else { return };
+        if flow.generation != generation {
+            return;
+        }
+        let probe_url = flow.probe_url.clone();
+        let reconnect = flow.reconnect.clone();
+        match result {
+            Ok(data) => {
+                if let Some(want) = &reconnect {
+                    if data.server.id != *want {
+                        self.jf_flow_error(
+                            &format!("That address is a different Jellyfin server ({}).", data.server.name),
+                            JfSignInStep::Address,
+                        );
+                        return;
+                    }
+                }
+                if let Some(flow) = &mut self.jf_flow {
+                    flow.server = Some(data.server);
+                    flow.base_url = data.base_url;
+                    flow.qc_available = data.quick_connect;
+                    flow.error = None;
+                    flow.step = JfSignInStep::Method;
+                }
+            }
+            Err(e) => {
+                let message = format!("No Jellyfin server at {probe_url} ({})", short_error(&e.message));
+                self.jf_flow_error(&message, JfSignInStep::Address);
+            }
+        }
+    }
+
+    /// Start Quick Connect (Dart `startQuickConnect`): the code
+    /// shows when the initiate lands; approval polls every 3 s.
+    pub(crate) fn start_qc(&mut self) {
+        let generation = self.next_jf_generation();
+        let Some(flow) = &mut self.jf_flow else { return };
+        if flow.server.is_none() {
+            return;
+        }
+        flow.generation = generation;
+        flow.qc_code = None;
+        flow.qc_secret = None;
+        flow.qc_next_poll = None;
+        flow.qc_deadline = None;
+        flow.error = None;
+        flow.step = JfSignInStep::QcWaiting;
+        let base_url = flow.base_url.clone();
+        let (Some(service), Some(info)) = (self.jellyfin_service.clone(), self.jf_client_info()) else {
+            return;
+        };
+        service.start_qc_initiate(generation, &base_url, info);
+    }
+
+    /// Stop waiting for the code (Dart `cancel`): back to the method
+    /// step (or the address when no server was probed).
+    pub(crate) fn cancel_qc(&mut self) {
+        let generation = self.next_jf_generation();
+        if let Some(flow) = &mut self.jf_flow {
+            flow.generation = generation;
+            flow.qc_code = None;
+            flow.qc_secret = None;
+            flow.qc_next_poll = None;
+            flow.qc_deadline = None;
+            flow.step = if flow.server.is_some() { JfSignInStep::Method } else { JfSignInStep::Address };
+        }
+    }
+
+    pub(crate) fn use_jf_password(&mut self) {
+        if let Some(flow) = &mut self.jf_flow {
+            flow.step = JfSignInStep::Password;
+            flow.error = None;
+        }
+    }
+
+    /// Back to the address field (Dart `changeAddress`); a reconnect
+    /// flow keeps its server (the panel offers no Change there).
+    pub(crate) fn change_jf_address(&mut self) {
+        let generation = self.next_jf_generation();
+        if let Some(flow) = &mut self.jf_flow {
+            flow.generation = generation;
+            flow.server = None;
+            flow.qc_code = None;
+            flow.qc_secret = None;
+            flow.qc_next_poll = None;
+            flow.qc_deadline = None;
+            flow.step = JfSignInStep::Address;
+            flow.error = None;
+        }
+    }
+
+    fn jf_qc_error_message(e: &crate::jellyfin::client::JellyfinError) -> String {
+        if e.is_unauthorized() {
+            "Quick Connect is turned off on this server. Use your password.".to_owned()
+        } else if e.status == Some(404) {
+            "The code expired. Try again.".to_owned()
+        } else {
+            format!("Quick Connect failed: {}", short_error(&e.message))
+        }
+    }
+
+    /// Drain sign-in events and drive the Quick Connect poll on the
+    /// Tx clock (Dart's `waitForQuickConnect`: check, then wait 3 s,
+    /// 10 minutes total). Returns true on a visible change.
+    pub(crate) fn poll_jellyfin_signin_at(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        let mut events: Vec<crate::jellyfin::SignInEvent> = Vec::new();
+        events.extend(self.jf_signin_fake_events.drain(..));
+        if let Some(service) = &self.jellyfin_service {
+            events.extend(service.poll_signin_events());
+        }
+        for event in events {
+            self.handle_signin_event(event, now);
+            changed = true;
+        }
+        // The poll tick: due checks go out on the worker; the
+        // deadline expires the code back to the method step.
+        let due = {
+            let Some(flow) = &self.jf_flow else { return changed };
+            flow.step == JfSignInStep::QcPolling
+                && flow.qc_next_poll.is_some_and(|at| now >= at)
+        };
+        if due {
+            if let Some(flow) = &self.jf_flow {
+                if flow.qc_deadline.is_some_and(|deadline| now > deadline) {
+                    let generation = self.next_jf_generation();
+                    if let Some(flow) = &mut self.jf_flow {
+                        flow.generation = generation;
+                        flow.qc_code = None;
+                        flow.qc_secret = None;
+                        flow.qc_next_poll = None;
+                        flow.qc_deadline = None;
+                    }
+                    self.jf_flow_error("The code expired. Try again.", JfSignInStep::Method);
+                    return true;
+                }
+            }
+            let (generation, base_url, secret) = {
+                let flow = self.jf_flow.as_ref().expect("due checked");
+                (flow.generation, flow.base_url.clone(), flow.qc_secret.clone().unwrap_or_default())
+            };
+            if let Some(flow) = &mut self.jf_flow {
+                flow.qc_next_poll = Some(now + 3.0);
+            }
+            tx.wake_after(std::time::Duration::from_secs(3));
+            if let (Some(service), Some(info)) = (&self.jellyfin_service, self.jf_client_info()) {
+                service.start_qc_check(generation, &base_url, info, &secret);
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn handle_signin_event(&mut self, event: crate::jellyfin::SignInEvent, now: f64) {
+        use crate::jellyfin::SignInEvent;
+        match event {
+            SignInEvent::ProbeDone { generation, result } => {
+                self.handle_probe_done(generation, result, now);
+            }
+            SignInEvent::QcInitiated { generation, result } => {
+                let Some(flow) = &self.jf_flow else { return };
+                if flow.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(session) => {
+                        if let Some(flow) = &mut self.jf_flow {
+                            flow.qc_code = Some(session.code);
+                            flow.qc_secret = Some(session.secret);
+                            flow.step = JfSignInStep::QcPolling;
+                            flow.qc_deadline = Some(now + 600.0);
+                            flow.qc_next_poll = Some(now);
+                        }
+                    }
+                    Err(e) => {
+                        let message = Self::jf_qc_error_message(&e);
+                        self.jf_flow_error(&message, JfSignInStep::Method);
+                    }
+                }
+            }
+            SignInEvent::QcChecked { generation, result } => {
+                let Some(flow) = &self.jf_flow else { return };
+                if flow.generation != generation || flow.step != JfSignInStep::QcPolling {
+                    return;
+                }
+                match result {
+                    Ok(session) if session.authenticated => {
+                        let (base_url, secret) = {
+                            let flow = self.jf_flow.as_ref().expect("checked");
+                            (flow.base_url.clone(), flow.qc_secret.clone().unwrap_or_default())
+                        };
+                        if let (Some(service), Some(info)) = (&self.jellyfin_service, self.jf_client_info()) {
+                            service.start_qc_authenticate(generation, &base_url, info, &secret);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let message = Self::jf_qc_error_message(&e);
+                        self.jf_flow_error(&message, JfSignInStep::Method);
+                    }
+                }
+            }
+            SignInEvent::QcAuthenticated { generation, result } => {
+                let Some(flow) = &self.jf_flow else { return };
+                if flow.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(done) => match self.link_done(done) {
+                        Some(_) => self.finish_jf_flow(),
+                        None => {
+                            self.jf_flow_error("Sign-in failed: no token in the answer", JfSignInStep::Method);
+                        }
+                    },
+                    Err(e) => {
+                        let message = Self::jf_qc_error_message(&e);
+                        self.jf_flow_error(&message, JfSignInStep::Method);
+                    }
+                }
+            }
+            SignInEvent::LoggedOut { .. } => {}
+        }
+    }
+
+    // -- jellyfin accounts: sign out (revoke + unlink) -----------------
+
+    /// First Sign-out press arms the inline confirmation; the
+    /// panel's Confirm (or a second press path) calls confirm.
+    pub(crate) fn request_jf_signout(&mut self, server_id: &str) {
+        self.signout_confirm = Some(server_id.to_owned());
+    }
+
+    pub(crate) fn cancel_jf_signout(&mut self) {
+        self.signout_confirm = None;
+    }
+
+    /// Sign out (Dart `signOut`): revoke the token on the server
+    /// best-effort, then forget the account locally either way.
+    pub(crate) fn confirm_jf_signout(&mut self, server_id: &str, now: f64) {
+        let snap = self.account_snap(server_id);
+        let display = snap
+            .as_ref()
+            .map(|_| {
+                self.jellyfin_accounts
+                    .as_ref()
+                    .and_then(|store| lock(store).account(server_id).map(|a| a.display_name()))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        if let (Some(service), Some(snap)) = (&self.jellyfin_service, snap) {
+            service.start_logout(snap);
+        }
+        if let Some(store) = &self.jellyfin_accounts {
+            lock(store).remove(server_id);
+        }
+        if self.library_account.as_deref() == Some(server_id) {
+            self.library_account = None;
+            self.home = None;
+            self.home_server = None;
+        }
+        self.signout_confirm = None;
+        self.show_toast_at(now, format!("Signed out of {display}"));
+    }
+
+    /// Refresh the Web links cookies summary from the stored source
+    /// (Dart `YtDlpCookieSettings._summary`): a picked file's cookie
+    /// count + sites (Netscape or JSON export, bounded read), the
+    /// browser pick, or none. Called on pick/clear and at setup.
+    pub(crate) fn refresh_cookies_summary(&mut self) {
+        self.cookies_summary = cookies_summary_for(
+            &self.settings.ytdlp_cookies_file.clone(),
+            &self.settings.ytdlp_cookies_browser.clone(),
+            &self.settings.ytdlp_cookies_profile.clone(),
+        );
+    }
+
+    /// A cookies file was picked: keep its path (the resolver reads
+    /// it directly; Dart filters a private copy by site — flagged),
+    /// refresh the summary.
+    pub(crate) fn on_cookies_file_picked(&mut self, path: &std::path::Path) {
+        self.settings.set_ytdlp_cookies_file(&path.to_string_lossy());
+        self.refresh_cookies_summary();
+    }
+
+    pub(crate) fn save_cookies_browser(&mut self, browser: &str, profile: &str) {
+        self.settings.set_ytdlp_cookies_browser(browser, profile);
+        self.cookies_browser_open = false;
+        self.refresh_cookies_summary();
+    }
+
+    pub(crate) fn remove_cookies(&mut self) {
+        self.settings.clear_ytdlp_cookies();
+        self.refresh_cookies_summary();
+    }
+
+    /// (Re)probe the system yt-dlp for the Web links panel: path on
+    /// PATH (or `STARSYNC_YTDLP`) + `--version` first line. This
+    /// build runs the system binary; there is no self-download
+    /// (Dart downloads and updates its own — flagged deviation).
+    pub(crate) fn refresh_ytdlp_probe(&mut self) {
+        let exe = std::env::var("STARSYNC_YTDLP")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| which::which("yt-dlp").ok());
+        match exe {
+            Some(exe) => {
+                self.ytdlp_path = Some(exe.to_string_lossy().into_owned());
+                self.ytdlp_version = std::process::Command::new(&exe)
+                    .arg("--version")
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .ok()
+                    .and_then(|out| String::from_utf8(out.stdout).ok())
+                    .map(|text| text.trim().lines().next().unwrap_or("").trim().to_owned())
+                    .filter(|v| !v.is_empty());
+            }
+            None => {
+                self.ytdlp_path = None;
+                self.ytdlp_version = None;
+            }
+        }
+    }
+
+    /// Land finished through-me probes (called from `poll`): a
+    /// probed link goes up relayed (or direct when live, refused
+    /// when nothing relayable or only pieces came back — pieces
+    /// serving is deferred). Failures ride the status note and no
+    /// swap goes up (Dart returns the error text instead,
+    /// session_coordinator.dart:1709-1711).
+    pub(crate) fn poll_link_probes(&mut self) {
+        enum Landed {
+            Send(Vec<ClientMsg>),
+            Note(String),
+        }
+        let mut landed: Vec<Landed> = Vec::new();
+        if let Some(side) = &mut self.sync {
+            let mut outcomes = std::mem::take(&mut self.probe_stash);
+            outcomes.extend(side.opener.poll_probes());
+            for (generation, outcome) in outcomes {
+                if generation != self.probe_seq {
+                    // Another consumer's probe (queue add): keep it
+                    // for that poll (it runs first next frame).
+                    self.probe_stash.push((generation, outcome));
+                    continue;
+                }
+                let Some(url) = self.probe_url.take() else {
+                    continue;
+                };
+                use crate::media::ProbeOutcome;
+                match outcome {
+                    ProbeOutcome::Failed(text) => {
+                        landed.push(Landed::Note(format!("cannot pass this on: {text}")));
+                    }
+                    ProbeOutcome::Probed(link) => {
+                        if link.is_live {
+                            // A live stream is never passed on
+                            // (session_coordinator.dart:1666-1672).
+                            landed.push(Landed::Send(side.coord.swap_url(&url)));
+                        } else if link.tracks.is_empty() {
+                            landed.push(Landed::Note(
+                                "cannot pass this link on: This page has no video a relay can \
+                                 read. Choose 'Everyone fetches it' instead."
+                                    .to_owned(),
+                            ));
+                        } else if link.tracks.iter().any(|t| t.is_pieces) {
+                            landed.push(Landed::Note(
+                                "cannot pass this on: segmented streams cannot be relayed yet"
+                                    .to_owned(),
+                            ));
+                        } else {
+                            let name = if !link.title.is_empty() {
+                                link.title.clone()
+                            } else {
+                                link_swap_name(&url)
+                            };
+                            let size: i64 = link
+                                .tracks
+                                .iter()
+                                .map(|t| t.size.unwrap_or(0) as i64)
+                                .sum();
+                            let tracks: Vec<starsync_core::LinkTrackSource> = link
+                                .tracks
+                                .iter()
+                                .map(|t| starsync_core::LinkTrackSource {
+                                    kind: t.kind.clone(),
+                                    url: t.url.clone(),
+                                    headers: t.headers.clone(),
+                                    chunk_size: t.chunk_size,
+                                    known_size: t.size,
+                                })
+                                .collect();
+                            landed.push(Landed::Send(
+                                side.coord.swap_link_relayed(&url, &name, size, &tracks),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for item in landed {
+            match item {
+                Landed::Send(msgs) => self.send_msgs(msgs),
+                Landed::Note(note) => self.source_note = Some(note),
+            }
+        }
+    }
+
+    /// Stop the relay source (leave/cancel/session end) and forget
+    /// its note.
+    pub(crate) fn stop_source(&mut self) {
+        if let Some(handle) = &mut self.relay_source {
+            handle.stop();
+        }
+        self.source_note = None;
+    }
+
+    /// Drain the coordinator's serve actions into the source
+    /// channel (called from `poll` after each sync drain). A Start
+    /// with no dialled server/token yet is dropped with a note —
+    /// claims only arrive from states, which follow welcome, so
+    /// this is a guard, not an expected path.
+    pub(crate) fn drain_source_actions(&mut self) {
+        let Some(side) = &mut self.sync else { return };
+        let actions = side.coord.take_source_actions();
+        if actions.is_empty() {
+            return;
+        }
+        let host_port = side
+            .conn
+            .params()
+            .map(|p| (p.host.clone(), p.port));
+        let token = side.coord.own_token().to_owned();
+        let waker = side.waker.clone();
+        for action in actions {
+            match action {
+                SourceAction::Start {
+                    origin,
+                    name,
+                    duration,
+                } => {
+                    let Some((host, port)) = host_port.clone() else {
+                        continue;
+                    };
+                    if token.is_empty() {
+                        self.source_note =
+                            Some("cannot pass this on: not connected yet".to_owned());
+                        continue;
+                    }
+                    let spec = serve_spec(&origin, &name, duration, &host, port, &token);
+                    let handle = self
+                        .relay_source
+                        .get_or_insert_with(|| RelaySourceHandle::new(waker.clone()));
+                    handle.start(spec);
+                }
+                SourceAction::Stop => {
+                    if let Some(handle) = &mut self.relay_source {
+                        handle.stop();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fold source-channel events into the status note (the only
+    /// surface this slice adds: Dart's RelayStarted/RelayFailed
+    /// toasts ride the status line until the toast slice).
+    pub(crate) fn poll_source_events(&mut self) {
+        let Some(handle) = &mut self.relay_source else {
+            return;
+        };
+        for event in handle.poll_events() {
+            self.source_note = Some(match event {
+                SourceEvent::Serving => "passing it on through the server".to_owned(),
+                SourceEvent::Failed(e) => format!("cannot pass this on: {e}"),
+                SourceEvent::Stopped { detail, .. } => detail,
+            });
+        }
+    }
+
+    /// Put a local file up, relayed (the Open-file button and the
+    /// env hook share this): Dart `swapFile`'s plain error when the
+    /// file is not there.
+    pub(crate) fn swap_file_path(&mut self, path: &std::path::Path) {
+        let path_text = path.to_string_lossy().into_owned();
+        let name = file_name_of(&path_text);
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                if let Some(side) = &mut self.sync {
+                    let msgs = side.coord.swap_file(&path_text, &name, meta.len() as i64);
+                    self.send_msgs(msgs);
+                }
+            }
+            _ => {
+                self.source_note = Some("file not found — check the path".to_owned());
+            }
+        }
+        self.swap_open = false;
+    }
+
+    /// `STARSYNC_PUT_UP_FILE`: once online (welcome seen), put that
+    /// file up relayed and start serving it (spike wiring for the
+    /// two-process live check; fired at most once per process).
+    pub(crate) fn put_up_file_if_ready(&mut self) {
+        let Some(path) = self.put_up_pending.clone() else {
+            return;
+        };
+        // "Online" here is welcome-seen (the token only arrives
+        // with a welcome): the connection state machine may sit in
+        // retrying through a drop while the swap rightly waits in
+        // the outbound queue for the next welcome.
+        let ready = self
+            .sync
+            .as_ref()
+            .is_some_and(|side| !side.coord.own_token().is_empty());
+        if !ready {
+            return;
+        }
+        self.put_up_pending = None;
+        self.swap_file_path(std::path::Path::new(&path));
+    }
+
+    // -- chrome --------------------------------------------------------
+    /// Flip the desired fullscreen state; `poll` applies it through
+    /// `Tx::set_full_screen` (the pinned Rune has no press-with-Tx
+    /// handler, so the button and the F key share this path).
+    pub(crate) fn toggle_fullscreen(&mut self) {
+        self.fullscreen = !self.fullscreen;
+    }
+
+    pub(crate) fn exit_fullscreen(&mut self) {
+        self.fullscreen = false;
+    }
+
+    /// Pointer moved over the session screen: chrome shows now and
+    /// the 3 s auto-hide clock restarts (polled in `poll`).
+    pub(crate) fn note_pointer(&mut self, clock: f64) {
+        self.last_pointer_at = Some(clock);
+        self.transport_visible = true;
+    }
+
+    /// Auto-hide: while playing with no move for 3 s (and no scrub
+    /// running) the transport row hides; paused or scrubbing always
+    /// shows. Simple version — see the slice report.
+    /// The mpv `sub-pos` for the current lift state (Dart
+    /// `subtitleLiftPos`): bottom subtitles above the control bar
+    /// while it is up, when the setting is on; 100 (the file's own
+    /// placement) otherwise. The stepped 4-frame glide of Dart's
+    /// SubtitleLifter is not reproduced — the value steps at once.
+    pub(crate) fn current_sub_pos(&self) -> f64 {
+        if self.settings.lift_subtitles && self.transport_visible && self.player_open() {
+            // The Minimal bar covers the bottom 90 logical px while
+            // shown (session.rs bottom_h); the view is the picture
+            // here (no letterbox term — the fitted size is not
+            // tracked separately, flagged in the slice report).
+            starsync_core::settings_schema::subtitle_lift_pos(
+                f64::from(self.video_size.0),
+                f64::from(self.video_size.1),
+                f64::from(self.video_size.0),
+                f64::from(self.video_size.1),
+                90.0,
+                8.0,
+            )
+        } else {
+            100.0
+        }
+    }
+
+    /// Push the current `sub-pos` onto [session] (live lift changes
+    /// and fresh opens).
+    pub(crate) fn apply_sub_pos_to(&self, session: &Session) {
+        session.set_sub_pos(self.current_sub_pos());
+    }
+
+    /// Apply the player's settings to the live session (Dart's
+    /// settings apply live): subtitle size, decoder, shaders (with
+    /// the missing-custom-file toast), subtitle lift. Returns
+    /// whether a custom shader file was missing (shaders off).
+    pub(crate) fn apply_player_settings_live(&mut self, now: f64) -> bool {
+        let missing = missing_custom_shader(&self.settings);
+        let glsl = glsl_shaders_value(&self.settings);
+        if let Some(session) = &self.session {
+            session.set_sub_scale(self.settings.sub_scale);
+            session.set_hwdec(&self.settings.effective_hwdec());
+            session.set_glsl_shaders(&glsl);
+            self.apply_sub_pos_to(session);
+        }
+        if let Some(path) = &missing {
+            let name = file_name_of(path);
+            self.show_toast_at(now, format!("Shader file not found: {name} — shaders off"));
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn update_transport_visibility(&mut self, now: f64) -> bool {
+        let show = self.paused
+            || self.scrub_pos.is_some()
+            || self.more_menu_open
+            || self.track_menu.is_some()
+            || self.chapters_menu_open
+            || self.player_panel_open
+            || self.queue_panel_open
+            || self
+                .last_pointer_at
+                .is_none_or(|at| now - at < 3.0);
+        if show != self.transport_visible {
+            self.transport_visible = show;
+            true
+        } else {
+            false
+        }
+    }
     // Every change applies right away (GUIDE Settings): these methods
     // persist via the store and push the value onto the live session
     // / gesture / coordinator where Dart does.
@@ -2742,295 +3659,6 @@ impl State {
         self.settings.set_host_secret(&value);
     }
 
-    /// Land finished through-me probes (called from `poll`): a
-    /// probed link goes up relayed (or direct when live, refused
-    /// when nothing relayable or only pieces came back — pieces
-    /// serving is deferred). Failures ride the status note and no
-    /// swap goes up (Dart returns the error text instead,
-    /// session_coordinator.dart:1709-1711).
-    pub(crate) fn poll_link_probes(&mut self) {
-        enum Landed {
-            Send(Vec<ClientMsg>),
-            Note(String),
-        }
-        let mut landed: Vec<Landed> = Vec::new();
-        if let Some(side) = &mut self.sync {
-            let mut outcomes = std::mem::take(&mut self.probe_stash);
-            outcomes.extend(side.opener.poll_probes());
-            for (generation, outcome) in outcomes {
-                if generation != self.probe_seq {
-                    // Another consumer's probe (queue add): keep it
-                    // for that poll (it runs first next frame).
-                    self.probe_stash.push((generation, outcome));
-                    continue;
-                }
-                let Some(url) = self.probe_url.take() else {
-                    continue;
-                };
-                use crate::media::ProbeOutcome;
-                match outcome {
-                    ProbeOutcome::Failed(text) => {
-                        landed.push(Landed::Note(format!("cannot pass this on: {text}")));
-                    }
-                    ProbeOutcome::Probed(link) => {
-                        if link.is_live {
-                            // A live stream is never passed on
-                            // (session_coordinator.dart:1666-1672).
-                            landed.push(Landed::Send(side.coord.swap_url(&url)));
-                        } else if link.tracks.is_empty() {
-                            landed.push(Landed::Note(
-                                "cannot pass this link on: This page has no video a relay can \
-                                 read. Choose 'Everyone fetches it' instead."
-                                    .to_owned(),
-                            ));
-                        } else if link.tracks.iter().any(|t| t.is_pieces) {
-                            landed.push(Landed::Note(
-                                "cannot pass this on: segmented streams cannot be relayed yet"
-                                    .to_owned(),
-                            ));
-                        } else {
-                            let name = if !link.title.is_empty() {
-                                link.title.clone()
-                            } else {
-                                link_swap_name(&url)
-                            };
-                            let size: i64 = link
-                                .tracks
-                                .iter()
-                                .map(|t| t.size.unwrap_or(0) as i64)
-                                .sum();
-                            let tracks: Vec<starsync_core::LinkTrackSource> = link
-                                .tracks
-                                .iter()
-                                .map(|t| starsync_core::LinkTrackSource {
-                                    kind: t.kind.clone(),
-                                    url: t.url.clone(),
-                                    headers: t.headers.clone(),
-                                    chunk_size: t.chunk_size,
-                                    known_size: t.size,
-                                })
-                                .collect();
-                            landed.push(Landed::Send(
-                                side.coord.swap_link_relayed(&url, &name, size, &tracks),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        for item in landed {
-            match item {
-                Landed::Send(msgs) => self.send_msgs(msgs),
-                Landed::Note(note) => self.source_note = Some(note),
-            }
-        }
-    }
-
-    /// Stop the relay source (leave/cancel/session end) and forget
-    /// its note.
-    pub(crate) fn stop_source(&mut self) {
-        if let Some(handle) = &mut self.relay_source {
-            handle.stop();
-        }
-        self.source_note = None;
-    }
-
-    /// Drain the coordinator's serve actions into the source
-    /// channel (called from `poll` after each sync drain). A Start
-    /// with no dialled server/token yet is dropped with a note —
-    /// claims only arrive from states, which follow welcome, so
-    /// this is a guard, not an expected path.
-    pub(crate) fn drain_source_actions(&mut self) {
-        let Some(side) = &mut self.sync else { return };
-        let actions = side.coord.take_source_actions();
-        if actions.is_empty() {
-            return;
-        }
-        let host_port = side
-            .conn
-            .params()
-            .map(|p| (p.host.clone(), p.port));
-        let token = side.coord.own_token().to_owned();
-        let waker = side.waker.clone();
-        for action in actions {
-            match action {
-                SourceAction::Start {
-                    origin,
-                    name,
-                    duration,
-                } => {
-                    let Some((host, port)) = host_port.clone() else {
-                        continue;
-                    };
-                    if token.is_empty() {
-                        self.source_note =
-                            Some("cannot pass this on: not connected yet".to_owned());
-                        continue;
-                    }
-                    let spec = serve_spec(&origin, &name, duration, &host, port, &token);
-                    let handle = self
-                        .relay_source
-                        .get_or_insert_with(|| RelaySourceHandle::new(waker.clone()));
-                    handle.start(spec);
-                }
-                SourceAction::Stop => {
-                    if let Some(handle) = &mut self.relay_source {
-                        handle.stop();
-                    }
-                }
-            }
-        }
-    }
-
-    /// Fold source-channel events into the status note (the only
-    /// surface this slice adds: Dart's RelayStarted/RelayFailed
-    /// toasts ride the status line until the toast slice).
-    pub(crate) fn poll_source_events(&mut self) {
-        let Some(handle) = &mut self.relay_source else {
-            return;
-        };
-        for event in handle.poll_events() {
-            self.source_note = Some(match event {
-                SourceEvent::Serving => "passing it on through the server".to_owned(),
-                SourceEvent::Failed(e) => format!("cannot pass this on: {e}"),
-                SourceEvent::Stopped { detail, .. } => detail,
-            });
-        }
-    }
-
-    /// Put a local file up, relayed (the Open-file button and the
-    /// env hook share this): Dart `swapFile`'s plain error when the
-    /// file is not there.
-    pub(crate) fn swap_file_path(&mut self, path: &std::path::Path) {
-        let path_text = path.to_string_lossy().into_owned();
-        let name = file_name_of(&path_text);
-        match std::fs::metadata(path) {
-            Ok(meta) if meta.is_file() => {
-                if let Some(side) = &mut self.sync {
-                    let msgs = side.coord.swap_file(&path_text, &name, meta.len() as i64);
-                    self.send_msgs(msgs);
-                }
-            }
-            _ => {
-                self.source_note = Some("file not found — check the path".to_owned());
-            }
-        }
-        self.swap_open = false;
-    }
-
-    /// `STARSYNC_PUT_UP_FILE`: once online (welcome seen), put that
-    /// file up relayed and start serving it (spike wiring for the
-    /// two-process live check; fired at most once per process).
-    pub(crate) fn put_up_file_if_ready(&mut self) {
-        let Some(path) = self.put_up_pending.clone() else {
-            return;
-        };
-        // "Online" here is welcome-seen (the token only arrives
-        // with a welcome): the connection state machine may sit in
-        // retrying through a drop while the swap rightly waits in
-        // the outbound queue for the next welcome.
-        let ready = self
-            .sync
-            .as_ref()
-            .is_some_and(|side| !side.coord.own_token().is_empty());
-        if !ready {
-            return;
-        }
-        self.put_up_pending = None;
-        self.swap_file_path(std::path::Path::new(&path));
-    }
-
-    // -- chrome --------------------------------------------------------
-    /// Flip the desired fullscreen state; `poll` applies it through
-    /// `Tx::set_full_screen` (the pinned Rune has no press-with-Tx
-    /// handler, so the button and the F key share this path).
-    pub(crate) fn toggle_fullscreen(&mut self) {
-        self.fullscreen = !self.fullscreen;
-    }
-
-    pub(crate) fn exit_fullscreen(&mut self) {
-        self.fullscreen = false;
-    }
-
-    /// Pointer moved over the session screen: chrome shows now and
-    /// the 3 s auto-hide clock restarts (polled in `poll`).
-    pub(crate) fn note_pointer(&mut self, clock: f64) {
-        self.last_pointer_at = Some(clock);
-        self.transport_visible = true;
-    }
-
-    /// Auto-hide: while playing with no move for 3 s (and no scrub
-    /// running) the transport row hides; paused or scrubbing always
-    /// shows. Simple version — see the slice report.
-    /// The mpv `sub-pos` for the current lift state (Dart
-    /// `subtitleLiftPos`): bottom subtitles above the control bar
-    /// while it is up, when the setting is on; 100 (the file's own
-    /// placement) otherwise. The stepped 4-frame glide of Dart's
-    /// SubtitleLifter is not reproduced — the value steps at once.
-    pub(crate) fn current_sub_pos(&self) -> f64 {
-        if self.settings.lift_subtitles && self.transport_visible && self.player_open() {
-            // The Minimal bar covers the bottom 90 logical px while
-            // shown (session.rs bottom_h); the view is the picture
-            // here (no letterbox term — the fitted size is not
-            // tracked separately, flagged in the slice report).
-            starsync_core::settings_schema::subtitle_lift_pos(
-                f64::from(self.video_size.0),
-                f64::from(self.video_size.1),
-                f64::from(self.video_size.0),
-                f64::from(self.video_size.1),
-                90.0,
-                8.0,
-            )
-        } else {
-            100.0
-        }
-    }
-
-    /// Push the current `sub-pos` onto [session] (live lift changes
-    /// and fresh opens).
-    pub(crate) fn apply_sub_pos_to(&self, session: &Session) {
-        session.set_sub_pos(self.current_sub_pos());
-    }
-
-    /// Apply the player's settings to the live session (Dart's
-    /// settings apply live): subtitle size, decoder, shaders (with
-    /// the missing-custom-file toast), subtitle lift. Returns
-    /// whether a custom shader file was missing (shaders off).
-    pub(crate) fn apply_player_settings_live(&mut self, now: f64) -> bool {
-        let missing = missing_custom_shader(&self.settings);
-        let glsl = glsl_shaders_value(&self.settings);
-        if let Some(session) = &self.session {
-            session.set_sub_scale(self.settings.sub_scale);
-            session.set_hwdec(&self.settings.effective_hwdec());
-            session.set_glsl_shaders(&glsl);
-            self.apply_sub_pos_to(session);
-        }
-        if let Some(path) = &missing {
-            let name = file_name_of(path);
-            self.show_toast_at(now, format!("Shader file not found: {name} — shaders off"));
-            return true;
-        }
-        false
-    }
-
-    pub(crate) fn update_transport_visibility(&mut self, now: f64) -> bool {
-        let show = self.paused
-            || self.scrub_pos.is_some()
-            || self.more_menu_open
-            || self.track_menu.is_some()
-            || self.chapters_menu_open
-            || self.player_panel_open
-            || self.queue_panel_open
-            || self
-                .last_pointer_at
-                .is_none_or(|at| now - at < 3.0);
-        if show != self.transport_visible {
-            self.transport_visible = show;
-            true
-        } else {
-            false
-        }
-    }
 }
 
 /// Dart `_ConfigAddressSettingState._valid`: empty, or an http(s)
@@ -3066,5 +3694,138 @@ pub(crate) fn host_port_valid(value: &str) -> bool {
     match value.trim().parse::<i64>() {
         Ok(n) => (1..=65535).contains(&n),
         Err(_) => false,
+    }
+}
+
+
+/// The cookies summary line for a stored source (settings_tab.dart
+/// `_summary`): Netscape/JSON file counts are read bounded; the
+/// browser names itself; nothing is "No cookies: …".
+fn cookies_summary_for(file: &str, browser: &str, profile: &str) -> String {
+    if !browser.trim().is_empty() {
+        let who = browser.trim();
+        let cap = who.chars().next().map(|c| c.to_uppercase().collect::<String>() + &who[c.len_utf8()..]).unwrap_or_else(|| who.to_owned());
+        return if profile.trim().is_empty() {
+            format!("From {cap}")
+        } else {
+            format!("From {cap} (profile {})", profile.trim())
+        };
+    }
+    if file.trim().is_empty() {
+        return "No cookies: yt-dlp visits sites as a guest".to_owned();
+    }
+    use std::io::Read as _;
+    let Ok(mut handle) = std::fs::File::open(file.trim()) else {
+        return "No cookies: yt-dlp visits sites as a guest".to_owned();
+    };
+    let mut text = String::new();
+    let _ = handle.take(1024 * 1024).read_to_string(&mut text);
+    let (count, mut sites) = count_cookies(&text);
+    sites.sort();
+    sites.dedup();
+    if count == 0 {
+        return "No cookies: yt-dlp visits sites as a guest".to_owned();
+    }
+    let noun = if count == 1 { "cookie" } else { "cookies" };
+    if sites.len() <= 3 {
+        format!("{count} {noun} for {}", sites.join(", "))
+    } else {
+        format!("{count} {noun} for {} sites", sites.len())
+    }
+}
+
+/// Count cookies + sites in a Netscape cookies.txt or a JSON export
+/// (Dart `parseCookies`, cookies.dart): Netscape lines are
+/// tab-separated with the domain first; JSON exports are arrays of
+/// objects with a `domain` string.
+fn count_cookies(text: &str) -> (usize, Vec<String>) {
+    let trimmed = text.trim();
+    if trimmed.starts_with('[') {
+        if let Ok(serde_json::Value::Array(list)) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            let mut sites = Vec::new();
+            let mut count = 0;
+            for entry in &list {
+                if let Some(domain) = entry.get("domain").and_then(|v| v.as_str()) {
+                    count += 1;
+                    sites.push(domain.trim_start_matches('.').to_owned());
+                }
+            }
+            return (count, sites);
+        }
+    }
+    let mut count = 0;
+    let mut sites = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        // `#HttpOnly_` lines are real cookies (Dart parseCookies).
+        let line = line.strip_prefix("#HttpOnly_").map(|rest| {
+            // Rebuild the tab-separated fields after the prefix.
+            // (The prefix glued onto the domain; keep it simple:
+            // count the line as a cookie line.)
+            rest
+        }).unwrap_or(line);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        if let Some(domain) = parts.next() {
+            // Netscape: domain, tailmatch, path, secure, expiry, name, value.
+            if parts.next().is_some() && parts.nth(4).is_some() {
+                count += 1;
+                sites.push(domain.trim_start_matches('.').to_owned());
+            }
+        }
+    }
+    (count, sites)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookies_count_netscape_and_json() {
+        let netscape = "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t1893456000\tsid\tabc\n\
+                        .youtube.com\tTRUE\t/\tFALSE\t1893456000\tVISITOR\txyz\n\
+                        #HttpOnly_.example.com\tTRUE\t/\tTRUE\t1893456000\th\tv\n";
+        let (count, mut sites) = count_cookies(netscape);
+        assert_eq!(count, 3, "#HttpOnly_ lines are real cookies; the header comment is not");
+        sites.sort();
+        sites.dedup();
+        assert_eq!(sites, ["example.com", "youtube.com"]);
+
+        let json = r#"[{"domain":".bilibili.com","name":"a"},{"domain":"x.com"}]"#;
+        let (count, mut sites) = count_cookies(json);
+        assert_eq!(count, 2);
+        sites.sort();
+        assert_eq!(sites, ["bilibili.com", "x.com"]);
+
+        assert_eq!(count_cookies(""), (0, Vec::new()));
+        assert_eq!(count_cookies("garbage line\n"), (0, Vec::new()));
+    }
+
+    #[test]
+    fn cookies_summary_sources() {
+        assert_eq!(cookies_summary_for("", "", ""), "No cookies: yt-dlp visits sites as a guest");
+        assert_eq!(cookies_summary_for("", "firefox", ""), "From Firefox");
+        assert_eq!(cookies_summary_for("", "chrome", "work"), "From Chrome (profile work)");
+        assert_eq!(cookies_summary_for("/nonexistent/cookies.txt", "", ""), "No cookies: yt-dlp visits sites as a guest");
+    }
+
+    #[test]
+    fn host_port_and_config_address_validation() {
+        assert!(host_port_valid("8080"));
+        assert!(host_port_valid(" 1 "));
+        assert!(host_port_valid("65535"));
+        assert!(!host_port_valid("0"));
+        assert!(!host_port_valid("65536"));
+        assert!(!host_port_valid("abc"));
+        assert!(!host_port_valid(""));
+        assert!(config_address_valid(""));
+        assert!(config_address_valid("https://cfg.example.com/x.json"));
+        assert!(config_address_valid("http://localhost:9000"));
+        assert!(!config_address_valid("cfg.example.com"));
+        assert!(!config_address_valid("ftp://x.example"));
+        assert!(!config_address_valid("https://"));
     }
 }

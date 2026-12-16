@@ -301,12 +301,602 @@ pub(crate) fn party_page(s: &State, t: &tok::Theme, dark: bool) -> El {
         .child(recent_servers(s, t, dark))
 }
 
-pub(crate) fn notifications_page(_s: &State, _t: &tok::Theme, _dark: bool) -> El {
-    col().key("settings-notifications-page").w_full()
+// -- Notifications & sounds -------------------------------------------
+
+fn info_line(title: &str, help: &str, t: &tok::Theme) -> El {
+    col().w_full().py(6.0)
+        .child(text(title.to_owned()).font(type_::BODY).color(t.text))
+        .child(text(help.to_owned()).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).wrap())
 }
 
-pub(crate) fn library_page(_s: &State, _t: &tok::Theme, _dark: bool) -> El {
-    col().key("settings-library-page").w_full()
+pub(crate) fn notifications_page(s: &State, t: &tok::Theme, dark: bool) -> El {
+    use starsync_core::settings_schema::ChatPopups;
+    use crate::view::settings::{fold, select_control, setting_row, slider_row, switch_row};
+
+    let mut over = col().w_full();
+    over = over.child(cycle_select(
+        "notify-style",
+        "Notifications",
+        "Toasts pop up bottom left. With Danmaku, chat, joins, leaves and Up next fly across the top of the big player instead (problems stay toasts)",
+        &["Toasts", "Danmaku"],
+        if s.settings.notify_style == starsync_core::settings_schema::NotifyStyle::Danmaku { 1 } else { 0 },
+        t,
+        |s: &mut State, i: usize, _tx: &mut Tx| {
+            s.settings.set_notify_style(starsync_core::settings_schema::NotifyStyle::ALL[i]);
+        },
+    ));
+    over = over.child(cycle_select(
+        "chat-popups",
+        "Chat pop-ups",
+        "Chat messages pop up (or fly) like the rest; they are always in Chat & activity (Tab)",
+        &["All", "Only when paused", "Off"],
+        ChatPopups::ALL.iter().position(|m| *m == s.settings.chat_popups).unwrap_or(0),
+        t,
+        |s: &mut State, i: usize, _tx: &mut Tx| s.settings.set_chat_popups(ChatPopups::ALL[i]),
+    ));
+    over = over.child(switch_row(
+        "notify-people",
+        "Joins and leaves too",
+        "While you are out or the window is in the background, also who joins, leaves or loses connection (otherwise only chat, nudges, \"starting now\" and Up next)",
+        s.settings.notify_people,
+        t,
+        dark,
+        |s: &mut State, _tx: &mut Tx| {
+            let on = !s.settings.notify_people;
+            s.settings.set_notify_people(on);
+        },
+    ));
+    let mut more = col().w_full();
+    more = more.child(text("Danmaku look").font(TextStyle::new(14.0, 600.0)).color(t.text));
+    more = more.child(muted_text("The danmaku look is a deferred extra; it is not in this build.", t));
+    more = more.child(el().h(8.0).a11y_hidden());
+    more = more.child(text("What pops up when").font(TextStyle::new(14.0, 600.0)).color(t.text));
+    for (title, help) in [
+        ("Joins, leaves, lost connections and video changes", "Bottom left for 5 s with the person's picture, above the player's controls (or flying across the picture with Danmaku)"),
+        ("Added to Up next", "With the title, its picture and who added it"),
+        ("Chat messages", "As Chat pop-ups says; always in Chat & activity (Tab)"),
+        ("Set out, waited for or nudged by someone", "Only on your end, with their picture"),
+        ("BRBs, seeks and pauses", "Only in Chat & activity (Tab), never as a pop-up"),
+        ("Watching alone", "No pop-ups or sounds about the party: there is nobody else"),
+        ("App notices", "Shader changes, copies, errors, being set AFK"),
+        ("Out or in the background", "Only chat, nudges, \"starting now\" and Up next (and joins and leaves when switched on); with the window in the background or minimised they go out as system notifications, and a click brings the window up (a chat one opens the chat)"),
+    ] {
+        more = more.child(info_line(title, help, t));
+    }
+    over = over.child(fold(s, "notifications-more", "More", t, more));
+
+    // Sounds: master volume + set, then each sound under its fold.
+    let mut sounds = col().w_full();
+    sounds = sounds.child(slider_row(
+        "sound-volume",
+        "App sounds",
+        "The app's own cues: ready, joins, chat. Not the video (Settings → Player → Volume)",
+        format!("{:.0} %", (s.settings.sound_volume * 100.0).round()),
+        None,
+        s.settings.sound_volume,
+        0.0,
+        1.0,
+        0.05,
+        t,
+        dark,
+        |s: &mut State, v: f64, _tx: &mut Tx| s.settings.set_sound_volume(v),
+    ));
+    let overall = s.settings.sound_preset.clone();
+    let preset_at = crate::state::sfx::SOUND_PRESETS.iter().position(|(w, _, _)| *w == overall.as_str()).unwrap_or(0);
+    sounds = sounds.child(setting_row(
+        "Sound set",
+        crate::state::sfx::preset_help(&overall),
+        select_control("sound-preset", crate::state::sfx::SOUND_PRESETS[preset_at].1, t, move |s: &mut State, _tx: &mut Tx| {
+            let cur = crate::state::sfx::SOUND_PRESETS.iter().position(|(w, _, _)| *w == s.settings.sound_preset.as_str()).unwrap_or(0);
+            let next = crate::state::sfx::SOUND_PRESETS[(cur + 1) % crate::state::sfx::SOUND_PRESETS.len()].0;
+            s.settings.set_sound_preset(next);
+            s.preview_sfx("ready");
+        }),
+        None,
+        t,
+    ));
+    let mut each = col().w_full();
+    for (kind, name, help) in crate::state::sfx::SFX_KINDS {
+        let per = s.settings.sound_preset_for_kind(kind);
+        let per_label = match per {
+            Some(wire) => crate::state::sfx::preset_label(wire),
+            None => "Same as set".to_owned(),
+        };
+        let kind_owned = kind.to_owned();
+        let mut row_el = row()
+            .key(format!("sound-row-{kind}"))
+            .w_full()
+            .py(2.0)
+            .gap(8.0)
+            .items_center()
+            .child(
+                el().key(format!("sound-play-{kind}"))
+                    .role("button")
+                    .label("Play".to_owned())
+                    .focusable(true)
+                    .px(6.0)
+                    .py(4.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut State, _tx: &mut Tx| s.preview_sfx(kind))
+                    .child(icon_text(glyphs::PLAY, 20.0, t.text)),
+            )
+            .child(
+                col().grow(1.0).gap(1.0)
+                    .child(text(name.to_owned()).font(type_::BODY).color(t.text))
+                    .child(text(help.to_owned()).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).wrap()),
+            )
+            .child(select_control(&format!("sound-preset-{kind}"), &per_label, t, move |s: &mut State, _tx: &mut Tx| {
+                // Cycle: Same as set -> each preset -> Same as set…
+                let options: Vec<Option<&'static str>> = std::iter::once(None)
+                    .chain(crate::state::sfx::SOUND_PRESETS.iter().map(|(w, _, _)| Some(*w)))
+                    .collect();
+                let cur = options.iter().position(|o| *o == s.settings.sound_preset_for_kind(&kind_owned)).unwrap_or(0);
+                let next = options[(cur + 1) % options.len()];
+                s.settings.set_sound_preset_for(&kind_owned, next);
+                if s.settings.sound_volume > 0.0 {
+                    s.preview_sfx(&kind_owned.clone());
+                }
+            }));
+        if kind == "nudge" {
+            // A nudge always plays: no switch, its place kept (Dart).
+            row_el = row_el.child(el().w(44.0).a11y_hidden());
+        } else {
+            let on = s.settings.sound_on(kind);
+            let kind_owned2 = kind.to_owned();
+            row_el = row_el.child(crate::view::settings::switch_control(
+                &format!("sound-on-{kind}"),
+                on,
+                name,
+                t,
+                dark,
+                move |s: &mut State, _tx: &mut Tx| {
+                    if s.settings.sound_volume > 0.0 {
+                        let now_on = !s.settings.sound_on(&kind_owned2);
+                        s.settings.set_sound_on(&kind_owned2, now_on);
+                    }
+                },
+            ));
+        }
+        each = each.child(row_el);
+    }
+    sounds = sounds.child(fold(s, "sounds-each", "Each sound", t, each));
+
+    col().key("settings-notifications-page").w_full().gap(16.0)
+        .child(panel("over-the-video", "Over the video", t, over))
+        .child(panel("sounds-panel", "Sounds", t, sounds))
+}
+
+// -- Library & accounts -------------------------------------------------
+
+fn jf_account_rows(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let prim = primary(dark);
+    let (rows, default_id) = match &s.jellyfin_accounts {
+        Some(store) => {
+            let store = store.lock().unwrap_or_else(|e| e.into_inner());
+            let rows: Vec<_> = store.accounts().iter().map(|a| {
+                (
+                    a.server_id.clone(),
+                    a.display_name(),
+                    a.base_url().to_owned(),
+                    a.user_name.clone(),
+                    a.server_version.clone(),
+                    a.expired,
+                )
+            }).collect();
+            (rows, store.default_account().map(|a| a.server_id.clone()))
+        }
+        None => (Vec::new(), None),
+    };
+    let many = rows.len() > 1;
+    let mut list = col().key("jf-account-list").w_full().gap(4.0);
+    for (server_id, display, url, user, version, expired) in &rows {
+        let is_default = default_id.as_deref() == Some(server_id.as_str());
+        let status_text = if *expired { "Sign-in expired" } else { "Connected" };
+        let mut meta = format!("{status_text}");
+        if !version.is_empty() {
+            meta.push_str(&format!(" · Jellyfin {version}"));
+        }
+        meta.push_str(&format!(" · {url}"));
+        let mut tile = col().key(format!("jf-account-{server_id}")).w_full().py(6.0).gap(6.0);
+        let mut main_row = row().w_full().gap(12.0).items_center()
+            .child(
+                el().size(36.0, 36.0).radius(18.0).fill(prim).center()
+                    .child(text(user.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".to_owned())).font(TextStyle::new(15.0, 600.0)).color(Color::WHITE)),
+            )
+            .child(
+                col().grow(1.0).gap(1.0)
+                    .child(text(format!("{user} on {display}")).font(TextStyle::new(14.0, 600.0)).color(t.text))
+                    .child(text(meta).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
+            );
+        if many {
+            let sid = server_id.clone();
+            main_row = main_row.child(action_button(
+                &format!("jf-default-{server_id}"),
+                if is_default { "Default" } else { "Make default" },
+                false,
+                t,
+                dark,
+                move |s: &mut State, _tx: &mut Tx| {
+                    if let Some(store) = &s.jellyfin_accounts {
+                        store.lock().unwrap_or_else(|e| e.into_inner()).set_default(&sid);
+                    }
+                },
+            ));
+        }
+        if *expired {
+            let sid = server_id.clone();
+            main_row = main_row.child(action_button(&format!("jf-reconnect-{server_id}"), "Reconnect", true, t, dark, move |s: &mut State, _tx: &mut Tx| {
+                s.open_jf_reconnect(&sid);
+            }));
+        }
+        if s.signout_confirm.as_deref() == Some(server_id.as_str()) {
+            let sid = server_id.clone();
+            let sid2 = server_id.clone();
+            tile = tile.child(
+                col().w_full().gap(8.0).px(12.0).py(10.0).radius(8.0).fill(t.control_track)
+                    .child(text(format!("Sign out of {display}?")).font(TextStyle::new(14.0, 600.0)).color(t.text))
+                    .child(text("This app's sign-in is revoked on the server and the server is unlinked. You can add it again any time.").font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).wrap())
+                    .child(
+                        row().gap(8.0)
+                            .child(action_button("jf-sign-out-cancel", "Cancel", false, t, dark, |s: &mut State, _tx: &mut Tx| s.cancel_jf_signout()))
+                            .child(action_button("jf-sign-out-confirm", "Sign out", true, t, dark, move |s: &mut State, tx: &mut Tx| {
+                                let id = sid.clone();
+                                s.confirm_jf_signout(&id, tx.clock());
+                            })),
+                    ),
+            );
+            let _ = sid2;
+        } else {
+            let sid = server_id.clone();
+            main_row = main_row.child(
+                el().key(format!("jf-sign-out-{server_id}"))
+                    .role("button")
+                    .label("Sign out".to_owned())
+                    .focusable(true)
+                    .px(10.0)
+                    .py(6.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut State, _tx: &mut Tx| s.request_jf_signout(&sid))
+                    .child(text("Sign out").font(type_::LABEL).color(t.text)),
+            );
+        }
+        tile = tile.child(main_row);
+        list = list.child(tile);
+    }
+    list
+}
+
+fn jf_flow_view(s: &State, t: &tok::Theme, dark: bool) -> El {
+    use crate::state::JfSignInStep;
+    let Some(flow) = &s.jf_flow else { return el().a11y_hidden() };
+    let prim = primary(dark);
+    let mut out = col().key("jf-sign-in").w_full().gap(12.0);
+    let heading = match &flow.reconnect {
+        Some(sid) => {
+            let display = s
+                .jellyfin_accounts
+                .as_ref()
+                .and_then(|store| store.lock().unwrap_or_else(|e| e.into_inner()).account(sid).map(|a| a.display_name()))
+                .unwrap_or_default();
+            format!("Reconnect {display}")
+        }
+        None => "Add a Jellyfin server".to_owned(),
+    };
+    out = out.child(text(heading).font(TextStyle::new(16.0, 600.0)).color(t.text));
+
+    if let Some(server) = &flow.server {
+        if !matches!(flow.step, JfSignInStep::Address | JfSignInStep::Probing) {
+            let mut line = row().w_full().gap(10.0).items_center()
+                .child(icon_text(glyphs::SERVER, 20.0, prim))
+                .child(
+                    col().grow(1.0).gap(1.0)
+                        .child(text(if server.name.is_empty() { "Jellyfin server".to_owned() } else { server.name.clone() }).key("jf-server-name").font(TextStyle::new(14.0, 600.0)).color(t.text))
+                        .child(text(format!("Jellyfin {} · {}", server.version, flow.base_url)).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
+                );
+            if flow.reconnect.is_none() {
+                line = line.child(action_button("jf-change-address", "Change", false, t, dark, |s: &mut State, _tx: &mut Tx| s.change_jf_address()));
+            }
+            out = out.child(line);
+        }
+    }
+
+    let cancel = |key: &str, label: &str, t: &tok::Theme| {
+        el().key(key.to_owned())
+            .role("button")
+            .label(label.to_owned())
+            .focusable(true)
+            .px(10.0)
+            .py(6.0)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut State, _tx: &mut Tx| s.close_jf_add())
+            .child(text(label.to_owned()).font(type_::LABEL).color(t.text))
+    };
+
+    match flow.step {
+        JfSignInStep::Address | JfSignInStep::Probing => {
+            let probing = flow.step == JfSignInStep::Probing;
+            out = out.child(
+                row().w_full().gap(12.0).items_center()
+                    .child(
+                        el().grow(1.0).min_w(0.0).child(text_field(
+                            "jf-address",
+                            "jellyfin.example.com",
+                            &flow.address,
+                            false,
+                            t,
+                            |s: &mut State| &mut s.jf_flow.as_mut().expect("flow").address,
+                            |s: &mut State, _tx: &mut Tx| s.jf_probe(),
+                        )),
+                    )
+                    .child(action_button("jf-connect", if probing { "Connecting…" } else { "Connect" }, true, t, dark, |s: &mut State, _tx: &mut Tx| s.jf_probe()))
+                    .child(cancel("jf-cancel", "Cancel", t)),
+            );
+        }
+        JfSignInStep::Method => {
+            let mut row_el = row().gap(8.0).items_center();
+            if flow.qc_available {
+                row_el = row_el.child(action_button("jf-quick-connect", "Quick Connect", true, t, dark, |s: &mut State, _tx: &mut Tx| s.start_qc()));
+                row_el = row_el.child(action_button("jf-use-password", "Username & password", false, t, dark, |s: &mut State, _tx: &mut Tx| s.use_jf_password()));
+            } else {
+                row_el = row_el.child(action_button("jf-use-password", "Username & password", true, t, dark, |s: &mut State, _tx: &mut Tx| s.use_jf_password()));
+            }
+            row_el = row_el.child(cancel("jf-cancel", "Cancel", t));
+            out = out.child(row_el);
+        }
+        JfSignInStep::QcWaiting => {
+            out = out.child(
+                row().gap(10.0).items_center()
+                    .child(text("Getting the code…").font(type_::BODY).color(t.text_secondary))
+                    .child(cancel("jf-qc-cancel", "Cancel", t)),
+            );
+        }
+        JfSignInStep::QcPolling => {
+            let code = flow.qc_code.clone().unwrap_or_default();
+            let mut col_el = col().w_full().gap(12.0);
+            col_el = col_el.child(
+                row().gap(8.0).items_center()
+                    .child(
+                        el().px(20.0).py(10.0).radius(10.0).fill(t.control_track)
+                            .child(text(code.clone()).key("jf-qc-code").font(TextStyle::new(28.0, 600.0)).color(t.text)),
+                    )
+                    .child(
+                        el().key("jf-qc-copy")
+                            .role("button")
+                            .label("Copy code".to_owned())
+                            .focusable(true)
+                            .px(8.0)
+                            .py(6.0)
+                            .cursor(rune::Cursor::Pointer)
+                            .on_press(move |s: &mut State, tx: &mut Tx| {
+                                let code = code.clone();
+                                s.pasteboard.copy_text(tx, code, Box::new(|s: &mut State, res, tx| {
+                                    let text = if res.is_ok() { "Code copied" } else { "Couldn't copy the code" };
+                                    s.show_toast_at(tx.clock(), text);
+                                }));
+                            })
+                            .child(icon_text(glyphs::COPY, 18.0, t.text_secondary)),
+                    ),
+            );
+            col_el = col_el.child(text("Approve it in Jellyfin: Profile → Quick Connect, then enter this code.").font(type_::BODY).color(t.text));
+            col_el = col_el.child(
+                row().gap(10.0).items_center()
+                    .child(text("Waiting for approval…").font(type_::BODY).color(t.text_secondary))
+                    .child(
+                        el().key("jf-qc-cancel")
+                            .role("button")
+                            .label("Cancel".to_owned())
+                            .focusable(true)
+                            .px(10.0)
+                            .py(6.0)
+                            .cursor(rune::Cursor::Pointer)
+                            .on_press(|s: &mut State, _tx: &mut Tx| s.cancel_qc())
+                            .child(text("Cancel").font(type_::LABEL).color(t.text)),
+                    ),
+            );
+            out = out.child(col_el);
+        }
+        JfSignInStep::Password | JfSignInStep::SigningIn => {
+            let busy = flow.step == JfSignInStep::SigningIn;
+            let mut col_el = col().w_full().gap(10.0)
+                .child(text_field(
+                    "jf-username",
+                    "Username",
+                    &s.settings_jf_username,
+                    false,
+                    t,
+                    |s: &mut State| &mut s.settings_jf_username,
+                    |s: &mut State, _tx: &mut Tx| s.submit_jf_password(),
+                ))
+                .child(text_field(
+                    "jf-password",
+                    "Password",
+                    &s.settings_jf_password,
+                    true,
+                    t,
+                    |s: &mut State| &mut s.settings_jf_password,
+                    |s: &mut State, _tx: &mut Tx| s.submit_jf_password(),
+                ));
+            let mut row_el = row().gap(8.0).items_center()
+                .child(action_button("jf-sign-in-submit", if busy { "Signing in…" } else { "Sign in" }, true, t, dark, |s: &mut State, _tx: &mut Tx| {
+                    if !s.jf_flow.as_ref().is_some_and(|f| f.step == crate::state::JfSignInStep::SigningIn) {
+                        s.submit_jf_password();
+                    }
+                }));
+            if flow.qc_available {
+                row_el = row_el.child(
+                    el().key("jf-password-back")
+                        .role("button")
+                        .label("Back".to_owned())
+                        .focusable(true)
+                        .px(10.0)
+                        .py(6.0)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut State, _tx: &mut Tx| s.cancel_qc())
+                        .child(text("Back").font(type_::LABEL).color(t.text)),
+                );
+            }
+            row_el = row_el.child(cancel("jf-cancel", "Cancel", t));
+            col_el = col_el.child(row_el);
+            out = out.child(col_el);
+        }
+    }
+
+    if let Some(error) = &flow.error {
+        out = out.child(
+            text(error.clone()).key("jf-sign-in-error").font(TextStyle::new(13.0, 400.0)).color(Color { r: 0.9, g: 0.45, b: 0.4, a: 1.0 }).wrap(),
+        );
+    }
+    out
+}
+
+const COOKIE_BROWSERS: [&str; 7] = ["firefox", "chrome", "chromium", "brave", "edge", "opera", "vivaldi"];
+
+fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let prim = primary(dark);
+    let title = match &s.ytdlp_version {
+        Some(version) => format!("Version {version}"),
+        None => "Not downloaded yet".to_owned(),
+    };
+    let mut body = col().w_full().gap(8.0);
+    body = body.child(
+        row().w_full().gap(10.0).items_center()
+            .child(icon_text(glyphs::GLOBE, 20.0, prim))
+            .child(text(title).font(type_::BODY).color(t.text).grow(1.0))
+            .child(action_button("ytdlp-update", "Update now", false, t, dark, |s: &mut State, tx: &mut Tx| {
+                s.refresh_ytdlp_probe();
+                let text = match &s.ytdlp_version {
+                    Some(v) => format!("yt-dlp {v}"),
+                    None => crate::media::ytdlp::NOT_FOUND_TEXT.to_owned(),
+                };
+                s.show_toast_at(tx.clock(), text);
+            })),
+    );
+    body = body.child(muted_text(
+        "Plays links to web pages (YouTube, X, …) in all three link modes. Downloaded and kept up to date by the app; checked once a day.",
+        t,
+    ));
+    // Cookies box (Dart YtDlpCookieSettings).
+    let has_source = !s.settings.ytdlp_cookies_file.trim().is_empty()
+        || !s.settings.ytdlp_cookies_browser.trim().is_empty();
+    let mut cookies = col().w_full().gap(8.0);
+    cookies = cookies.child(
+        row().w_full().gap(10.0).items_center()
+            .child(icon_text(glyphs::FILE_VIDEO, 20.0, prim))
+            .child(
+                col().grow(1.0)
+                    .child(text("Cookies").font(type_::BODY).color(t.text))
+                    .child(text(s.cookies_summary.clone()).key("ytdlp-cookies-summary").font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
+            ),
+    );
+    let mut buttons = row().gap(8.0).items_center()
+        .child(action_button("ytdlp-cookies-browser", "From a browser…", false, t, dark, |s: &mut State, _tx: &mut Tx| {
+            s.cookies_browser_open = !s.cookies_browser_open;
+            if s.cookies_browser_pick.is_empty() {
+                s.cookies_browser_pick = if s.settings.ytdlp_cookies_browser.is_empty() {
+                    COOKIE_BROWSERS[0].to_owned()
+                } else {
+                    s.settings.ytdlp_cookies_browser.clone()
+                };
+            }
+        }))
+        .child(
+            el().key("ytdlp-cookies-file")
+                .role("button")
+                .label("From a file…".to_owned())
+                .focusable(true)
+                .px(12.0)
+                .py(7.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|_s: &mut State, tx: &mut Tx| {
+                    let options = rune::FileDialogOptions {
+                        title: "Pick a cookies.txt or a JSON cookie export".to_owned(),
+                        ..Default::default()
+                    }
+                    .filter("Cookies", &["txt", "json"]);
+                    tx.open_file(options, |s: &mut State, result, _tx| {
+                        if let Ok(Some(path)) = result {
+                            s.on_cookies_file_picked(&path);
+                        }
+                    });
+                })
+                .child(text("From a file…").font(type_::LABEL).color(t.text)),
+        );
+    if has_source {
+        buttons = buttons.child(action_button("ytdlp-cookies-remove", "Remove cookies", false, t, dark, |s: &mut State, _tx: &mut Tx| {
+            s.remove_cookies();
+        }));
+    }
+    cookies = cookies.child(buttons);
+    if s.cookies_browser_open {
+        let current = COOKIE_BROWSERS.iter().position(|b| *b == s.cookies_browser_pick).unwrap_or(0);
+        cookies = cookies.child(
+            col().w_full().gap(8.0)
+                .child(
+                    row().w_full().items_center()
+                        .child(text("Browser").font(type_::BODY).color(t.text).grow(1.0))
+                        .child(crate::view::settings::select_control("cookies-browser-pick", COOKIE_BROWSERS[current], t, move |s: &mut State, _tx: &mut Tx| {
+                            let cur = COOKIE_BROWSERS.iter().position(|b| *b == s.cookies_browser_pick.as_str()).unwrap_or(0);
+                            s.cookies_browser_pick = COOKIE_BROWSERS[(cur + 1) % COOKIE_BROWSERS.len()].to_owned();
+                        })),
+                )
+                .child(text_field(
+                    "cookies-browser-profile",
+                    "Profile (optional) — the default profile",
+                    &s.cookies_profile_text,
+                    false,
+                    t,
+                    |s: &mut State| &mut s.cookies_profile_text,
+                    |_s: &mut State, _tx: &mut Tx| {},
+                ))
+                .child(muted_text("yt-dlp reads them each time it opens a link (the browser may need to be closed on Windows).", t))
+                .child(
+                    row().gap(8.0)
+                        .child(action_button("cookies-browser-use", "Use", true, t, dark, |s: &mut State, _tx: &mut Tx| {
+                            let browser = s.cookies_browser_pick.clone();
+                            let profile = s.cookies_profile_text.text.clone();
+                            s.save_cookies_browser(&browser, &profile);
+                        }))
+                        .child(action_button("cookies-browser-cancel", "Cancel", false, t, dark, |s: &mut State, _tx: &mut Tx| {
+                            s.cookies_browser_open = false;
+                        })),
+                ),
+        );
+    }
+    cookies = cookies.child(muted_text(
+        "For sites that refuse guests (Bilibili, YouTube asking to sign in). Drop a cookies.txt or a cookie-extension JSON export here, or pick one; all of it is kept, on this computer only. Cookies log yt-dlp in as you on those sites. Keep the file private; for YouTube consider a throwaway account (Google may flag accounts used with yt-dlp).",
+        t,
+    ));
+    body = body.child(
+        el().key("ytdlp-cookies").w_full().padding(8.0).radius(12.0).border(1.0, t.separator).child(cookies),
+    );
+    panel("web-links", "Web links", t, body)
+}
+
+pub(crate) fn library_page(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let prim = primary(dark);
+    let mut jf = col().key("jf-accounts").w_full().px(18.0).pt(14.0).pb(12.0).gap(16.0).radius(16.0).fill(t.card);
+    let mut header = row().w_full().gap(16.0).items_start()
+        .child(icon_text(glyphs::LIBRARY, 32.0, prim))
+        .child(
+            col().grow(1.0).gap(4.0)
+                .child(text("Jellyfin").font(TextStyle::new(16.0, 600.0)).color(t.text))
+                .child(text("Browse your libraries in the Library tab and put up movies and episodes. Sign in with Quick Connect or your password; several servers are fine.").font(type_::BODY).color(t.text_secondary).wrap()),
+        );
+    if !s.jf_adding {
+        header = header.child(action_button("jf-add-server", "Add server", true, t, dark, |s: &mut State, _tx: &mut Tx| s.open_jf_add()));
+    }
+    jf = jf.child(header);
+    jf = jf.child(jf_account_rows(s, t, dark));
+    if s.jf_adding {
+        jf = jf.child(el().w_full().h(1.0).fill(t.separator).a11y_hidden());
+        jf = jf.child(jf_flow_view(s, t, dark));
+    }
+
+    col().key("settings-library-page").w_full().gap(16.0)
+        .child(jf)
+        .child(web_links_panel(s, t, dark))
 }
 
 pub(crate) fn help_page(_s: &State, _t: &tok::Theme, _dark: bool) -> El {

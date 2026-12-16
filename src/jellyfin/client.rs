@@ -864,6 +864,46 @@ pub struct AuthDone {
     pub auth: AuthResult,
 }
 
+/// A finished sign-in-flow step (Settings → Library & accounts;
+/// Dart `JellyfinSignIn`'s probe/Quick Connect calls, sign_in.dart).
+pub enum SignInEvent {
+    /// `/System/Info/Public` + Quick Connect availability.
+    ProbeDone {
+        generation: u64,
+        result: Result<ProbeDoneData, JellyfinError>,
+    },
+    /// `POST /QuickConnect/Initiate`: the code to show.
+    QcInitiated {
+        generation: u64,
+        result: Result<QuickConnectSession, JellyfinError>,
+    },
+    /// One `GET /QuickConnect/Connect` check (the app polls this
+    /// every 3 s; Dart's `waitForQuickConnect` loop, driven here by
+    /// the app's poll so the worker thread never blocks for minutes).
+    QcChecked {
+        generation: u64,
+        result: Result<QuickConnectSession, JellyfinError>,
+    },
+    /// `POST /Users/AuthenticateWithQuickConnect` after approval.
+    QcAuthenticated {
+        generation: u64,
+        result: Result<AuthDone, JellyfinError>,
+    },
+    /// `POST /Sessions/Logout` (sign-out / replaced-token revoke).
+    LoggedOut {
+        server_id: String,
+        result: Result<(), JellyfinError>,
+    },
+}
+
+/// What a sign-in probe learned.
+pub struct ProbeDoneData {
+    /// The normalised base URL that answered.
+    pub base_url: String,
+    pub server: ServerInfo,
+    pub quick_connect: bool,
+}
+
 pub struct ValidateDone {
     /// The URL that answered, when the token was accepted.
     pub url_used: Option<String>,
@@ -1014,11 +1054,40 @@ enum Job {
         item_id: String,
         played: bool,
     },
+    // -- sign-in flow (Settings → Library & accounts) ------------------
+    SignInProbe {
+        generation: u64,
+        base_url: String,
+        info: JellyfinClientInfo,
+    },
+    QcInitiate {
+        generation: u64,
+        base_url: String,
+        info: JellyfinClientInfo,
+    },
+    QcCheck {
+        generation: u64,
+        base_url: String,
+        info: JellyfinClientInfo,
+        secret: String,
+    },
+    QcAuthenticate {
+        generation: u64,
+        base_url: String,
+        info: JellyfinClientInfo,
+        secret: String,
+    },
+    /// Revoke [account]'s token (best effort; the app unlinks
+    /// locally either way, Dart `_revoke`).
+    Logout {
+        account: AccountSnap,
+    },
 }
 
 struct Inner {
     cmd_tx: Mutex<Option<mpsc::Sender<Job>>>,
     auth_rx: Mutex<mpsc::Receiver<AuthEvent>>,
+    signin_rx: Mutex<mpsc::Receiver<SignInEvent>>,
     probe_rx: Mutex<mpsc::Receiver<(u64, Result<ServerInfo, JellyfinError>)>>,
     resolve_rx: Mutex<mpsc::Receiver<ResolveEvent>>,
     item_rx: Mutex<mpsc::Receiver<(u64, Result<JellyfinItem, JellyfinError>)>>,
@@ -1042,6 +1111,7 @@ impl JellyfinService {
     pub fn new(waker: Waker) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<Job>();
         let (auth_tx, auth_rx) = mpsc::channel::<AuthEvent>();
+        let (signin_tx, signin_rx) = mpsc::channel::<SignInEvent>();
         let (probe_tx, probe_rx) = mpsc::channel::<(u64, Result<ServerInfo, JellyfinError>)>();
         let (resolve_tx, resolve_rx) = mpsc::channel::<ResolveEvent>();
         let (item_tx, item_rx) = mpsc::channel::<(u64, Result<JellyfinItem, JellyfinError>)>();
@@ -1058,6 +1128,7 @@ impl JellyfinService {
                     cmd_rx,
                     JobOut {
                         auth_tx,
+                        signin_tx,
                         probe_tx,
                         resolve_tx,
                         item_tx,
@@ -1075,6 +1146,7 @@ impl JellyfinService {
             inner: Arc::new(Inner {
                 cmd_tx: Mutex::new((join.is_some()).then_some(cmd_tx)),
                 auth_rx: Mutex::new(auth_rx),
+                signin_rx: Mutex::new(signin_rx),
                 probe_rx: Mutex::new(probe_rx),
                 resolve_rx: Mutex::new(resolve_rx),
                 item_rx: Mutex::new(item_rx),
@@ -1154,6 +1226,54 @@ impl JellyfinService {
 
     pub fn poll_auth(&self) -> Vec<AuthEvent> {
         drain(&self.inner.auth_rx)
+    }
+
+    // -- sign-in flow (Settings → Library & accounts) ------------------
+
+    /// Probe an address for the sign-in flow: public info + whether
+    /// Quick Connect is on (Dart `JellyfinSignIn.probe`).
+    pub fn start_signin_probe(&self, generation: u64, base_url: &str, info: JellyfinClientInfo) {
+        let _ = self.send(Job::SignInProbe {
+            generation,
+            base_url: base_url.to_owned(),
+            info,
+        });
+    }
+
+    pub fn start_qc_initiate(&self, generation: u64, base_url: &str, info: JellyfinClientInfo) {
+        let _ = self.send(Job::QcInitiate {
+            generation,
+            base_url: base_url.to_owned(),
+            info,
+        });
+    }
+
+    /// One Quick Connect poll (the app schedules these every 3 s).
+    pub fn start_qc_check(&self, generation: u64, base_url: &str, info: JellyfinClientInfo, secret: &str) {
+        let _ = self.send(Job::QcCheck {
+            generation,
+            base_url: base_url.to_owned(),
+            info,
+            secret: secret.to_owned(),
+        });
+    }
+
+    pub fn start_qc_authenticate(&self, generation: u64, base_url: &str, info: JellyfinClientInfo, secret: &str) {
+        let _ = self.send(Job::QcAuthenticate {
+            generation,
+            base_url: base_url.to_owned(),
+            info,
+            secret: secret.to_owned(),
+        });
+    }
+
+    /// Revoke [account]'s token server-side (best effort).
+    pub fn start_logout(&self, account: AccountSnap) {
+        let _ = self.send(Job::Logout { account });
+    }
+
+    pub fn poll_signin_events(&self) -> Vec<SignInEvent> {
+        drain(&self.inner.signin_rx)
     }
 
     pub fn poll_probes(&self) -> Vec<(u64, Result<ServerInfo, JellyfinError>)> {
@@ -1386,6 +1506,7 @@ fn drain<T>(rx: &Mutex<mpsc::Receiver<T>>) -> Vec<T> {
 
 struct JobOut {
     auth_tx: mpsc::Sender<AuthEvent>,
+    signin_tx: mpsc::Sender<SignInEvent>,
     probe_tx: mpsc::Sender<(u64, Result<ServerInfo, JellyfinError>)>,
     resolve_tx: mpsc::Sender<ResolveEvent>,
     item_tx: mpsc::Sender<(u64, Result<JellyfinItem, JellyfinError>)>,
@@ -1544,6 +1665,77 @@ fn run_job(job: Job, out: &JobOut) {
                 client.mark_unplayed(&item_id)
             };
             let _ = out.mark_tx.send((item_id, played, result));
+        }
+        Job::SignInProbe {
+            generation,
+            base_url,
+            info,
+        } => {
+            let result = (|| {
+                let client = JellyfinClient::new(&base_url, info);
+                let server = client.public_info()?;
+                if server.id.is_empty() {
+                    return Err(JellyfinError::new("not a Jellyfin server", None));
+                }
+                let quick_connect = client.quick_connect_enabled().unwrap_or(false);
+                Ok(ProbeDoneData {
+                    base_url: client.base_url.clone(),
+                    server,
+                    quick_connect,
+                })
+            })();
+            let _ = out.signin_tx.send(SignInEvent::ProbeDone { generation, result });
+        }
+        Job::QcInitiate {
+            generation,
+            base_url,
+            info,
+        } => {
+            let mut client = JellyfinClient::new(&base_url, info);
+            let result = client.quick_connect_initiate();
+            let _ = out.signin_tx.send(SignInEvent::QcInitiated { generation, result });
+        }
+        Job::QcCheck {
+            generation,
+            base_url,
+            info,
+            secret,
+        } => {
+            let client = JellyfinClient::new(&base_url, info);
+            let result = client.quick_connect_check(&secret);
+            let _ = out.signin_tx.send(SignInEvent::QcChecked { generation, result });
+        }
+        Job::QcAuthenticate {
+            generation,
+            base_url,
+            info,
+            secret,
+        } => {
+            let result = (|| {
+                let mut client = JellyfinClient::new(&base_url, info);
+                let auth = client.authenticate_with_quick_connect(&secret)?;
+                let server = client.public_info().unwrap_or_default();
+                Ok(AuthDone {
+                    base_url: client.base_url.clone(),
+                    server,
+                    auth,
+                })
+            })();
+            let _ = out.signin_tx.send(SignInEvent::QcAuthenticated { generation, result });
+        }
+        Job::Logout { account } => {
+            let mut client = JellyfinClient::with_auth(
+                &account.base_url,
+                account.client_info.clone(),
+                Some(account.token.clone()),
+                Some(account.user_id.clone()),
+                Duration::from_secs(8),
+            );
+            let result = client.logout();
+            let _ = out.signin_tx.send(SignInEvent::LoggedOut {
+                server_id: account.server_id.clone(),
+                result,
+            });
         }
     }
 }

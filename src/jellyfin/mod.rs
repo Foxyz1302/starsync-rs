@@ -12,8 +12,8 @@ pub mod track_prefs;
 
 pub use accounts::{AccountsStore, JellyfinAccount, env_accounts};
 pub use client::{
-    AccountSnap, AdjacentData, AuthEvent, BrowseEvent, DetailsData, HomeData, JellyfinService,
-    ReportEvent, ResolveEvent,
+    AccountSnap, AdjacentData, AuthDone, AuthEvent, BrowseEvent, DetailsData, HomeData,
+    JellyfinService, ProbeDoneData, ReportEvent, ResolveEvent, SignInEvent,
 };
 pub use progress::{PlayerSnapshot, Reporter};
 pub use track_prefs::{TrackChoice, TrackPrefsStore, choose_tracks};
