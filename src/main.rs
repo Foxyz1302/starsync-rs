@@ -699,6 +699,11 @@ fn scene_minimal_menu(s: &mut State) {
     s.more_menu_open = true;
 }
 
+fn scene_minimal_playing(s: &mut State) {
+    scene_minimal_demo(s);
+    s.paused = false;
+}
+
 /// A no-op player sink for the queue-panel scene seed.
 struct DemoSink;
 impl sync::coordinator::PlayerSink for DemoSink {
@@ -858,6 +863,7 @@ fn main() {
             ("files-demo", scene_files_demo),
             ("minimal-demo", scene_minimal_demo),
             ("minimal-menu", scene_minimal_menu),
+            ("minimal-playing", scene_minimal_playing),
             ("minimal-queue", scene_minimal_queue),
         ],
         ..AppSpec::new("Starsync", (1280.0, 720.0), State::default, view::view)
