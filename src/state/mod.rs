@@ -94,6 +94,7 @@ fn short_error(message: &str) -> String {
 
 pub(crate) mod avatars;
 pub(crate) mod diag;
+pub(crate) mod notify;
 pub(crate) mod screenshots;
 pub(crate) mod sfx;
 pub(crate) mod files;
@@ -655,6 +656,13 @@ pub(crate) struct State {
     pub(crate) window_activity: starsync_core::WindowActivity,
     /// Last `Tx::window_visible()` the poll saw (change detection).
     pub(crate) window_visible_track: Option<bool>,
+    // -- notifier detectors (8b) ----------------------------------------
+    /// Member errors already toasted (Dart `_memberErrors`).
+    pub(crate) notice_member_errors: std::collections::HashMap<String, String>,
+    /// Media ids seen held (PlaybackStarted needs held → playing).
+    pub(crate) notice_seen_held: Vec<i64>,
+    /// Media ids whose start already toasted.
+    pub(crate) notice_started: Vec<i64>,
 }
 
 impl Default for State {
@@ -867,6 +875,9 @@ impl Default for State {
             afk_last_tick_ms: 0,
             window_activity: starsync_core::WindowActivity::Focused,
             window_visible_track: None,
+            notice_member_errors: std::collections::HashMap::new(),
+            notice_seen_held: Vec::new(),
+            notice_started: Vec::new(),
         }
     }
 }
@@ -1181,6 +1192,10 @@ impl State {
         // re-stamped lazily by the first input/tick.
         self.afk_started = false;
         self.afk_last_tick_ms = 0;
+        // StatusWatch reset (Dart `reset` on a new session).
+        self.notice_seen_held.clear();
+        self.notice_started.clear();
+        self.notice_member_errors.clear();
         self.sync = Some(side);
         self.offer = None;
         refresh_status(self);

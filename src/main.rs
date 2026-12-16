@@ -401,7 +401,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let mut session_slot = s.session.take();
         let mut out_msgs: Vec<starsync_core::ClientMsg> = std::mem::take(&mut s.pending_out);
         let sub_pos_now = s.current_sub_pos();
-        let mut sfx_kinds: Vec<&'static str> = Vec::new();
+        let mut notice_events: Vec<state::notify::NoticeEvent> = Vec::new();
         let drain_changed;
         {
             // Disjoint field borrows: the sink holds the opener while
@@ -474,12 +474,16 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 link.send(msg);
             }
             s.chat_count = coord.chat_lines().len();
-            sfx_kinds.extend(coord.take_sfx());
+            notice_events.extend(coord.take_notice_events());
         }
-        // App sounds for feed/chat/nudge news (gated by the sound
-        // settings inside play_sfx).
-        for kind in sfx_kinds {
-            s.play_sfx(kind);
+        // The notifier: feed/chat/nudge events through the policy
+        // (toasts + sounds, gated by the notice/sound settings),
+        // then the status detectors (member errors, starting now).
+        for event in &notice_events {
+            s.handle_notice(event, clock_now);
+        }
+        if s.poll_notice_detectors(clock_now) {
+            changed = true;
         }
         s.session = session_slot;
         s.sync_chat_seen();
@@ -3784,6 +3788,107 @@ mod tests {
             sent.iter().any(|m| matches!(m, ClientMsg::Presence(p) if p.state == Presence::In)),
             "input after the guard sends back `in`: {sent:?}"
         );
+    }
+
+    #[test]
+    fn feed_chat_and_nudge_pop_toasts_through_the_policy() {
+        use starsync_core::{ChatNotice, FeedMessage, NudgeNotice};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.state.audio_flag = false;
+        let mut sink = sync::coordinator::FakePlayer::default();
+        let mut feed = |rt: &mut Runtime<State>, msg: starsync_core::ServerMsg| {
+            rt.state
+                .sync
+                .as_mut()
+                .unwrap()
+                .coord
+                .on_server_msg(&msg, sync::now_ms(), &mut sink);
+        };
+        // A join pops a toast (and would play the join sound with audio on).
+        feed(
+            &mut rt,
+            starsync_core::ServerMsg::Feed(FeedMessage {
+                seq: 9,
+                actor: "Zed".to_owned(),
+                actor_id: Some("m9".to_owned()),
+                action: "join".to_owned(),
+                ..FeedMessage::default()
+            }),
+        );
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.toasts.current().map(|t| t.text.as_str()),
+            Some("Zed joined"),
+            "join toast through the drain"
+        );
+        // Incoming chat pops up as a toast (All mode, panel closed).
+        feed(
+            &mut rt,
+            starsync_core::ServerMsg::Chat(ChatNotice {
+                text: "hello room".to_owned(),
+                from: "Bob".to_owned(),
+                from_id: "m2".to_owned(),
+                ..ChatNotice::default()
+            }),
+        );
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.toasts.current().map(|t| t.text.as_str()),
+            Some("Bob: hello room"),
+            "chat popup toast"
+        );
+        // With the panel open (focused window) chat does not pop up.
+        rt.state.toggle_chat();
+        rt.state.toasts.clear();
+        feed(
+            &mut rt,
+            starsync_core::ServerMsg::Chat(ChatNotice {
+                text: "read in the panel".to_owned(),
+                from: "Bob".to_owned(),
+                from_id: "m2".to_owned(),
+                ..ChatNotice::default()
+            }),
+        );
+        rt.frame(0.05);
+        assert!(rt.state.toasts.current().is_none(), "open chat suppresses the pop-up");
+        // A nudge pops a toast even with chat open.
+        feed(
+            &mut rt,
+            starsync_core::ServerMsg::Nudge(NudgeNotice {
+                name: "Bob".to_owned(),
+                ..NudgeNotice::default()
+            }),
+        );
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.toasts.current().map(|t| t.text.as_str()),
+            Some("Bob nudged you"),
+            "nudge toast + sound + attention path"
+        );
+        // MemberCantPlay detector: once per new error.
+        rt.state.toasts.clear();
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().unwrap();
+        st.members[1].error = Some("Not allowed (403)".to_owned());
+        rt.state.sync.as_mut().unwrap().coord.on_server_msg(
+            &starsync_core::ServerMsg::State(st.clone()),
+            sync::now_ms(),
+            &mut sink,
+        );
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.toasts.current().map(|t| t.text.as_str()),
+            Some("Bob can't play this: Not allowed (403)"),
+            "member error detector toasts once"
+        );
+        rt.state.toasts.clear();
+        rt.state.sync.as_mut().unwrap().coord.on_server_msg(
+            &starsync_core::ServerMsg::State(st),
+            sync::now_ms(),
+            &mut sink,
+        );
+        rt.frame(0.05);
+        assert!(rt.state.toasts.current().is_none(), "same error does not re-toast");
     }
 
     #[test]

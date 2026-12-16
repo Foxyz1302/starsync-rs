@@ -234,10 +234,12 @@ pub struct Coordinator {
     last_event_id: i64,
     chat_lines: Vec<ChatNotice>,
     notices: Vec<String>,
-    /// App-sound kinds queued by feed/chat/nudge actions (`sfxForFeedAction`,
-    /// sfx.dart:33-42), drained by the app each poll into
-    /// `State::play_sfx` (Settings → Notifications & sounds).
-    sfx_pending: Vec<&'static str>,
+    /// Structured notice events queued by feed/chat/nudge/err
+    /// frames, drained by the app each poll into the notifier
+    /// policy (`State::handle_notice`): the toast/sound/attention
+    /// decision lives there (Dart `Notifier.notify`), sounds
+    /// included — the coordinator no longer picks sounds itself.
+    notice_events: Vec<crate::state::notify::NoticeEvent>,
     pending_media_note: Option<String>,
     feed_after: i64,
     last_ping_at: Option<i64>,
@@ -371,7 +373,7 @@ impl Coordinator {
             was_play_allowed: false,
             last_event_id: -1,
             chat_lines: Vec::new(),
-            sfx_pending: Vec::new(),
+            notice_events: Vec::new(),
             notices: Vec::new(),
             pending_media_note: None,
             feed_after: 0,
@@ -483,9 +485,9 @@ impl Coordinator {
         self.pending_media_note.as_deref()
     }
 
-    /// Drain queued app-sound kinds (see `sfx_pending`).
-    pub fn take_sfx(&mut self) -> Vec<&'static str> {
-        std::mem::take(&mut self.sfx_pending)
+    /// Drain queued notice events (see `notice_events`).
+    pub fn take_notice_events(&mut self) -> Vec<crate::state::notify::NoticeEvent> {
+        std::mem::take(&mut self.notice_events)
     }
 
     pub fn feed_after(&self) -> i64 {
@@ -624,21 +626,31 @@ impl Coordinator {
                         self.hidden_for = state.media_id;
                     }
                 }
-                // App sounds for newsy actions (sfx.dart
-                // `sfxForFeedAction`): back/brb/continue/join/leave/
-                // swap. Chat rides its own frame below.
-                let sfx_kind = match feed.action.as_str() {
-                    "back" => Some("ready"),
-                    "brb" => Some("unready"),
-                    "continue" => Some("forceReady"),
-                    "join" => Some("join"),
-                    "leave" => Some("leave"),
-                    "swap" => Some("swap"),
-                    _ => None,
+                // The notifier event (Dart `_onFeed`): the policy
+                // decides toast/sound/attention in the app. The
+                // queue-add picture hash comes from the state that
+                // carries the item (`_addedThumb`): newest item of
+                // that title by that member.
+                let queue_thumb = if feed.action == "queue-add" {
+                    self.last_state
+                        .as_ref()
+                        .and_then(|state| {
+                            state.queue.iter().rev().find(|q| {
+                                q.title == feed.target.as_deref().unwrap_or("")
+                                    && (feed.actor_id.as_deref().unwrap_or("").is_empty()
+                                        || q.by == feed.actor_id.as_deref().unwrap_or(""))
+                            })
+                        })
+                        .map(|q| q.thumb.clone())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
                 };
-                if let Some(kind) = sfx_kind {
-                    self.sfx_pending.push(kind);
-                }
+                self.notice_events
+                    .push(crate::state::notify::NoticeEvent::Feed {
+                        feed: feed.clone(),
+                        queue_thumb,
+                    });
                 // The textless chat dup is dropped (sync_client.dart:188:
                 // chat text arrives on the chat frame).
                 if feed.action != "chat" {
@@ -663,7 +675,8 @@ impl Coordinator {
                 Vec::new()
             }
             ServerMsg::Chat(chat) => {
-                self.sfx_pending.push("chat");
+                self.notice_events
+                    .push(crate::state::notify::NoticeEvent::Chat(chat.clone()));
                 self.chat_lines.push(chat.clone());
                 if self.chat_lines.len() > CHAT_CAP {
                     let excess = self.chat_lines.len() - CHAT_CAP;
@@ -672,7 +685,8 @@ impl Coordinator {
                 Vec::new()
             }
             ServerMsg::Nudge(nudge) => {
-                self.sfx_pending.push("nudge");
+                self.notice_events
+                    .push(crate::state::notify::NoticeEvent::Nudged(nudge.name.clone()));
                 let who = if nudge.name.is_empty() {
                     "Someone".to_owned()
                 } else {
@@ -684,6 +698,13 @@ impl Coordinator {
             ServerMsg::Err(frame) => {
                 if !frame.message.is_empty() {
                     self.push_notice(frame.message.clone());
+                    // Dart `_onError`: ServerRefused, sentence-cased.
+                    let mut text = frame.message.clone();
+                    if let Some(first) = text.get_mut(0..1) {
+                        first.make_ascii_uppercase();
+                    }
+                    self.notice_events
+                        .push(crate::state::notify::NoticeEvent::ServerRefused(text));
                 }
                 Vec::new()
             }
@@ -3000,7 +3021,7 @@ mod tests {
     }
 
     #[test]
-    fn feed_chat_and_nudge_queue_app_sounds() {
+    fn feed_chat_and_nudge_queue_notice_events() {
         let mut c = Coordinator::new();
         let mut sink = FakePlayer::default();
         let feed = |action: &str| {
@@ -3031,12 +3052,35 @@ mod tests {
             t0(),
             &mut sink,
         );
-        // pause has no cue; the rest map like sfxForFeedAction.
+        // Every frame queues its structured event (the notifier
+        // policy decides toast/sound in the app now); pause rides
+        // along as a log-only feed event.
+        use crate::state::notify::NoticeEvent;
+        let events = c.take_notice_events();
+        let labels: Vec<String> = events
+            .iter()
+            .map(|e| match e {
+                NoticeEvent::Feed { feed, .. } => format!("feed:{}", feed.action),
+                NoticeEvent::Chat(_) => "chat".to_owned(),
+                NoticeEvent::Nudged(_) => "nudge".to_owned(),
+                other => format!("other:{other:?}"),
+            })
+            .collect();
         assert_eq!(
-            c.take_sfx(),
-            vec!["join", "unready", "ready", "forceReady", "leave", "swap", "chat", "nudge"]
+            labels,
+            vec![
+                "feed:join",
+                "feed:brb",
+                "feed:back",
+                "feed:continue",
+                "feed:leave",
+                "feed:swap",
+                "feed:pause",
+                "chat",
+                "nudge"
+            ]
         );
-        assert!(c.take_sfx().is_empty(), "drained");
+        assert!(c.take_notice_events().is_empty(), "drained");
     }
 
     #[test]
