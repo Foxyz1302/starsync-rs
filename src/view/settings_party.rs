@@ -14,7 +14,7 @@ use crate::view::party::{avatar_el, color_from_wire, standing_words};
 use crate::view::settings::{action_button, cycle_select, muted_text, panel, setting_row, text_field};
 use crate::view::primary;
 
-fn pick_avatar(s: &mut State, tx: &mut Tx) {
+fn pick_avatar(_s: &mut State, tx: &mut Tx) {
     let options = rune::FileDialogOptions {
         title: "Pick a picture".to_owned(),
         ..Default::default()
@@ -1055,7 +1055,7 @@ fn about_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                     })
                     .child(icon_text(glyphs::COPY, 18.0, t.text_secondary)),
             )
-            .child(action_button("about-source", "Source", false, t, dark, |s: &mut State, tx: &mut Tx| {
+            .child(action_button("about-source", "Source", false, t, dark, |_s: &mut State, _tx: &mut Tx| {
                 #[cfg(target_os = "linux")]
                 {
                     let _ = std::process::Command::new("xdg-open")
@@ -1064,11 +1064,6 @@ fn about_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .spawn();
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let _ = s;
-                    let _ = tx;
                 }
                 let _ = prim;
             })),

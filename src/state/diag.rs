@@ -442,10 +442,12 @@ impl DiagRing {
         out
     }
 
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.lines.len()
     }
 
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
     }

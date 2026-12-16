@@ -1053,6 +1053,69 @@ fn scene_minimal_live(s: &mut State) {
     s.start_started = true;
 }
 
+/// Demo seed for `--scene settings-<page>` snaps ONLY: the Settings
+/// tab on one page, with a couple of recents / a linked account so
+/// the lists render populated. (setup() reloads persisted
+/// settings/accounts over the seed on a real run; the tab/section
+/// fields survive.)
+fn scene_settings(s: &mut State, section: state::SettingsSection) {
+    s.tab = state::ShellTab::Settings;
+    s.settings_section = section;
+    s.settings.name = "Bob".to_owned();
+    s.party_name = rune::TextEdit::new("Bob");
+    s.settings.recents = vec![
+        state::settings::Recent {
+            name: "Bob".to_owned(),
+            address: "example.org:9000".to_owned(),
+            password: "pw".to_owned(),
+        },
+        state::settings::Recent {
+            name: String::new(),
+            address: "192.168.1.5:8080".to_owned(),
+            password: String::new(),
+        },
+    ];
+    if let Some(store) = &s.jellyfin_accounts {
+        store.lock().unwrap().upsert(crate::jellyfin::JellyfinAccount {
+            server_id: "srv1".to_owned(),
+            server_name: "Home Jelly".to_owned(),
+            server_version: "10.11.0".to_owned(),
+            urls: vec!["https://jelly.example.com".to_owned()],
+            user_id: "u1".to_owned(),
+            user_name: "alice".to_owned(),
+            user_image_tag: None,
+            token: "tok1".to_owned(),
+            expired: false,
+        });
+    }
+}
+
+fn scene_settings_player(s: &mut State) {
+    scene_settings(s, state::SettingsSection::Player);
+}
+
+fn scene_settings_party(s: &mut State) {
+    scene_settings(s, state::SettingsSection::Party);
+}
+
+fn scene_settings_notifications(s: &mut State) {
+    scene_settings(s, state::SettingsSection::Notifications);
+    s.settings_open_folds.push("sounds-each");
+}
+
+fn scene_settings_library(s: &mut State) {
+    scene_settings(s, state::SettingsSection::Library);
+}
+
+fn scene_settings_updates(s: &mut State) {
+    scene_settings(s, state::SettingsSection::Updates);
+    s.settings_open_folds.push("updates-more");
+}
+
+fn scene_settings_help(s: &mut State) {
+    scene_settings(s, state::SettingsSection::Help);
+}
+
 fn scene_offer(s: &mut State) {
     s.offer_invite(starsync_core::InviteLink {
         host: "example.org".to_owned(),
@@ -1082,6 +1145,12 @@ fn main() {
             ("minimal-playing", scene_minimal_playing),
             ("minimal-queue", scene_minimal_queue),
             ("minimal-live", scene_minimal_live),
+            ("settings-player", scene_settings_player),
+            ("settings-party", scene_settings_party),
+            ("settings-notifications", scene_settings_notifications),
+            ("settings-library", scene_settings_library),
+            ("settings-updates", scene_settings_updates),
+            ("settings-help", scene_settings_help),
         ],
         ..AppSpec::new("Starsync", (1280.0, 720.0), State::default, view::view)
     })
