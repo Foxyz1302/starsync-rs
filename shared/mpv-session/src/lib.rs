@@ -54,12 +54,14 @@
 #![forbid(unsafe_code)]
 
 mod export_session;
+mod meta;
 mod size;
 mod sw_session;
 
 use rune::{NativeSurface, Pixels, Waker};
 
-pub use size::fit_render_size;
+pub use meta::{Chapter, Track, TrackKind};
+pub use size::{fit_render_size, fit_render_size_capped};
 
 /// Streams get the demuxer cache; local files do not. An `edl://`
 /// source counts: its substreams are network streams the consumer
@@ -291,6 +293,43 @@ impl Session {
         }
     }
 
+    /// The playing source's chapters (titles + start seconds), read
+    /// on demand through mpv's expanded `chapter-list/N/*`
+    /// properties — see the `meta` module for the read path and
+    /// cost. Empty while loading or when the file has none.
+    pub fn chapters(&self) -> Vec<Chapter> {
+        match &self.0 {
+            Backend::Exported(session) => session.chapters(),
+            Backend::Sw(session) => session.chapters(),
+        }
+    }
+
+    /// The playing source's audio/subtitle tracks (video tracks are
+    /// not listed), read on demand the same way.
+    pub fn tracks(&self) -> Vec<Track> {
+        match &self.0 {
+            Backend::Exported(session) => session.tracks(),
+            Backend::Sw(session) => session.tracks(),
+        }
+    }
+
+    /// Whether the track list has settled enough to apply a saved
+    /// selection against (Dart `waitForTracks`' rule): use it as the
+    /// readiness gate instead of applying at open and hoping mpv
+    /// honors a not-yet-demuxed track id.
+    pub fn tracks_ready(&self) -> bool {
+        meta::tracks_ready(&self.tracks(), self.current_track_ids().0)
+    }
+
+    /// Select a track by kind+id; for subtitles `None` turns them
+    /// off; for audio `None` changes nothing.
+    pub fn select_track(&mut self, ty: TrackKind, id: Option<i64>) {
+        match &mut self.0 {
+            Backend::Exported(session) => session.select_track(ty, id),
+            Backend::Sw(session) => session.select_track(ty, id),
+        }
+    }
+
     /// Set a string mpv property at runtime (`name=value`).
     /// Best-effort (errors dropped): frame-grabbers use it for
     /// `vf`/`screenshot-*` setup mirroring Dart's thumbnail player.
@@ -367,6 +406,17 @@ impl Session {
         match &mut self.0 {
             Backend::Exported(session) => session.set_target(destination),
             Backend::Sw(session) => session.set_target(destination),
+        }
+    }
+
+    /// Cap the render size at 1080p-class (`true`, the default) or
+    /// render at screen size ("sharp video", Dart's
+    /// `ScreenResSetting`): applies on the next `poll`'s target
+    /// recompute and immediately to the current target.
+    pub fn set_render_cap(&mut self, capped: bool) {
+        match &mut self.0 {
+            Backend::Exported(session) => session.set_render_cap(capped),
+            Backend::Sw(session) => session.set_render_cap(capped),
         }
     }
 
@@ -472,6 +522,157 @@ mod tests {
         );
         // hwdec-current readback path works (empty for rawvideo).
         let _ = session.hwdec_current();
+        let _ = std::fs::remove_file(&clip);
+    }
+
+    /// A chaptered, multi-track clip generated with ffmpeg (lavfi
+    /// sources + an srt + ffmetadata chapters): Opening 0s,
+    /// Chapter 2 5s, Ending 9s; two audio tracks (Japanese/English)
+    /// and one subtitle track. `None` when ffmpeg cannot make it
+    /// (the skip-if-unavailable pattern of the smoke test above).
+    fn make_meta_clip(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        let subs = dir.join("subs.srt");
+        std::fs::write(&subs, "1\n00:00:00,000 --> 00:00:04,000\nHello\n").ok()?;
+        let meta = dir.join("chapters.txt");
+        std::fs::write(
+            &meta,
+            ";FFMETADATA1\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=5000\ntitle=Opening\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=5000\nEND=9000\ntitle=Chapter 2\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=9000\nEND=12000\ntitle=Ending\n",
+        )
+        .ok()?;
+        let clip = dir.join("meta.mkv");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f", "lavfi", "-i", "color=red:size=64x32:rate=10",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+                "-f", "lavfi", "-i", "sine=frequency=880:duration=12",
+                "-i",
+            ])
+            .arg(&subs)
+            .arg("-i")
+            .arg(&meta)
+            .args([
+                "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:s",
+                "-map_metadata", "4",
+                "-c:v", "mpeg4", "-c:a", "pcm_s16le", "-c:s", "srt",
+                "-metadata:s:a:0", "title=Japanese",
+                "-metadata:s:a:0", "language=jpn",
+                "-metadata:s:a:1", "title=English",
+                "-metadata:s:a:1", "language=eng",
+                "-metadata:s:s:0", "title=Full subs",
+                "-metadata:s:s:0", "language=eng",
+                "-t", "12",
+                "-f", "matroska",
+            ])
+            .arg(&clip)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if matches!(status, Ok(s) if s.success()) {
+            Some(clip)
+        } else {
+            None
+        }
+    }
+
+    fn check_meta_session(session: &mut Session, clip: &std::path::Path) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut chapters = Vec::new();
+        let mut tracks = Vec::new();
+        while Instant::now() < deadline {
+            session.poll();
+            chapters = session.chapters();
+            tracks = session.tracks();
+            if chapters.len() == 3 && tracks.iter().filter(|t| t.ty == TrackKind::Audio).count() >= 2
+                && tracks.iter().any(|t| t.ty == TrackKind::Sub)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            chapters.iter().map(|c| (c.title.as_str(), c.time)).collect::<Vec<_>>(),
+            vec![("Opening", 0.0), ("Chapter 2", 5.0), ("Ending", 9.0)],
+            "chapters of {} (error: {:?})",
+            clip.display(),
+            session.take_error()
+        );
+        let audios: Vec<&Track> = tracks.iter().filter(|t| t.ty == TrackKind::Audio).collect();
+        assert_eq!(audios.len(), 2, "two audio tracks: {tracks:?}");
+        assert!(audios.iter().any(|t| t.lang == "jpn" && t.title == "Japanese"), "{audios:?}");
+        assert!(audios.iter().any(|t| t.lang == "eng"), "{audios:?}");
+        let sub = tracks.iter().find(|t| t.ty == TrackKind::Sub).expect("a subtitle track");
+        assert_eq!(sub.lang, "eng");
+        assert!(session.tracks_ready(), "tracks settled after demux");
+
+        // Selection goes through the expanded list: pick the second
+        // audio and the subtitle, both stick.
+        let second_audio = audios[1].id;
+        let sub_id = sub.id;
+        session.select_track(TrackKind::Audio, Some(second_audio));
+        session.select_track(TrackKind::Sub, Some(sub_id));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            session.poll();
+            let (aid, sid) = session.current_track_ids();
+            if aid == Some(second_audio) && sid == Some(sub_id) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "track selection did not stick: aid={aid:?} sid={sid:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let tracks = session.tracks();
+        assert!(tracks.iter().find(|t| t.ty == TrackKind::Sub).unwrap().selected);
+        session.select_track(TrackKind::Sub, None);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            session.poll();
+            if session.current_track_ids().1.is_none()
+                && !session.tracks().iter().filter(|t| t.ty == TrackKind::Sub).any(|t| t.selected)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "subtitles-off did not stick");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Chapters + tracks through the expanded-property read path on
+    /// a real generated clip (both backends share the reader; the
+    /// software backend runs headless here, the exported one skips
+    /// without a DRM node).
+    #[test]
+    fn chapters_and_tracks_from_generated_clip() {
+        let dir = std::env::temp_dir().join(format!("mpv-session-meta-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let Some(clip) = make_meta_clip(&dir) else {
+            eprintln!("skipping: ffmpeg unavailable or clip generation failed");
+            return;
+        };
+        let waker: Waker = Arc::new(|| {});
+        match Session::open_sw(
+            clip.to_string_lossy().into_owned(),
+            Vec::new(),
+            (64, 64),
+            waker.clone(),
+            SessionOptions::silent(),
+        ) {
+            Ok(mut session) => check_meta_session(&mut session, &clip),
+            Err(e) => eprintln!("skipping: sw backend unavailable: {e}"),
+        }
+        match Session::open_exported(
+            clip.to_string_lossy().into_owned(),
+            Vec::new(),
+            (64, 64),
+            waker,
+            SessionOptions::silent(),
+        ) {
+            Ok(mut session) => check_meta_session(&mut session, &clip),
+            Err(e) => eprintln!("skipping: exported backend unavailable: {e}"),
+        }
         let _ = std::fs::remove_file(&clip);
     }
 }

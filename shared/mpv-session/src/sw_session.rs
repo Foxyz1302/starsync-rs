@@ -10,7 +10,8 @@ use mpv_engine::{Engine, RenderPixelFormat};
 use rune::{Pixels, Waker};
 
 use crate::is_stream_source;
-use crate::size::fit_render_size;
+use crate::meta::{self, Chapter, Track, TrackKind};
+use crate::size::fit_render_size_capped;
 
 struct Frame {
     width: u32,
@@ -120,6 +121,7 @@ pub(crate) struct SwSession {
     size: (u32, u32),
     source_size: Option<(u32, u32)>,
     target: (u32, u32),
+    render_cap: bool,
     paused: AtomicBool,
     volume: f64,
     muted: bool,
@@ -210,6 +212,7 @@ impl SwSession {
             size: (0, 0),
             source_size: None,
             target: (0, 0),
+            render_cap: true,
             paused: AtomicBool::new(false),
             volume: 100.0,
             muted: false,
@@ -316,6 +319,30 @@ impl SwSession {
         )
     }
 
+    /// The playing source's chapters (see `meta` module docs for
+    /// the read path and cost).
+    pub fn chapters(&self) -> Vec<Chapter> {
+        meta::read_chapters(&self.engine)
+    }
+
+    /// The playing source's audio/subtitle tracks.
+    pub fn tracks(&self) -> Vec<Track> {
+        meta::read_tracks(&self.engine)
+    }
+
+    /// Select a track by kind+id; for subtitles `None` turns them
+    /// off; for audio `None` changes nothing.
+    pub fn select_track(&mut self, ty: TrackKind, id: Option<i64>) {
+        match ty {
+            TrackKind::Audio => {
+                if let Some(id) = id {
+                    self.set_audio_track(id);
+                }
+            }
+            TrackKind::Sub => self.set_subtitle_track(id),
+        }
+    }
+
     pub fn set_property_str(&self, name: &str, value: &str) {
         let _ = self.engine.set_property(name, value);
     }
@@ -387,8 +414,18 @@ impl SwSession {
         self.recompute_size();
     }
 
+    /// Cap the render size at 1080p-class (`true`, the default) or
+    /// render at screen size ("sharp video").
+    pub fn set_render_cap(&mut self, capped: bool) {
+        if capped == self.render_cap {
+            return;
+        }
+        self.render_cap = capped;
+        self.recompute_size();
+    }
+
     fn recompute_size(&self) {
-        let size = fit_render_size(self.target, self.source_size);
+        let size = fit_render_size_capped(self.target, self.source_size, self.render_cap);
         self.shared.set_size(size);
     }
 
