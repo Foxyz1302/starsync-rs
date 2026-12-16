@@ -210,9 +210,11 @@ pub(crate) fn avatar_el(
     }
     let mark = (size * 0.42).clamp(10.0, 24.0);
     if host {
+        // Dart hangs it 4/6 px outside the corner; Rune clips the
+        // avatar shape's corners, so it sits just inside instead.
         av = av.child(
             el().key("host-crown")
-                .absolute(-4.0, -6.0)
+                .absolute(1.0, 1.0)
                 .rotate(-0.4)
                 .a11y_hidden()
                 .child(icon_text(glyphs::CROWN, mark, Color::srgba(0xFFFFC107))),
@@ -221,7 +223,7 @@ pub(crate) fn avatar_el(
     if relaying {
         av = av.child(
             el().key("relay-badge")
-                .absolute(-3.0, size - mark * 0.8 - 3.0)
+                .absolute(0.0, size - mark * 0.8)
                 .size(mark, mark)
                 .radius(mark / 2.0)
                 .fill(Color { r: 0.008, g: 0.008, b: 0.01, a: 1.0 })
@@ -292,7 +294,7 @@ pub(crate) fn avatar_el(
     }
     if error {
         av = av.child(
-            el().key("error-mark").absolute(size - mark * 0.8 - 3.0, -3.0).size(mark, mark).radius(mark / 2.0)
+            el().key("error-mark").absolute(size - mark * 0.8, 0.0).size(mark, mark).radius(mark / 2.0)
                 .fill(Color { r: 0.008, g: 0.008, b: 0.01, a: 1.0 })
                 .center()
                 .a11y_hidden()

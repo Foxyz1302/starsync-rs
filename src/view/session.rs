@@ -23,8 +23,8 @@
 
 use rune::tok::{self, type_};
 use rune::{
-    Color, Cx, Drag, El, Key, KeyEvent, Phase, PointerEvent, Shape, SurfaceFit, TextStyle,
-    Transition, Tx, canvas_with, col, el, row, text,
+    Color, Cx, Drag, El, Key, KeyEvent, Phase, PointerButton, PointerEvent, Shape, SurfaceFit,
+    TextStyle, Transition, Tx, canvas_with, col, el, row, text,
 };
 use starsync_core::{QueueHow, QueueItem, SkipKind};
 
@@ -63,6 +63,12 @@ fn fmt_time(secs: f64) -> String {
 /// Tab native, and the nothing-focused case falls to `AppSpec::on_key`
 /// (same decision, no double fire: a claimed preview never reaches it).
 pub(crate) fn chat_tab_preview(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bool {
+    // Esc closes the quick-chat box even with its field focused
+    // (the preview runs before the field sees the key).
+    if matches!(key.key, Key::Escape) && s.quick_chat_open {
+        s.close_quick_chat();
+        return true;
+    }
     if matches!(key.key, Key::Tab) && !tx.text_focused() && s.in_session() {
         s.toggle_chat();
         return true;
@@ -1103,7 +1109,10 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
     } else {
         "seek-bar"
     };
+    // The 36→3 collapse rides the layout track (Dart's 120 ms band
+    // collapse, minimal_controls): same key, height/y change.
     let mut band = el().key(band_key)
+        .transition_motion(ease_tween(0.12), ease_tween(0.12))
         .role("slider")
         .label("Seek")
         .range_value(position, 0.0, duration.max(1e-6))
@@ -1684,6 +1693,8 @@ where
 }
 
 fn menu_card(key: &'static str, rows: Vec<El>) -> El {
+    // Dart popover entrance (motion.dart showPopover): fade +
+    // scale 0.96 from the anchor corner, 320 ms ease in / 120 out.
     let mut card = col().key(key)
         .w(248.0)
         .padding(4.0)
@@ -1692,6 +1703,11 @@ fn menu_card(key: &'static str, rows: Vec<El>) -> El {
         .backdrop_blur(rune::BackdropBlur::new(16.0))
         .fill(menu_glass())
         .border(0.5, border_color())
+        .transition(
+            rune::Transition::opacity()
+                .combined(rune::Transition::scale_anchor(0.96, rune::Vec2::new(1.0, 0.0))),
+        )
+        .transition_motion(ease_tween(0.32), rune::Curve::tween(0.12, rune::Easing::EASE_IN))
         .role("dialog")
         .modal(true, |s: &mut State| s.close_player_overlays());
     for row_el in rows {
@@ -2187,6 +2203,14 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         .on_layout(|s: &mut State, r: [f32; 4]| {
             s.video_size = (r[2], r[3]);
         })
+        // Right button on the video: the ⋯ menu (GUIDE; Dart's
+        // video menu holds BRB/skip/Out — ours is the same menu).
+        .pointer_buttons([PointerButton::Secondary])
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            if tx.button() == PointerButton::Secondary && s.in_session() {
+                s.more_menu_open = true;
+            }
+        })
         .child(media);
 
     if let Some(card) = start_card(s) {
@@ -2248,6 +2272,31 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
             row().w_full().justify_center()
                 .absolute(0.0, (vh - bottom_h - 96.0).max(0.0))
                 .child(swap_bar(s, &t, vw)),
+        );
+    }
+
+    // Quick chat (Enter): a centred box in the control bar's place,
+    // sharing the panel's draft; Enter sends, Esc closes.
+    if s.quick_chat_open && s.sync.is_some() {
+        stack = stack.child(
+            row().key("quick-chat-box").w_full().justify_center()
+                .absolute(0.0, (vh - bottom_h - 58.0).max(0.0))
+                .child(
+                    glass(14.0).px(8.0).py(6.0)
+                        .child(
+                            rune::text_input(&s.chat_draft, type_::BODY)
+                                .key("quick-chat-input")
+                                .label("Quick chat")
+                                .placeholder("Message…", WHITE.alpha(0.5))
+                                .color(WHITE)
+                                .w(420.0)
+                                .h(34.0)
+                                .px(10.0)
+                                .single_line()
+                                .on_edit(|s: &mut State| &mut s.chat_draft)
+                                .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_quick_chat()),
+                        ),
+                ),
         );
     }
 

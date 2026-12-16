@@ -611,6 +611,16 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         s.mark_problem("", tx.clock());
         return true;
     }
+    // Ctrl+F focuses library search too (GUIDE "Jellyfin library").
+    if key.mods.ctrl
+        && matches!(&key.key, rune::Key::Text(text) if text.eq_ignore_ascii_case("f"))
+        && s.tab == state::ShellTab::Library
+        && s.library_source == state::LibrarySource::Jellyfin
+        && s.player_mode() != state::PlayerMode::Full
+    {
+        tx.focus("library-search", false);
+        return true;
+    }
     // `/` focuses library search (the field's `Search  ( / )` hint).
     if matches!(&key.key, rune::Key::Text(text) if text == "/")
         && s.tab == state::ShellTab::Library
@@ -637,6 +647,10 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.selected_member.is_some() {
             s.close_person();
+            return true;
+        }
+        if s.quick_chat_open {
+            s.close_quick_chat();
             return true;
         }
         if s.chat_open {
@@ -696,6 +710,30 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         rune::Key::Tab => {
             s.toggle_chat();
             true
+        }
+        // Enter: the quick-chat box (Dart reads it before the
+        // 350 ms key debounce; not while sitting out).
+        rune::Key::Enter if full => {
+            s.open_quick_chat();
+            if s.quick_chat_open {
+                tx.focus("quick-chat-input", false);
+                true
+            } else {
+                false
+            }
+        }
+        // Ctrl+R: reload the video.
+        rune::Key::Text(text) if key.mods.ctrl && full && text.eq_ignore_ascii_case("r") => {
+            s.reload_current();
+            true
+        }
+        // > / Shift+N: next (Up next, else next episode); < /
+        // Shift+P: previous episode. Unhandled when neither (Dart).
+        rune::Key::Text(text) if full && (*text == ">" || (key.mods.shift && text.eq_ignore_ascii_case("n"))) => {
+            s.play_next()
+        }
+        rune::Key::Text(text) if full && (*text == "<" || (key.mods.shift && text.eq_ignore_ascii_case("p"))) => {
+            s.play_previous()
         }
         rune::Key::Up if full => {
             let next = (s.volume + 5.0).clamp(0.0, 150.0);
@@ -1187,6 +1225,48 @@ fn scene_settings_help(s: &mut State) {
     scene_settings(s, state::SettingsSection::Help);
 }
 
+/// Demo seed for `--scene shot-overlay`: the S selection over a
+/// fake grabbed frame (160×90 solid, subs copy present), a drag in
+/// progress at snap time.
+fn scene_shot_overlay(s: &mut State) {
+    scene_minimal_demo(s);
+    let solid = |v: u8| state::screenshots::FrameData {
+        width: 160,
+        height: 90,
+        rgba: (0..160 * 90).flat_map(|_| [v, 0, 0, 255]).collect(),
+    };
+    s.shot_fake = Some((solid(200), Some(solid(90))));
+    s.open_shot_area(0.0);
+    if let Some(o) = &mut s.shot {
+        let pic = state::screenshots::picture_rect(1280.0, 660.0, 160, 90);
+        o.picture = Some(pic);
+        o.anchor = Some((pic.x + pic.width * 0.25, pic.y + pic.height * 0.25));
+        o.end = Some((pic.x + pic.width * 0.62, pic.y + pic.height * 0.68));
+    }
+}
+
+/// Demo seed for `--scene mini-player`: the demo clip shrunk to the
+/// floating mini over the Library.
+fn scene_mini_player(s: &mut State) {
+    scene_minimal_demo(s);
+    s.player_mode_field = state::PlayerMode::Mini;
+}
+
+/// Demo seed for `--scene person-popover`: Bob's card pinned from
+/// the strip in the demo room (Bob BRB, so Don't-wait shows).
+fn scene_person_popover(s: &mut State) {
+    scene_minimal_queue(s);
+    if let Some(side) = &mut s.sync {
+        let mut st = side.coord.last_state().cloned().unwrap();
+        st.members[1].presence = "brb".to_owned();
+        st.members[1].host = true;
+        let mut sink = DemoSink::default();
+        side.coord
+            .on_server_msg(&starsync_core::ServerMsg::State(st), sync::now_ms(), &mut sink);
+    }
+    s.selected_member = Some("m2".to_owned());
+}
+
 fn scene_offer(s: &mut State) {
     s.offer_invite(starsync_core::InviteLink {
         host: "example.org".to_owned(),
@@ -1222,6 +1302,9 @@ fn main() {
             ("settings-library", scene_settings_library),
             ("settings-updates", scene_settings_updates),
             ("settings-help", scene_settings_help),
+            ("shot-overlay", scene_shot_overlay),
+            ("mini-player", scene_mini_player),
+            ("person-popover", scene_person_popover),
         ],
         ..AppSpec::new("Starsync", (1280.0, 720.0), State::default, view::view)
     })
@@ -4118,6 +4201,30 @@ mod tests {
         assert!(!message.contains("hunter2secret"), "secret never sent: {message}");
         assert_eq!(json["marks"][0]["note"], "the glitch");
         assert!(json["v"].as_str().unwrap().starts_with("Starsync "), "version sent: {json}");
+    }
+
+    #[test]
+    fn quick_chat_enter_opens_and_ctrl_r_reloads() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        // Enter opens the quick-chat box focused.
+        rt.key(rune::KeyEvent::from(rune::Key::Enter));
+        rt.frame(0.0);
+        assert!(rt.state.quick_chat_open);
+        assert!(rt.find("quick-chat-input").is_some(), "quick chat box mounted");
+        // Esc closes it (preview path, field focused or not).
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(0.0);
+        assert!(!rt.state.quick_chat_open, "Esc closes quick chat");
+        // Ctrl+R reloads (no session here: a safe no-op, no panic).
+        let mut ctrl_r = rune::KeyEvent::from(rune::Key::Text("r".to_owned()));
+        ctrl_r.mods.ctrl = true;
+        rt.key(ctrl_r);
+        rt.frame(0.0);
+        // '>' with nothing next: play_next is false (Dart/`<` leave
+        // the key unhandled), so nothing happens.
+        assert!(!rt.state.play_next(), "no next here");
+        rt.key(rune::KeyEvent::from(rune::Key::Text(">".to_owned())));
+        rt.frame(0.0);
     }
 
     #[test]

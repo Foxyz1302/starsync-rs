@@ -703,6 +703,8 @@ pub(crate) struct State {
     pub(crate) mini_grab: (f32, f32),
     /// The leave-server confirm (mini Esc, Dart `_confirmLeave`).
     pub(crate) leave_confirm_open: bool,
+    /// The player's quick-chat box (Enter; Dart `_quickChatBox`).
+    pub(crate) quick_chat_open: bool,
 }
 
 impl Default for State {
@@ -931,6 +933,7 @@ impl Default for State {
             mini_corner: (true, true),
             mini_grab: (0.0, 0.0),
             leave_confirm_open: false,
+            quick_chat_open: false,
         }
     }
 }
@@ -2288,6 +2291,29 @@ impl State {
 
     pub(crate) fn close_chat(&mut self) {
         self.chat_open = false;
+    }
+
+    /// Enter in the full player opens the quick-chat box (Dart
+    /// `_quickChatBox`): not while sitting out, shared draft with
+    /// the panel.
+    pub(crate) fn open_quick_chat(&mut self) {
+        let out = self
+            .sync
+            .as_ref()
+            .is_some_and(|side| side.coord.own_presence().is_out());
+        if self.sync.is_some() && !out {
+            self.quick_chat_open = true;
+        }
+    }
+
+    pub(crate) fn close_quick_chat(&mut self) {
+        self.quick_chat_open = false;
+    }
+
+    /// Enter in the box sends (and closes), Esc closes it.
+    pub(crate) fn submit_quick_chat(&mut self) {
+        self.send_chat_draft();
+        self.quick_chat_open = false;
     }
 
     /// Send the draft (Enter in the field or the Send button); the
