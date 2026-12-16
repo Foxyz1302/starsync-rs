@@ -194,6 +194,15 @@ around workarounds.
   `--scene` seeds apply at init; `setup()` then reloads persisted
   settings/accounts over them (library fake fields survive,
   settings/recents do not).
+- Live stream time (mpv 0.42, verified on a local HLS stream
+  2026-12-17): positions are stream time = `time-pos +
+  demuxer-start-time`; the report `edge` is `duration +
+  demuxer-start-time` (mpv `duration` tracks the highest demuxed
+  timestamp), NOT `demuxer-cache-time + start` — `demuxer-cache-time`
+  is player time and ends at the read-ahead while behind. Cache
+  seekable-ranges are player time too. `demuxer-lavf-o=
+  live_start_index=-6` is pinned on every player (other formats
+  ignore it); live opens must not get `cache-pause`.
 
 ## Boundaries
 

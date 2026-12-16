@@ -1189,6 +1189,61 @@ mod tests {
         }
     }
 
+    /// `fetch_live_window` against a localhost HTTP server: a
+    /// master playlist hop to its variant, a media playlist read
+    /// directly, and a 404 reading as no window. Localhost only —
+    /// no live URL is invented beyond generated content.
+    #[test]
+    fn fetch_live_window_over_localhost() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let media_body = {
+            let mut b = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n"
+                .to_owned();
+            for i in 0..450 {
+                b += &format!("#EXTINF:2.0,\nseg{}.ts\n", 100 + i);
+            }
+            b
+        };
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let (code, body) = if req.contains("/master.m3u8") {
+                    (200, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nmedia.m3u8\n".to_owned())
+                } else if req.contains("/media.m3u8") {
+                    (200, media_body.clone())
+                } else {
+                    (404, "nope".to_owned())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} X\r\ncontent-type: application/vnd.apple.mpegurl\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        assert_eq!(
+            fetch_live_window(&format!("{base}/master.m3u8"), &[("User-Agent".to_owned(), "ua".to_owned())]),
+            Some(starsync_core::HlsWindow { secs: 900.0, count: 450 }),
+            "master hop to the variant"
+        );
+        assert_eq!(
+            fetch_live_window(&format!("{base}/media.m3u8"), &[]),
+            Some(starsync_core::HlsWindow { secs: 900.0, count: 450 })
+        );
+        assert_eq!(fetch_live_window(&format!("{base}/gone.m3u8"), &[]), None, "404: no window");
+        assert_eq!(fetch_live_window("file:///nope.m3u8", &[]), None, "not http(s)");
+        let _ = server.join();
+    }
+
     #[test]
     fn direct_url_opens_immediately_without_resolver() {
         let mut opener = FakeOpener::new();
