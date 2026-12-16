@@ -627,7 +627,8 @@ pub struct FakePlayer {
         error: Option<String>,
     }
 
-    impl PlayerSink for FakePlayer {
+#[cfg(test)]
+impl PlayerSink for FakePlayer {
         fn position(&self) -> f64 {
             self.position_v
         }

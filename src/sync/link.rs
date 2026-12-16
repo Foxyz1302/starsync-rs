@@ -15,7 +15,7 @@
 //! address is a later slice.
 
 use std::collections::VecDeque;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -192,7 +192,10 @@ fn link_thread(
                 if let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
                         LinkCmd::Send(text) => {
-                            if let Err(e) = sock.write(Message::Text(text.into())) {
+                            if let Err(e) = sock
+                                .write(Message::Text(text.into()))
+                                .and_then(|_| sock.flush())
+                            {
                                 emit(
                                     &event_tx,
                                     &waker,
@@ -355,7 +358,10 @@ fn dial(
             }
         },
     };
-    if let Err(e) = sock.write(Message::Text(hello_json.to_owned().into())) {
+    if let Err(e) = sock
+        .write(Message::Text(hello_json.to_owned().into()))
+        .and_then(|_| sock.flush())
+    {
         emit(
             event_tx,
             waker,
@@ -493,6 +499,7 @@ mod tests {
 
     #[test]
     fn tcp_stream_read_timeout_helper_compiles() {
+        use std::io::Read;
         // The read-timeout plumbing `dial` relies on (100 ms loop).
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
