@@ -17,6 +17,7 @@ use std::time::Duration;
 mod files;
 mod jellyfin;
 mod media;
+mod platform;
 mod state;
 mod sync;
 mod view;
@@ -141,6 +142,9 @@ fn apply_intents(conn: &Connection, link: &mut dyn Link, intents: Vec<ConnIntent
 /// auto-join a server when the env says so, or show the invite offer
 /// when argv carried a `starsync://` link.
 fn setup(s: &mut State, waker: Waker) {
+    // The guard claimed pre-run in `main()` (lock held since before
+    // the window existed) moves into the state here.
+    s.instance_guard = platform::take_stashed();
     let plan = startup_plan(
         rune::extra_args(),
         std::env::var("STARSYNC_SERVER").ok().as_deref(),
@@ -270,6 +274,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if s.poll_pasteboard(tx) {
+        changed = true;
+    }
+    if s.poll_instance(tx) {
         changed = true;
     }
     if s.poll_health(now, tx) {
@@ -1277,6 +1284,16 @@ fn scene_offer(s: &mut State) {
 }
 
 fn main() {
+    // Single instance first (Dart `InstanceLock.claim` at the top of
+    // its main): a second start hands its invite (or a bare focus
+    // request) to the running app over the socket and ends here,
+    // before any window exists. `STARSYNC_NO_SINGLE_INSTANCE=1`
+    // opts out (headless tooling).
+    let forward_line = platform::forward_line_from_args(std::env::args().skip(1));
+    match platform::claim_default(&forward_line) {
+        platform::Claim::HandedOff => return,
+        platform::Claim::Primary(guard) => platform::stash(guard),
+    }
     // Flutter's default window is 1280×720 (audit D2); the 60 px
     // own-frame titlebar is the party strip band, with Rune drawing
     // the caption buttons over it (runebooru app.rs pattern).

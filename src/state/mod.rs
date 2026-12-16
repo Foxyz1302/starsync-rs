@@ -324,6 +324,9 @@ pub(crate) struct State {
     pub(crate) home_name: TextEdit,
     /// A cold-start invite link awaiting the user's Join/Not now.
     pub(crate) offer: Option<InviteLink>,
+    /// The single-instance guard claimed in `main()` (lock + handoff
+    /// listener); `None` in tests and when opted out.
+    pub(crate) instance_guard: Option<crate::platform::InstanceGuard>,
     /// Outbound frames queued by handlers, flushed by `poll`.
     pub(crate) pending_out: Vec<ClientMsg>,
     /// A clip opened with no sync side (the spike's local-file mode)
@@ -738,6 +741,7 @@ impl Default for State {
             home_password: TextEdit::new(""),
             home_name: TextEdit::new(""),
             offer: None,
+            instance_guard: None,
             pending_out: Vec::new(),
             local_clip_mode: false,
             space: SpaceGesture::new(),
@@ -1281,6 +1285,48 @@ impl State {
                 false
             }
         }
+    }
+
+    /// Drain single-instance handoffs (a second start's invite or
+    /// bare focus request): raise the window and offer the link
+    /// (Dart `InstanceLock.handoffs` → `focus` + `fromArgs`). Keeps
+    /// a 250 ms wake while listening so the next line lands promptly
+    /// even from an idle shell.
+    pub(crate) fn poll_instance(&mut self, tx: &mut Tx) -> bool {
+        let Some(guard) = &mut self.instance_guard else {
+            return false;
+        };
+        if !guard.listening() {
+            return false;
+        }
+        tx.wake_after(std::time::Duration::from_millis(250));
+        let lines = guard.poll_lines();
+        let mut changed = false;
+        for line in lines {
+            tx.focus_window("main");
+            let line = line.trim();
+            if line.is_empty() {
+                self.diag("single-instance: focus handoff (no invite)");
+                eprintln!("starsync: single-instance handoff (focus only)");
+                changed = true;
+                continue;
+            }
+            match InviteLink::parse(line) {
+                Some(link) => {
+                    eprintln!("starsync: forwarded invite offer for {}", link.address());
+                    self.diag(&format!(
+                        "single-instance: forwarded invite {}",
+                        link.address()
+                    ));
+                    self.offer_invite(link);
+                    changed = true;
+                }
+                None => {
+                    self.diag("single-instance: unparseable handoff dropped");
+                }
+            }
+        }
+        changed
     }
 
     /// Settle finished clipboard work (leaf-pasteboard worker jobs).
