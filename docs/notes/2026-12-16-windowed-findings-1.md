@@ -24,7 +24,9 @@ per Dart fold motion, snap-verify collapsed/expanding/expanded.
 Fix: vertical scroll containers for tab bodies (Settings, Library)
 with wheel support per pin scroll APIs; horizontal row drag with
 physics (Rune ScrollSpec/drag semantics at pin — audit first,
-`docs/api-index.md` in pin checkout). Runtime tests simulating
+`docs/api-index.md` in pin checkout). Per-surface axis/physics
+behavior derived from Dart scroll widgets in source (see
+addendum), not from paraphrase. Runtime tests simulating
 wheel/drag events if harness allows; snap at small window height.
 
 ## 3. Library card text overflow + image loading
@@ -80,12 +82,11 @@ scroll/overflow sweep of every tab body and panel.
   (101) from this machine. Fixed on main (10 s handshake
   timeout, retry `Interrupted` to a 10 s deadline, then 100 ms
   poll timeout); build/test verification rides the fix slice.
-- **Scroll axes are per-surface in Flutter** (owner): Jellyfin
-  library = vertical page scroll primary (wheel), horizontal
-  rows secondary; Schedule = horizontal primary (drag), wheel
-  secondary. Schedule is a deferred extra; its axis convention is
-  recorded here for when it lands. Library fix must match:
-  vertical wheel page + horizontal drag rows with physics.
+- **Scroll axes are per-surface in Flutter** (owner report: the
+  surfaces feel axis-dominant in opposite ways). Do not implement
+  from this paraphrase: the fix slice derives axis/physics/wheel
+  behavior per surface from the Dart scroll widgets and
+  `ScrollBehavior`/physics in source, cited by file/line.
 - Jellyfin connection itself verified working by owner.
 
 ## Addendum (owner windowed run #3, same evening)
