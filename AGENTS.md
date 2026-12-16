@@ -142,8 +142,17 @@ replaced by the library-shell and Minimal-player slices.
   the tree fresh each frame (`col`/`row`/`el`/`text`, `tok::theme(dark)`).
   Closures (`on_press(|s: &mut State| …)`) mutate state; returned `El`s
   are keyed (`.key("…")`) for stable identity across frames.
-- Owned chrome (custom titlebar via `Titlebar::new(44.0).own_frame(true)`,
-  transparent desktop corners) follows runebooru's `app.rs` if wanted.
+- Owned chrome follows runebooru: `Titlebar::new(60.0).own_frame(true)`
+  (60 = Flutter strip height) plus the `window_corners` pattern
+  (runebooru `view/mod.rs`: radius 12; maximized/fullscreen/tiled
+  edges square the affected corners via `cx.is_maximized()` /
+  `cx.tiled_edges()`, applied with `.corners().clip_corners()`;
+  pin tests use `rt.set_maximized(...)` radius assertions).
+  Upstream replacement is **not in the current pin**: PR #7948
+  (merged upstream; supersedes closed PR #2360) adds single-surface
+  Wayland 4-corner CSD rounding + floating border. When a future
+  pin bump passes it, verify on desktop and retire the app-side
+  workaround as its own gated commit.
 - Testing: `Runtime::new(state, view, size, Env)` + `rt.find("key")` +
   pointer events + `rt.frame(dt)` — see the test in `src/main.rs`.
 - Desktop video (when the player lands): follow runebooru — mpv via its

@@ -86,6 +86,10 @@ being re-told.
 - Non-NVIDIA GPU check: Intel/AMD exported-modifier behavior
   (SCANOUT preference is NVIDIA/Pascal evidence only; generalization
   path in `docs/notes/gpu-export-vendor-patches.md`).
+- Pin bump candidate: upstream PR #7948 (single-surface Wayland
+  4-corner CSD rounding, supersedes closed #2360) — when a bump
+  passes it, verify windowed and retire the app-side corner
+  workaround (`window_corners`) as its own commit.
 - Decisions flagged during slices (e.g. embedded "your server"
   hosting post-MVP, updater story).
 
