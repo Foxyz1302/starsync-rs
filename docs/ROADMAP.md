@@ -60,8 +60,10 @@ being re-told.
    pills, idle poster/title overlay) — requires a chapter-list API
    in `mpv-session`. Standard design deferred unless owner says
    otherwise. Deltas D18–D32 in
-   `docs/notes/2026-12-16-ui-fidelity-audit.md` (custom-paint
-   primitives and blur-over-video unverified at pin — spike first).
+   `docs/notes/2026-12-16-ui-fidelity-audit.md`; pin audit
+   (`docs/notes/2026-12-16-rune-pin-audit.md`) found canvas custom
+   paint ready — timeline stripes/dots are canvas work, not a
+   blocker. Blur over `Pixels` unverified at pin.
 7. **Live streams:** LiveFollow port (`live_follow.dart`), LIVE/behind
    UI, Go-live, rewind-within-common-window seeks.
 8. **Settings + profile + polish:** settings pages, avatar/color
@@ -86,10 +88,11 @@ being re-told.
 - Non-NVIDIA GPU check: Intel/AMD exported-modifier behavior
   (SCANOUT preference is NVIDIA/Pascal evidence only; generalization
   path in `docs/notes/gpu-export-vendor-patches.md`).
-- Pin bump candidate: upstream PR #7948 (single-surface Wayland
-  4-corner CSD rounding, supersedes closed #2360) — when a bump
-  passes it, verify windowed and retire the app-side corner
-  workaround (`window_corners`) as its own commit.
+- Windowed verification: corners double-rounding check — upstream
+  PR #7948 (single-surface Wayland 4-corner CSD, 10pt + 1pt border)
+  is already in the pin; check on GNOME-Wayland whether the
+  app-side `window_corners` 12pt clip double-applies, then decide
+  keep-vs-retire as its own commit.
 - Decisions flagged during slices (e.g. embedded "your server"
   hosting post-MVP, updater story).
 

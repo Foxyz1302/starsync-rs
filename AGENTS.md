@@ -163,18 +163,22 @@ around workarounds.
   edges square the affected corners via `cx.is_maximized()` /
   `cx.tiled_edges()`, applied with `.corners().clip_corners()`;
   pin tests use `rt.set_maximized(...)` radius assertions).
-  Upstream replacement is **not in the current pin**: PR #7948
-  (merged upstream; supersedes closed PR #2360) adds single-surface
-  Wayland 4-corner CSD rounding + floating border. When a future
-  pin bump passes it, verify on desktop and retire the app-side
-  workaround as its own gated commit.
+  Upstream PR #7948 (single-surface Wayland 4-corner CSD rounding
+  10pt + 1pt floating border, superseding closed #2360) **is already
+  in this pin** (commit `75cc05ae8`; pin audit 2026-12-16). Keep the
+  app-side pattern for now (proven in runebooru on this machine at
+  this pin); open question is double-rounding on GNOME-Wayland —
+  owner windowed verification decides keep-vs-retire as its own
+  commit.
 - Testing: `Runtime::new(state, view, size, Env)` + `rt.find("key")` +
   pointer events + `rt.frame(dt)` — see the test in `src/main.rs`.
-- Desktop video (when the player lands): follow runebooru — mpv via its
-  `vendor/mpv-engine` (`render_sw` → `Pixels`); `DynamicTexture` is BGRA8
-  and paintable only via `Window::paint_dynamic_texture` (`img()` cannot
-  take it). Android later: AHB/`NativeSurface` path per runebooru docs,
-  plus the blockers above.
+- Desktop video: mpv via `vendor/mpv-engine` — GPU-exported
+  DMA-BUF → Rune `NativeSurface` (primary, `shared/mpv-session`),
+  software frames → `Pixels` (fallback). There is **no
+  `DynamicTexture` at this pin** (pin audit 2026-12-16; that API is
+  GPUI-era docs): paint via `El::native_surface(..)` /
+  `El::pixels_fit(..)` / images via `ImageCache`. Android later:
+  AHB/`NativeSurface` path per runebooru docs, plus blockers above.
 - Performance decides, measured (desktop numbers are never phone
   evidence). Label claims verified/unverified with pin + date.
 - Compiler cache: `kache` wraps rustc machine-globally (do not run
