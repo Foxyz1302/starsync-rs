@@ -9,6 +9,7 @@
 pub mod clock_sync;
 pub mod constants;
 pub mod invite;
+pub mod jellyfin;
 pub mod link_probe;
 pub mod media_plan;
 pub mod presence;
@@ -56,4 +57,12 @@ pub use relay::{
     encode_binary_frame, encode_component, hosted_file_url, is_relay_stop_code, jellyfin_relay_url,
     parse_source_frame, relay_track_url, relay_url, relay_url_name, relay_viewer_url,
     source_frame_json, source_frame_text,
+};
+pub use jellyfin::{
+    AuthResult, ImageRef, ImageType, ItemKind, ItemPage, ItemQuery, JellyfinClientInfo, JellyfinItem,
+    JellyfinLink, JellyfinUser, MediaSegment, MediaSource, MediaStream, PlaybackInfo, PlaybackReport,
+    QuickConnectSession, SegmentType, ServerInfo, StreamType, TICKS_PER_SECOND, TrackPreference,
+    TrackSelection, UserData, episode_after, episode_before, jellyfin_web_url, match_track,
+    match_tracks, normalize_item_id, normalize_language, normalize_server_url, parse_jellyfin_link,
+    sanitize_jf_access, secs_to_ticks, ticks_to_secs,
 };

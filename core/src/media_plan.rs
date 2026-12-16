@@ -19,8 +19,10 @@
 //! relays "through me" unless the member is alone (`aloneIn`,
 //! party.dart:19-20 over `isAlone`, presence.dart:103), Dart's picker
 //! default being through-me with alone forcing direct
-//! (library_link.dart:518, queue_controller.dart:233). Jellyfin
-//! origins are the Jellyfin slice's.
+//! (library_link.dart:518, queue_controller.dart:233), a Jellyfin
+//! item always relayed by the member who put it up
+//! (session_coordinator.dart `swapJellyfin`/`swapLink` jellyfin
+//! branch).
 
 use crate::link_probe::{has_media_extension, scheme_of};
 use crate::protocol::{JellyfinRef, Media, MediaRelay, Member, RelayTrackSpec};
@@ -86,10 +88,9 @@ pub struct LinkTrackSource {
 }
 
 /// What this member serves for the media it put up (Dart
-/// `MediaOrigin`, media_plan.dart:14-39, file/link subset; the
-/// Jellyfin origin is the Jellyfin slice's). Set at its swap, claimed
+/// `MediaOrigin`, media_plan.dart:14-39). Set at its swap, claimed
 /// by the state that names this member as the relay's source.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MediaOrigin {
     /// A file on this computer, passed on through the relay.
     File { path: String },
@@ -99,6 +100,17 @@ pub enum MediaOrigin {
     Link {
         url: String,
         tracks: Vec<LinkTrackSource>,
+    },
+    /// A Jellyfin item this member put up (`JellyfinOrigin`,
+    /// media_plan.dart / session_media.dart): played here with its
+    /// own account when it has one, else — for a pasted link swap —
+    /// the link itself ([`Self::Jellyfin::link`], the key that stays
+    /// on this machine). Serving the item's bytes to viewers without
+    /// an account is the relay-feeder seam the app wires from the
+    /// resolved own stream; the plan only carries the origin.
+    Jellyfin {
+        ref_: JellyfinRef,
+        link: Option<String>,
     },
 }
 
@@ -185,16 +197,21 @@ pub enum ViewerSource {
         source_id: String,
         waiting: bool,
     },
-    /// A Jellyfin item: this app's own account first (`own_account`,
-    /// the Jellyfin slice), then the server's login (`server_login`,
-    /// `/j/…`), then the member passing it on (`member_relay`, `/r/…`);
-    /// the resolve step decides (media_plan.dart:125-136,193-202;
-    /// session_media.dart `resolveJellyfinRef`).
+    /// A Jellyfin item: this app's own account first (`own_account`),
+    /// then the server's login (`server_login`, `/j/…`), then the
+    /// member passing it on (`member_relay`, `/r/…`); the resolve
+    /// step decides (media_plan.dart:125-136,193-202;
+    /// session_media.dart `resolveJellyfinRef`). `origin`: this
+    /// member put it up (media_plan.dart:200 — true whenever the
+    /// relay names this member as its source, origin claimed or
+    /// forgotten, with a `JellyfinOrigin(null)` in Dart's latter
+    /// case).
     Jellyfin {
         ref_: JellyfinRef,
         own_account: bool,
         server_login: Option<String>,
         member_relay: Option<String>,
+        origin: bool,
     },
     /// Your server's own file (`/m/…`, media_plan.dart:228).
     ServerFile { url: String },
@@ -218,8 +235,8 @@ pub struct ViewerPlanInput<'a> {
     /// (`caps.resolve`, media_plan.dart:222).
     pub can_resolve_pages: bool,
     /// This app plays Jellyfin `<serverId>` with its own account
-    /// (`ownJellyfin`, media_plan.dart:159) — always false until the
-    /// Jellyfin slice lands accounts.
+    /// (`ownJellyfin`, media_plan.dart:159): an account is linked
+    /// there and not known expired.
     pub own_jellyfin: &'a dyn Fn(&str) -> bool,
     /// What this member serves for this media (`PlanInput.origin`),
     /// already claimed for this media id by the caller; honoured
@@ -278,6 +295,7 @@ pub fn plan_viewer_media(input: &ViewerPlanInput<'_>) -> ViewerSource {
             server_login: (input.state_relay && !server.token.is_empty())
                 .then(|| server.jellyfin_url(&ref_.item_id)),
             member_relay: (relay.is_some() && !mine).then(|| server.relay_url(name, &key, &[])),
+            origin: mine,
             ref_: ref_.clone(),
         };
     }
@@ -292,7 +310,11 @@ pub fn plan_viewer_media(input: &ViewerPlanInput<'_>) -> ViewerSource {
             Some(MediaOrigin::Link { url, .. }) => {
                 return ViewerSource::OwnLink { url: url.clone() };
             }
-            None => {}
+            // A Jellyfin origin on non-Jellyfin media breaks to the
+            // relay branch below, as Dart's switch does
+            // (media_plan.dart:208-209); a Jellyfin media returned
+            // above already.
+            Some(MediaOrigin::Jellyfin { .. }) | None => {}
         }
     }
 
