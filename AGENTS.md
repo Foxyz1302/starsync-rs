@@ -60,6 +60,22 @@ The hosted Dart server stays as-is for the MVP (client speaks proto
 17 to it; no Rust server rewrite). Embedded "your server" hosting
 is a later decision, not MVP scope.
 
+## UI fidelity (owner, 2026-12-16)
+
+Layout must be **identical** to the Flutter app, animations
+ideally identical too. The Flutter sources are the design spec
+(widgets under `apps/desktop/lib/src/shell/`, `controls/`,
+`screens/`), supplemented by the owner's screenshots in
+`docs/notes/2026-12-16-flutter-ui-reference.md`. No improvised
+layout, navigation chrome, or motion. Every UI slice briefs from
+those sources, and its verification gate is a headless `--snap` of
+each screen/state compared side-by-side with the Flutter reference
+before merge. Deviations (Rune platform constraints, missing
+backend) are flagged in the slice report with the reason — never
+silently shipped. The current interim screens (connect form,
+simple transport row) predate this rule's enforcement and are
+replaced by the library-shell and Minimal-player slices.
+
 ## Stack and pin
 
 - Workspace: the Rune app (root package) + `core/` (`starsync-core`:
