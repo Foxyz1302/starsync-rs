@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use mpv_session::{Session, fit_render_size};
+use mpv_session::{Session, SessionOptions, fit_render_size};
 use rune::tok::{self, type_};
 use rune::{AppSpec, Cx, El, SurfaceFit, Tx, Waker, col, el, row, text};
 
@@ -26,6 +26,7 @@ struct State {
     buffered: f64,
     hwdec: String,
     hwdec_seen: String,
+    ao: String,
     modifier: Option<u64>,
     error: Option<String>,
     status: String,
@@ -46,6 +47,7 @@ impl Default for State {
             buffered: 0.0,
             hwdec: String::new(),
             hwdec_seen: String::new(),
+            ao: String::new(),
             modifier: None,
             error: None,
             status: "0.0 / 0.0s · buffered 0.0s · hwdec: -".to_owned(),
@@ -64,16 +66,18 @@ fn status_text(s: &State) -> String {
     } else {
         s.hwdec.as_str()
     };
+    let ao = if s.ao.is_empty() { "-" } else { s.ao.as_str() };
     let modifier = match s.modifier {
         Some(modifier) => format!(" · mod {modifier:#x}"),
         None => String::new(),
     };
     format!(
-        "{:.1} / {:.1}s · buffered {:.1}s · hwdec: {} · {}{}",
+        "{:.1} / {:.1}s · buffered {:.1}s · hwdec: {} · ao: {} · {}{}",
         s.position,
         s.duration,
         s.buffered,
         hwdec,
+        ao,
         if s.paused { "paused" } else { "playing" },
         modifier
     )
@@ -122,6 +126,34 @@ fn toggle_mute(s: &mut State) {
     }
 }
 
+/// Rune headless-tooling flags (`--snap`/`--tree`/`--frames`): checked
+/// in both process args and Rune's extra args (either may carry them).
+fn headless_tooling_requested() -> bool {
+    let flags = ["--snap", "--tree", "--frames"];
+    std::env::args()
+        .chain(rune::extra_args().iter().cloned())
+        .any(|arg| {
+            flags
+                .iter()
+                .any(|flag| arg == *flag || arg.starts_with(&format!("{flag}=")))
+        })
+}
+
+fn no_audio_env() -> bool {
+    std::env::var("STARSYNC_NO_AUDIO")
+        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Audio is for windowed interactive runs only: Rune headless tooling
+/// (`--snap`/`--tree`/`--frames`) and `STARSYNC_NO_AUDIO=1` both force
+/// a silent session (`ao=null`, device never opened).
+fn audio_for_run() -> (bool, bool, bool) {
+    let headless = headless_tooling_requested();
+    let no_audio = no_audio_env();
+    (!headless && !no_audio, headless, no_audio)
+}
+
 /// Open the startup clip once: first non-flag `extra_args` entry, else
 /// `STARSYNC_TEST_CLIP`, else no session (the placeholder shows).
 fn setup(s: &mut State, waker: Waker) {
@@ -138,7 +170,12 @@ fn setup(s: &mut State, waker: Waker) {
         return;
     };
     let target = fit_render_size((1280, 720), None);
-    match Session::open_exported(source, Vec::new(), target, waker) {
+    let (audio, headless, no_audio_env) = audio_for_run();
+    eprintln!(
+        "starsync: audio={audio} (headless_tooling={headless}, STARSYNC_NO_AUDIO={no_audio_env})"
+    );
+    let options = SessionOptions { audio };
+    match Session::open_exported(source, Vec::new(), target, waker, options) {
         Ok(mut session) => {
             session.set_volume(s.volume);
             session.set_muted(s.muted);
@@ -193,6 +230,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 s.hwdec_seen = hwdec.clone();
             }
             s.hwdec = hwdec;
+            s.ao = session.audio_output();
             if let Some((_, modifier, _)) = session.frame_info() {
                 s.modifier = Some(modifier);
             }

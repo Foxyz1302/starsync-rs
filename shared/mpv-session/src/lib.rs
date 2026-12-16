@@ -31,6 +31,20 @@
 //! - Drop = teardown: the exported backend detaches (joining
 //!   mpv-engine's render thread with its GL context current); the sw
 //!   backend stops and joins its worker. Do not leak a session.
+//!
+//! Audio & isolation:
+//! - Audio is opt-in per session via [`SessionOptions::audio`]
+//!   (default `true` for interactive library callers). When disabled,
+//!   the engine is built with `ao=null` *before* init/load, so the
+//!   host audio device is never opened — tests and headless runs must
+//!   pass [`SessionOptions::silent`]. Read the effective driver back
+//!   with [`Session::audio_output`].
+//! - Both backends always set mpv `config=no`: an embedded player's
+//!   hwdec/ao/cache/vo behavior must be deterministic and identical
+//!   in tests and in the app, never silently altered by the user's
+//!   `~/.config/mpv/mpv.conf`. `config=no` only skips mpv's own
+//!   config directory; subtitle rendering via system fontconfig
+//!   fonts is unaffected.
 
 #![forbid(unsafe_code)]
 
@@ -45,6 +59,36 @@ pub use size::fit_render_size;
 /// Streams (http/https) get the demuxer cache; local files do not.
 pub fn is_stream_source(source: &str) -> bool {
     source.starts_with("http://") || source.starts_with("https://")
+}
+
+/// Per-session open options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionOptions {
+    /// Open a real audio output. `false` builds the engine with
+    /// `ao=null` before init, so no audio device is ever opened.
+    /// Tests, headless/tooling runs and any non-interactive playback
+    /// must use `false` ([`SessionOptions::silent`]).
+    pub audio: bool,
+}
+
+impl Default for SessionOptions {
+    /// Audio on — the interactive library-caller default.
+    fn default() -> Self {
+        Self { audio: true }
+    }
+}
+
+impl SessionOptions {
+    /// No audio device is opened (`ao=null`).
+    pub fn silent() -> Self {
+        Self { audio: false }
+    }
+
+    #[must_use]
+    pub fn with_audio(mut self, audio: bool) -> Self {
+        self.audio = audio;
+        self
+    }
 }
 
 enum Backend {
@@ -65,9 +109,10 @@ impl Session {
         headers: Vec<(String, String)>,
         target: (u32, u32),
         waker: Waker,
+        options: SessionOptions,
     ) -> Result<Self, String> {
         Ok(Self(Backend::Exported(export_session::ExportSession::open(
-            source, headers, target, waker,
+            source, headers, target, waker, options,
         )?)))
     }
 
@@ -77,10 +122,23 @@ impl Session {
         headers: Vec<(String, String)>,
         target: (u32, u32),
         waker: Waker,
+        options: SessionOptions,
     ) -> Result<Self, String> {
         Ok(Self(Backend::Sw(sw_session::SwSession::open(
-            source, headers, target, waker,
+            source, headers, target, waker, options,
         )?)))
+    }
+
+    /// The audio output driver mpv actually opened (`ao` property):
+    /// `"null"` for a silent session, e.g. `"pulse"`/`"alsa"` when
+    /// audio is enabled. Empty until the engine configures audio.
+    /// This readback is the evidence that a silent session never
+    /// touched the host audio device.
+    pub fn audio_output(&self) -> String {
+        match &self.0 {
+            Backend::Exported(session) => session.audio_output(),
+            Backend::Sw(session) => session.audio_output(),
+        }
     }
 
     /// The `NativeSurface` to paint (exported backend only).
@@ -252,5 +310,92 @@ impl Session {
             Backend::Exported(session) => session.poll(),
             Backend::Sw(session) => session.poll(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// Silent engine smoke test: a real exported session on a
+    /// generated clip (with an audio track, so the audio chain
+    /// engages) must publish a frame with `ao == "null"` read back —
+    /// proof by construction that no audio device was opened. The
+    /// clip is rawvideo, so `hwdec-current` readback is exercised but
+    /// legitimately empty. Degrades to a skip (vendor-test pattern)
+    /// when ffmpeg or a DRM render node is unavailable.
+    #[test]
+    fn silent_exported_session_publishes_frame_with_null_ao() {
+        let dir = std::env::temp_dir().join(format!(
+            "mpv-session-smoke-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let clip = dir.join("smoke.nut");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:size=64x32:rate=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-vf",
+                "pad=64:64:0:0:black",
+                "-t",
+                "1",
+                "-c:v",
+                "rawvideo",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&clip)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            eprintln!("skipping: ffmpeg unavailable or clip generation failed");
+            return;
+        }
+        let waker: Waker = Arc::new(|| {});
+        let mut session = match Session::open_exported(
+            clip.to_string_lossy().into_owned(),
+            Vec::new(),
+            (64, 64),
+            waker,
+            SessionOptions::silent(),
+        ) {
+            Ok(session) => session,
+            Err(e) => {
+                eprintln!("skipping: exported backend unavailable: {e}");
+                return;
+            }
+        };
+        // Poll for the first published frame (bounded well under 10s).
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !session.has_frame() && Instant::now() < deadline {
+            session.poll();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            session.has_frame(),
+            "no exported frame published within 8s (error: {:?})",
+            session.take_error()
+        );
+        assert_eq!(
+            session.audio_output(),
+            "null",
+            "silent session must read back ao=null (device never opened)"
+        );
+        // hwdec-current readback path works (empty for rawvideo).
+        let _ = session.hwdec_current();
+        let _ = std::fs::remove_file(&clip);
     }
 }
