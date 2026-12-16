@@ -231,9 +231,13 @@ pub(crate) fn session_view(s: &State, _: &mut Cx<State>, dark: bool) -> El {
         Some(_) => text("loading…")
             .font(type_::BODY)
             .color(t.text_secondary),
-        None => text("nothing is playing yet — open a video from the room")
-            .font(type_::BODY)
-            .color(t.text_secondary),
+        None => text(if s.local_play.is_some() {
+            "loading…"
+        } else {
+            "nothing is playing yet — open a video from the room"
+        })
+        .font(type_::BODY)
+        .color(t.text_secondary),
     };
     let video_area = col()
         .key("video-area")
@@ -286,8 +290,8 @@ pub(crate) fn session_view(s: &State, _: &mut Cx<State>, dark: bool) -> El {
                         .color(t.text_secondary),
                     ),
             )
-            .child(
-                row()
+            .child({
+                let mut buttons = row()
                     .key("transport-row")
                     .w_full()
                     .gap(8.0)
@@ -310,39 +314,60 @@ pub(crate) fn session_view(s: &State, _: &mut Cx<State>, dark: bool) -> El {
                         if s.muted { "Unmute".to_owned() } else { "Mute".to_owned() },
                         &t,
                         toggle_mute,
-                    ))
-                    .child(small_button(
-                        "chat-toggle",
-                        chat_label,
+                    ));
+                if let Some(local) = &s.local_play {
+                    // Local-only: no room, no chat, no change-video —
+                    // back to the library, and the next episode.
+                    let has_next = s.resolve_next_path_cached(&local.path).is_some();
+                    buttons = buttons.child(small_button(
+                        "local-leave",
+                        "Back to library".to_owned(),
                         &t,
-                        State::toggle_chat,
-                    ))
-                    .child(small_button(
-                        "change-video",
-                        "Change video".to_owned(),
-                        &t,
-                        State::toggle_swap,
-                    ))
-                    .child(
-                        el().key("fullscreen-toggle")
-                            .role("button")
-                            .label("Toggle fullscreen")
-                            .focusable(true)
-                            .px(12.0)
-                            .py(6.0)
-                            .radius(8.0)
-                            .fill(t.control_track)
-                            .cursor(rune::Cursor::Pointer)
-                            .on_press(|s: &mut State| {
-                                s.toggle_fullscreen();
-                            })
-                            .child(
-                                text("Fullscreen")
-                                    .font(type_::LABEL)
-                                    .color(t.text),
-                            ),
-                    ),
-            );
+                        State::leave_local_playback,
+                    ));
+                    if has_next {
+                        buttons = buttons.child(small_button(
+                            "local-next",
+                            "Next episode".to_owned(),
+                            &t,
+                            State::play_next_episode,
+                        ));
+                    }
+                } else {
+                    buttons = buttons
+                        .child(small_button(
+                            "chat-toggle",
+                            chat_label,
+                            &t,
+                            State::toggle_chat,
+                        ))
+                        .child(small_button(
+                            "change-video",
+                            "Change video".to_owned(),
+                            &t,
+                            State::toggle_swap,
+                        ));
+                }
+                buttons.child(
+                    el().key("fullscreen-toggle")
+                        .role("button")
+                        .label("Toggle fullscreen")
+                        .focusable(true)
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(8.0)
+                        .fill(t.control_track)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut State| {
+                            s.toggle_fullscreen();
+                        })
+                        .child(
+                            text("Fullscreen")
+                                .font(type_::LABEL)
+                                .color(t.text),
+                        ),
+                )
+            });
         if s.swap_open {
             transport = transport.child(
                 row()

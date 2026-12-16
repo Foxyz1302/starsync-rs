@@ -97,7 +97,7 @@ pub(crate) fn library_view(s: &State, dark: bool, win_w: f32) -> El {
     root = match s.library_source {
         LibrarySource::Jellyfin => root.child(jellyfin_body(s, &t, dark)),
         LibrarySource::Link => root.child(link_body(s, &t, dark)),
-        LibrarySource::Files => root.child(files_body(s, &t, dark)),
+        LibrarySource::Files => root.child(files_body(s, &t, dark, win_w)),
     };
     root
 }
@@ -488,82 +488,1371 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool) -> El {
     }
     body
 }
+// ---------------------------------------------------------------------
+// Files tab (Dart files_page.dart + library_view.dart + file_tiles.dart
+// + thumb.dart). Layout mirrored from those sources; see the slice
+// report for the flagged deviations (tile tap opens the file details
+// panel instead of Dart's tap-to-play + right-click menu, AniList
+// matching/corrections deferred with Schedule/AniList, the banner
+// gradient is a solid overlay, progress bars on rows are the brief's
+// addition — Dart's FileRow has none).
 
-fn files_body(s: &State, t: &tok::Theme, dark: bool) -> El {
+use starsync_core::library::{
+    EpisodeGap, LocalEpisode, LocalKind, LocalLibrary, LocalShow, ParsedName,
+};
+
+use crate::state::FilesPlace;
+
+/// Below this width the sidebar turns into chips above the list
+/// (Dart `filesNarrowWidth`).
+const FILES_NARROW_WIDTH: f32 = 700.0;
+const SIDEBAR_WIDTH: f32 = 260.0;
+
+/// `1:02:03` / `24:05` (thumb.dart formatDuration).
+fn format_duration_secs(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "0:00".to_owned();
+    }
+    let total = secs as i64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let sec = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{sec:02}")
+    } else {
+        format!("{m}:{sec:02}")
+    }
+}
+
+/// `1.4 GB` / `350 MB` / `12 KB` (thumb.dart formatSize).
+pub(crate) fn format_size(bytes: u64) -> String {
+    if bytes >= (1 << 30) {
+        format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+    } else if bytes >= (1 << 20) {
+        format!("{:.0} MB", bytes as f64 / (1u64 << 20) as f64)
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
+}
+
+/// Last path segment, ignoring trailing separators (file_tiles.dart
+/// `baseName`).
+fn base_name(path: &str) -> String {
+    path.split(['/', '\\'])
+        .filter(|p| !p.is_empty())
+        .last()
+        .map(|p| p.to_owned())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// Cleaned title of a loose video: `Title (2019)` (file_tiles.dart
+/// `cleanTitle`).
+fn clean_title(p: &ParsedName) -> String {
+    match p.year {
+        Some(y) => format!("{} ({y})", p.series),
+        None => p.series.clone(),
+    }
+}
+
+/// A show's label for an episode: `56`, `S3 E1` (library_view.dart
+/// `episodeNumber`).
+fn episode_number(e: &LocalEpisode) -> String {
+    match e.season {
+        Some(s) => format!("S{s} E{}", e.episode.unwrap_or_default()),
+        None => format!("{}", e.episode.unwrap_or_default()),
+    }
+}
+
+/// "66–107 aren't in your folders" (library_view.dart `missingText`).
+fn missing_text(gap: &EpisodeGap) -> String {
+    if gap.first == gap.last {
+        format!("{} isn't in your folders", gap.label())
+    } else {
+        format!("{} aren't in your folders", gap.label())
+    }
+}
+
+fn files_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
+    let narrow = win_w < FILES_NARROW_WIDTH;
+    let main_w = (win_w - if narrow { 0.0 } else { SIDEBAR_WIDTH } - 32.0).max(200.0);
+    let main = files_main(s, t, dark, narrow, main_w);
+    if narrow {
+        main
+    } else {
+        row()
+            .key("files-screen")
+            .w_full()
+            .grow(1.0)
+            .child(files_sidebar(s, t, dark))
+            .child(main)
+    }
+}
+
+fn files_dialog_add_folder(_s: &mut State, tx: &mut Tx) {
+    let options = rune::FileDialogOptions {
+        title: "Add folder".to_owned(),
+        ..Default::default()
+    };
+    tx.open_folder(options, |s: &mut State, result, _tx| {
+        if let Ok(Some(path)) = result {
+            s.add_files_folder(&path.to_string_lossy());
+        }
+    });
+}
+
+fn files_browse_press(_s: &mut State, tx: &mut Tx) {
+    let options = rune::FileDialogOptions {
+        title: "Pick a video".to_owned(),
+        ..Default::default()
+    };
+    tx.open_file(options, |s: &mut State, result, _tx| {
+        if let Ok(Some(path)) = result {
+            s.play_file_path(&path.to_string_lossy());
+        }
+    });
+}
+
+fn place_row(
+    s: &State,
+    t: &tok::Theme,
+    dark: bool,
+    key: &str,
+    glyph: &str,
+    title: &str,
+    subtitle: Option<String>,
+    selected: bool,
+    place: FilesPlace,
+) -> El {
     let prim = primary(dark);
-    let mut body = col().key("library-files").w_full().grow(1.0).px(20.0).gap(12.0)
+    let mut texts = col().grow(1.0).min_w(0.0).gap(1.0).child(
+        text(title.to_owned())
+            .font(TextStyle::new(13.0, 500.0))
+            .color(t.text),
+    );
+    if let Some(sub) = subtitle {
+        texts = texts.child(
+            text(sub)
+                .font(TextStyle::new(11.0, 400.0))
+                .color(t.text_secondary),
+        );
+    }
+    let _ = s;
+    el()
+        .key(key.to_owned())
+        .role("button")
+        .label(title.to_owned())
+        .focusable(true)
+        .a11y_selected(selected)
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .gap(10.0)
+        .items_center()
+        .radius(10.0)
+        .fill(if selected { prim.alpha(0.16) } else { Color::TRANSPARENT })
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State| {
+            let p = place.clone();
+            s.select_files_place(p)
+        })
+        .child(row().w_full().gap(10.0).items_center()
+            .child(icon_text(glyph, 18.0, t.text_secondary))
+            .child(texts))
+}
+
+fn files_sidebar(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let prim = primary(dark);
+    let open = &s.files_place;
+    let mut col_el = col()
+        .key("files-sidebar")
+        .w(SIDEBAR_WIDTH)
+        .h_full()
+        .px(20.0)
+        .pt(20.0)
+        .pb(20.0)
+        .gap(2.0)
+        .child(place_row(
+            s, t, dark, "place-library", glyphs::LIBRARY, "Library",
+            s.files_library_status(),
+            *open == FilesPlace::Library,
+            FilesPlace::Library,
+        ))
+        .child(place_row(
+            s, t, dark, "place-recent", glyphs::HISTORY, "Recent",
+            None,
+            *open == FilesPlace::Recent,
+            FilesPlace::Recent,
+        ))
+        .child(el().h(12.0).a11y_hidden())
         .child(
-            row().w_full().items_center().gap(10.0)
-                .child(headline(t, "Folders", "files-title"))
-                .child(el().grow(1.0).h_full().a11y_hidden())
+            text("Folders".to_owned())
+                .key("files-folders-heading")
+                .font(TextStyle::new(14.0, 600.0))
+                .color(t.text),
+        )
+        .child(el().h(8.0).a11y_hidden());
+    for (index, folder) in s.settings.folders.iter().enumerate() {
+        let selected = *open == FilesPlace::Folder(folder.clone());
+        let folder_owned = folder.clone();
+        col_el = col_el.child(
+            place_row(
+                s, t, dark,
+                &format!("folder-{index}"),
+                glyphs::FOLDER,
+                &base_name(folder),
+                s.files_folder_status(folder),
+                selected,
+                FilesPlace::Folder(folder.clone()),
+            )
+            .child(
+                el().key(format!("folder-remove-{index}"))
+                    .role("button")
+                    .label("Remove folder".to_owned())
+                    .focusable(true)
+                    .px(6.0)
+                    .py(4.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut State| s.remove_files_folder(&folder_owned))
+                    .child(icon_text(glyphs::CLOSE, 16.0, t.text_secondary)),
+            ),
+        );
+    }
+    col_el = col_el
+        .child(
+            el().key("files-add-folder")
+                .role("button")
+                .label("Add folder".to_owned())
+                .focusable(true)
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .items_center()
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State, tx: &mut Tx| files_dialog_add_folder(s, tx))
+                .child(row().gap(8.0).items_center()
+                    .child(icon_text(glyphs::PLUS, 18.0, prim))
+                    .child(text("Add folder").font(type_::LABEL).color(prim))),
+        )
+        .child(el().h(8.0).a11y_hidden())
+        .child(el().key("files-divider").w_full().h(1.0).fill(t.card_border).a11y_hidden())
+        .child(el().h(8.0).a11y_hidden())
+        .child(
+            el().key("files-browse")
+                .role("button")
+                .label("Browse…".to_owned())
+                .focusable(true)
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(8.0)
+                .border(1.0, t.card_border)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State, tx: &mut Tx| files_browse_press(s, tx))
+                .child(row().gap(8.0).items_center()
+                    .child(icon_text(glyphs::FOLDER, 18.0, t.text))
+                    .child(text("Browse…").font(type_::LABEL).color(t.text))),
+        )
+        .child(el().h(6.0).a11y_hidden())
+        .child(
+            text("The system file picker, for anything outside your folders.".to_owned())
+                .key("files-browse-caption")
+                .w_full()
+                .wrap()
+                .font(TextStyle::new(11.0, 400.0))
+                .color(t.text_secondary),
+        );
+    el().key("files-sidebar-wrap").child(col_el.scroll(ScrollSpec { stick_bottom: false }))
+}
+
+fn chip_el(
+    t: &tok::Theme,
+    dark: bool,
+    key: String,
+    label: String,
+    selected: bool,
+    place: FilesPlace,
+) -> El {
+    let prim = primary(dark);
+    el()
+        .key(key)
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .a11y_selected(selected)
+        .px(10.0)
+        .py(5.0)
+        .radius(16.0)
+        .fill(if selected { prim.alpha(0.25) } else { t.control_track })
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State| {
+            let p = place.clone();
+            s.select_files_place(p)
+        })
+        .child(text(label).font(type_::LABEL).color(if selected { prim } else { t.text }))
+}
+
+fn files_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let open = &s.files_place;
+    let mut chips = row().key("files-chips").w_full().gap(8.0).pb(14.0);
+    chips = chips
+        .child(chip_el(t, dark, "chip-library".to_owned(), "Library".to_owned(), *open == FilesPlace::Library, FilesPlace::Library))
+        .child(chip_el(t, dark, "chip-recent".to_owned(), "Recent".to_owned(), *open == FilesPlace::Recent, FilesPlace::Recent));
+    for (index, folder) in s.settings.folders.iter().enumerate() {
+        let selected = *open == FilesPlace::Folder(folder.clone());
+        let folder_owned = folder.clone();
+        let remove_owned = folder.clone();
+        chips = chips.child(
+            row().key(format!("chip-folder-{index}")).gap(4.0).items_center()
+                .child(chip_el(t, dark, format!("chip-{index}"), base_name(folder), selected, FilesPlace::Folder(folder.clone())))
                 .child(
-                    el().key("files-add-folder")
+                    el().key(format!("folder-chip-remove-{index}"))
                         .role("button")
-                        .label("Add folder".to_owned())
+                        .label("Remove folder".to_owned())
                         .focusable(true)
-                        .px(12.0)
-                        .py(7.0)
-                        .radius(8.0)
-                        .fill(prim)
+                        .px(4.0)
+                        .py(4.0)
                         .cursor(rune::Cursor::Pointer)
-                        .on_press(|_s: &mut State, tx: &mut Tx| {
-                            let options = rune::FileDialogOptions {
-                                title: "Add folder".to_owned(),
-                                ..Default::default()
-                            };
-                            tx.open_folder(options, |s: &mut State, result, _tx| {
-                                if let Ok(Some(path)) = result {
-                                    s.add_folder_path(&path.to_string_lossy());
-                                }
-                            });
-                        })
-                        .child(text("Add folder").font(type_::LABEL).color(Color::WHITE)),
+                        .on_press(move |s: &mut State| s.remove_files_folder(&remove_owned))
+                        .child(icon_text(glyphs::CLOSE, 14.0, t.text_secondary)),
                 ),
         );
-    if s.settings.folders.is_empty() {
-        body = body.child(
-            col().key("files-empty").w_full().grow(1.0).center().gap(8.0)
-                .child(icon_text(glyphs::FOLDER, 36.0, t.text_secondary))
-                .child(text("No folders yet.").font(TextStyle::new(15.0, 600.0)).color(t.text))
-                .child(
-                    text("Add a folder to browse your files here. Scanning and thumbnails arrive with the local library slice.")
-                        .key("files-empty-note")
-                        .w_full()
+        let _ = folder_owned;
+    }
+    chips = chips
+        .child(
+            el().key("files-add-folder-chip")
+                .role("button")
+                .label("Folder".to_owned())
+                .focusable(true)
+                .px(10.0)
+                .py(5.0)
+                .radius(16.0)
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State, tx: &mut Tx| files_dialog_add_folder(s, tx))
+                .child(row().gap(4.0).items_center()
+                    .child(icon_text(glyphs::PLUS, 16.0, t.text))
+                    .child(text("Folder").font(type_::LABEL).color(t.text))),
+        )
+        .child(
+            el().key("files-browse-chip")
+                .role("button")
+                .label("Browse…".to_owned())
+                .focusable(true)
+                .px(10.0)
+                .py(5.0)
+                .radius(16.0)
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State, tx: &mut Tx| files_browse_press(s, tx))
+                .child(text("Browse…").font(type_::LABEL).color(t.text)),
+        );
+    chips.scroll_x()
+}
+
+fn files_empty(t: &tok::Theme, glyph: &str, title: &str, detail: &str, action: Option<El>) -> El {
+    let mut c = col()
+        .key("files-empty")
+        .w_full()
+        .pt(60.0)
+        .pb(20.0)
+        .gap(6.0)
+        .items_center()
+        .child(icon_text(glyph, 44.0, t.text_secondary))
+        .child(
+            text(title.to_owned())
+                .key("files-empty-title")
+                .font(TextStyle::new(16.0, 600.0))
+                .color(t.text),
+        )
+        .child(
+            text(detail.to_owned())
+                .key("files-empty-detail")
+                .w_full()
+                .wrap()
+                .font(type_::BODY)
+                .color(t.text_secondary),
+        );
+    if let Some(action) = action {
+        c = c.child(el().h(8.0).a11y_hidden()).child(action);
+    }
+    c
+}
+
+fn add_folder_button(_t: &tok::Theme, dark: bool) -> El {
+    let prim = primary(dark);
+    el().key("files-empty-add")
+        .role("button")
+        .label("Add folder".to_owned())
+        .focusable(true)
+        .px(14.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(prim)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(|s: &mut State, tx: &mut Tx| files_dialog_add_folder(s, tx))
+        .child(row().gap(8.0).items_center()
+            .child(icon_text(glyphs::PLUS, 16.0, Color::WHITE))
+            .child(text("Add folder").font(type_::LABEL).color(Color::WHITE)))
+}
+
+fn files_notices(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let prim = primary(dark);
+    let mut c = col().key("files-notices").w_full().gap(8.0);
+    let alone = s
+        .sync
+        .as_ref()
+        .map(|side| side.coord.member_count() <= 1)
+        .unwrap_or(true);
+    let connected = s.sync.as_ref().is_some_and(|side| !side.coord.own_token().is_empty());
+    if connected && !alone {
+        c = c.child(
+            el().key("files-relay-notice")
+                .w_full()
+                .padding(10.0)
+                .radius(10.0)
+                .fill(prim.alpha(0.10))
+                .child(row().w_full().gap(10.0).items_center()
+                    .child(icon_text(glyphs::SERVER, 18.0, prim))
+                    .child(text("Files stream from this computer through the server. Keep the app open while it plays.".to_owned())
+                        .key("files-relay-text")
+                        .grow(1.0)
                         .wrap()
                         .font(type_::BODY)
-                        .color(t.text_secondary),
-                ),
+                        .color(t.text))),
+        );
+    }
+    if let Some(error) = &s.files_error {
+        c = c.child(
+            el().key("files-error")
+                .w_full()
+                .padding(10.0)
+                .radius(10.0)
+                .fill(Color { r: 0.85, g: 0.35, b: 0.35, a: 0.18 })
+                .child(row().w_full().gap(10.0).items_center()
+                    .child(icon_text(glyphs::ALERT, 18.0, t.text))
+                    .child(text(error.clone()).key("files-error-text").grow(1.0).wrap().font(type_::BODY).color(t.text))
+                    .child(el().key("files-error-close")
+                        .role("button")
+                        .label("Dismiss".to_owned())
+                        .focusable(true)
+                        .px(6.0)
+                        .py(4.0)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut State| s.files_error = None)
+                        .child(icon_text(glyphs::CLOSE, 16.0, t.text)))),
+        );
+    }
+    c
+}
+
+fn files_header(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let prim = primary(dark);
+    let (glyph, title, sub) = match &s.files_place {
+        FilesPlace::Recent => (glyphs::HISTORY, "Recent".to_owned(), None),
+        FilesPlace::Library => (glyphs::LIBRARY, "Library".to_owned(), None),
+        FilesPlace::Folder(dir) => (glyphs::FOLDER, base_name(dir), Some(dir.clone())),
+    };
+    let mut texts = col().grow(1.0).min_w(0.0).child(
+        text(title)
+            .key("files-title")
+            .font(TextStyle::new(20.0, 600.0))
+            .color(t.text),
+    );
+    if let Some(sub) = sub {
+        texts = texts.child(
+            text(sub)
+                .key("files-subtitle")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(t.text_secondary),
+        );
+    }
+    row()
+        .key("files-header")
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .pb(14.0)
+        .child(icon_text(glyph, 20.0, prim))
+        .child(texts)
+}
+
+fn files_main(s: &State, t: &tok::Theme, dark: bool, narrow: bool, inner_w: f32) -> El {
+    let mut body = col()
+        .key("files-main")
+        .w_full()
+        .grow(1.0)
+        .px(if narrow { 20.0 } else { 12.0 })
+        .pt(20.0)
+        .pr(20.0)
+        .pb(20.0)
+        .child(files_header(s, t, dark));
+    if narrow {
+        body = body.child(files_chips(s, t, dark));
+    }
+    body = body.child(files_notices(s, t, dark));
+    body = body.child(el().h(8.0).a11y_hidden());
+
+    let place = s.files_place.clone();
+    match &place {
+        FilesPlace::Recent => {
+            body = body.child(files_recent(s, t, dark));
+        }
+        FilesPlace::Library if s.settings.folders.is_empty() => {
+            body = body.child(files_empty(
+                t,
+                glyphs::LIBRARY,
+                "Your library is empty",
+                "Add a folder with your videos: shows, seasons and movies are found by their names.",
+                Some(add_folder_button(t, dark)),
+            ));
+        }
+        _ => {
+            let lib = s.files_library();
+            match lib {
+                None => {
+                    body = body.child(
+                        col().key("files-loading").w_full().pt(60.0).items_center().child(
+                            text("Loading your library…".to_owned())
+                                .key("files-loading-text")
+                                .font(type_::BODY)
+                                .color(t.text_secondary),
+                        ),
+                    );
+                }
+                Some(lib) => {
+                    let open_show = s
+                        .files_open_show_key()
+                        .and_then(|key| lib.show(key));
+                    match open_show {
+                        Some(show) => {
+                            body = body.child(files_show_page(s, t, dark, lib, show, narrow, inner_w));
+                        }
+                        None => {
+                            body = body.child(files_library_content(s, t, dark, lib, inner_w));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    body.scroll(ScrollSpec { stick_bottom: false })
+}
+
+fn section_header(t: &tok::Theme, title: &str, count: Option<usize>, key: &str) -> El {
+    let mut r = row().key(key.to_owned()).w_full().gap(8.0).items_center().pt(22.0).pb(10.0)
+        .child(text(title.to_owned()).font(TextStyle::new(15.0, 600.0)).color(t.text));
+    if let Some(n) = count {
+        r = r.child(text(n.to_string()).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary));
+    }
+    r
+}
+
+fn files_library_content(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, inner_w: f32) -> El {
+    let place = s.files_place.clone();
+    let (videos, hidden, subs, truncated) = s.files_totals(&place);
+    let mut parts: Vec<String> = Vec::new();
+    let mut first = format!("{} {}", videos, if videos == 1 { "video" } else { "videos" });
+    if !lib.shows.is_empty() {
+        first.push_str(&format!(
+            " in {} {}",
+            lib.shows.len(),
+            if lib.shows.len() == 1 { "show" } else { "shows" }
+        ));
+    }
+    parts.push(first);
+    if hidden > 0 {
+        parts.push(format!(
+            "{} {} hidden",
+            hidden,
+            if hidden == 1 { "other file" } else { "other files" }
+        ));
+    }
+    if subs > 0 {
+        parts.push(format!(
+            "{} subtitle {}",
+            subs,
+            if subs == 1 { "file" } else { "files" }
+        ));
+    }
+    if truncated {
+        parts.push(format!("stopped after {} files", crate::files::scanner::MAX_SCANNED_FILES));
+    }
+    let summary = parts.join(" · ");
+    let scanning = s.files_scanning();
+
+    let mut summary_row = row()
+        .key("files-summary")
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(icon_text(glyphs::LIST, 16.0, t.text_secondary))
+        .child(
+            text(summary)
+                .key("files-summary-text")
+                .grow(1.0)
+                .wrap()
+                .font(TextStyle::new(12.0, 400.0))
+                .color(t.text_secondary),
+        );
+    if matches!(place, FilesPlace::Folder(_)) && hidden > 0 {
+        summary_row = summary_row.child(
+            el().key("files-toggle-hidden")
+                .role("button")
+                .label(if s.files_show_hidden { "Hide them".to_owned() } else { "Show some".to_owned() })
+                .focusable(true)
+                .px(8.0)
+                .py(4.0)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State| s.files_show_hidden = !s.files_show_hidden)
+                .child(text(if s.files_show_hidden { "Hide them" } else { "Show some" }).font(type_::LABEL).color(primary(dark))),
+        );
+    }
+    let mut rescan = el().key("files-rescan")
+        .role("button")
+        .label(if scanning { "Scanning…".to_owned() } else { "Rescan".to_owned() })
+        .focusable(true)
+        .px(10.0)
+        .py(6.0)
+        .gap(6.0)
+        .items_center()
+        .radius(8.0);
+    if scanning {
+        rescan = rescan.fill(t.control_track).child(
+            row().gap(6.0).items_center()
+                .child(icon_text(glyphs::LOADER, 14.0, t.text_secondary))
+                .child(text("Scanning…").font(type_::LABEL).color(t.text_secondary)),
         );
     } else {
-        let mut list = col().key("files-list").w_full().gap(4.0);
-        for (index, folder) in s.settings.folders.iter().enumerate() {
-            list = list.child(
-                row().key(format!("folder-{index}"))
-                    .w_full()
-                    .px(10.0)
-                    .py(8.0)
-                    .gap(10.0)
-                    .items_center()
-                    .radius(8.0)
-                    .fill(t.control_track)
-                    .child(icon_text(glyphs::FOLDER, 16.0, t.text_secondary))
-                    .child(text(folder.clone()).key(format!("folder-name-{index}")).font(type_::BODY).color(t.text))
-                    .child(el().grow(1.0).h_full().a11y_hidden())
-                    .child(
-                        el().key(format!("folder-remove-{index}"))
-                            .role("button")
-                            .label("Remove folder".to_owned())
-                            .focusable(true)
-                            .px(6.0)
-                            .py(4.0)
-                            .cursor(rune::Cursor::Pointer)
-                            .on_press(move |s: &mut State| s.settings.remove_folder(index))
-                            .child(icon_text(glyphs::CLOSE, 15.0, t.text_secondary)),
-                    ),
-            );
+        rescan = rescan
+            .fill(t.control_track)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut State| s.rescan_files_place())
+            .child(row().gap(6.0).items_center()
+                .child(icon_text(glyphs::REFRESH, 14.0, t.text))
+                .child(text("Rescan").font(type_::LABEL).color(t.text)));
+    }
+    let mut body = col().key("files-library-content").w_full()
+        .child(summary_row)
+        .child(rescan);
+
+    // Hidden-files expander (folder places only, Dart files_page).
+    if matches!(place, FilesPlace::Folder(_)) && s.files_show_hidden {
+        if let FilesPlace::Folder(dir) = &place {
+            if let Some(scan) = s.files_scans.get(dir) {
+                let mut list = col().key("files-hidden-list").w_full().gap(2.0);
+                for name in &scan.hidden_examples {
+                    let trailing = if starsync_core::library::kind_of(name)
+                        == starsync_core::library::FileKind::Video
+                    {
+                        "sample"
+                    } else {
+                        "not a video"
+                    };
+                    list = list.child(
+                        row().w_full().gap(10.0).items_center().px(4.0).py(4.0)
+                            .child(icon_text(glyphs::FILE_VIDEO, 18.0, t.text_secondary))
+                            .child(text(name.clone()).grow(1.0).min_w(0.0).font(type_::BODY).color(t.text_secondary))
+                            .child(text(trailing.to_owned()).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
+                    );
+                }
+                if scan.hidden_count > scan.hidden_examples.len() {
+                    list = list.child(
+                        text(format!("and {} more", scan.hidden_count - scan.hidden_examples.len()))
+                            .font(type_::BODY)
+                            .color(t.text_secondary),
+                    );
+                }
+                body = body.child(list);
+            }
         }
-        body = body.child(list)
-            .child(text("Scanning and thumbnails arrive with the local library slice.").key("files-scan-note").font(type_::BODY).color(t.text_secondary));
+    }
+
+    if videos == 0 {
+        let folder_missing = matches!(&place, FilesPlace::Folder(dir) if !std::path::Path::new(dir).exists());
+        body = body.child(if folder_missing {
+            files_empty(
+                t,
+                glyphs::FOLDER,
+                "Folder not found",
+                "It may have been moved, renamed or be on a drive that is not connected.",
+                None,
+            )
+        } else {
+            files_empty(
+                t,
+                glyphs::SEARCH,
+                "No videos here",
+                "Only video files are listed (mkv, mp4, webm…).",
+                None,
+            )
+        });
+        return body;
+    }
+
+    // Shows (poster grid ~170 px cards).
+    if !lib.shows.is_empty() {
+        body = body.child(section_header(t, "Shows", Some(lib.shows.len()), "files-section-shows"));
+        body = body.child(poster_grid(s, t, dark, lib, inner_w, PosterKind::Shows));
+    }
+    if !lib.movies.is_empty() {
+        body = body.child(section_header(t, "Movies", Some(lib.movies.len()), "files-section-movies"));
+        body = body.child(poster_grid(s, t, dark, lib, inner_w, PosterKind::Movies));
+    }
+    if !lib.other.is_empty() {
+        let title = if lib.shows.is_empty() && lib.movies.is_empty() {
+            "Videos"
+        } else {
+            "Other videos"
+        };
+        body = body.child(section_header(t, title, None, "files-section-other"));
+        body = body.child(other_grid(s, t, dark, lib, inner_w));
     }
     body
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PosterKind {
+    Shows,
+    Movies,
+}
+
+fn poster_cols(inner_w: f32) -> usize {
+    ((inner_w / 170.0).floor() as i64).clamp(2, 12) as usize
+}
+
+fn poster_grid(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, inner_w: f32, kind: PosterKind) -> El {
+    let cols = poster_cols(inner_w);
+    let card_w = (inner_w - 12.0 * (cols - 1) as f32) / cols as f32;
+    let mut grid = col().key(match kind {
+        PosterKind::Shows => "files-shows-grid",
+        PosterKind::Movies => "files-movies-grid",
+    }).w_full().gap(12.0);
+    let cards: Vec<El> = match kind {
+        PosterKind::Shows => lib
+            .shows
+            .iter()
+            .map(|show| show_card(s, t, dark, lib, show, card_w))
+            .collect(),
+        PosterKind::Movies => lib
+            .movies
+            .iter()
+            .map(|movie| movie_card(s, t, dark, movie, card_w))
+            .collect(),
+    };
+    for (ri, chunk) in cards.chunks(cols).enumerate() {
+        let prefix = match kind {
+            PosterKind::Shows => "show",
+            PosterKind::Movies => "movie",
+        };
+        let mut line = row().key(format!("{prefix}-grid-row-{ri}")).w_full().gap(12.0);
+        for card in chunk {
+            line = line.child(card.clone());
+        }
+        grid = grid.child(line);
+    }
+    grid
+}
+
+fn poster_image_el(s: &State, t: &tok::Theme, frame_path: Option<&str>, w: f32, h: f32) -> El {
+    let mut poster = el()
+        .w(w)
+        .h(h)
+        .radius(12.0)
+        .clip_rounded(12.0)
+        .fill(t.control_track);
+    if let Some(path) = frame_path {
+        if let Some(image) = s.thumb_image(path) {
+            poster = poster.child(
+                el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden(),
+            );
+        } else {
+            poster = poster.center().child(icon_text(glyphs::FILM, 30.0, t.text_secondary));
+        }
+    } else {
+        poster = poster.center().child(icon_text(glyphs::FILM, 30.0, t.text_secondary));
+    }
+    poster
+}
+
+fn show_card(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, show: &LocalShow, card_w: f32) -> El {
+    let prim = primary(dark);
+    let last = s.files_last_played(lib, show);
+    let next = show.next_after(last.as_deref());
+    let subtitle = if last.is_none() {
+        let n = show.episode_count();
+        format!("{n} {}", if n == 1 { "episode" } else { "episodes" })
+    } else if let Some(next) = &next {
+        format!("Next: {}", episode_number(&next.episode))
+    } else {
+        "Watched to the end".to_owned()
+    };
+    let playing = s
+        .now_playing_file
+        .as_ref()
+        .is_some_and(|p| show.files().iter().any(|e| e.path() == p));
+    let frame_path = show.episodes().first().map(|e| e.path().to_owned());
+    let poster_h = card_w * 1.5;
+    let mut poster = poster_image_el(s, t, frame_path.as_deref(), card_w, poster_h);
+    if playing {
+        poster = poster.border(2.0, prim);
+    }
+    let show_key = show.key.clone();
+    col()
+        .key(format!("showcard:{}", show.key))
+        .role("button")
+        .label(show.title.clone())
+        .focusable(true)
+        .a11y_selected(playing)
+        .w(card_w)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State| s.open_files_show(&show_key))
+        .child(poster)
+        .child(
+            col().w_full().gap(1.0).pt(6.0)
+                .child(text(show.title.clone()).key(format!("showcard-title-{}", show.key))
+                    .font(TextStyle::new(13.0, 600.0))
+                    .color(if playing { prim } else { t.text }))
+                .child(text(subtitle).key(format!("showcard-sub-{}", show.key))
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(t.text_secondary)),
+        )
+}
+
+fn movie_card(s: &State, t: &tok::Theme, dark: bool, movie: &LocalEpisode, card_w: f32) -> El {
+    let prim = primary(dark);
+    let playing = s.now_playing_file.as_deref() == Some(movie.path());
+    let title = clean_title(&movie.parsed);
+    let mut sub_parts: Vec<String> = Vec::new();
+    if movie.movie_number.is_some() {
+        sub_parts.push(movie.label());
+    }
+    if let Some(y) = movie.parsed.year {
+        sub_parts.push(y.to_string());
+    }
+    sub_parts.push(format_size(movie.file.size));
+    let subtitle = sub_parts.join(" · ");
+    let poster_h = card_w * 1.5;
+    let mut poster = poster_image_el(s, t, Some(movie.path()), card_w, poster_h);
+    if playing {
+        poster = poster.border(2.0, prim);
+    }
+    let path = movie.path().to_owned();
+    col()
+        .key(format!("moviecard:{}", movie.path()))
+        .role("button")
+        .label(title.clone())
+        .focusable(true)
+        .a11y_selected(playing)
+        .w(card_w)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State| s.open_file_details(&path))
+        .child(poster)
+        .child(
+            col().w_full().gap(1.0).pt(6.0)
+                .child(text(title).font(TextStyle::new(13.0, 600.0)).color(if playing { prim } else { t.text }))
+                .child(text(subtitle).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
+        )
+}
+
+fn other_grid(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, inner_w: f32) -> El {
+    let cols = ((inner_w / 240.0).floor() as i64).clamp(2, 8) as usize;
+    let card_w = (inner_w - 12.0 * (cols - 1) as f32) / cols as f32;
+    let mut grid = col().key("files-other-grid").w_full().gap(12.0);
+    let cards: Vec<El> = lib
+        .other
+        .iter()
+        .enumerate()
+        .map(|(i, v)| video_card(s, t, dark, v, card_w, i))
+        .collect();
+    for (ri, chunk) in cards.chunks(cols).enumerate() {
+        let mut line = row().key(format!("other-row-{ri}")).w_full().gap(12.0);
+        for card in chunk {
+            line = line.child(card.clone());
+        }
+        grid = grid.child(line);
+    }
+    grid
+}
+
+fn video_card(s: &State, t: &tok::Theme, dark: bool, video: &LocalEpisode, card_w: f32, index: usize) -> El {
+    let prim = primary(dark);
+    let playing = s.now_playing_file.as_deref() == Some(video.path());
+    let frame_h = card_w * 9.0 / 16.0;
+    let mut frame = el()
+        .w(card_w)
+        .h(frame_h)
+        .radius(12.0)
+        .clip_rounded(12.0)
+        .fill(t.control_track);
+    if let Some(image) = s.thumb_image(video.path()) {
+        frame = frame.child(
+            el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden(),
+        );
+    } else {
+        frame = frame.center().child(icon_text(glyphs::VIDEO, 24.0, t.text_secondary));
+    }
+    if let Some(ms) = s.thumb_duration_ms(video.path()) {
+        if ms > 0 {
+            frame = frame.child(
+                el().key(format!("video-duration-{index}"))
+                    .absolute(card_w - 52.0, frame_h - 24.0)
+                    .px(5.0)
+                    .py(1.0)
+                    .radius(4.0)
+                    .fill(Color { r: 0.05, g: 0.05, b: 0.05, a: 0.85 })
+                    .child(text(format_duration_secs(ms as f64 / 1000.0))
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(Color::WHITE)),
+            );
+        }
+    }
+    if playing {
+        frame = frame.border(2.0, prim);
+    }
+    let path = video.path().to_owned();
+    col()
+        .key(format!("videocard:{}", video.path()))
+        .role("button")
+        .label(clean_title(&video.parsed))
+        .focusable(true)
+        .a11y_selected(playing)
+        .w(card_w)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State| s.open_file_details(&path))
+        .child(frame)
+        .child(
+            col().w_full().gap(1.0).pt(6.0)
+                .child(text(clean_title(&video.parsed))
+                    .key(format!("videocard-title-{index}"))
+                    .font(TextStyle::new(13.0, 600.0))
+                    .color(if playing { prim } else { t.text }))
+                .child(text(format_size(video.file.size))
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(t.text_secondary)),
+        )
+}
+
+// -- show page ----------------------------------------------------------
+
+fn files_show_page(
+    s: &State,
+    t: &tok::Theme,
+    dark: bool,
+    lib: &LocalLibrary,
+    show: &LocalShow,
+    narrow: bool,
+    inner_w: f32,
+) -> El {
+    let prim = primary(dark);
+    let back_label = match &s.files_place {
+        FilesPlace::Library => "Library".to_owned(),
+        FilesPlace::Folder(dir) => base_name(dir),
+        FilesPlace::Recent => "Library".to_owned(),
+    };
+    let last = s.files_last_played(lib, show);
+    let next = show.next_after(last.as_deref());
+    let started = last.is_some();
+
+    let mut body = col().key(format!("showpage:{}", show.key)).w_full().gap(10.0);
+
+    body = body.child(
+        el().key("show-back")
+            .role("button")
+            .label(back_label.clone())
+            .focusable(true)
+            .px(10.0)
+            .py(6.0)
+            .radius(8.0)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut State| s.close_files_show())
+            .child(text(back_label).font(type_::LABEL).color(prim)),
+    );
+    if narrow {
+        body = body.child(files_chips(s, t, dark));
+    }
+
+    // Header banner: frame image, overlay, title/meta/prompt/button.
+    let banner_h = (inner_w * 0.28).clamp(220.0, 340.0);
+    let frame_path = show.episodes().first().map(|e| e.path().to_owned());
+    let mut meta_parts: Vec<String> = Vec::new();
+    if show.seasons.len() > 1 {
+        meta_parts.push(format!("{} seasons", show.seasons.len()));
+    }
+    let count = show.episode_count();
+    meta_parts.push(format!("{count} {}", if count == 1 { "episode" } else { "episodes" }));
+    if !show.extras.is_empty() {
+        meta_parts.push(format!("{} extras", show.extras.len()));
+    }
+    if !show.movies.is_empty() {
+        meta_parts.push(format!("{} movies", show.movies.len()));
+    }
+    if let Some(group) = &show.group {
+        meta_parts.push(group.clone());
+    }
+    if show.folders.len() > 1 {
+        meta_parts.push(format!("in {} folders", show.folders.len()));
+    }
+    let meta_line = meta_parts.join(" · ");
+
+    let (next_label, next_path) = match &next {
+        None => ("Watched to the end".to_owned(), None),
+        Some(n) => {
+            let label = if let Some(gap) = &n.skipped {
+                let _ = gap;
+                if started {
+                    format!("Skip to {}", n.episode.episode.unwrap_or_default())
+                } else {
+                    format!("Start at {}", n.episode.episode.unwrap_or_default())
+                }
+            } else if started {
+                format!("Next: {}", episode_number(&n.episode))
+            } else {
+                format!("Play: {}", episode_number(&n.episode))
+            };
+            (label, Some(n.episode.path().to_owned()))
+        }
+    };
+
+    let mut header_texts = col().grow(1.0).min_w(0.0).gap(2.0)
+        .child(text(show.title.clone()).key("show-title").font(TextStyle::new(24.0, 600.0)).color(t.text))
+        .child(text(meta_line).key("show-meta").font(type_::BODY).color(t.text_secondary));
+    if let Some(n) = &next {
+        if let Some(gap) = &n.skipped {
+            let prompt = if started {
+                format!("{} — skip to {}?", missing_text(gap), n.episode.episode.unwrap_or_default())
+            } else {
+                format!("{} — start at {}?", missing_text(gap), n.episode.episode.unwrap_or_default())
+            };
+            header_texts = header_texts.child(
+                row().key("show-skip-prompt").gap(6.0).items_center().pt(8.0)
+                    .child(icon_text(glyphs::INFO, 16.0, prim))
+                    .child(text(prompt).font(type_::BODY).color(prim)),
+            );
+        }
+    }
+    let mut play_btn = el().key("show-next")
+        .role("button")
+        .label(next_label.clone())
+        .focusable(true)
+        .px(14.0)
+        .py(8.0)
+        .radius(8.0);
+    if let Some(path) = next_path {
+        play_btn = play_btn
+            .fill(prim)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut State| s.play_file_path(&path))
+            .child(row().gap(7.0).items_center()
+                .child(icon_text(glyphs::PLAY, 16.0, Color::WHITE))
+                .child(text(next_label).font(type_::LABEL).color(Color::WHITE)));
+    } else {
+        play_btn = play_btn
+            .fill(t.control_track)
+            .child(text(next_label).font(type_::LABEL).color(t.text_secondary));
+    }
+    header_texts = header_texts.child(el().h(10.0).a11y_hidden()).child(play_btn);
+
+    let mut banner = el()
+        .key("show-banner")
+        .w_full()
+        .h(banner_h)
+        .radius(12.0)
+        .clip_rounded(12.0)
+        .fill(t.control_track);
+    if let Some(fp) = &frame_path {
+        if let Some(image) = s.thumb_image(fp) {
+            banner = banner.child(
+                el().absolute(0.0, 0.0).w_full().h_full()
+                    .pixels_fit(image.pixels(), SurfaceFit::Fill)
+                    .a11y_hidden(),
+            );
+        }
+    }
+    banner = banner
+        .child(el().absolute(0.0, 0.0).w_full().h_full().fill(t.bg.alpha(0.78)).a11y_hidden())
+        .child(
+            el().absolute(0.0, 0.0).w_full().h_full().padding(20.0)
+                .child(row().w_full().items_start().child(header_texts)),
+        );
+    body = body.child(banner);
+
+    // Season chips.
+    let chosen: Option<i32> = match s.files_season_pick {
+        Some(pick) => pick,
+        None => next
+            .as_ref()
+            .map(|n| n.episode.season)
+            .unwrap_or_else(|| show.seasons.first().and_then(|x| x.number)),
+    };
+    if show.seasons.len() > 1 {
+        let mut chips = row().key("show-seasons").w_full().gap(8.0).pt(14.0);
+        for season in &show.seasons {
+            let selected = season.number == chosen;
+            let number = season.number;
+            let chip_key = match number {
+                Some(n) => format!("season-chip-{n}"),
+                None => "season-chip-abs".to_owned(),
+            };
+            chips = chips.child(
+                el().key(chip_key)
+                    .role("button")
+                    .label(season.title())
+                    .focusable(true)
+                    .a11y_selected(selected)
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(16.0)
+                    .fill(if selected { prim.alpha(0.25) } else { t.control_track })
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut State| s.files_season_pick = Some(number))
+                    .child(text(season.title()).font(type_::LABEL).color(if selected { prim } else { t.text_secondary })),
+            );
+        }
+        body = body.child(chips.scroll_x());
+    }
+
+    let season = show
+        .season(chosen)
+        .or_else(|| show.seasons.first());
+    if let Some(season) = season {
+        body = body.child(section_header(t, &season.title(), Some(season.distinct().len()), "show-section-season"));
+        let mut rows = col().key("show-episodes").w_full().gap(2.0);
+        let mut expect = 1i32;
+        for e in &season.episodes {
+            let n = e.episode.unwrap_or_default();
+            if let Some(gap) = season.gaps.iter().find(|g| g.first >= expect && g.last < n) {
+                rows = rows.child(gap_row(t, &missing_text(gap)));
+            }
+            if n >= expect {
+                expect = n + 1;
+            }
+            // Dart with an L2 match: "12. Name"; without: "Episode 12".
+            let title = format!("Episode {n}");
+            rows = rows.child(file_row(s, t, dark, e, &title, e.name(), true, None));
+        }
+        if let Some(gap) = season.gaps.iter().find(|g| g.first >= expect) {
+            rows = rows.child(gap_row(t, &missing_text(gap)));
+        }
+        body = body.child(rows);
+    }
+
+    if !show.extras.is_empty() {
+        body = body.child(section_header(t, "Extras", Some(show.extras.len()), "show-section-extras"));
+        let mut rows = col().key("show-extras").w_full().gap(2.0);
+        for e in &show.extras {
+            rows = rows.child(file_row(s, t, dark, e, &e.label(), e.name(), true, None));
+        }
+        body = body.child(rows);
+    }
+    if !show.movies.is_empty() {
+        let title = if show.movies.len() == 1 { "Movie" } else { "Movies" };
+        body = body.child(section_header(t, title, Some(show.movies.len()), "show-section-movies"));
+        let mut rows = col().key("show-movies").w_full().gap(2.0);
+        for e in &show.movies {
+            rows = rows.child(file_row(s, t, dark, e, &e.label(), e.name(), true, None));
+        }
+        body = body.child(rows);
+    }
+    body
+}
+
+fn gap_row(t: &tok::Theme, text_str: &str) -> El {
+    row()
+        .key(format!("gap:{text_str}"))
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .px(20.0)
+        .py(6.0)
+        .child(icon_text(glyphs::VIDEO, 18.0, t.text_secondary))
+        .child(
+            text(text_str.to_owned())
+                .grow(1.0)
+                .font(TextStyle::new(13.0, 400.0))
+                .color(t.text_secondary),
+        )
+}
+
+/// One file as a row (file_tiles.dart `FileRow`): 80x45 thumb, play
+/// state, title/subtitle, duration+size meta — plus the brief's
+/// progress bar + watched check (flagged deviation).
+#[allow(clippy::too_many_arguments)]
+fn file_row(
+    s: &State,
+    t: &tok::Theme,
+    dark: bool,
+    e: &LocalEpisode,
+    title: &str,
+    subtitle: &str,
+    indent: bool,
+    remove_key: Option<String>,
+) -> El {
+    let prim = primary(dark);
+    let path = e.path().to_owned();
+    let playing = s.now_playing_file.as_deref() == Some(e.path());
+    let duration_ms = s.thumb_duration_ms(e.path());
+    let runtime = duration_ms.map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
+    let progress = s.watch_store.progress_of(e.path(), runtime);
+    let played = s.watch_store.is_played(e.path());
+
+    let mut thumb = el()
+        .key(format!("row-thumb:{path}"))
+        .w(80.0)
+        .h(45.0)
+        .radius(6.0)
+        .clip_rounded(6.0)
+        .fill(t.control_track);
+    if let Some(image) = s.thumb_image(e.path()) {
+        thumb = thumb.child(
+            el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden(),
+        );
+    } else {
+        thumb = thumb.center().child(icon_text(glyphs::VIDEO, 16.0, t.text_secondary));
+    }
+
+    let mut title_row = row().key(format!("row-title:{path}")).gap(8.0).items_center().child(
+        text(title.to_owned())
+            .font(TextStyle::new(13.0, 600.0))
+            .color(if playing { prim } else { t.text }),
+    );
+    if playing {
+        title_row = title_row.child(
+            el().key(format!("now-playing:{path}"))
+                .px(6.0)
+                .py(1.0)
+                .radius(999.0)
+                .fill(prim.alpha(0.22))
+                .child(text("now playing").font(TextStyle::new(10.0, 600.0)).color(prim)),
+        );
+    }
+    let mut texts = col().grow(1.0).min_w(0.0).gap(1.0)
+        .child(title_row)
+        .child(text(subtitle.to_owned()).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary));
+    if progress > 0.01 {
+        let p = progress.clamp(0.0, 1.0) as f32;
+        texts = texts.child(
+            el().key(format!("row-progress:{path}"))
+                .w_full()
+                .h(3.0)
+                .radius(2.0)
+                .clip_rounded(2.0)
+                .fill(t.control_track)
+                .a11y_hidden()
+                .child(
+                    row().w_full().h_full()
+                        .child(el().grow(p.max(0.001)).h_full().fill(prim).a11y_hidden())
+                        .child(el().grow((1.0 - p).max(0.001)).h_full().a11y_hidden()),
+                ),
+        );
+    }
+
+    let mut meta_parts: Vec<String> = Vec::new();
+    if let Some(ms) = duration_ms {
+        if ms > 0 {
+            meta_parts.push(format_duration_secs(ms as f64 / 1000.0));
+        }
+    }
+    if e.file.size > 0 {
+        meta_parts.push(format_size(e.file.size));
+    }
+    let meta = meta_parts.join(" · ");
+
+    let path_press = path.clone();
+    let mut row_el = row()
+        .key(format!("filerow:{path}"))
+        .role("button")
+        .label(title.to_owned())
+        .focusable(true)
+        .a11y_selected(playing)
+        .w_full()
+        .px(if indent { 20.0 } else { 4.0 })
+        .pr(8.0)
+        .py(5.0)
+        .gap(10.0)
+        .items_center()
+        .radius(10.0)
+        .fill(if playing { prim.alpha(0.08) } else { Color::TRANSPARENT })
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State| s.open_file_details(&path_press))
+        .child(thumb)
+        .child(
+            el().w(20.0).h(20.0).center()
+                .child(icon_text(glyphs::PLAY, 18.0, if playing { prim } else { t.text_secondary })),
+        )
+        .child(texts);
+    if !meta.is_empty() {
+        row_el = row_el.child(
+            text(meta)
+                .key(format!("row-meta:{path}"))
+                .font(TextStyle::new(12.0, 400.0))
+                .color(t.text_secondary),
+        );
+    }
+    if played {
+        row_el = row_el.child(
+            el().key(format!("row-watched:{path}")).a11y_hidden()
+                .child(icon_text(glyphs::CHECK, 16.0, Color { r: 0.4, g: 1.0, b: 0.65, a: 1.0 })),
+        );
+    }
+    if let Some(rk) = remove_key {
+        let path_owned = path.clone();
+        row_el = row_el.child(
+            el().key(rk)
+                .role("button")
+                .label("Remove from recent".to_owned())
+                .focusable(true)
+                .px(6.0)
+                .py(4.0)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut State| s.settings.remove_recent_file(&path_owned))
+                .child(icon_text(glyphs::CLOSE, 15.0, t.text_secondary)),
+        );
+    }
+    row_el
+}
+
+// -- recent -------------------------------------------------------------
+
+fn files_recent(s: &State, t: &tok::Theme, dark: bool) -> El {
+    if s.settings.recent_files.is_empty() {
+        return files_empty(
+            t,
+            glyphs::LIBRARY,
+            "Nothing played yet",
+            "Add a folder with your videos, or Browse for a single file.",
+            Some(add_folder_button(t, dark)),
+        );
+    }
+    let mut list = col().key("files-recent").w_full().gap(2.0);
+    for (index, path) in s.settings.recent_files.iter().enumerate() {
+        let e = s.file_details_episode(path);
+        let exists = std::path::Path::new(path).exists();
+        let episode_like = e.kind == LocalKind::Episode || e.kind == LocalKind::Extra;
+        let title = if episode_like {
+            format!("{} · {}", e.title, e.label())
+        } else if e.kind == LocalKind::Other {
+            clean_title(&e.parsed)
+        } else {
+            e.title.clone()
+        };
+        let subtitle = if !exists {
+            "File not found".to_owned()
+        } else if episode_like {
+            e.name().to_owned()
+        } else {
+            base_name(e.folder())
+        };
+        let mut row_ep = e.clone();
+        if exists {
+            if let Ok(meta) = std::fs::metadata(path) {
+                row_ep.file.size = meta.len();
+            }
+        }
+        list = list.child(file_row(
+            s, t, dark, &row_ep, &title, &subtitle, false,
+            Some(format!("recent-remove-{index}")),
+        ));
+    }
+    list
 }

@@ -11,4 +11,4 @@ pub mod thumbnails;
 
 pub use scanner::{FolderScan, scan_folder_sync};
 pub use store::WatchStore;
-pub use thumbnails::{ThumbOutcome, ThumbResult, ThumbService};
+pub use thumbnails::ThumbService;

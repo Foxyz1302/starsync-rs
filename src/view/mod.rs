@@ -143,6 +143,23 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(details::details_panel(s, &t, dark, false)),
         );
     }
+    // File details (Files tab): the same docked/floating treatment.
+    let file_details_showing = s.file_details_path.is_some()
+        && s.tab == ShellTab::Library
+        && s.library_source == crate::state::LibrarySource::Files
+        && !s.player_open();
+    if file_details_showing && win_w >= 1000.0 {
+        body_row = body_row.child(
+            el().key("file-details-dock")
+                .w(400.0)
+                .h_full()
+                .transition(
+                    Transition::offset(400.0, 0.0).combined(Transition::opacity()),
+                )
+                .transition_motion(ease_tween(0.32), Curve::tween(0.32, Easing::EASE_IN))
+                .child(details::file_details_panel(s, &t, dark, false)),
+        );
+    }
     if s.chat_open && s.sync.is_some() {
         body_row = body_row.child(chat::chat_panel(s, &t));
     }
@@ -215,6 +232,15 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .h((win_h - 76.0).max(200.0))
                 .absolute((win_w - 408.0).max(8.0), 68.0)
                 .child(details::details_panel(s, &t, dark, true)),
+        );
+    }
+    if file_details_showing && win_w < 1000.0 {
+        root = root.child(
+            el().key("file-details-float")
+                .w(400.0)
+                .h((win_h - 76.0).max(200.0))
+                .absolute((win_w - 408.0).max(8.0), 68.0)
+                .child(details::file_details_panel(s, &t, dark, true)),
         );
     }
     // Join offer: floating top-centre card over the body.

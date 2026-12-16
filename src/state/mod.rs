@@ -293,7 +293,18 @@ pub(crate) struct State {
     /// Poster requests queued/running (per path).
     pub(crate) thumbs_inflight: std::collections::HashSet<String>,
     /// The file-details subject's path (its poster is requested too).
-    pub(crate) file_details_path_cache: Option<String>,
+    pub(crate) file_details_path: Option<String>,
+    /// Local-only playback in flight (no room).
+    pub(crate) local_play: Option<files::LocalPlay>,
+    /// A local mpv open queued for the next poll.
+    pub(crate) pending_local_open: Option<String>,
+    /// Test seam: record local opens instead of opening mpv.
+    pub(crate) local_open_fake: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    /// This install's own file currently put up (tile playing state).
+    pub(crate) now_playing_file: Option<String>,
+    /// Show page season pick: None = unpicked (next's season);
+    /// Some(None) = the absolute run; Some(Some(n)) = season n.
+    pub(crate) files_season_pick: Option<Option<i32>>,
     // -- settings: jellyfin accounts ----------------------------------
     pub(crate) settings_jf_url: TextEdit,
     pub(crate) settings_jf_username: TextEdit,
@@ -421,7 +432,12 @@ impl Default for State {
             thumb_service: None,
             thumbs: std::collections::HashMap::new(),
             thumbs_inflight: std::collections::HashSet::new(),
-            file_details_path_cache: None,
+            file_details_path: None,
+            local_play: None,
+            pending_local_open: None,
+            local_open_fake: None,
+            now_playing_file: None,
+            files_season_pick: None,
             settings_jf_url: TextEdit::new(""),
             settings_jf_username: TextEdit::new(""),
             settings_jf_password: TextEdit::new(""),
@@ -669,6 +685,14 @@ impl State {
         link: Box<dyn Link>,
         waker: Waker,
     ) {
+        // Joining a room ends any local-only playback (checkpointed).
+        if self.local_play.is_some() {
+            self.checkpoint_local();
+            self.local_play = None;
+            self.pending_local_open = None;
+            self.local_clip_mode = false;
+            self.session = None;
+        }
         let identity = self
             .identity
             .take()
@@ -769,6 +793,12 @@ impl State {
     /// home fields come back prefilled with where we were.
     pub(crate) fn leave_session(&mut self) {
         self.stop_source();
+        if self.local_play.is_some() {
+            self.checkpoint_local();
+            self.local_play = None;
+            self.pending_local_open = None;
+        }
+        self.now_playing_file = None;
         let Some(mut side) = self.sync.take() else {
             self.local_clip_mode = false;
             self.media_opened = false;
@@ -1226,6 +1256,8 @@ pub(crate) fn status_text(s: &State) -> String {
     );
     match sync_status_text(s) {
         Some(segment) => format!("{base} · {segment}"),
+        // Local-only playback says so honestly (no room, no relay).
+        None if s.local_play.is_some() => format!("{base} · local file — not in a room"),
         None => base,
     }
 }
@@ -1248,6 +1280,11 @@ pub(crate) fn toggle_play(s: &mut State) {
         } else {
             session.play();
         }
+    }
+    // Progress is saved on pause (local-only watches; Dart's
+    // tracker checkpoints the same way).
+    if s.paused && s.local_play.is_some() {
+        s.checkpoint_local();
     }
 }
 

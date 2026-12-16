@@ -116,21 +116,9 @@ impl WatchStore {
         self.entries.get(&file_key(path))
     }
 
-    pub fn entry(&self, key: &str) -> Option<&WatchEntry> {
-        self.entries.get(key)
-    }
-
     /// Whether [path] counts as watched here.
     pub fn is_played(&self, path: &str) -> bool {
         self.entry_for_path(path).is_some_and(|e| e.played)
-    }
-
-    /// Where to resume [path], if a partial watch left a point.
-    pub fn resume_at(&self, path: &str) -> f64 {
-        self.entry_for_path(path)
-            .filter(|e| !e.played)
-            .map(|e| e.resume_at)
-            .unwrap_or(0.0)
     }
 
     /// Progress fraction toward played, for tile bars (the caller

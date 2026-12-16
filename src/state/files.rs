@@ -12,11 +12,14 @@
 //! entering the Files tab starts scans for folders not yet scanned
 //! (plus an explicit Rescan), it does not rescan every visit.
 
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, mpsc};
 
-use starsync_core::library::{LocalEpisode, LocalKind, LocalLibrary, LocalShow, group_local};
+use starsync_core::library::{
+    LocalEpisode, LocalFile, LocalKind, LocalLibrary, LocalShow, group_local, next_after_path,
+    parse_release_name,
+};
+use starsync_core::watch_session::WatchSession;
 
 use crate::files::scanner::{FolderScan, scan_folder_sync_capped, MAX_SCANNED_FILES};
 use crate::state::{LibrarySource, ShellTab, State};
@@ -54,8 +57,22 @@ pub(crate) type ScanLanding = (u64, String, FolderScan);
 #[derive(Debug, Clone)]
 pub(crate) struct ThumbEntry {
     pub key: String,
-    pub jpg_path: PathBuf,
     pub duration_ms: i64,
+}
+
+/// One local-only playback (no room): the file, its watch session
+/// (core `WatchSession`, fed from the poll sampler), and the
+/// resume seek still owed once the duration is known.
+pub(crate) struct LocalPlay {
+    pub path: String,
+    pub title: String,
+    pub watch: WatchSession,
+    /// Runtime seconds as last seen (0 while unknown).
+    pub runtime: f64,
+    /// Resume point to seek to when the duration lands.
+    pub resume_pending: Option<f64>,
+    /// Checkpointed at the end already (seeking back re-arms).
+    pub at_end: bool,
 }
 
 impl State {
@@ -86,10 +103,12 @@ impl State {
     pub(crate) fn open_files_show(&mut self, show_key: &str) {
         self.files_open_shows
             .insert(self.files_place.key(), show_key.to_owned());
+        self.files_season_pick = None;
     }
 
     pub(crate) fn close_files_show(&mut self) {
         self.files_open_shows.remove(&self.files_place.key());
+        self.files_season_pick = None;
     }
 
     // -- scanning ----------------------------------------------------
@@ -163,6 +182,7 @@ impl State {
     /// thumbnails for the place's tiles.
     pub(crate) fn poll_files(&mut self, scale: f32) -> bool {
         let mut changed = false;
+        self.process_pending_local_open(scale);
         self.ensure_files_scans();
         if let Some(rx) = &self.files_scan_rx {
             let mut landings: Vec<ScanLanding> = Vec::new();
@@ -219,7 +239,7 @@ impl State {
         }
         let Some(lib) = self.files_library().cloned() else { return };
         let mut wanted: Vec<(String, u64, i64)> = Vec::new();
-        let mut add = |e: &LocalEpisode, wanted: &mut Vec<(String, u64, i64)>| {
+        let add = |e: &LocalEpisode, wanted: &mut Vec<(String, u64, i64)>| {
             wanted.push((e.file.path.clone(), e.file.size, e.file.modified_ms));
         };
         for show in &lib.shows {
@@ -240,7 +260,7 @@ impl State {
                 }
             }
         }
-        if let Some(open) = &self.file_details_path_cache {
+        if let Some(open) = &self.file_details_path {
             if let Some(e) = lib.by_path(open) {
                 add(e, &mut wanted);
             }
@@ -288,7 +308,6 @@ impl State {
                 path,
                 ThumbEntry {
                     key: result.key,
-                    jpg_path: result.jpg_path,
                     duration_ms: result.duration_ms,
                 },
             );
@@ -433,11 +452,276 @@ impl State {
         None
     }
 
-    /// The episode of [library] at [path], if it knows one (the
-    /// Recent row's title source, minus the L2 match: Dart's
-    /// `matcher.episodeAt`).
-    pub(crate) fn files_episode_at<'a>(library: &'a LocalLibrary, path: &str) -> Option<&'a LocalEpisode> {
-        library.by_path(path)
+
+    // -- file details + play ------------------------------------------
+
+    /// Open the file details panel for [path] (tile/row press).
+    pub(crate) fn open_file_details(&mut self, path: &str) {
+        self.file_details_path = Some(path.to_owned());
+    }
+
+    pub(crate) fn close_file_details(&mut self) {
+        self.file_details_path = None;
+    }
+
+    /// The episode the details panel shows, from any cached place
+    /// library, else read from the name alone (Dart's Recent-row
+    /// fallback: `matcher.episodeAt(path) ?? readLocalFile(...)`).
+    pub(crate) fn file_details_episode(&self, path: &str) -> LocalEpisode {
+        for lib in self.files_libs.values() {
+            if let Some(e) = lib.by_path(path) {
+                return e.clone();
+            }
+        }
+        starsync_core::library::read_local_file(
+            &LocalFile::new(path, 0, 0),
+            &[],
+        )
+    }
+
+    /// Play [path]: connected — the relay swap path, exactly like
+    /// the session's Open-file button (`swap_file_path`); no room —
+    /// local-only playback (direct mpv open, local transport, the
+    /// watch store resumes and records). A successful put-up is
+    /// remembered in Recent either way (Dart `_play`).
+    pub(crate) fn play_file_path(&mut self, path: &str) {
+        if !std::path::Path::new(path).is_file() {
+            self.files_error = Some(format!("File not found: {path}"));
+            return;
+        }
+        self.files_error = None;
+        self.settings.add_recent_file(path);
+        if self.sync.is_some() {
+            if self.local_play.is_some() {
+                self.checkpoint_local();
+                self.local_play = None;
+                self.pending_local_open = None;
+                self.local_clip_mode = false;
+                self.session = None;
+            }
+            self.now_playing_file = Some(path.to_owned());
+            self.swap_file_path(std::path::Path::new(path));
+            self.file_details_path = None;
+        } else {
+            self.start_local_play(path);
+        }
+    }
+
+    /// Mark [path] watched/unwatched in the watch store (the
+    /// details panel's Mark button).
+    pub(crate) fn mark_file_watched(&mut self, path: &str, played: bool) {
+        let title = self.file_details_episode(path).title;
+        self.watch_store
+            .set_played(path, played, &title, crate::sync::now_ms());
+    }
+
+    // -- local-only playback ------------------------------------------
+
+    /// Start (or switch) local-only playback of [path]: checkpoint
+    /// the outgoing watch, open the player body, and queue the mpv
+    /// open for the next poll (which has the render scale).
+    fn start_local_play(&mut self, path: &str) {
+        if self.local_play.is_some() {
+            self.checkpoint_local();
+        }
+        let entry = self.watch_store.entry_for_path(path).cloned();
+        let (played_before, resume_before) = match &entry {
+            Some(e) => (e.played, e.resume_at),
+            None => (false, 0.0),
+        };
+        let title = self
+            .files_libs
+            .values()
+            .find_map(|lib| lib.by_path(path).map(|e| e.title.clone()))
+            .unwrap_or_else(|| {
+                let parsed = parse_release_name(&crate::state::file_name_of(path));
+                if parsed.series.is_empty() {
+                    crate::state::file_name_of(path)
+                } else {
+                    parsed.series
+                }
+            });
+        self.local_play = Some(LocalPlay {
+            path: path.to_owned(),
+            title,
+            watch: WatchSession::with_options(played_before, resume_before, 10.0),
+            runtime: 0.0,
+            resume_pending: if played_before || resume_before <= 0.0 {
+                None
+            } else {
+                Some(resume_before)
+            },
+            at_end: false,
+        });
+        self.session = None;
+        self.position = 0.0;
+        self.duration = 0.0;
+        self.buffered = 0.0;
+        self.paused = false;
+        self.now_playing_file = None;
+        self.local_clip_mode = true;
+        self.pending_local_open = Some(path.to_owned());
+        self.file_details_path = None;
+    }
+
+    /// Process a queued local open (called from `poll_files` with
+    /// the current render scale): open mpv exported like the sink's
+    /// real backend does. The `local_open_fake` seam records the
+    /// open instead (tests).
+    fn process_pending_local_open(&mut self, scale: f32) {
+        let Some(path) = self.pending_local_open.take() else { return };
+        if let Some(fake) = &self.local_open_fake {
+            fake.lock().unwrap_or_else(|e| e.into_inner()).push(path);
+            return;
+        }
+        let waker = self
+            .waker
+            .clone()
+            .unwrap_or_else(|| std::sync::Arc::new(|| {}) as rune::Waker);
+        let target = (
+            (self.video_size.0 * scale).round().max(0.0) as u32,
+            (self.video_size.1 * scale).round().max(0.0) as u32,
+        );
+        let target = mpv_session::fit_render_size(target, None);
+        let options = mpv_session::SessionOptions {
+            audio: self.audio_flag,
+        };
+        self.session = None;
+        match mpv_session::Session::open_exported(path, Vec::new(), target, waker, options) {
+            Ok(mut session) => {
+                session.set_volume(self.volume);
+                session.set_muted(self.muted);
+                session.set_rate(self.rate);
+                self.session = Some(session);
+            }
+            Err(error) => {
+                self.error = Some(error.clone());
+                self.files_error = Some(error);
+                self.local_play = None;
+                self.local_clip_mode = false;
+            }
+        }
+    }
+
+    /// Feed one poll sample to the local watch (connected playback
+    /// keeps its own Jellyfin reporter; files-in-a-room ride the
+    /// group position and are not watch-tracked here yet — see the
+    /// slice report). Checkpoints once when the end is reached.
+    pub(crate) fn local_watch_sample(&mut self, position: f64, duration: f64, playing: bool) {
+        let mut reached_end = false;
+        if let Some(lp) = &mut self.local_play {
+            if duration > 0.0 {
+                lp.runtime = lp.runtime.max(duration);
+            }
+            lp.watch
+                .sample(position, playing, true, crate::sync::now_ms());
+            if lp.runtime > 0.0 {
+                if position >= lp.runtime - 0.5 && !lp.at_end {
+                    lp.at_end = true;
+                    reached_end = true;
+                } else if position < lp.runtime - 5.0 {
+                    lp.at_end = false;
+                }
+            }
+        }
+        // Apply a pending resume seek once the duration is known.
+        let resume = self
+            .local_play
+            .as_ref()
+            .and_then(|lp| lp.resume_pending)
+            .filter(|_| duration > 0.0);
+        if let Some(at) = resume {
+            if let Some(session) = &self.session {
+                session.seek(at);
+            }
+            if let Some(lp) = &mut self.local_play {
+                lp.resume_pending = None;
+            }
+        }
+        if reached_end {
+            self.checkpoint_local();
+        }
+    }
+
+    /// Record the local watch as it stands (pause/stop/close —
+    /// Dart `WatchTracker.checkpoint`).
+    pub(crate) fn checkpoint_local(&mut self) {
+        let Some(lp) = &self.local_play else { return };
+        let runtime = if lp.runtime > 0.0 { lp.runtime } else { self.duration };
+        let verdict = lp.watch.verdict(runtime, None);
+        self.watch_store
+            .record_verdict(&lp.path, &verdict, &lp.title, crate::sync::now_ms());
+    }
+
+    /// Leave local playback: checkpoint, drop the session, back to
+    /// the Files library.
+    pub(crate) fn leave_local_playback(&mut self) {
+        self.checkpoint_local();
+        self.session = None;
+        self.local_play = None;
+        self.pending_local_open = None;
+        self.local_clip_mode = false;
+        self.position = 0.0;
+        self.duration = 0.0;
+        self.buffered = 0.0;
+        self.paused = false;
+        self.tab = ShellTab::Library;
+        self.library_source = LibrarySource::Files;
+    }
+
+    // -- next episode ---------------------------------------------------
+
+    /// The path of the episode after [path], from the cached place
+    /// libraries only (the view's button enablement; no I/O).
+    pub(crate) fn resolve_next_path_cached(&self, path: &str) -> Option<String> {
+        for lib in self.files_libs.values() {
+            if let Some(next) = next_after_path(lib, path) {
+                return Some(next.episode.path().to_owned());
+            }
+        }
+        None
+    }
+
+    /// The next episode of [path]: from the grouped library when it
+    /// has seen the file this run, else from the file's own folder
+    /// scanned now (Dart `LocalNextFinder`: the folder itself is a
+    /// hint, `groupLocal` rooted at its parent).
+    pub(crate) fn resolve_next_path_full(&self, path: &str) -> Option<String> {
+        if let Some(p) = self.resolve_next_path_cached(path) {
+            return Some(p);
+        }
+        let dir = std::path::Path::new(path).parent()?.to_path_buf();
+        let scan = crate::files::scanner::scan_folder_sync(&dir.to_string_lossy());
+        let parent = dir
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let lib = group_local(&scan.videos, &[parent]);
+        next_after_path(&lib, path).map(|n| n.episode.path().to_owned())
+    }
+
+    /// "Next episode" from the player/details: in a room the next
+    /// file goes up through the swap path; local-only it just plays.
+    pub(crate) fn play_next_episode(&mut self) {
+        let current = self
+            .local_play
+            .as_ref()
+            .map(|lp| lp.path.clone())
+            .or_else(|| self.file_details_path.clone());
+        let Some(current) = current else { return };
+        match self.resolve_next_path_full(&current) {
+            Some(next) => {
+                if self.local_play.is_some() && self.sync.is_none() {
+                    self.settings.add_recent_file(&next);
+                    self.start_local_play(&next);
+                } else {
+                    self.play_file_path(&next);
+                }
+            }
+            None => {
+                self.files_error = Some("No next episode in your folders".to_owned());
+            }
+        }
     }
 }
 
@@ -552,6 +836,31 @@ mod tests {
         assert_eq!(scan.videos[0].path, "/lib/new.mkv");
         assert!(s.files_scan_inflight.is_empty());
         assert!(s.files_library().is_some(), "library rebuilt from landed scan");
+    }
+
+    #[test]
+    fn next_fallback_scans_the_files_own_folder() {
+        // Dart queue_logic_test LocalNextFinder: no library has seen
+        // the file — scan its folder, group with the folder as hint.
+        let dir = std::env::temp_dir().join(format!(
+            "starsync-next-fallback-{}",
+            std::process::id()
+        ));
+        let ep = |n: i32| {
+            let p = dir.join(format!("[Judas] Bleach - {n:03}.mkv"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let (p63, p65, p108) = (ep(63), ep(65), ep(108));
+        let [p64] = [ep(64)];
+        let s = State::default();
+        assert_eq!(s.resolve_next_path_full(&p64).as_deref(), Some(p65.as_str()));
+        assert_eq!(s.resolve_next_path_full(&p63).as_deref(), Some(p64.as_str()));
+        assert_eq!(s.resolve_next_path_full(&p65).as_deref(), Some(p108.as_str()));
+        assert!(s.resolve_next_path_full(&p108).is_none(), "last: nothing continues it");
+        assert!(s.resolve_next_path_full(&dir.join("notes.mkv").to_string_lossy()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

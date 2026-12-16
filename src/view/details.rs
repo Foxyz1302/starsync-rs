@@ -8,6 +8,7 @@
 use rune::tok::{self, type_};
 use rune::{Color, El, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row, text};
 use starsync_core::jellyfin::ItemKind;
+use starsync_core::library::LocalKind;
 
 use crate::state::library::{DetailsState, format_runtime_secs, time_left};
 use crate::state::State;
@@ -302,4 +303,203 @@ fn episode_row(s: &State, t: &tok::Theme, _dark: bool, d: &DetailsState, episode
         row_el = row_el.child(icon_text(glyphs::PLAY, 18.0, prim));
     }
     row_el
+}
+
+// ---------------------------------------------------------------------
+// File details panel (the Files tab's tile press; see
+// view/library.rs). Dart's file rows/cards play on tap and carry
+// their actions in a right-click menu (Play / Add to queue / Play
+// next) — this panel is the brief's shell-pattern equivalent:
+// Play (Put it up when not alone), Mark watched, Next episode.
+// Queue actions arrive with the q6 queue slice.
+
+fn fmt_hms(secs: f64) -> String {
+    let total = secs.max(0.0) as i64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let sec = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{sec:02}")
+    } else {
+        format!("{m}:{sec:02}")
+    }
+}
+
+pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating: bool) -> El {
+    let Some(path) = s.file_details_path.clone() else {
+        return el().key("file-details-empty").a11y_hidden();
+    };
+    let prim = primary(dark);
+    let e = s.file_details_episode(&path);
+    let episode_like = e.kind == LocalKind::Episode || e.kind == LocalKind::Extra;
+    let title = if episode_like {
+        format!("{} · {}", e.title, e.label())
+    } else if e.kind == LocalKind::Other {
+        match e.parsed.year {
+            Some(y) => format!("{} ({y})", e.parsed.series),
+            None => e.parsed.series.clone(),
+        }
+    } else {
+        e.title.clone()
+    };
+
+    // Banner: the file's poster frame, 180 tall like the Jellyfin panel.
+    let mut banner = el()
+        .key("file-details-banner")
+        .w_full()
+        .h(180.0)
+        .fill(t.control_track)
+        .clip_rounded(0.0);
+    if let Some(image) = s.thumb_image(&path) {
+        banner = banner.child(
+            el().absolute(0.0, 0.0).w_full().h_full()
+                .pixels_fit(image.pixels(), SurfaceFit::Fill)
+                .a11y_hidden(),
+        );
+    } else {
+        banner = banner.center().child(icon_text(glyphs::FILM, 36.0, t.text_secondary));
+    }
+    banner = banner.child(
+        row().w_full().justify_end().padding(4.0).child(
+            el().key("file-details-close")
+                .role("button")
+                .label("Close".to_owned())
+                .focusable(true)
+                .px(8.0)
+                .py(6.0)
+                .radius(8.0)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State| s.close_file_details())
+                .child(icon_text(glyphs::CLOSE, 18.0, Color::WHITE)),
+        ),
+    );
+
+    let duration_ms = s.thumb_duration_ms(&path).filter(|ms| *ms > 0);
+    let mut meta_parts: Vec<String> = Vec::new();
+    if episode_like {
+        meta_parts.push(e.label());
+    }
+    if let Some(y) = e.parsed.year {
+        meta_parts.push(y.to_string());
+    }
+    if e.file.size > 0 {
+        meta_parts.push(crate::view::library::format_size(e.file.size));
+    }
+    if let Some(ms) = duration_ms {
+        meta_parts.push(fmt_hms(ms as f64 / 1000.0));
+    }
+    let meta = meta_parts.join(" · ");
+
+    let entry = s.watch_store.entry_for_path(&path);
+    let played = entry.is_some_and(|en| en.played);
+    let resume_at = entry.map(|en| en.resume_at).unwrap_or(0.0);
+    let state_line = if played {
+        "Watched".to_owned()
+    } else if resume_at > 0.0 {
+        format!("Resume at {}", fmt_hms(resume_at))
+    } else {
+        String::new()
+    };
+
+    let alone = s.sync.as_ref().map(|side| side.coord.member_count() <= 1).unwrap_or(true);
+    let verb = if alone { "Play" } else { "Put it up" };
+    let next_path = s.resolve_next_path_cached(&path);
+
+    let mut content = col()
+        .key("file-details-scroll")
+        .w_full()
+        .grow(1.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(
+            col().w_full().padding(16.0).gap(12.0)
+                .child(text(title.clone()).key("file-details-title").font(TextStyle::new(20.0, 600.0)).color(t.text))
+                .child(text(meta).key("file-details-meta").font(type_::LABEL).color(t.text_secondary))
+                .child(text(path.clone()).key("file-details-path").w_full().wrap().font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
+        );
+    if !state_line.is_empty() {
+        content = content.child(
+            col().px(16.0).child(
+                text(state_line).key("file-details-state").font(type_::BODY).color(t.text),
+            ),
+        );
+    }
+    let path_play = path.clone();
+    let mut buttons = col().key("file-details-actions").w_full().gap(8.0)
+        .child(
+            el().key("file-details-play")
+                .role("button")
+                .label(verb.to_owned())
+                .focusable(true)
+                .px(16.0)
+                .py(9.0)
+                .radius(8.0)
+                .fill(prim)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut State| s.play_file_path(&path_play))
+                .child(row().gap(7.0).items_center()
+                    .child(icon_text(glyphs::PLAY, 16.0, Color::WHITE))
+                    .child(text(verb.to_owned()).font(type_::LABEL).color(Color::WHITE))),
+        );
+    let path_mark = path.clone();
+    buttons = buttons.child(
+        el().key(if played { "file-details-mark-unplayed" } else { "file-details-mark-played" })
+            .role("button")
+            .label(if played { "Mark unwatched".to_owned() } else { "Mark watched".to_owned() })
+            .focusable(true)
+            .px(12.0)
+            .py(9.0)
+            .radius(8.0)
+            .fill(t.control_track)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut State| s.mark_file_watched(&path_mark, !played))
+            .child(row().gap(7.0).items_center()
+                .child(icon_text(glyphs::CHECK, 15.0, t.text))
+                .child(text(if played { "Mark unwatched" } else { "Mark watched" }).font(type_::LABEL).color(t.text))),
+    );
+    if next_path.is_some() {
+        buttons = buttons.child(
+            el().key("file-details-next")
+                .role("button")
+                .label("Next episode".to_owned())
+                .focusable(true)
+                .px(12.0)
+                .py(9.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State| s.play_next_episode())
+                .child(row().gap(7.0).items_center()
+                    .child(icon_text(glyphs::SKIP_FORWARD, 15.0, t.text))
+                    .child(text("Next episode").font(type_::LABEL).color(t.text))),
+        );
+    }
+    content = content.child(col().px(16.0).child(buttons));
+    if let Some(error) = &s.files_error {
+        content = content.child(
+            col().px(16.0).pt(12.0).child(
+                el().key("file-details-error")
+                    .w_full()
+                    .padding(10.0)
+                    .radius(8.0)
+                    .fill(t.control_track)
+                    .child(text(error.clone()).font(type_::LABEL).color(t.text)),
+            ),
+        );
+    }
+
+    let mut panel = col()
+        .key("file-details")
+        .w(400.0)
+        .h_full()
+        .fill(t.card)
+        .child(banner)
+        .child(content);
+    if floating {
+        panel = panel
+            .radius(14.0)
+            .clip_rounded(14.0)
+            .border(1.0, t.card_border)
+            .shadow(0.0, 8.0, Color::BLACK.alpha(0.4));
+    }
+    panel
 }

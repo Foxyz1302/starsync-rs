@@ -316,6 +316,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             tx.wake_after(Duration::from_millis(250));
         }
     }
+    // Local-only watch tracking rides the same ~4 Hz sample.
+    if s.local_play.is_some() {
+        let (pos, dur, paused) = (s.position, s.duration, s.paused);
+        s.local_watch_sample(pos, dur, !paused);
+    }
 
     // Sync drain: link events -> connection + coordinator -> sink and
     // back out; then both clocks tick. The session slot is handed to the
@@ -441,6 +446,10 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.close_join_popover();
             return true;
         }
+        if s.local_play.is_some() {
+            s.leave_local_playback();
+            return true;
+        }
         if s.selected_member.is_some() {
             s.close_person();
             return true;
@@ -526,6 +535,42 @@ fn scene_details_demo(s: &mut State) {
     s.open_details("demo-server", "ep1");
 }
 
+/// Demo seed for headless `--scene files-demo` snaps ONLY: a
+/// synthetic scanned library under `/demo/anime` (no real files;
+/// poster tiles show placeholders — layout evidence only, labeled
+/// demo data like the library-demo scene). The scans + grouped
+/// library are inserted directly (they survive `setup`'s settings
+/// reload; `STARSYNC_FILES_DIR` is the real-files variant).
+fn scene_files_demo(s: &mut State) {
+    let root = "/demo/anime";
+    let mut videos = Vec::new();
+    let mut add = |rel: &str, videos: &mut Vec<starsync_core::library::LocalFile>| {
+        videos.push(starsync_core::library::LocalFile::new(
+            format!("{root}/{rel}"),
+            1 << 30,
+            0,
+        ));
+    };
+    for n in [1, 3, 4] {
+        add(&format!("ShowA/[Grp] ShowA - {n:02}.mkv"), &mut videos);
+    }
+    add("ShowA/[Grp] ShowA - Opening 1.mkv", &mut videos);
+    add("A Film (2023).mkv", &mut videos);
+    add("clip.mp4", &mut videos);
+    let lib = starsync_core::library::group_local(&videos, &[root.to_owned()]);
+    s.files_scans.insert(
+        root.to_owned(),
+        files::FolderScan {
+            videos,
+            ..files::FolderScan::default()
+        },
+    );
+    s.files_libs
+        .insert(state::files::LIBRARY_PLACE_KEY.to_owned(), lib);
+    s.files_lib_dirty = false;
+    s.library_source = state::LibrarySource::Files;
+}
+
 fn scene_offer(s: &mut State) {
     s.offer_invite(starsync_core::InviteLink {
         host: "example.org".to_owned(),
@@ -549,6 +594,7 @@ fn main() {
             ("library-demo", scene_library_demo),
             ("details-demo", scene_details_demo),
             ("offer", scene_offer),
+            ("files-demo", scene_files_demo),
         ],
         ..AppSpec::new("Starsync", (1280.0, 720.0), State::default, view::view)
     })
@@ -1253,6 +1299,210 @@ mod tests {
         assert!(rt.find("folder-0").is_some(), "folder row listed");
         tap(&mut rt, "folder-remove-0");
         assert!(rt.state.settings.folders.is_empty(), "remove drops the folder");
+    }
+
+
+    /// A real temp-dir fixture library (files on disk, scanned for
+    /// real, injected through the synchronous fake-scan seam):
+    /// ShowA episodes 1 and 3 (gap at 2), a standalone movie, a clip.
+    fn files_fixture() -> (std::path::PathBuf, std::collections::HashMap<String, files::FolderScan>) {
+        let root = std::env::temp_dir().join(format!(
+            "starsync-files-ui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for rel in [
+            "ShowA/[Grp] ShowA - 01.mkv",
+            "ShowA/[Grp] ShowA - 03.mkv",
+            "A Film (2023).mkv",
+            "clip.mp4",
+        ] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![0u8; 10]).unwrap();
+        }
+        let scan = files::scan_folder_sync(&root.to_string_lossy());
+        let mut fake = std::collections::HashMap::new();
+        fake.insert(root.to_string_lossy().into_owned(), scan);
+        (root, fake)
+    }
+
+    fn files_runtime(root: &std::path::Path, fake: std::collections::HashMap<String, files::FolderScan>) -> Runtime<State> {
+        let mut state = State::default();
+        state.settings.folders = vec![root.to_string_lossy().into_owned()];
+        state.files_scan_fake = Some(std::sync::Arc::new(std::sync::Mutex::new(fake)));
+        state.library_source = state::LibrarySource::Files;
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(state, view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt
+    }
+
+    #[test]
+    fn files_tab_shows_sections_show_page_gap_and_details() {
+        let (root, fake) = files_fixture();
+        let mut rt = files_runtime(&root, fake);
+        let ep1 = root.join("ShowA/[Grp] ShowA - 01.mkv").to_string_lossy().into_owned();
+        // Sidebar places + sections from the real scan.
+        for key in ["place-library", "place-recent", "folder-0", "files-add-folder", "files-browse", "files-shows-grid", "showcard:showa", "files-movies-grid", "files-other-grid"] {
+            assert!(rt.find(key).is_some(), "{key} mounted");
+        }
+        assert!(rt.find("files-section-shows").is_some(), "Shows header");
+        assert!(rt.find("files-summary-text").is_some(), "summary line");
+
+        // Show card → the show page: banner, next button, gap row,
+        // episode rows (Episode 1, gap, Episode 3).
+        tap(&mut rt, "showcard:showa");
+        assert!(rt.find("showpage:showa").is_some(), "show page opens");
+        assert!(rt.find("show-next").is_some(), "next-episode button");
+        assert!(rt.find("gap:2 isn't in your folders").is_some(), "gap row for missing ep 2");
+        assert!(rt.find(&format!("filerow:{ep1}")).is_some(), "episode row mounted");
+
+        // Episode row → file details (docked at this width): mark
+        // watched lands in the watch store.
+        tap(&mut rt, &format!("filerow:{ep1}"));
+        assert!(rt.find("file-details").is_some(), "details panel");
+        assert!(rt.find("file-details-play").is_some());
+        assert!(rt.find("file-details-mark-played").is_some());
+        assert!(rt.find("file-details-next").is_some(), "next resolves to ep 3");
+        frames(&mut rt, 30); // dock slide-in (320 ms) settles
+        tap(&mut rt, "file-details-mark-played");
+        frames(&mut rt, 2);
+        assert!(rt.state.watch_store.is_played(&ep1), "mark watched recorded");
+        tap(&mut rt, "file-details-close");
+        assert!(rt.find("file-details").is_none(), "details closed");
+
+        // Back to the library sections.
+        tap(&mut rt, "show-back");
+        assert!(rt.find("showcard:showa").is_some(), "back to sections");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn files_play_offline_is_local_only_and_checkpoints_watch() {
+        let (root, fake) = files_fixture();
+        let ep1 = root.join("ShowA/[Grp] ShowA - 01.mkv").to_string_lossy().into_owned();
+        let rec = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut rt = files_runtime(&root, fake);
+        rt.state.local_open_fake = Some(rec.clone());
+        tap(&mut rt, "showcard:showa");
+        tap(&mut rt, "show-next");
+        frames(&mut rt, 3);
+        assert_eq!(
+            rec.lock().unwrap().clone(),
+            vec![ep1.clone()],
+            "local session opened (fake sink)"
+        );
+        assert!(rt.state.local_play.is_some(), "local-only playback");
+        assert!(rt.find("session-screen").is_some(), "player body");
+        assert!(
+            rt.state.status.contains("local file — not in a room"),
+            "honest status: {}",
+            rt.state.status
+        );
+        assert!(rt.find("local-leave").is_some(), "back affordance");
+        assert!(rt.find("local-next").is_some(), "next affordance (ep 3 past the gap)");
+
+        // Simulate 300 s in (injected clocks) at a 1 h runtime.
+        // Park the shell's own sampler at the same spot, paused, so
+        // its real-clock samples can't move the watch backwards.
+        rt.update(|s, _tx| {
+            let lp = s.local_play.as_mut().expect("local play");
+            lp.runtime = 3600.0;
+            for i in 0..300i64 {
+                lp.watch.sample(i as f64, true, true, 1_700_000_000_000 + i * 1000);
+            }
+            s.position = 299.0;
+            s.duration = 3600.0;
+            s.paused = true;
+        });
+        frames(&mut rt, 2);
+        tap(&mut rt, "local-leave");
+        frames(&mut rt, 2);
+        assert!(rt.state.local_play.is_none(), "left local playback");
+        assert!(rt.find("session-screen").is_none(), "back in the library");
+        let entry = rt
+            .state
+            .watch_store
+            .entry_for_path(&ep1)
+            .expect("part watch saved on leave");
+        assert!(!entry.played);
+        assert!(entry.resume_at > 250.0, "resume at {}", entry.resume_at);
+        assert_eq!(rt.state.settings.recent_files.first().map(|p| p.as_str()), Some(ep1.as_str()));
+
+        // Reopening the file shows the resume state in its details.
+        tap(&mut rt, &format!("filerow:{ep1}"));
+        assert!(rt.find("file-details-state").is_some(), "resume line shows");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn files_play_connected_swaps_file_and_next_episode() {
+        let (root, fake) = files_fixture();
+        let ep1 = root.join("ShowA/[Grp] ShowA - 01.mkv");
+        let ep3 = root.join("ShowA/[Grp] ShowA - 03.mkv");
+        let rec = RecordingLink::default();
+        let mut rt = online_idle_runtime(&rec);
+        rt.state.settings.folders = vec![root.to_string_lossy().into_owned()];
+        rt.state.files_scan_fake = Some(std::sync::Arc::new(std::sync::Mutex::new(fake)));
+        rt.state.library_source = state::LibrarySource::Files;
+        rt.state.files_lib_dirty = true;
+        frames(&mut rt, 3);
+        assert!(rt.find("showcard:showa").is_some(), "fixture library mounted");
+
+        tap(&mut rt, "showcard:showa");
+        tap(&mut rt, &format!("filerow:{}", ep1.to_string_lossy()));
+        assert!(rt.find("file-details-play").is_some(), "details opened");
+        frames(&mut rt, 30); // dock slide-in settles
+        tap(&mut rt, "file-details-play");
+        frames(&mut rt, 3);
+        let swaps: Vec<String> = rec
+            .sent()
+            .iter()
+            .filter_map(|msg| match msg {
+                starsync_core::ClientMsg::Swap(intent) => Some(intent.media.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(swaps, vec!["[Grp] ShowA - 01.mkv".to_owned()], "ep1 put up");
+        assert_eq!(
+            rt.state.now_playing_file.as_deref(),
+            Some(ep1.to_string_lossy().as_ref())
+        );
+
+        // Next episode: reopen ep1's details (Play closed it) and
+        // take its Next — the resolver skips the gap to ep3.
+        tap(&mut rt, &format!("filerow:{}", ep1.to_string_lossy()));
+        assert!(rt.find("file-details-next").is_some(), "next offered in details");
+        frames(&mut rt, 30);
+        tap(&mut rt, "file-details-next");
+        frames(&mut rt, 3);
+        let swaps: Vec<String> = rec
+            .sent()
+            .iter()
+            .filter_map(|msg| match msg {
+                starsync_core::ClientMsg::Swap(intent) => Some(intent.media.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            swaps,
+            vec![
+                "[Grp] ShowA - 01.mkv".to_owned(),
+                "[Grp] ShowA - 03.mkv".to_owned()
+            ],
+            "next episode (past the gap) put up"
+        );
+        let _ = ep3;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Online idle: welcomed, but no media broadcast yet — the
