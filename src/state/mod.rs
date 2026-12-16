@@ -108,6 +108,23 @@ pub(crate) use library::{DetailsState, LibraryFake, LibrarySource};
 pub(crate) use health::{FakeHealth, HealthProber, RecentHealth, health_key};
 pub(crate) use settings::ConnectSettings;
 
+/// The mini player's size and margin (Dart `AppShell.miniSize`
+/// 384×216, `_miniMargin` 16, app_shell.dart:102-103).
+pub(crate) const MINI_W: f32 = 384.0;
+pub(crate) const MINI_H: f32 = 216.0;
+pub(crate) const MINI_MARGIN: f32 = 16.0;
+
+/// Where the player layer is drawn (Dart `PlayerMode`,
+/// session_player.dart:49): nowhere, the floating mini, or full over
+/// the body. Tabs stay reachable while mini (Dart `_selectTab`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PlayerMode {
+    None,
+    Mini,
+    #[default]
+    Full,
+}
+
 /// The shell's tabs (Dart `ShellTab`, party_strip.dart:24-31) minus
 /// Schedule: a deferred extra per the AGENTS MVP scope — the tab is
 /// omitted, not faked.
@@ -663,6 +680,23 @@ pub(crate) struct State {
     pub(crate) notice_seen_held: Vec<i64>,
     /// Media ids whose start already toasted.
     pub(crate) notice_started: Vec<i64>,
+    // -- player layer (mini player, 8b) ---------------------------------
+    /// The drawn player layer (Dart `_mode`); effective only while
+    /// [`State::player_open`] (media up in a session).
+    pub(crate) player_mode_field: PlayerMode,
+    /// The next new media opens full (just joined / put up here).
+    pub(crate) auto_full: bool,
+    /// Last media id the layer logic saw (0 = none yet this connect).
+    pub(crate) last_seen_media_id: i64,
+    /// Mini top-left while dragging (body coords); None = snapped
+    /// to `mini_corner`.
+    pub(crate) mini_pos: Option<(f32, f32)>,
+    /// Mini snap corner: (right, bottom); Dart starts bottom-right.
+    pub(crate) mini_corner: (bool, bool),
+    /// Grab offset inside the mini while dragging (set on Down).
+    pub(crate) mini_grab: (f32, f32),
+    /// The leave-server confirm (mini Esc, Dart `_confirmLeave`).
+    pub(crate) leave_confirm_open: bool,
 }
 
 impl Default for State {
@@ -878,6 +912,13 @@ impl Default for State {
             notice_member_errors: std::collections::HashMap::new(),
             notice_seen_held: Vec::new(),
             notice_started: Vec::new(),
+            player_mode_field: PlayerMode::Full,
+            auto_full: false,
+            last_seen_media_id: 0,
+            mini_pos: None,
+            mini_corner: (true, true),
+            mini_grab: (0.0, 0.0),
+            leave_confirm_open: false,
         }
     }
 }
@@ -1039,24 +1080,160 @@ impl State {
         }
     }
 
-    /// The player occupies the body (interim layer model): once
-    /// media is open in a session (or a local clip plays), the body
-    /// is the player and tab presses do not switch pages, until
-    /// Leave. Connected-but-idle browses the Library (Dart shows
-    /// its idle/player layer only once media is up). Dart's
-    /// mini-player layer (library reachable while playing) is the
-    /// q6 layer slice — flagged deviation, see the slice report.
+    /// Media is up in a session (or a local clip plays): the player
+    /// layer exists (full, mini or closed — Dart `_mode`).
+    /// Connected-but-idle browses the Library (Dart shows its
+    /// player layer only once media is up).
     pub(crate) fn player_open(&self) -> bool {
         self.local_clip_mode || (self.in_session() && self.media_opened)
     }
 
-    /// A strip tab press. Inert while the player owns the body
-    /// (see [`State::player_open`]).
-    pub(crate) fn select_tab(&mut self, tab: ShellTab) {
+    /// The drawn layer mode (None when no media is up).
+    pub(crate) fn player_mode(&self) -> PlayerMode {
         if self.player_open() {
+            self.player_mode_field
+        } else {
+            PlayerMode::None
+        }
+    }
+
+    /// The player is drawn somewhere (full body or mini corner).
+    pub(crate) fn player_showing(&self) -> bool {
+        self.player_mode() != PlayerMode::None
+    }
+
+    /// A strip tab press (Dart `_selectTab`): switching tabs while
+    /// the player fills the window shrinks it to the mini player.
+    pub(crate) fn select_tab(&mut self, tab: ShellTab) {
+        self.tab = tab;
+        if self.player_mode() == PlayerMode::Full {
+            self.player_mode_field = PlayerMode::Mini;
+        }
+    }
+
+    /// Expand the mini player to fill the body (Dart `_expand`).
+    pub(crate) fn expand_player(&mut self) {
+        if self.player_open() {
+            self.player_mode_field = PlayerMode::Full;
+        }
+    }
+
+    /// Shrink the full player to the mini (Dart `_collapse`, minus
+    /// its fullscreen exit — Esc exits fullscreen first).
+    pub(crate) fn collapse_player(&mut self) {
+        if self.player_mode() == PlayerMode::Full {
+            self.player_mode_field = PlayerMode::Mini;
+        }
+    }
+
+    /// The mini player's × (Dart `_closePlayer`): out (stay in the
+    /// server, nobody waits for you — `closed`) and the player
+    /// closes. Local-only playback stops instead (no server here).
+    pub(crate) fn close_player(&mut self) {
+        if self.local_play.is_some() && self.sync.is_none() {
+            self.leave_local_playback();
+            self.player_mode_field = PlayerMode::None;
             return;
         }
-        self.tab = tab;
+        if let Some(side) = &mut self.sync {
+            if !side.coord.own_presence().is_out() && side.coord.last_state().is_some() {
+                let msgs = side.coord.set_out_self(Some(starsync_core::PresenceReason::Closed));
+                self.send_msgs(msgs);
+            }
+        }
+        self.player_mode_field = PlayerMode::None;
+    }
+
+    /// Mini Esc (Dart `_confirmLeave`): a friend's server asks
+    /// first; local-only playback just closes.
+    pub(crate) fn mini_escape(&mut self) {
+        if self.local_play.is_some() && self.sync.is_none() {
+            self.close_player();
+        } else if self.sync.is_some() {
+            self.leave_confirm_open = true;
+        }
+    }
+
+    pub(crate) fn cancel_leave_confirm(&mut self) {
+        self.leave_confirm_open = false;
+    }
+
+    pub(crate) fn confirm_leave(&mut self) {
+        self.leave_confirm_open = false;
+        self.leave_session();
+    }
+
+    /// Per-poll layer following (Dart's media effect): new media
+    /// opens full right after joining or a put-up of ours, else
+    /// mini when the player was closed; a media already showing
+    /// stays where it is.
+    pub(crate) fn poll_player_media(&mut self) -> bool {
+        let Some(side) = &self.sync else { return false };
+        let Some(state) = side.coord.last_state() else { return false };
+        if state.media.is_none() {
+            return false;
+        }
+        let media_id = state.media_id;
+        if media_id == 0 || media_id == self.last_seen_media_id {
+            return false;
+        }
+        let first = self.last_seen_media_id == 0;
+        self.last_seen_media_id = media_id;
+        let own = side.coord.own_member_id();
+        let swap_by_self = state
+            .media
+            .as_ref()
+            .and_then(|m| m.swap_by.as_deref())
+            .is_some_and(|by| by == own && !own.is_empty());
+        if self.auto_full || first || swap_by_self {
+            self.player_mode_field = PlayerMode::Full;
+        } else if self.player_mode_field == PlayerMode::None {
+            self.player_mode_field = PlayerMode::Mini;
+        }
+        self.auto_full = false;
+        true
+    }
+
+    /// Mini drag: pointer down inside the mini (element-local).
+    pub(crate) fn mini_drag_down(&mut self, x: f32, y: f32) {
+        self.mini_grab = (x, y);
+    }
+
+    /// Mini drag move (window coords), clamped to the body.
+    pub(crate) fn mini_drag_move(&mut self, window_x: f32, window_y: f32, body_w: f32, body_h: f32) {
+        let w = MINI_W.min(body_w.max(0.0));
+        let h = MINI_H.min(body_h.max(0.0));
+        let x = (window_x - self.mini_grab.0).clamp(0.0, (body_w - w).max(0.0));
+        let y = (window_y - self.mini_grab.1).clamp(0.0, (body_h - h).max(0.0));
+        self.mini_pos = Some((x, y));
+    }
+
+    /// Mini drag end (Dart `onPanEnd`): snap to the corner nearest
+    /// the mini's centre.
+    pub(crate) fn mini_drag_end(&mut self, body_w: f32, body_h: f32) {
+        if let Some((x, y)) = self.mini_pos.take() {
+            let w = MINI_W.min(body_w.max(0.0));
+            let h = MINI_H.min(body_h.max(0.0));
+            self.mini_corner = (x + w / 2.0 >= body_w / 2.0, y + h / 2.0 >= body_h / 2.0);
+        }
+    }
+
+    /// The mini's snapped position in a body of `body_w`×`body_h`
+    /// (Dart `_cornerPos`, margin 16).
+    pub(crate) fn mini_snapped_pos(&self, body_w: f32, body_h: f32) -> (f32, f32) {
+        let w = MINI_W.min(body_w.max(0.0));
+        let h = MINI_H.min(body_h.max(0.0));
+        let x = if self.mini_corner.0 {
+            (body_w - w - MINI_MARGIN).max(0.0)
+        } else {
+            MINI_MARGIN.min((body_w - w).max(0.0))
+        };
+        let y = if self.mini_corner.1 {
+            (body_h - h - MINI_MARGIN).max(0.0)
+        } else {
+            MINI_MARGIN.min((body_h - h).max(0.0))
+        };
+        (x, y)
     }
 
     pub(crate) fn toggle_join_popover(&mut self) {
@@ -1192,6 +1369,10 @@ impl State {
         // re-stamped lazily by the first input/tick.
         self.afk_started = false;
         self.afk_last_tick_ms = 0;
+        self.last_seen_media_id = 0;
+        self.auto_full = true;
+        self.player_mode_field = PlayerMode::Full;
+        self.leave_confirm_open = false;
         // StatusWatch reset (Dart `reset` on a new session).
         self.notice_seen_held.clear();
         self.notice_started.clear();
@@ -3430,6 +3611,10 @@ impl State {
     /// handler, so the button and the F key share this path).
     pub(crate) fn toggle_fullscreen(&mut self) {
         self.fullscreen = !self.fullscreen;
+        // Dart: fullscreen always shows the full player.
+        if self.fullscreen && self.player_open() {
+            self.player_mode_field = PlayerMode::Full;
+        }
     }
 
     pub(crate) fn exit_fullscreen(&mut self) {
@@ -3590,7 +3775,7 @@ impl State {
     /// placement) otherwise. The stepped 4-frame glide of Dart's
     /// SubtitleLifter is not reproduced — the value steps at once.
     pub(crate) fn current_sub_pos(&self) -> f64 {
-        if self.settings.lift_subtitles && self.transport_visible && self.player_open() {
+        if self.settings.lift_subtitles && self.transport_visible && self.player_mode() == PlayerMode::Full {
             // The Minimal bar covers the bottom 90 logical px while
             // shown (session.rs bottom_h); the view is the picture
             // here (no letterbox term — the fitted size is not

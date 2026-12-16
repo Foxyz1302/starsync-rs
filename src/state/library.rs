@@ -802,7 +802,7 @@ impl State {
         }
         let browsing = self.tab == crate::state::ShellTab::Library
             && self.library_source == LibrarySource::Jellyfin
-            && !self.player_open();
+            && self.player_mode() != crate::state::PlayerMode::Full;
         if browsing {
             changed |= self.ensure_home();
         }

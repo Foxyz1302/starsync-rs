@@ -1,0 +1,198 @@
+//! The floating mini player (Dart `_playerLayer` mini +
+//! `SessionPlayer._miniOverlay`, app_shell.dart:1070-1130,
+//! session_player.dart:922-1040): a 384×216 box snapped to a
+//! corner over the tab body, draggable by its picture (snapping to
+//! the nearest corner on release), double-click or Expand to go
+//! full, × to go out (`closed`) and close. Dart shows its controls
+//! only on hover; here they are always drawn (the Rune shell has
+//! no hover-reveal overlay yet — flagged).
+
+use rune::tok::type_;
+use rune::{Color, Drag, El, Phase, SurfaceFit, TextStyle, Tx, col, el, row, text};
+
+use crate::state::{State, MINI_H, MINI_MARGIN, MINI_W};
+use crate::view::icons::{glyphs, icon_text};
+use crate::view::primary;
+
+fn mini_button(key: &'static str, glyph: &'static str, label: &str, accent: bool, dark: bool, press: fn(&mut State, &mut Tx)) -> El {
+    let fg = if accent { Color::WHITE } else { Color::WHITE };
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .size(38.0, 38.0)
+        .radius(if accent { 19.0 } else { 10.0 })
+        .fill(if accent { primary(dark) } else { Color::TRANSPARENT })
+        .cursor(rune::Cursor::Pointer)
+        .scale(0.8)
+        .on_press(press)
+        .child(icon_text(glyph, if accent { 26.0 } else { 22.0 }, fg))
+}
+
+/// The mini player over a body of `body_w`×`body_h` (the tab area,
+/// chat panel excluded by the caller).
+pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El {
+    let w = MINI_W.min(body_w.max(0.0));
+    let h = MINI_H.min(body_h.max(0.0));
+    let (x, y) = s.mini_pos.unwrap_or_else(|| s.mini_snapped_pos(body_w, body_h));
+    let t = crate::view::theme(dark);
+
+    let media: El = match &s.session {
+        Some(session) if session.has_frame() => {
+            if let Some(surface) = session.surface() {
+                el().key("mini-video").w_full().h_full().native_surface(surface, SurfaceFit::Fit)
+            } else if let Some(pixels) = session.pixels() {
+                el().key("mini-video").w_full().h_full().pixels_fit(pixels, SurfaceFit::Fit)
+            } else {
+                el().w_full().h_full().center().child(text("loading…").font(type_::LABEL).color(t.text_secondary))
+            }
+        }
+        _ => el().w_full().h_full().center().child(
+            text(if s.local_play.is_some() { "loading…" } else { "nothing playing" })
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        ),
+    };
+
+    let title = s
+        .now_playing()
+        .map(|np| match &np.episode {
+            Some(ep) => format!("{} · {ep}", np.title),
+            None => np.title.clone(),
+        })
+        .unwrap_or_default();
+    let pos = s.display_position();
+    let dur = s.effective_duration();
+    let time_label = format!(
+        "{} / {}",
+        starsync_core::format_clock(pos),
+        starsync_core::format_clock(dur)
+    );
+    let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
+
+    let is_out = s.sync.as_ref().is_some_and(|side| side.coord.own_presence().is_out());
+    let mut overlay = col().w_full().h_full().px(12.0).pt(6.0).pb(2.0);
+    overlay = overlay.child(
+        row().items_start().gap(4.0)
+            .child(
+                text(title)
+                    .key("mini-title")
+                    .font(TextStyle::new(13.0, 600.0))
+                    .color(Color::WHITE)
+                    .grow(1.0),
+            )
+            .child(mini_button("mini-expand", glyphs::MAXIMIZE, "Expand", false, dark, |s: &mut State, _tx: &mut Tx| {
+                s.expand_player();
+            }))
+            .child(mini_button("mini-close", glyphs::CLOSE, "Out (stay in the server)", false, dark, |s: &mut State, _tx: &mut Tx| {
+                s.close_player();
+            })),
+    );
+    overlay = overlay.child(el().grow(1.0).a11y_hidden());
+    if is_out {
+        overlay = overlay.child(
+            row().justify_center().pb(2.0).child(
+                el().key("mini-out-pill")
+                    .px(10.0)
+                    .py(4.0)
+                    .radius(999.0)
+                    .fill(Color::srgba(0xCC000000))
+                    .child(
+                        row().items_center().gap(8.0)
+                            .child(text("You're out".to_owned()).font(TextStyle::new(12.0, 400.0)).color(Color::WHITE))
+                            .child(
+                                el().key("mini-join")
+                                    .role("button")
+                                    .label("Join".to_owned())
+                                    .focusable(true)
+                                    .px(8.0)
+                                    .py(2.0)
+                                    .radius(999.0)
+                                    .fill(primary(dark))
+                                    .cursor(rune::Cursor::Pointer)
+                                    .on_press(|s: &mut State, _tx: &mut Tx| {
+                                        s.person_back_self();
+                                    })
+                                    .child(text("Join".to_owned()).font(TextStyle::new(12.0, 600.0)).color(Color::WHITE)),
+                            ),
+                    ),
+            ),
+        );
+    }
+    overlay = overlay.child(
+        row().items_center().gap(8.0)
+            .child(mini_button(
+                "mini-play",
+                if s.paused { glyphs::PLAY } else { glyphs::PAUSE },
+                "Play / pause",
+                true,
+                dark,
+                |s: &mut State, _tx: &mut Tx| s.toggle_play_group(),
+            ))
+            .child(
+                text(time_label)
+                    .key("mini-time")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(Color::WHITE.alpha(0.7)),
+            ),
+    );
+    // The seek line (Dart `_MiniSeekBar`): drag to seek for everyone.
+    overlay = overlay.child(
+        el().key("mini-seek")
+            .role("slider")
+            .label("Seek".to_owned())
+            .range_value(pos, 0.0, dur.max(0.01))
+            .focusable(true)
+            .keyboard_focus_only()
+            .cursor(rune::Cursor::Pointer)
+            .w_full()
+            .h(16.0)
+            .items_center()
+            .on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
+                if drag.w > 0.0 && s.effective_duration() > 0.0 {
+                    let target = f64::from((drag.x / drag.w).clamp(0.0, 1.0)) * s.effective_duration();
+                    s.user_seek_to(target, tx.scale());
+                }
+            })
+            .child(
+                row().w_full().h(3.0).radius(2.0).fill(Color::WHITE.alpha(0.3)).a11y_hidden()
+                    .child(el().grow(frac.max(0.0001)).h_full().fill(primary(dark)))
+                    .child(el().grow((1.0 - frac).max(0.0001)).h_full()),
+            ),
+    );
+
+    el().key("mini-player")
+        .absolute(x, y)
+        .size(w, h)
+        .radius(14.0)
+        .clip_rounded(14.0)
+        .fill(Color::BLACK)
+        .shadow(8.0, 24.0, Color::BLACK.alpha(0.5))
+        .on_layout(|s: &mut State, r: [f32; 4]| {
+            s.video_size = (r[2], r[3]);
+        })
+        .on_drag(move |s: &mut State, drag: &mut Drag, _tx: &mut Tx| {
+            match drag.phase {
+                Phase::Down => s.mini_drag_down(drag.x, drag.y),
+                Phase::Move => {
+                    let [wx, wy] = drag.window_point();
+                    // The mini's window coords include the fixed
+                    // strip above the body (60 px).
+                    s.mini_drag_move(wx, wy - 60.0, body_w, body_h);
+                }
+                Phase::Up => {
+                    if drag.clicks >= 2 {
+                        s.expand_player();
+                    } else {
+                        s.mini_drag_end(body_w, body_h);
+                    }
+                }
+            }
+        })
+        .transition(
+            rune::Transition::opacity().combined(rune::Transition::scale(0.97)),
+        )
+        .transition_motion(crate::view::ease_tween(0.32), rune::Curve::tween(0.32, rune::Easing::EASE_IN))
+        .child(media)
+        .child(overlay.absolute(0.0, 0.0))
+}

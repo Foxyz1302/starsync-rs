@@ -11,6 +11,7 @@ pub(crate) mod details;
 pub(crate) mod icons;
 pub(crate) mod join;
 pub(crate) mod library;
+pub(crate) mod mini_player;
 pub(crate) mod party;
 pub(crate) mod queue_panel;
 pub(crate) mod session;
@@ -19,8 +20,8 @@ pub(crate) mod settings;
 pub(crate) mod settings_party;
 
 use leaf_ui::toast_pill;
-use rune::tok::Theme;
-use rune::{Curve, Cx, Easing, El, Transition, col, el, row};
+use rune::tok::{Theme, type_};
+use rune::{Curve, Cx, Easing, El, Transition, col, el, row, text};
 
 use crate::state::{ShellTab, State};
 
@@ -104,13 +105,25 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let compact = win_w < STRIP_COMPACT_BELOW;
     let insets = cx.chrome_insets();
 
-    let (body_key, body): (&str, El) = if s.player_open() {
+    let mode = s.player_mode();
+    let (body_key, body): (&str, El) = if mode == crate::state::PlayerMode::Full {
         ("player", session::session_view(s, cx, dark))
     } else {
         match s.tab {
             ShellTab::Library => ("library", library::library_view(s, dark, win_w)),
             ShellTab::Settings => ("settings", settings::settings_view(s, dark, win_w)),
         }
+    };
+    // The floating mini player over the tab body (Dart's player
+    // layer): 384×216 at a body corner, chat dock excluded.
+    let body_w = (win_w - if s.chat_open && s.sync.is_some() { 300.0 } else { 0.0 }).max(1.0);
+    let body_h = (win_h - 60.0).max(1.0);
+    let body: El = if mode == crate::state::PlayerMode::Mini {
+        el().w_full().h_full()
+            .child(body)
+            .child(mini_player::mini_player(s, dark, body_w, body_h))
+    } else {
+        body
     };
     // Fade-through approximation: 360 ms fade + 0.985 scale, keyed by
     // what the body shows (motion.dart:20-54; two-phase dead-time not
@@ -133,7 +146,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let details_showing = s.details.is_some()
         && s.tab == ShellTab::Library
         && s.library_source == crate::state::LibrarySource::Jellyfin
-        && !s.player_open();
+        && mode != crate::state::PlayerMode::Full;
     if details_showing && win_w >= 1000.0 {
         body_row = body_row.child(
             el().key("details-dock")
@@ -150,7 +163,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let file_details_showing = s.file_details_path.is_some()
         && s.tab == ShellTab::Library
         && s.library_source == crate::state::LibrarySource::Files
-        && !s.player_open();
+        && mode != crate::state::PlayerMode::Full;
     if file_details_showing && win_w >= 1000.0 {
         body_row = body_row.child(
             el().key("file-details-dock")
@@ -225,6 +238,75 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 .modal(true, |s: &mut State| s.close_join_popover())
                                 .modal_wheel_outside(false)
                                 .focus_return("strip-join"),
+                        ),
+                ),
+        );
+    }
+    // Leave-server confirm (Dart `_confirmLeave`): mini Esc asks
+    // first. The copy adapts Dart's own-server wording (this port
+    // has no embedded server yet).
+    if s.leave_confirm_open {
+        root = root.child(
+            el().key("leave-confirm-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .child(
+                    el().key("leave-confirm-scrim")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .fill(rune::Color::BLACK.alpha(0.26))
+                        .on_press(|s: &mut State| s.cancel_leave_confirm()),
+                )
+                .child(
+                    row().w_full().h_full().justify_center().items_center()
+                        .child(
+                            col().key("confirm-leave-card")
+                                .w(340.0)
+                                .gap(10.0)
+                                .px(16.0)
+                                .py(14.0)
+                                .radius(16.0)
+                                .fill(t.card)
+                                .border(0.5, t.separator.alpha(0.5))
+                                .modal(true, |s: &mut State| s.cancel_leave_confirm())
+                                .child(text("Leave server?".to_owned()).font(rune::TextStyle::new(16.0, 700.0)).color(t.text))
+                                .child(
+                                    text("You leave the room. You can rejoin right away.".to_owned())
+                                        .font(rune::TextStyle::new(13.0, 400.0))
+                                        .color(t.text_secondary)
+                                        .wrap(),
+                                )
+                                .child(
+                                    row().gap(8.0).pt(4.0)
+                                        .child(
+                                            el().key("leave-cancel")
+                                                .role("button")
+                                                .label("Cancel".to_owned())
+                                                .focusable(true)
+                                                .px(12.0)
+                                                .py(6.0)
+                                                .radius(8.0)
+                                                .fill(t.control_track)
+                                                .cursor(rune::Cursor::Pointer)
+                                                .on_press(|s: &mut State| s.cancel_leave_confirm())
+                                                .child(text("Cancel".to_owned()).font(type_::LABEL).color(t.text)),
+                                        )
+                                        .child(
+                                            el().key("confirm-leave")
+                                                .role("button")
+                                                .label("Leave".to_owned())
+                                                .focusable(true)
+                                                .px(12.0)
+                                                .py(6.0)
+                                                .radius(8.0)
+                                                .fill(primary(dark))
+                                                .cursor(rune::Cursor::Pointer)
+                                                .on_press(|s: &mut State| s.confirm_leave())
+                                                .child(text("Leave".to_owned()).font(type_::LABEL).color(rune::Color::WHITE)),
+                                        ),
+                                ),
                         ),
                 ),
         );

@@ -485,6 +485,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if s.poll_notice_detectors(clock_now) {
             changed = true;
         }
+        if s.poll_player_media() {
+            changed = true;
+        }
         s.session = session_slot;
         s.sync_chat_seen();
         // Relay-source side: the env put-up fires once online; the
@@ -575,7 +578,7 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         && !key.mods.ctrl
         && !key.mods.alt
         && !key.mods.cmd
-        && s.player_open()
+        && s.player_showing()
     {
         if key.mods.shift {
             s.shot_whole_frame(tx);
@@ -588,11 +591,10 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     // Anywhere keys (GUIDE "Keyboard shortcuts"): Ctrl+, opens the
     // last-shown Settings page; Ctrl+Shift+B marks a problem.
     if key.mods.ctrl && matches!(&key.key, rune::Key::Text(text) if text == ",") {
-        if !s.player_open() {
-            s.tab = state::ShellTab::Settings;
-            return true;
-        }
-        return false;
+        // Settings (the last-shown page); from the full player it
+        // shrinks to the mini first (Dart `_selectTab`).
+        s.select_tab(state::ShellTab::Settings);
+        return true;
     }
     if key.mods.ctrl
         && key.mods.shift
@@ -605,12 +607,18 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if matches!(&key.key, rune::Key::Text(text) if text == "/")
         && s.tab == state::ShellTab::Library
         && s.library_source == state::LibrarySource::Jellyfin
-        && !s.player_open()
+        && s.player_mode() != state::PlayerMode::Full
     {
         tx.focus("library-search", false);
         return true;
     }
     if matches!(key.key, rune::Key::Escape) {
+        // Dart's chain (session_player.dart): menus/panel, chat,
+        // fullscreen, shrink the player — then (mini) ask to leave.
+        if s.leave_confirm_open {
+            s.cancel_leave_confirm();
+            return true;
+        }
         if s.join_open {
             s.close_join_popover();
             return true;
@@ -619,52 +627,61 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.close_player_overlays();
             return true;
         }
-        if s.local_play.is_some() {
-            s.leave_local_playback();
-            return true;
-        }
         if s.selected_member.is_some() {
             s.close_person();
-            return true;
-        }
-        if s.fullscreen {
-            s.exit_fullscreen();
             return true;
         }
         if s.chat_open {
             s.close_chat();
             return true;
         }
-        return false;
+        if s.fullscreen {
+            s.exit_fullscreen();
+            return true;
+        }
+        return match s.player_mode() {
+            state::PlayerMode::Full => {
+                s.collapse_player();
+                true
+            }
+            state::PlayerMode::Mini => {
+                s.mini_escape();
+                true
+            }
+            state::PlayerMode::None => false,
+        };
     }
     if !s.in_session() {
         return false;
     }
+    // Dart's player keys belong to the full player (the mini takes
+    // only Esc); Space (anywhere in a server) and Tab stay live.
+    let full = s.player_mode() == state::PlayerMode::Full;
     match &key.key {
         rune::Key::Text(text) if text == " " => {
             s.space_down(tx.clock());
             tx.wake_after(Duration::from_millis(50));
             true
         }
-        rune::Key::Right if key.mods.shift => {
+        rune::Key::Right if key.mods.shift && full => {
             s.skip_forward_90(tx.scale());
             true
         }
-        rune::Key::Left => {
+        rune::Key::Left if full => {
             s.keyboard_seek(-10.0, tx.scale());
             true
         }
-        rune::Key::Right => {
+        rune::Key::Right if full => {
             s.keyboard_seek(10.0, tx.scale());
             true
         }
         // PgUp/PgDn: chapter stepping as mpv steps them (Dart
         // `stepChapter`, session_coordinator.dart:1485+).
-        rune::Key::PageUp => {
+        rune::Key::PageUp if full => {
             s.step_chapter(1, tx.scale());
             true
         }
-        rune::Key::PageDown => {
+        rune::Key::PageDown if full => {
             s.step_chapter(-1, tx.scale());
             true
         }
@@ -672,18 +689,18 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.toggle_chat();
             true
         }
-        rune::Key::Up => {
+        rune::Key::Up if full => {
             let next = (s.volume + 5.0).clamp(0.0, 150.0);
             s.set_volume_to(next);
             true
         }
-        rune::Key::Down => {
+        rune::Key::Down if full => {
             let next = (s.volume - 5.0).clamp(0.0, 150.0);
             s.set_volume_to(next);
             true
         }
         // Ctrl+1…6 / Ctrl+0: shader presets (Dart player keys).
-        rune::Key::Text(text) if key.mods.ctrl && !key.mods.shift && !key.mods.alt => {
+        rune::Key::Text(text) if key.mods.ctrl && !key.mods.shift && !key.mods.alt && full => {
             let preset = match text.as_str() {
                 "0" => Some(starsync_core::ShaderPreset::Off),
                 "1" => Some(starsync_core::ShaderPreset::A),
@@ -702,7 +719,9 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
                 None => false,
             }
         }
-        rune::Key::Text(text) if text.chars().count() == 1 && !key.mods.cmd && !key.mods.ctrl && !key.mods.alt => {
+        rune::Key::Text(text)
+            if text.chars().count() == 1 && !key.mods.cmd && !key.mods.ctrl && !key.mods.alt && full =>
+        {
             match text.chars().next().unwrap().to_ascii_lowercase() {
                 'm' => {
                     toggle_mute(s);
@@ -1712,12 +1731,16 @@ mod tests {
     }
 
     #[test]
-    fn tabs_are_inert_while_the_player_owns_the_body() {
+    fn tab_press_shrinks_the_full_player_to_mini() {
+        // Dart `_selectTab`: tabs are live while playing; the full
+        // player shrinks to the floating mini over the tab body.
         let mut rt = online_runtime(&RecordingLink::default());
         assert!(rt.state.player_open());
         tap(&mut rt, "tab-settings");
-        assert_eq!(rt.state.tab, state::ShellTab::Library, "tab press ignored while playing");
-        assert!(rt.find("session-screen").is_some(), "player still the body");
+        assert_eq!(rt.state.tab, state::ShellTab::Settings, "tab press works while playing");
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Mini, "full shrinks to mini");
+        assert!(rt.find("mini-player").is_some(), "mini over the settings body");
+        assert!(rt.find("session-screen").is_none(), "full player gone");
     }
 
     #[test]
@@ -3952,6 +3975,79 @@ mod tests {
         );
         rt.frame(0.05);
         assert!(rt.state.toasts.current().is_none(), "same error does not re-toast");
+    }
+
+    #[test]
+    fn mini_player_tab_expand_drag_close_and_leave_confirm() {
+        use starsync_core::{ClientMsg, Presence, PresenceReason};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Full, "media opens full");
+        assert!(rt.find("session-screen").is_some(), "full player body");
+        // Tab switch while playing: the player shrinks to the mini.
+        tap(&mut rt, "tab-library");
+        frames(&mut rt, 30);
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Mini);
+        assert!(rt.find("library-screen").is_some(), "library reachable under the mini");
+        assert!(rt.find("mini-player").is_some(), "mini floats over the body");
+        assert!(rt.find("mini-expand").is_some() && rt.find("mini-close").is_some());
+        let ([mx, my, mw, mh], _) = rt.presented("mini-player").expect("mini presented");
+        assert!((mw - 384.0).abs() < 2.0 && (mh - 216.0).abs() < 2.0, "mini is 384x216: {mw}x{mh}");
+        // Drag it toward the top-left; release snaps to that corner.
+        rt.pointer_down(mx + mw * 0.5, my + mh * 0.5);
+        rt.frame(0.0);
+        rt.pointer_move(mx - 260.0, my - 130.0);
+        rt.frame(0.0);
+        assert!(rt.state.mini_pos.is_some(), "dragging holds a free position");
+        rt.pointer_up(mx - 260.0, my - 130.0);
+        rt.frame(0.0);
+        frames(&mut rt, 2);
+        assert!(rt.state.mini_pos.is_none(), "release snaps");
+        assert_eq!(rt.state.mini_corner, (false, false), "snapped top-left by centre");
+        // Expand restores the full player.
+        tap(&mut rt, "mini-expand");
+        frames(&mut rt, 3);
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Full);
+        assert!(rt.find("session-screen").is_some(), "full player again");
+        assert!(rt.find("mini-player").is_none());
+        // Back to mini, then ×: out{closed}, player closes, library stays.
+        tap(&mut rt, "tab-library");
+        frames(&mut rt, 3);
+        tap(&mut rt, "mini-close");
+        frames(&mut rt, 3);
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::None);
+        assert!(rt.find("mini-player").is_none());
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Presence(p) if p.state == Presence::Out && p.reason == Some(PresenceReason::Closed)
+            )),
+            "close goes out{{closed}}: {:?}",
+            rec.sent()
+        );
+        // Reopen via a new media (swap by another member while closed
+        // would come mini; ours is close enough to check the layer
+        // logic only through expand): shrink path again.
+        rt.state.expand_player();
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Full);
+        tap(&mut rt, "tab-settings");
+        frames(&mut rt, 3);
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Mini);
+        // Esc in mini asks to leave; Cancel keeps the session.
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(0.0);
+        assert!(rt.state.leave_confirm_open, "mini Esc asks to leave");
+        assert!(rt.find("confirm-leave").is_some());
+        tap(&mut rt, "leave-cancel");
+        assert!(!rt.state.leave_confirm_open);
+        assert!(rt.state.sync.is_some(), "cancel keeps the session");
+        // Esc again + Leave: bye sent, sync gone.
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(0.0);
+        tap(&mut rt, "confirm-leave");
+        frames(&mut rt, 3);
+        assert!(rec.sent().contains(&ClientMsg::Bye), "leave sent bye: {:?}", rec.sent());
+        assert!(rt.state.sync.is_none());
     }
 
     #[test]
