@@ -37,7 +37,7 @@ pub use settings_schema::{
     OptionalControl, ShaderPreset, ShaderQuality, WaitDisplay, anime4k_all_files, anime4k_files,
     auto_hwdec, color_from_hex, join_shader_paths, shader_label, shader_list_matches, subtitle_lift_pos,
 };
-pub use invite::InviteLink;
+pub use invite::{InviteLink, address_in, invite_fingerprint, invite_in};
 pub use presence::{Presence, PresencePolicy, PresenceReason, Purpose};
 pub use space_gesture::{HoldKind, HoldView, SpaceAction, SpaceGesture, SpaceTiming};
 pub use state_diff::{PlayerAction, StateDiff};

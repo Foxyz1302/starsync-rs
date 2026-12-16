@@ -64,6 +64,9 @@ pub struct RecentLink {
 /// Recent links kept (Dart `maxRecentLinks`).
 pub const RECENT_LINKS_CAP: usize = 12;
 
+/// Seen-invite fingerprints kept (Dart `maxSeenInvites`).
+pub const SEEN_INVITES_CAP: usize = 30;
+
 /// Local files played last (Dart folder_store.dart `maxRecentFiles`,
 /// most recent first, no duplicates).
 pub const RECENT_FILES_CAP: usize = 30;
@@ -200,6 +203,11 @@ pub struct ConnectSettings {
     /// Cookies from a browser ('' with empty profile = none set).
     pub ytdlp_cookies_browser: String,
     pub ytdlp_cookies_profile: String,
+    /// Invite fingerprints the join prompt already asked about
+    /// (joined or dismissed), newest last, capped
+    /// ([`SEEN_INVITES_CAP`]); the links themselves are never stored
+    /// (Dart `ConnectStore.seenInvite`/`rememberInvite`).
+    pub seen_invites: Vec<String>,
     /// Unknown keys preserved verbatim: (key, raw value as written),
     /// in file order. Written back untouched on every save.
     extra: Vec<(String, String)>,
@@ -279,6 +287,7 @@ impl ConnectSettings {
             ytdlp_cookies_file: String::new(),
             ytdlp_cookies_browser: String::new(),
             ytdlp_cookies_profile: String::new(),
+            seen_invites: Vec::new(),
             extra: Vec::new(),
             path: None,
         }
@@ -464,6 +473,11 @@ impl ConnectSettings {
                     "ytdlpCookiesFile" => settings.ytdlp_cookies_file = value,
                     "ytdlpCookiesBrowser" => settings.ytdlp_cookies_browser = value,
                     "ytdlpCookiesProfile" => settings.ytdlp_cookies_profile = value,
+                    "seenInvite" => {
+                        if !value.is_empty() && !settings.seen_invites.contains(&value) {
+                            settings.seen_invites.push(value);
+                        }
+                    }
                     // Forward compat: a key this build does not know is
                     // kept byte-for-byte and written back untouched.
                     _ => settings.extra.push((key.to_owned(), raw_value.to_owned())),
@@ -490,6 +504,9 @@ impl ConnectSettings {
         settings.recents.truncate(RECENTS_CAP);
         settings.recent_links.truncate(RECENT_LINKS_CAP);
         settings.recent_files.truncate(RECENT_FILES_CAP);
+        while settings.seen_invites.len() > SEEN_INVITES_CAP {
+            settings.seen_invites.remove(0);
+        }
         settings
     }
 
@@ -895,6 +912,24 @@ impl ConnectSettings {
         self.persist();
     }
 
+    /// Whether this invite fingerprint was already asked about
+    /// (Dart `seenInvite`).
+    pub fn seen_invite(&self, fingerprint: &str) -> bool {
+        self.seen_invites.iter().any(|f| f == fingerprint)
+    }
+
+    /// Remember an invite fingerprint (newest last, deduped, capped
+    /// at [`SEEN_INVITES_CAP`]), then persist (Dart
+    /// `rememberInvite`).
+    pub fn remember_invite(&mut self, fingerprint: &str) {
+        self.seen_invites.retain(|f| f != fingerprint);
+        self.seen_invites.push(fingerprint.to_owned());
+        while self.seen_invites.len() > SEEN_INVITES_CAP {
+            self.seen_invites.remove(0);
+        }
+        self.persist();
+    }
+
     // -- profile (identity.dart Profile) ------------------------------
 
     /// Your display name (the connect form's name is the profile's).
@@ -1066,6 +1101,9 @@ impl ConnectSettings {
         body.push_str(&format!("ytdlpCookiesFile={}\n", escape(&self.ytdlp_cookies_file)));
         body.push_str(&format!("ytdlpCookiesBrowser={}\n", escape(&self.ytdlp_cookies_browser)));
         body.push_str(&format!("ytdlpCookiesProfile={}\n", escape(&self.ytdlp_cookies_profile)));
+        for seen in &self.seen_invites {
+            body.push_str(&format!("seenInvite={}\n", escape(seen)));
+        }
         // Unknown keys, verbatim (forward compat).
         for (key, raw) in &self.extra {
             body.push_str(&format!("{key}={raw}\n"));
@@ -1287,6 +1325,30 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("starsync-settings-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn seen_invites_remember_cap_and_round_trip() {
+        let dir = test_dir("seeninvites");
+        let path = dir.join("settings.txt");
+        let mut s = ConnectSettings::load(path.clone());
+        assert!(!s.seen_invite("fp1"));
+        s.remember_invite("fp1");
+        s.remember_invite("fp2");
+        // Re-remembering dedups and moves to newest-last.
+        s.remember_invite("fp1");
+        assert_eq!(s.seen_invites, vec!["fp2".to_owned(), "fp1".to_owned()]);
+        // Cap: the oldest drops first (Dart maxSeenInvites = 30).
+        for i in 0..40 {
+            s.remember_invite(&format!("cap{i}"));
+        }
+        assert_eq!(s.seen_invites.len(), SEEN_INVITES_CAP);
+        assert!(!s.seen_invite("fp1"), "oldest evicted past the cap");
+        assert!(s.seen_invite("cap39"));
+        // Round-trip through the file.
+        let reloaded = ConnectSettings::load(path);
+        assert_eq!(reloaded.seen_invites, s.seen_invites);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
