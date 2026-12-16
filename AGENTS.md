@@ -22,9 +22,10 @@ scratch worktree.
 - Sibling Rune app `/home/foxyz/Projects/Apps/runebooru`: reference
   implementation for Rune desktop+Android wiring, video, gestures and
   perf tooling. Its `AGENTS.md` and `docs/21-MPV-ANDROID-EXPERIMENT.md`,
-  `docs/25-VIDEO-ZERO-COPY.md` are the deep lore. Reuse by extracting
-  shared crates when a second consumer proves the API — don't copy-paste
-  wholesale, and don't modify the sibling.
+  `docs/25-VIDEO-ZERO-COPY.md` are the deep lore. Reuse runebooru's
+  machinery by extracting it into this repo's `shared/` crates (owner
+  decision, 2026-12-16 — supersedes "wait for a second consumer");
+  don't copy-paste app code wholesale, and don't modify the sibling.
 
 ## Domain contract (from the Flutter README)
 
@@ -44,7 +45,10 @@ the released Flutter app is required.
 
 ## Stack and pin
 
-- Rune is the only dependency besides future shared crates. The pin rev
+- Workspace: the Rune app (root package) + `core/` (`starsync-core`:
+  protocol/clock/presence/sync rules, serde only, no UI or socket
+  types) + `shared/` crates + `vendor/mpv-engine` (runebooru's patched
+  copy). The pin rev
   lives in `Cargo.toml`. Start pin: `f1e6c9abc` (current dev tip when
   this project was created; runebooru compiles/tests green on desktop
   at it).
@@ -97,11 +101,31 @@ the released Flutter app is required.
   with the real room/sync state as the first feature, don't grow it
   into a fake feature.
 
-## Structure (as it grows)
+## Structure
 
-- `src/main.rs` — entry + shell wiring (will split: `state/`, `view/`,
-  `player/`, `sync/` as concerns appear — mirror runebooru's split:
-  state owns the model, view builds trees, logic modules stay UI-free
-  of `El` building).
-- Shared-with-runebooru machinery (video sizing/session, HUD, toast)
-  gets extracted to a crate only when both apps use it.
+Workspace (pin rev lives in the root `Cargo.toml`):
+
+- `src/main.rs` — entry + `AppSpec` wiring only. App code splits as
+  concerns appear, mirroring runebooru: `state/` owns the model,
+  `view/` builds `El` trees, `sync/` owns connection + session
+  coordination, `media/` owns the media pipeline (plan/resolve/open).
+  Logic modules stay UI-free of `El` building; `view/` builds no
+  logic. Thin app-side bindings only — anything a second media app
+  could use does not live here.
+- `core/` — `starsync-core`: wire protocol, clock sync, presence,
+  invite links, pure sync rules. No Rune, UI, socket, or player
+  types; deterministic tests with injected clocks.
+- `shared/` — reusable crates, derived from runebooru's
+  implementations (keep runebooru's crate names where they exist so a
+  future common home is a path change, not a rewrite; don't modify
+  the sibling repo):
+  - `shared/mpv-session` — the libmpv session facade both apps'
+    players need: engine config, render backends (GPU-export
+    primary, software fallback), frame mailbox/sizing, transport
+    queries (position/duration/buffered/hwdec). No app types
+    (no `Shell`, no sync state).
+  - `shared/leaf-ui`, `shared/leaf-pasteboard` — toasts/pill and
+    clipboard copies, extracted from runebooru's `rune/` workspace
+    crates when the app first needs them (don't vendor ahead of use).
+- `vendor/mpv-engine` — runebooru's patched copy (see its
+  `PATCHES.md`); patch addenda are documented there.
