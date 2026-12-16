@@ -645,6 +645,12 @@ pub(crate) struct State {
     /// The recent-log ring behind Copy diagnostics (redacted at
     /// push; fed by connection/sign-in/resolver/player error paths).
     pub(crate) diag_ring: diag::DiagRing,
+    /// The on-disk log file (`<data dir>/logs/starsync.log`).
+    pub(crate) diag_file: diag::DiagFile,
+    /// The session-log uploader (`POST /l/<sid>/<token>` batches).
+    pub(crate) diag_uploader: diag::DiagUploader,
+    /// A mark (or leave) makes the next upload due at once.
+    pub(crate) diag_force_flush: bool,
     /// The Mark-a-problem note field.
     pub(crate) diag_note: TextEdit,
     /// The About licenses block is expanded.
@@ -897,6 +903,12 @@ impl Default for State {
             cookies_browser_pick: String::new(),
             cookies_profile_text: TextEdit::new(""),
             diag_ring: diag::DiagRing::new(),
+            diag_file: diag::DiagFile::none(),
+            diag_uploader: diag::DiagUploader::new(format!(
+                "Starsync {} on linux",
+                crate::sync::APP_VERSION
+            )),
+            diag_force_flush: false,
             diag_note: TextEdit::new(""),
             about_licenses_open: false,
             last_conn_diag_label: String::new(),
@@ -1443,6 +1455,8 @@ impl State {
     /// Leave the session: `bye` goes out now, the socket drops, the
     /// home fields come back prefilled with where we were.
     pub(crate) fn leave_session(&mut self) {
+        // Session-log upload: what waits goes now (best effort).
+        self.flush_diag_now();
         self.stop_source();
         if self.local_play.is_some() {
             self.checkpoint_local();
@@ -3290,28 +3304,95 @@ impl State {
         secrets
     }
 
-    /// Append one redacted line to the diagnostics ring.
+    /// Append one redacted line to the diagnostics ring, the log
+    /// file, and (sharing on) the upload queue.
     pub(crate) fn diag(&mut self, line: &str) {
+        self.diag_line(line, true);
+    }
+
+    /// Like [`State::diag`] but never queued for upload (the local
+    /// copy of a problem mark, Dart's `problem` logger).
+    pub(crate) fn diag_local(&mut self, line: &str) {
+        self.diag_line(line, false);
+    }
+
+    fn diag_line(&mut self, line: &str, upload: bool) -> String {
         let secrets = self.diag_secrets();
-        self.diag_ring.push(line, &secrets);
+        let clean = self.diag_ring.push(line, &secrets);
+        self.diag_file.write_line(&clean);
+        if upload && self.settings.share_diagnostics {
+            self.diag_uploader.add_line(diag::DiagLine {
+                t_ms: crate::sync::now_ms(),
+                level: "INFO".to_owned(),
+                logger: "app".to_owned(),
+                message: clean.clone(),
+            });
+        }
+        clean
     }
 
     /// Mark a problem (Ctrl+Shift+B / Help & about): a starred line
-    /// in the ring at this moment, with the optional note.
+    /// in the ring at this moment, with the optional note, plus a
+    /// session-log mark queued for the next upload (due at once;
+    /// marks go out even with sharing off).
     pub(crate) fn mark_problem(&mut self, note: &str, now: f64) {
         let note = note.trim();
         if note.is_empty() {
-            self.diag("*** PROBLEM MARKED ***");
+            self.diag_local("*** PROBLEM MARKED ***");
         } else {
-            self.diag(&format!("*** PROBLEM MARKED: {note} ***"));
+            self.diag_local(&format!("*** PROBLEM MARKED: {note} ***"));
         }
+        self.diag_uploader.mark_problem(note, crate::sync::now_ms());
+        self.diag_force_flush = true;
         self.show_toast_at(now, "Problem marked");
     }
 
+    /// The upload target: the dialled server (http form of the ws
+    /// address — this port dials plain wsockets), the member token
+    /// from the last welcome, and the clock offset.
+    fn diag_target(&self, now_ms: i64) -> Option<diag::DiagTarget> {
+        let side = self.sync.as_ref()?;
+        let params = side.conn.params()?;
+        let token = side.coord.own_token();
+        if token.is_empty() {
+            return None;
+        }
+        Some(diag::DiagTarget {
+            base: format!("http://{}:{}", params.host, params.port),
+            token: token.to_owned(),
+            offset_ms: side.coord.server_now_ms(now_ms) - now_ms,
+        })
+    }
+
+    /// Per-poll upload tick (10 s cadence, or forced by a mark).
+    /// Blocking HTTP on the poll thread with bounded timeouts —
+    /// Dart uploads async; flagged.
+    pub(crate) fn poll_diag_upload(
+        &mut self,
+        now_ms: i64,
+        poster: &mut dyn FnMut(&str, &[u8]) -> bool,
+    ) -> bool {
+        self.diag_uploader.set_share(self.settings.share_diagnostics);
+        let force = std::mem::take(&mut self.diag_force_flush);
+        let target = self.diag_target(now_ms);
+        self.diag_uploader.tick(now_ms, force, target.as_ref(), poster)
+    }
+
+    /// Best-effort final flush on leave (Dart `DiagUploader.stop`).
+    pub(crate) fn flush_diag_now(&mut self) {
+        if self.sync.is_none() {
+            return;
+        }
+        let now_ms = crate::sync::now_ms();
+        self.diag_uploader.set_share(self.settings.share_diagnostics);
+        let target = self.diag_target(now_ms);
+        self.diag_uploader
+            .flush(now_ms, target.as_ref(), &mut |url, body| diag::post_diag(url, body));
+    }
+
     /// The Copy-diagnostics text (Dart `diagnosticsText`, app_log.dart):
-    /// versions, then the recent ring, redacted as a whole. The
-    /// server-session-log half and on-disk log files are the 8b
-    /// diagnostics depth (flagged in the slice report).
+    /// versions, then the recent ring and the log file's tail (256 KiB),
+    /// redacted as a whole.
     pub(crate) fn diagnostics_text(&self) -> String {
         let os = if cfg!(target_os = "linux") {
             "linux"
@@ -3349,10 +3430,16 @@ impl State {
             .dir()
             .map(|d| d.to_string_lossy().into_owned())
             .unwrap_or_else(|| "none (console only)".to_owned());
+        let ring = self.diag_ring.text();
+        let tail = self.diag_file.tail(256 * 1024);
+        let tail_part = if tail.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\n--- log file (tail) ---\n{tail}")
+        };
         let mut text = format!(
-            "Starsync {}\nOS: {os}\nmpv: {mpv}\nyt-dlp: {ytdlp}\nLog: {log_dir}\n--- recent log ---\n{}",
+            "Starsync {}\nOS: {os}\nmpv: {mpv}\nyt-dlp: {ytdlp}\nLog: {log_dir}\n--- recent log ---\n{ring}{tail_part}",
             crate::sync::APP_VERSION,
-            self.diag_ring.text()
         );
         text = diag::scrub_secrets(&text, &self.diag_secrets());
         diag::redact_log(&text)

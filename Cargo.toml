@@ -28,6 +28,9 @@ which = "8.0.7"
 # mirroring Dart thumbnails.dart's thumbnailKey.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 sha1 = "0.11"
+# Diagnostics session-log upload: gzip of each POST /l batch
+# (PROTOCOL "Diagnostics"; already transitive, now direct).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [profile.dev]
 debug = "line-tables-only"

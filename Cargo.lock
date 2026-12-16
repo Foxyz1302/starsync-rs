@@ -2466,6 +2466,7 @@ dependencies = [
 name = "starsync"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "image",
  "leaf-pasteboard",
  "leaf-ui",

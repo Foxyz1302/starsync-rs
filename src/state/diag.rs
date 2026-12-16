@@ -420,17 +420,18 @@ impl DiagRing {
         Self::default()
     }
 
-    pub fn push(&mut self, line: &str, secrets: &[String]) {
+    pub fn push(&mut self, line: &str, secrets: &[String]) -> String {
         let clean = scrub_secrets(&redact_log(line), secrets);
         let clean = clean.trim_end_matches(['\n', '\r']).to_owned();
         self.bytes += clean.len() + 1;
-        self.lines.push_back(clean);
+        self.lines.push_back(clean.clone());
         while self.lines.len() > Self::MAX_LINES || self.bytes > Self::MAX_BYTES {
             match self.lines.pop_front() {
                 Some(old) => self.bytes = self.bytes.saturating_sub(old.len() + 1),
                 None => break,
             }
         }
+        clean
     }
 
     pub fn text(&self) -> String {
@@ -450,6 +451,401 @@ impl DiagRing {
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
+    }
+}
+
+// -- on-disk log file ----------------------------------------------------
+
+/// The app's own log file (`<data dir>/logs/starsync.log`): every
+/// ring line is appended (already redacted). Simple rotation vs
+/// Dart's day+size rotating files (`LogFiles`, logging.dart): past
+/// 1 MiB the file rotates to `starsync.log.1` and starts fresh —
+/// bounded, no date handling (flagged deviation; Dart keeps 7 days
+/// / 100 MiB across day files).
+#[derive(Debug)]
+pub struct DiagFile {
+    path: Option<std::path::PathBuf>,
+    size: u64,
+}
+
+/// Rotate past this size.
+pub const DIAG_FILE_MAX_BYTES: u64 = 1024 * 1024;
+
+impl DiagFile {
+    pub fn none() -> Self {
+        Self { path: None, size: 0 }
+    }
+
+    /// Open (creating the parent dir); failures leave logging to
+    /// the ring/console only, like Dart's `startLogFiles` fallback.
+    pub fn open(path: std::path::PathBuf) -> Self {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        Self { path: Some(path), size }
+    }
+
+    pub fn path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
+
+    /// Append one clean line; rotates first past the cap. Errors
+    /// are swallowed (a full disk must not take the app down).
+    pub fn write_line(&mut self, line: &str) {
+        let Some(path) = self.path.clone() else { return };
+        if self.size > DIAG_FILE_MAX_BYTES {
+            let rotated = rotated_path(&path);
+            let _ = std::fs::remove_file(&rotated);
+            if std::fs::rename(&path, &rotated).is_ok() {
+                self.size = 0;
+            }
+        }
+        use std::io::Write as _;
+        let mut text = String::with_capacity(line.len() + 1);
+        text.push_str(line);
+        text.push('\n');
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            if file.write_all(text.as_bytes()).is_ok() {
+                self.size += text.len() as u64;
+            }
+        }
+    }
+
+    /// The last `max_bytes` of the file (bounded read from the
+    /// tail; lossy UTF-8). Empty when there is no file.
+    pub fn tail(&self, max_bytes: usize) -> String {
+        let Some(path) = &self.path else { return String::new() };
+        let Ok(mut file) = std::fs::File::open(path) else { return String::new() };
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len > max_bytes as u64 {
+            let _ = file.seek(SeekFrom::End(-(max_bytes as i64)));
+        }
+        let mut bytes = Vec::new();
+        let _ = file.take(max_bytes as u64).read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+fn rotated_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".1");
+    std::path::PathBuf::from(name)
+}
+
+// -- session-log upload (DiagUploader) -----------------------------------
+
+/// One log record of this member (Dart `DiagLine`,
+/// diag_share.dart:19-41): `t` epoch ms (local clock while it
+/// waits, the server's on the wire), level name, logger, redacted
+/// message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiagLine {
+    pub t_ms: i64,
+    pub level: String,
+    pub logger: String,
+    pub message: String,
+}
+
+impl DiagLine {
+    /// Roughly its bytes in a batch.
+    pub fn size(&self) -> usize {
+        self.message.len() + self.logger.len() + self.level.len() + 32
+    }
+
+    fn to_json(&self, offset_ms: i64) -> serde_json::Value {
+        serde_json::json!({
+            "t": self.t_ms + offset_ms,
+            "l": self.level,
+            "n": self.logger,
+            "m": self.message,
+        })
+    }
+}
+
+/// A "Mark a problem" (Dart `DiagMark`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiagMark {
+    pub t_ms: i64,
+    pub note: String,
+}
+
+impl DiagMark {
+    fn to_json(&self, offset_ms: i64) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        map.insert("t".to_owned(), serde_json::json!(self.t_ms + offset_ms));
+        if !self.note.is_empty() {
+            map.insert("note".to_owned(), serde_json::json!(self.note));
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
+/// Where batches go: the server's base URL (`http://host:port`),
+/// this member's token, and the server's clock minus the local one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiagTarget {
+    pub base: String,
+    pub token: String,
+    pub offset_ms: i64,
+}
+
+impl DiagTarget {
+    pub fn post_url(&self) -> String {
+        format!("{}/l/default/{}", self.base.trim_end_matches('/'), self.token)
+    }
+}
+
+/// Gzip of the batch JSON (PROTOCOL "Diagnostics").
+pub fn gzip_batch(value: &serde_json::Value) -> Vec<u8> {
+    use std::io::Write as _;
+    let text = value.to_string();
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let _ = encoder.write_all(text.as_bytes());
+    encoder.finish().unwrap_or_default()
+}
+
+/// Gunzip a captured batch (tests).
+pub fn gunzip_batch(bytes: &[u8]) -> String {
+    use std::io::Read as _;
+    let mut decoder = flate2::read::GzDecoder::new(bytes);
+    let mut out = String::new();
+    let _ = decoder.take(4 * 1024 * 1024).read_to_string(&mut out);
+    out
+}
+
+/// The app's side of diagnostics sharing (Dart `DiagUploader`,
+/// diag_share.dart:171-420): lines wait (buffer-capped, oldest
+/// dropped+counted) while in a session and go out every 10 s and
+/// on leave; with sharing off nothing is kept but one batch saying
+/// so per connection; problem marks go either way.
+#[derive(Debug)]
+pub struct DiagUploader {
+    version: String,
+    lines: std::collections::VecDeque<DiagLine>,
+    size: usize,
+    dropped: i64,
+    marks: Vec<DiagMark>,
+    share: bool,
+    told_off: Option<String>,
+    last_attempt_ms: Option<i64>,
+}
+
+impl DiagUploader {
+    pub fn new(version: String) -> Self {
+        Self {
+            version,
+            lines: std::collections::VecDeque::new(),
+            size: 0,
+            dropped: 0,
+            marks: Vec::new(),
+            share: true,
+            told_off: None,
+            last_attempt_ms: None,
+        }
+    }
+
+    pub fn pending(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn share(&self) -> bool {
+        self.share
+    }
+
+    /// Share the log lines (Settings); off drops what waits
+    /// (Dart's `share` setter).
+    pub fn set_share(&mut self, on: bool) {
+        if on == self.share {
+            return;
+        }
+        self.share = on;
+        if !on {
+            self.lines.clear();
+            self.size = 0;
+            self.dropped = 0;
+        }
+        self.told_off = None;
+    }
+
+    /// Keep [line] (local clock) for the next batch. With sharing
+    /// off nothing is kept (Dart `_onRecord`'s gate).
+    pub fn add_line(&mut self, line: DiagLine) {
+        if !self.share {
+            return;
+        }
+        self.size += line.size();
+        self.lines.push_back(line);
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        while self.size > starsync_core::constants::DIAG_BUFFER_BYTES as usize && !self.lines.is_empty() {
+            let old = self.lines.pop_front().expect("non-empty");
+            self.size = self.size.saturating_sub(old.size());
+            self.dropped += 1;
+        }
+    }
+
+    /// "Mark a problem": clean the note (one line, cut to 200 chars,
+    /// control runs to spaces — Dart `markProblem`) and queue it.
+    /// Returns the cleaned note.
+    pub fn mark_problem(&mut self, note: &str, now_ms: i64) -> String {
+        let mut clean = String::with_capacity(note.len());
+        let mut last_was_space = false;
+        for ch in note.chars() {
+            let ch = if (ch as u32) < 0x20 || (ch as u32) == 0x7f { ' ' } else { ch };
+            if ch == ' ' && last_was_space {
+                continue;
+            }
+            last_was_space = ch == ' ';
+            clean.push(ch);
+        }
+        let clean = clean.trim().to_owned();
+        let clean: String = clean.chars().take(starsync_core::constants::MAX_PROBLEM_NOTE_LENGTH as usize).collect();
+        self.marks.push(DiagMark { t_ms: now_ms, note: redact_log(&clean) });
+        clean
+    }
+
+    fn batch_json(
+        &self,
+        target: &DiagTarget,
+        lines: &[DiagLine],
+        dropped: i64,
+        marks: &[DiagMark],
+        share: bool,
+    ) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        if !self.version.is_empty() {
+            map.insert("v".to_owned(), serde_json::json!(self.version));
+        }
+        if !share {
+            map.insert("share".to_owned(), serde_json::json!(false));
+        }
+        if !lines.is_empty() {
+            map.insert(
+                "lines".to_owned(),
+                serde_json::Value::Array(lines.iter().map(|l| l.to_json(target.offset_ms)).collect()),
+            );
+        }
+        if dropped > 0 {
+            map.insert("dropped".to_owned(), serde_json::json!(dropped));
+        }
+        if !marks.is_empty() {
+            map.insert(
+                "marks".to_owned(),
+                serde_json::Value::Array(marks.iter().map(|m| m.to_json(target.offset_ms)).collect()),
+            );
+        }
+        serde_json::Value::Object(map)
+    }
+
+    /// The ticker: sends when the interval has passed (or `force`
+    /// — a fresh mark or the leave flush makes it due at once).
+    pub fn tick(
+        &mut self,
+        now_ms: i64,
+        force: bool,
+        target: Option<&DiagTarget>,
+        poster: &mut dyn FnMut(&str, &[u8]) -> bool,
+    ) -> bool {
+        if !force {
+            if let Some(last) = self.last_attempt_ms {
+                if now_ms - last < starsync_core::constants::DIAG_INTERVAL_SECS * 1000 {
+                    return false;
+                }
+            }
+        }
+        self.flush(now_ms, target, poster)
+    }
+
+    /// Send what waits (Dart `flush`): true when the server took
+    /// all of it (or there was nothing to send). `poster` returns
+    /// whether the server accepted the batch (204/200/413; 429 and
+    /// errors keep the batch for the next attempt).
+    pub fn flush(
+        &mut self,
+        now_ms: i64,
+        target: Option<&DiagTarget>,
+        poster: &mut dyn FnMut(&str, &[u8]) -> bool,
+    ) -> bool {
+        let Some(target) = target else { return false };
+        self.last_attempt_ms = Some(now_ms);
+        let url = target.post_url();
+        let offset = target.offset_ms;
+        if !self.share {
+            if self.told_off.as_deref() == Some(target.token.as_str()) && self.marks.is_empty() {
+                return true;
+            }
+            let marks: Vec<DiagMark> = std::mem::take(&mut self.marks);
+            let batch = self.batch_json(target, &[], 0, &marks, false);
+            let ok = poster(&url, &gzip_batch(&batch));
+            if ok {
+                self.told_off = Some(target.token.clone());
+            } else {
+                let mut restored: Vec<DiagMark> =
+                    marks.iter().map(|m| DiagMark { t_ms: m.t_ms, note: m.note.clone() }).collect();
+                restored.extend(self.marks.drain(..));
+                self.marks = restored;
+                let _ = offset;
+            }
+            return ok;
+        }
+        // A few batches at most per flush; the rest goes next time.
+        for _ in 0..8 {
+            if self.lines.is_empty() && self.marks.is_empty() && self.dropped == 0 {
+                break;
+            }
+            let mut taken: Vec<DiagLine> = Vec::new();
+            let mut bytes = 0usize;
+            while let Some(first) = self.lines.front() {
+                if !taken.is_empty() && bytes + first.size() > starsync_core::constants::DIAG_BATCH_BYTES as usize {
+                    break;
+                }
+                let line = self.lines.pop_front().expect("front checked");
+                bytes += line.size();
+                taken.push(line);
+            }
+            self.size = self.size.saturating_sub(bytes);
+            let dropped = self.dropped;
+            self.dropped = 0;
+            let marks: Vec<DiagMark> = std::mem::take(&mut self.marks);
+            let batch = self.batch_json(target, &taken, dropped, &marks, true);
+            if !poster(&url, &gzip_batch(&batch)) {
+                // Back in front, in order; the cap applies again.
+                for line in taken.into_iter().rev() {
+                    self.size += line.size();
+                    self.lines.push_front(line);
+                }
+                self.dropped += dropped;
+                let mut restored = marks;
+                restored.extend(self.marks.drain(..));
+                self.marks = restored;
+                self.trim();
+                return false;
+            }
+        }
+        self.lines.is_empty()
+    }
+}
+
+/// POST one gzipped batch (blocking ureq, bounded timeouts):
+/// true on 204/200/413 (Dart `_post`; 413 drops the batch, 429
+/// keeps it for the next attempt — the caller's poster contract).
+pub fn post_diag(url: &str, body: &[u8]) -> bool {
+    let agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(2)))
+        .timeout_send_request(Some(std::time::Duration::from_secs(2)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(2)))
+        .timeout_recv_body(Some(std::time::Duration::from_secs(2)))
+        .http_status_as_error(false)
+        .user_agent("Starsync/0.1")
+        .build()
+        .new_agent();
+    match agent.post(url).header("content-type", "application/gzip").send(body) {
+        Ok(resp) => matches!(resp.status().as_u16(), 204 | 200 | 413),
+        Err(_) => false,
     }
 }
 
@@ -504,6 +900,128 @@ mod tests {
     fn scrub_secrets_literals() {
         let out = scrub_secrets("the pw is hunter2secret ok", &["hunter2secret".to_owned(), "x".to_owned()]);
         assert_eq!(out, "the pw is *** ok");
+    }
+
+    fn line(t: i64, msg: &str) -> DiagLine {
+        DiagLine { t_ms: t, level: "INFO".to_owned(), logger: "app".to_owned(), message: msg.to_owned() }
+    }
+
+    fn target() -> DiagTarget {
+        DiagTarget { base: "http://127.0.0.1:9".to_owned(), token: "tok123".to_owned(), offset_ms: 500 }
+    }
+
+    #[test]
+    fn uploader_flushes_gzip_batch_with_offset_and_marks() {
+        let mut up = DiagUploader::new("Starsync 0.1.0-rune on linux".to_owned());
+        up.add_line(line(1000, "first"));
+        up.add_line(line(2000, "second"));
+        let cleaned = up.mark_problem("the  glitch\tnow", 3000);
+        assert_eq!(cleaned, "the glitch now");
+        let mut captured: Vec<(String, Vec<u8>)> = Vec::new();
+        let ok = up.flush(10_000, Some(&target()), &mut |url, body| {
+            captured.push((url.to_owned(), body.to_vec()));
+            true
+        });
+        assert!(ok && up.pending() == 0);
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, "http://127.0.0.1:9/l/default/tok123");
+        let json: serde_json::Value = serde_json::from_str(&gunzip_batch(&captured[0].1)).unwrap();
+        assert_eq!(json["v"], "Starsync 0.1.0-rune on linux");
+        assert!(json.get("share").is_none(), "share omitted when true: {json}");
+        assert_eq!(json["lines"][0]["t"], 1500, "server clock via offset");
+        assert_eq!(json["lines"][1]["m"], "second");
+        assert_eq!(json["marks"][0]["t"], 3500);
+        assert_eq!(json["marks"][0]["note"], "the glitch now");
+        assert!(json.get("dropped").is_none());
+    }
+
+    #[test]
+    fn uploader_keeps_batch_on_refusal_and_retries() {
+        let mut up = DiagUploader::new("v".to_owned());
+        up.add_line(line(1, "kept"));
+        let mut calls = 0;
+        let ok = up.flush(1000, Some(&target()), &mut |_, _| {
+            calls += 1;
+            false
+        });
+        assert!(!ok && up.pending() == 1, "429 keeps the batch");
+        let ok = up.flush(2000, Some(&target()), &mut |_, _| true);
+        assert!(ok && up.pending() == 0, "retry drains");
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn uploader_share_off_sends_one_notice_then_marks_only() {
+        let mut up = DiagUploader::new("v".to_owned());
+        up.set_share(false);
+        up.add_line(line(1, "never sent"));
+        let mut bodies: Vec<String> = Vec::new();
+        assert!(up.flush(1000, Some(&target()), &mut |_: &str, body: &[u8]| {
+            bodies.push(gunzip_batch(body));
+            true
+        }));
+        assert_eq!(bodies.len(), 1);
+        let first: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(first["share"], false);
+        assert!(first.get("lines").is_none());
+        // Told once per token: a quiet flush posts nothing.
+        assert!(up.flush(2000, Some(&target()), &mut |_: &str, body: &[u8]| {
+            bodies.push(gunzip_batch(body));
+            true
+        }));
+        assert_eq!(bodies.len(), 1, "told-off is not repeated");
+        // A mark still goes out (share:false, marks only).
+        up.mark_problem("bad", 3000);
+        assert!(up.flush(4000, Some(&target()), &mut |_: &str, body: &[u8]| {
+            bodies.push(gunzip_batch(body));
+            true
+        }));
+        assert_eq!(bodies.len(), 2);
+        let second: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert_eq!(second["share"], false);
+        assert_eq!(second["marks"][0]["note"], "bad");
+        assert!(up.pending() == 0);
+    }
+
+    #[test]
+    fn uploader_drops_oldest_past_buffer_and_counts() {
+        let mut up = DiagUploader::new("v".to_owned());
+        let big = "x".repeat(300 * 1024);
+        for i in 0..10 {
+            up.add_line(DiagLine { t_ms: i, level: "INFO".to_owned(), logger: "app".to_owned(), message: big.clone() });
+        }
+        let mut dropped_seen = 0i64;
+        let mut total_lines = 0usize;
+        let mut poster = |_: &str, body: &[u8]| {
+            let json: serde_json::Value = serde_json::from_str(&gunzip_batch(body)).unwrap();
+            dropped_seen += json.get("dropped").and_then(|d| d.as_i64()).unwrap_or(0);
+            total_lines += json.get("lines").map(|l| l.as_array().unwrap().len()).unwrap_or(0);
+            true
+        };
+        assert!(up.flush(1000, Some(&target()), &mut poster));
+        assert!(dropped_seen > 0, "overflow counted: {dropped_seen}");
+        assert_eq!(dropped_seen + total_lines as i64, 10, "every line sent or counted");
+    }
+
+    #[test]
+    fn diag_file_rotates_past_cap_and_tails_bounded() {
+        let dir = std::env::temp_dir().join(format!("starsync-diagfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("logs").join("starsync.log");
+        let mut file = DiagFile::open(path.clone());
+        let chunk = "y".repeat(600);
+        for _ in 0..2200 {
+            file.write_line(&chunk);
+        }
+        file.write_line("the last line");
+        let rotated = rotated_path(&path);
+        assert!(rotated.exists(), "rotated file kept");
+        let current = std::fs::metadata(&path).unwrap().len();
+        assert!(current <= DIAG_FILE_MAX_BYTES + 2000, "current file bounded: {current}");
+        let tail = file.tail(1000);
+        assert!(tail.len() <= 1000, "tail bounded: {}", tail.len());
+        assert!(tail.contains("the last line"), "tail keeps the newest");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

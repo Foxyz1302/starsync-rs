@@ -155,6 +155,10 @@ fn setup(s: &mut State, waker: Waker) {
     s.image_cache = Some(rune::ImageCache::new(waker.clone()));
     s.audio_flag = audio;
     s.settings = state::ConnectSettings::load_default();
+    if let Some(dir) = s.settings.dir() {
+        s.diag_file =
+            state::diag::DiagFile::open(dir.join("logs").join("starsync.log"));
+    }
     // Settings take effect at start: the video volume begins at the
     // stored one, Space holds use the stored timings, the hwdec /
     // config drafts start from the stored texts, and the env profile
@@ -296,6 +300,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // AFK watch: visibility safety net + the 1 s tick (Dart's
     // coordinator ticker).
     if s.poll_afk(now, tx) {
+        changed = true;
+    }
+    // Session-log upload tick (10 s; marks force it sooner).
+    if s.poll_diag_upload(sync::now_ms(), &mut |url, body| state::diag::post_diag(url, body)) {
         changed = true;
     }
     if s.update_transport_visibility(now) {
@@ -4048,6 +4056,68 @@ mod tests {
         frames(&mut rt, 3);
         assert!(rec.sent().contains(&ClientMsg::Bye), "leave sent bye: {:?}", rec.sent());
         assert!(rt.state.sync.is_none());
+    }
+
+    #[test]
+    fn diag_upload_posts_gzip_batch_to_loopback_stub() {
+        use std::io::{Read as _, Write as _};
+        // One-shot HTTP stub: capture the request, answer 204.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel::<(String, Vec<u8>)>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut raw: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "stub got no request bytes");
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                .unwrap();
+            while raw.len() < header_end + len {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "stub body truncated");
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+            let _ = stream.flush();
+            tx.send((head, raw[header_end..header_end + len].to_vec())).unwrap();
+        });
+
+        let mut s = State::default();
+        s.settings.share_diagnostics = true;
+        s.diag("connecting with password=hunter2secret");
+        s.diag_uploader.mark_problem("the glitch", sync::now_ms());
+        let target = state::diag::DiagTarget {
+            base: format!("http://127.0.0.1:{port}"),
+            token: "tok123".to_owned(),
+            offset_ms: 0,
+        };
+        let now = sync::now_ms();
+        let ok = s
+            .diag_uploader
+            .flush(now, Some(&target), &mut |url, body| state::diag::post_diag(url, body));
+        assert!(ok, "stub accepted the batch");
+        let (head, body) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        server.join().unwrap();
+        assert!(head.starts_with("POST /l/default/tok123"), "request line: {head}");
+        assert!(head.to_ascii_lowercase().contains("content-type: application/gzip"), "gzip content type: {head}");
+        let json: serde_json::Value =
+            serde_json::from_str(&state::diag::gunzip_batch(&body)).expect("gzip of JSON");
+        let message = json["lines"][0]["m"].as_str().unwrap();
+        assert!(message.contains("password=***"), "redacted on the wire: {message}");
+        assert!(!message.contains("hunter2secret"), "secret never sent: {message}");
+        assert_eq!(json["marks"][0]["note"], "the glitch");
+        assert!(json["v"].as_str().unwrap().starts_with("Starsync "), "version sent: {json}");
     }
 
     #[test]
