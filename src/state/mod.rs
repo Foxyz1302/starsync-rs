@@ -11,9 +11,10 @@ use starsync_core::{ClientMsg, InviteLink};
 
 use starsync_core::{Presence, SpaceAction, SpaceGesture};
 
+use crate::media::MediaOpener;
 use crate::sync::coordinator::Coordinator;
 use crate::sync::link::Link;
-use crate::sync::session_sink::SessionSink;
+use crate::sync::session_sink::{RealBackend, SessionSink};
 use crate::sync::{ConnIntent, Connection, ConnectParams, IdentityStore};
 
 pub(crate) mod settings;
@@ -32,6 +33,8 @@ pub(crate) struct SyncSide {
     pub(crate) coord: Coordinator,
     pub(crate) waker: Waker,
     pub(crate) audio: bool,
+    /// Page-link resolution (yt-dlp subprocess; tests inject a fake).
+    pub(crate) opener: Box<dyn MediaOpener>,
 }
 
 pub(crate) struct State {
@@ -66,6 +69,9 @@ pub(crate) struct State {
     pub(crate) identity: Option<IdentityStore>,
     /// Test seam: the link the next connect uses instead of a `WsLink`.
     pub(crate) inject_link: Option<Box<dyn Link>>,
+    /// Test seam: the opener the next connect uses instead of the
+    /// yt-dlp subprocess resolver.
+    pub(crate) inject_opener: Option<Box<dyn MediaOpener>>,
     pub(crate) settings: ConnectSettings,
     pub(crate) home_address: TextEdit,
     pub(crate) home_password: TextEdit,
@@ -125,6 +131,7 @@ impl Default for State {
             audio_flag: true,
             identity: None,
             inject_link: None,
+            inject_opener: None,
             settings: ConnectSettings::ephemeral(),
             home_address: TextEdit::new(""),
             home_password: TextEdit::new(""),
@@ -226,12 +233,17 @@ impl State {
             .take()
             .unwrap_or_else(IdentityStore::ephemeral);
         let audio = self.audio_flag;
+        let opener: Box<dyn MediaOpener> = match self.inject_opener.take() {
+            Some(opener) => opener,
+            None => Box::new(crate::media::YtDlpResolver::new(waker.clone())),
+        };
         let mut side = SyncSide {
             link,
             conn: Connection::new(params, identity),
             coord: Coordinator::new(),
             waker,
             audio,
+            opener,
         };
         let now = crate::sync::now_ms();
         for intent in side.conn.begin(now) {
@@ -532,8 +544,13 @@ impl State {
                     (self.video_size.0 * scale).round().max(0.0) as u32,
                     (self.video_size.1 * scale).round().max(0.0) as u32,
                 );
-                let mut sink =
-                    SessionSink::new(&mut slot, side.waker.clone(), target, side.audio);
+                let backend = RealBackend {
+                    session: &mut slot,
+                    target,
+                    waker: side.waker.clone(),
+                    audio: side.audio,
+                };
+                let mut sink = SessionSink::new(backend, &mut *side.opener);
                 let now = crate::sync::now_ms();
                 side.coord.user_seek(position, now, &mut sink)
             };

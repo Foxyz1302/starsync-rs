@@ -17,6 +17,7 @@ mpv-session = { path = "shared/mpv-session" }
 starsync-core = { path = "core" }
 serde_json = "1"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+which = "8.0.7"
 
 [profile.dev]
 debug = "line-tables-only"
