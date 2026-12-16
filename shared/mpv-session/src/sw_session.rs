@@ -288,6 +288,34 @@ impl SwSession {
         self.muted
     }
 
+    /// Select the audio track by mpv id (`aid`).
+    pub fn set_audio_track(&mut self, aid: i64) {
+        let _ = self.engine.set_property("aid", aid);
+    }
+
+    /// Select the subtitle track by mpv id (`sid`); `None` turns
+    /// subtitles off.
+    pub fn set_subtitle_track(&mut self, sid: Option<i64>) {
+        match sid {
+            Some(id) => {
+                let _ = self.engine.set_property("sid", id);
+            }
+            None => {
+                let _ = self.engine.set_property("sid", "no");
+            }
+        }
+    }
+
+    /// The currently selected mpv track ids (`aid`, `sid`); `None`
+    /// where mpv reports none/off (or the property is unreadable,
+    /// e.g. `sid=no`).
+    pub fn current_track_ids(&self) -> (Option<i64>, Option<i64>) {
+        (
+            self.engine.get_property::<i64>("aid").ok(),
+            self.engine.get_property::<i64>("sid").ok(),
+        )
+    }
+
     pub fn position(&self) -> Option<f64> {
         self.engine
             .get_property::<f64>("time-pos")

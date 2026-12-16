@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+mod jellyfin;
 mod media;
 mod state;
 mod sync;
@@ -157,6 +158,19 @@ fn setup(s: &mut State, waker: Waker) {
         .filter(|v| !v.trim().is_empty());
     s.prefill_from_settings();
     s.identity = Some(IdentityStore::load_default());
+    // Jellyfin (spike wiring like the env auto-join): load linked
+    // accounts + track prefs, start the worker, validate stored
+    // tokens and authenticate any STARSYNC_JELLYFIN env entries.
+    // The sign-in UI lands with the library-shell slice.
+    s.jellyfin_accounts = Some(std::sync::Arc::new(std::sync::Mutex::new(
+        jellyfin::AccountsStore::load_default(),
+    )));
+    s.jellyfin_prefs = Some(std::sync::Arc::new(std::sync::Mutex::new(
+        jellyfin::TrackPrefsStore::load_default(),
+    )));
+    let jellyfin_service = jellyfin::JellyfinService::new(waker.clone());
+    s.jellyfin_service = Some(jellyfin_service.clone());
+    s.seed_jellyfin_env(&jellyfin_service);
     if let Some(source) = plan.clip.clone() {
         let target = fit_render_size((1280, 720), None);
         eprintln!(
@@ -197,6 +211,9 @@ fn setup(s: &mut State, waker: Waker) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     let mut status_dirty = false;
+    // Jellyfin auth outcomes land whether or not a sync session is
+    // up (env seeding/validate run from startup).
+    s.poll_jellyfin_auth();
     // Space hold: tick the gesture on the frame clock so a hold fires
     // BRB / continue-without without waiting for a key event.
     if s.space.down() {
@@ -283,14 +300,23 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 waker,
                 audio,
                 opener,
+                jellyfin,
             } = s.sync.as_mut().expect("checked above");
+            // The account picture feeds the viewer plan's
+            // ownJellyfin predicate, caps.jellyfin at the next dial
+            // and report.jf's linked set (refreshed each drain).
+            if let Some(store) = &s.jellyfin_accounts {
+                let store = store.lock().unwrap_or_else(|e| e.into_inner());
+                coord.set_jellyfin_servers(store.linked_server_ids());
+                conn.set_jellyfin_capability(store.has_usable_account());
+            }
             let backend = RealBackend {
                 session: &mut session_slot,
                 target,
                 waker: waker.clone(),
                 audio: *audio,
             };
-            let mut sink = SessionSink::new(backend, &mut **opener);
+            let mut sink = SessionSink::new(backend, &mut **opener, jellyfin.as_mut());
             // The dialled endpoint feeds the viewer plan (/m/, /j/,
             // /r/ URLs) and the sink's own-server page exclusion; the
             // token half arrives with each welcome in the coordinator.
@@ -331,6 +357,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // channel; its events ride the status note.
         s.put_up_file_if_ready();
         s.poll_link_probes();
+        s.poll_jellyfin_link();
         s.drain_source_actions();
         s.poll_source_events();
         tx.wake_after(Duration::from_millis(250));
@@ -569,6 +596,7 @@ mod tests {
             waker,
             audio: false,
             opener: Box::new(media::FakeOpener::new()),
+            jellyfin: None,
         };
         side.conn.begin(0);
         s.sync = Some(side);
@@ -780,6 +808,7 @@ mod tests {
             waker: waker.clone(),
             audio: false,
             opener: Box::new(media::FakeOpener::new()),
+            jellyfin: None,
         };
         side.conn.begin(0);
         let welcome = starsync_core::ServerMsg::Welcome(WelcomeMessage {
@@ -1292,5 +1321,202 @@ mod tests {
             "live went direct: {:?}",
             rec.sent()
         );
+    }
+
+    // -- Jellyfin link swaps + env-seeded auth ---------------------------
+
+    const JF_SID: &str = "a3c3646f1fc722c7a34e0e47e5450b05";
+    const JF_ITEM: &str = "a43e1cfa5013da4ea9323c2ebdc22c3c";
+
+    #[test]
+    fn jellyfin_link_with_server_id_goes_up_as_ref_not_url() {
+        // Dart mediaForLink: a recognised Jellyfin link with its
+        // ServerId in the URL becomes a ref swap (relayed by this
+        // member), never the URL — even with others present (the
+        // through-me probe would run for a plain link).
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.state.swap_url_text = rune::TextEdit::new(&format!(
+            "https://jelly.example.com/web/#/details?id={JF_ITEM}&serverId={JF_SID}"
+        ));
+        rt.state.submit_swap();
+        frames(&mut rt, 4);
+        let sent = rec.sent();
+        let swap = sent
+            .iter()
+            .find_map(|m| match m {
+                ClientMsg::Swap(s) if s.media.jellyfin.is_some() => Some(s),
+                _ => None,
+            })
+            .expect("jellyfin ref swap sent");
+        let ref_ = swap.media.jellyfin.as_ref().unwrap();
+        assert_eq!(ref_.server_id, JF_SID);
+        assert_eq!(ref_.item_id, JF_ITEM);
+        assert_eq!(swap.media.url, None, "the link itself never goes up");
+        assert!(swap.media.relay.is_some(), "relayed by this member");
+        assert!(
+            !sent.iter().any(|m| matches!(m, ClientMsg::Swap(s) if s.media.url.is_some())),
+            "no plain-link swap: {sent:?}"
+        );
+    }
+
+    /// One-route loopback stub for the probe/auth tests: answers
+    /// every request with [status]/[payload], recording heads.
+    fn jf_test_stub(status: u16, payload: &'static str) -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        use std::io::{BufRead, BufReader, Read as _, Write as _};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = std::sync::Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut head = String::new();
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let done = line == "\r\n" || line == "\n";
+                                    head.push_str(&line);
+                                    if done {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let mut length = 0usize;
+                        for line in head.lines() {
+                            if line.to_ascii_lowercase().starts_with("content-length:") {
+                                length = line.split(':').nth(1).unwrap_or("0").trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut body = vec![0u8; length.min(1 << 16)];
+                        if !body.is_empty() {
+                            let _ = reader.read_exact(&mut body);
+                        }
+                        let response = format!(
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{addr}"), stop)
+    }
+
+    #[test]
+    fn jellyfin_link_without_server_id_probes_public_info() {
+        // Dart mediaForLink: no ServerId in the link -> probe
+        // /System/Info/Public on the link's host (6 s timeout),
+        // then swap as a ref with the probed id.
+        use starsync_core::ClientMsg;
+        let (base, stop) = jf_test_stub(
+            200,
+            "{\"Id\":\"a3c3646f1fc722c7a34e0e47e5450b05\",\"ServerName\":\"Example Server\",\"Version\":\"10.11.11\"}",
+        );
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        rt.state.jellyfin_service = Some(jellyfin::JellyfinService::new(waker));
+        rt.state.swap_url_text = rune::TextEdit::new(&format!("{base}/web/#/details?id={JF_ITEM}"));
+        rt.state.submit_swap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline
+            && !rec.sent().iter().any(|m| matches!(m, ClientMsg::Swap(s) if s.media.jellyfin.is_some()))
+        {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let sent = rec.sent();
+        let swap = sent
+            .iter()
+            .find_map(|m| match m {
+                ClientMsg::Swap(s) if s.media.jellyfin.is_some() => Some(s),
+                _ => None,
+            })
+            .expect("ref swap after probe");
+        assert_eq!(swap.media.jellyfin.as_ref().unwrap().server_id, JF_SID);
+        assert_eq!(swap.media.jellyfin.as_ref().unwrap().item_id, JF_ITEM);
+        stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[test]
+    fn jellyfin_link_probe_failure_falls_through_to_plain_link() {
+        // Dart mediaForLink: a server that does not answer leaves
+        // the plain link swap in place.
+        use starsync_core::ClientMsg;
+        let (base, stop) = jf_test_stub(404, "");
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        rt.state.jellyfin_service = Some(jellyfin::JellyfinService::new(waker));
+        let url = format!("{base}/web/#/details?id={JF_ITEM}");
+        rt.state.swap_url_text = rune::TextEdit::new(&url);
+        rt.state.submit_swap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline && rt.state.probe_url.is_none() {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            rt.state.probe_url.as_deref(),
+            Some(url.as_str()),
+            "fell through to the through-me probe with the original URL"
+        );
+        assert!(
+            !rec.sent()
+                .iter()
+                .any(|m| matches!(m, ClientMsg::Swap(s) if s.media.jellyfin.is_some())),
+            "no ref swap on probe failure"
+        );
+        stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[test]
+    fn env_seeded_sign_in_stores_the_account() {
+        // The STARSYNC_JELLYFIN path minus the env read (env
+        // parsing is covered in accounts tests): authenticate on
+        // the worker, land the account in the store.
+        // One-route stub: the auth job's follow-up public-info
+        // probe gets the same body (its Id is absent, so the
+        // account keys off the auth result's ServerId).
+        let (base, stop) = jf_test_stub(
+            200,
+            "{\"User\":{\"Name\":\"alice\",\"ServerId\":\"srv-env\",\"Id\":\"u9\",\"Policy\":{\"IsAdministrator\":false}},\"AccessToken\":\"ENVTOK\",\"ServerId\":\"srv-env\"}",
+        );
+        let mut s = State::default();
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        let service = jellyfin::JellyfinService::new(waker);
+        s.jellyfin_service = Some(service.clone());
+        service.start_authenticate(1, &base, "alice", "pw", s.jellyfin_accounts.as_ref().unwrap().lock().unwrap().client_info());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline
+            && s.jellyfin_accounts.as_ref().unwrap().lock().unwrap().account("srv-env").is_none()
+        {
+            s.poll_jellyfin_auth();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let store = s.jellyfin_accounts.as_ref().unwrap().lock().unwrap();
+        let account = store.account("srv-env").expect("account stored");
+        assert_eq!(account.user_name, "alice");
+        assert_eq!(account.token, "ENVTOK");
+        assert!(store.own_jellyfin("srv-env"));
+        assert!(!format!("{store:?}").contains("ENVTOK"), "token never in Debug");
+        drop(store);
+        stop.store(true, std::sync::atomic::Ordering::Release);
     }
 }

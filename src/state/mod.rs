@@ -11,13 +11,34 @@ use starsync_core::{ClientMsg, InviteLink};
 
 use starsync_core::{Presence, SpaceAction, SpaceGesture};
 
+use crate::jellyfin::{
+    AccountSnap, AccountsStore, AuthEvent, JellyfinAccount, JellyfinService, PlayerSnapshot,
+    TrackPrefsStore, env_accounts,
+};
 use crate::media::relay_source::{RelaySourceHandle, ServeSpec, ServeTrack, SourceEvent};
 use crate::media::source::{HttpRangeSource, LocalFileSource};
 use crate::media::MediaOpener;
 use crate::sync::coordinator::{Coordinator, SourceAction};
 use crate::sync::link::Link;
-use crate::sync::session_sink::{RealBackend, SessionSink};
+use crate::sync::session_sink::{JellyfinPlayback, RealBackend, SessionSink};
 use crate::sync::{ConnIntent, Connection, ConnectParams, IdentityStore};
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Truncate an error for a log line (Dart `_short`,
+/// accounts.dart:371-374: strip the exception prefix, cap at 160
+/// chars with an ellipsis).
+fn short_error(message: &str) -> String {
+    let stripped = message.strip_prefix("JellyfinException: ").unwrap_or(message);
+    if stripped.chars().count() > 160 {
+        let cut: String = stripped.chars().take(160).collect();
+        format!("{cut}…")
+    } else {
+        stripped.to_owned()
+    }
+}
 
 pub(crate) mod settings;
 pub(crate) use settings::ConnectSettings;
@@ -37,6 +58,20 @@ pub(crate) struct SyncSide {
     pub(crate) audio: bool,
     /// Page-link resolution (yt-dlp subprocess; tests inject a fake).
     pub(crate) opener: Box<dyn MediaOpener>,
+    /// Jellyfin playback (own-account resolve + progress reports);
+    /// `None` until `setup` wires the service (tests, headless
+    /// `State::default`).
+    pub(crate) jellyfin: Option<JellyfinPlayback>,
+}
+
+/// A Jellyfin-link swap in flight (`mediaForLink`): probed for its
+/// ServerId and/or fetching its item title before the ref goes up.
+#[derive(Clone)]
+struct JfLinkPending {
+    generation: u64,
+    url: String,
+    link: starsync_core::JellyfinLink,
+    server_id: Option<String>,
 }
 
 pub(crate) struct State {
@@ -120,6 +155,20 @@ pub(crate) struct State {
     pub(crate) fullscreen: bool,
     /// Last fullscreen value actually applied via `Tx` (polled).
     pub(crate) fullscreen_applied: bool,
+    // -- jellyfin -----------------------------------------------------
+    /// Linked Jellyfin accounts (file-backed after `setup`;
+    /// ephemeral in `State::default`/tests).
+    pub(crate) jellyfin_accounts: Option<Arc<std::sync::Mutex<AccountsStore>>>,
+    /// The Jellyfin worker service (created in `setup`).
+    pub(crate) jellyfin_service: Option<JellyfinService>,
+    /// Per-viewer track carry-over store.
+    pub(crate) jellyfin_prefs: Option<Arc<std::sync::Mutex<TrackPrefsStore>>>,
+    /// Auth job counter (env seeding + startup validation).
+    pub(crate) jf_auth_seq: u64,
+    /// Jellyfin-link swap generation counter.
+    pub(crate) jf_link_seq: u64,
+    /// Jellyfin-link swap in flight, if any.
+    pub(crate) jf_link_pending: Option<JfLinkPending>,
 }
 
 impl Default for State {
@@ -174,6 +223,12 @@ impl Default for State {
             transport_visible: true,
             fullscreen: false,
             fullscreen_applied: false,
+            jellyfin_accounts: Some(Arc::new(std::sync::Mutex::new(AccountsStore::ephemeral()))),
+            jellyfin_service: None,
+            jellyfin_prefs: Some(Arc::new(std::sync::Mutex::new(TrackPrefsStore::ephemeral()))),
+            jf_auth_seq: 0,
+            jf_link_seq: 0,
+            jf_link_pending: None,
         }
     }
 }
@@ -274,6 +329,17 @@ fn serve_spec(
                 )),
             })
             .collect(),
+        // A pasted-link Jellyfin swap serves its link's bytes
+        // (Dart origin.link, session_media openJellyfin); a pick
+        // serves the resolved own stream, which this slice does
+        // not wire into a Start yet (see slice report).
+        MediaOrigin::Jellyfin { link, .. } => match link {
+            Some(url) => vec![ServeTrack {
+                kind: String::new(),
+                source: std::sync::Arc::new(HttpRangeSource::new(url.clone(), Vec::new())),
+            }],
+            None => Vec::new(),
+        },
     };
     ServeSpec {
         host: host.to_owned(),
@@ -328,6 +394,17 @@ impl State {
             Some(opener) => opener,
             None => Box::new(crate::media::YtDlpResolver::new(waker.clone())),
         };
+        let jellyfin = self.jellyfin_service.clone().map(|service| {
+            JellyfinPlayback::new(
+                service,
+                self.jellyfin_accounts
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(AccountsStore::ephemeral()))),
+                self.jellyfin_prefs
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(TrackPrefsStore::ephemeral()))),
+            )
+        });
         let mut side = SyncSide {
             link,
             conn: Connection::new(params, identity),
@@ -335,6 +412,7 @@ impl State {
             waker,
             audio,
             opener,
+            jellyfin,
         };
         let now = crate::sync::now_ms();
         for intent in side.conn.begin(now) {
@@ -411,6 +489,21 @@ impl State {
             self.local_clip_mode = false;
             return;
         };
+        // The Jellyfin reporter's Stopped goes out on leave (Dart
+        // stops it on swap/leave/close): enqueue it from the
+        // sampled position before the side drops.
+        if let Some(jf) = &mut side.jellyfin {
+            let (aid, sid) = self
+                .session
+                .as_ref()
+                .map_or((None, None), |s| s.current_track_ids());
+            jf.stop_for_leave(PlayerSnapshot {
+                position: self.position,
+                paused: self.paused,
+                aid,
+                sid,
+            });
+        }
         for msg in side.coord.leave() {
             side.link.send(&msg);
         }
@@ -646,7 +739,7 @@ impl State {
                     waker: side.waker.clone(),
                     audio: side.audio,
                 };
-                let mut sink = SessionSink::new(backend, &mut *side.opener);
+                let mut sink = SessionSink::new(backend, &mut *side.opener, side.jellyfin.as_mut());
                 let now = crate::sync::now_ms();
                 side.coord.user_seek(position, now, &mut sink)
             };
@@ -886,29 +979,312 @@ impl State {
     pub(crate) fn submit_swap(&mut self) {
         let url = self.swap_url_text.text.trim().to_owned();
         if !url.is_empty() {
-            // Dart's picker default is through-me, alone forcing
-            // direct (library_link.dart:518): with others present
-            // the link is probed first and goes up relayed from
-            // there (poll_link_probes); alone it goes up direct.
-            // Live-ness is only known after the probe, which routes
-            // live links back to direct there.
-            let through_me = self
-                .sync
-                .as_ref()
-                .is_some_and(|side| !side.coord.link_goes_direct(false));
-            if through_me {
-                self.probe_seq += 1;
-                self.probe_url = Some(url.clone());
-                if let Some(side) = &mut self.sync {
-                    side.opener.start_probe(&url, self.probe_seq);
-                }
-            } else if let Some(side) = &mut self.sync {
-                let msgs = side.coord.swap_url(&url);
-                self.send_msgs(msgs);
+            // A recognised Jellyfin link becomes a ref before any
+            // page/direct routing (Dart `mediaForLink` ahead of
+            // `swapLink`'s probe): its ServerId comes from the link
+            // or a `/System/Info/Public` probe; a failed probe
+            // falls through to the plain link handling below.
+            if let Some(link) = starsync_core::parse_jellyfin_link(&url) {
+                self.begin_jellyfin_link_swap(url.clone(), link);
+            } else {
+                self.fallthrough_link_swap(&url);
             }
         }
         self.swap_open = false;
         self.swap_url_text = TextEdit::new("");
+    }
+
+    /// The plain link routing a non-Jellyfin (or unresolvable
+    /// Jellyfin) swap takes: through-me probe when others are
+    /// present, direct when alone.
+    fn fallthrough_link_swap(&mut self, url: &str) {
+        // Dart's picker default is through-me, alone forcing
+        // direct (library_link.dart:518): with others present
+        // the link is probed first and goes up relayed from
+        // there (poll_link_probes); alone it goes up direct.
+        // Live-ness is only known after the probe, which routes
+        // live links back to direct there.
+        let through_me = self
+            .sync
+            .as_ref()
+            .is_some_and(|side| !side.coord.link_goes_direct(false));
+        if through_me {
+            self.probe_seq += 1;
+            self.probe_url = Some(url.to_owned());
+            if let Some(side) = &mut self.sync {
+                side.opener.start_probe(url, self.probe_seq);
+            }
+        } else if let Some(side) = &mut self.sync {
+            let msgs = side.coord.swap_url(url);
+            self.send_msgs(msgs);
+        }
+    }
+
+    /// Start a Jellyfin-link swap: ServerId from the link when it
+    /// carried one, else a probe on the worker (6 s, Dart's
+    /// `mediaForLink` timeout); the item fetch for its title rides
+    /// `poll_jellyfin_link`.
+    fn begin_jellyfin_link_swap(&mut self, url: String, link: starsync_core::JellyfinLink) {
+        self.jf_link_seq += 1;
+        let generation = self.jf_link_seq;
+        let server_id = link.server_id.clone().filter(|s| !s.is_empty());
+        self.jf_link_pending = Some(JfLinkPending {
+            generation,
+            url: url.clone(),
+            link: link.clone(),
+            server_id: server_id.clone(),
+        });
+        if let Some(server_id) = server_id {
+            self.resolve_jellyfin_link(generation, &server_id);
+            return;
+        }
+        match (self.jellyfin_service.clone(), self.jellyfin_accounts.clone()) {
+            (Some(service), Some(store)) => {
+                let info = lock(&store).client_info();
+                service.start_probe(generation, &link.base_url, info);
+            }
+            _ => {
+                self.jf_link_pending = None;
+                self.fallthrough_link_swap(&url);
+            }
+        }
+    }
+
+    /// ServerId known: with our own account there, fetch the item
+    /// for its title (Dart `mediaForLink`); without, the bare ref
+    /// (plus any valid `mediaSourceId` the link carried) goes up
+    /// at once.
+    fn resolve_jellyfin_link(&mut self, generation: u64, server_id: &str) {
+        let Some(pending) = self.jf_link_pending.as_mut() else { return };
+        if pending.generation != generation {
+            return;
+        }
+        pending.server_id = Some(server_id.to_owned());
+        let item_id = pending.link.item_id.clone();
+        let snap = match self.jellyfin_accounts.clone() {
+            Some(store) => {
+                let store = lock(&store);
+                store.account(server_id).filter(|a| !a.expired).map(|a| AccountSnap {
+                    server_id: a.server_id.clone(),
+                    base_url: a.base_url().to_owned(),
+                    token: a.token.clone(),
+                    user_id: a.user_id.clone(),
+                    client_info: store.client_info(),
+                })
+            }
+            None => None,
+        };
+        match (snap, self.jellyfin_service.clone()) {
+            (Some(snap), Some(service)) => {
+                service.start_fetch_item(generation, snap, &item_id);
+            }
+            _ => {
+                let ref_ = self.bare_link_ref(generation);
+                if let Some(ref_) = ref_ {
+                    self.finish_jellyfin_link_swap(generation, ref_);
+                }
+            }
+        }
+    }
+
+    /// The bare ref for a pending link swap: ids only, plus a
+    /// `mediaSourceId` carried by the URL's query when it is a
+    /// plain source token other than the item itself
+    /// (session_media.dart:100-105).
+    fn bare_link_ref(&self, generation: u64) -> Option<starsync_core::JellyfinRef> {
+        let pending = self.jf_link_pending.as_ref()?;
+        if pending.generation != generation {
+            return None;
+        }
+        let server_id = pending.server_id.clone()?;
+        let query = pending.url.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let src = query.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == "mediaSourceId").then(|| v.to_owned())
+        });
+        let media_source_id = src.filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && s != &pending.link.item_id
+        });
+        Some(starsync_core::JellyfinRef {
+            server_id,
+            item_id: pending.link.item_id.clone(),
+            media_source_id,
+            title: String::new(),
+            subtitle: None,
+            runtime_secs: None,
+        })
+    }
+
+    /// Put the ref up (Dart `mediaForLink`'s result into
+    /// `swapLink`'s jellyfin branch): the coordinator's
+    /// `swap_jellyfin`, keyed by the pasted link.
+    fn finish_jellyfin_link_swap(&mut self, generation: u64, ref_: starsync_core::JellyfinRef) {
+        let pending = self.jf_link_pending.take();
+        let Some(pending) = pending.filter(|p| p.generation == generation) else {
+            return;
+        };
+        if let Some(side) = &mut self.sync {
+            let msgs = side.coord.swap_jellyfin(&ref_, Some(&pending.url));
+            self.send_msgs(msgs);
+        }
+    }
+
+    /// Land finished ServerId probes / item fetches for Jellyfin
+    /// link swaps (called from `poll`). A failed probe or an empty
+    /// ServerId falls through to the plain link handling with the
+    /// original URL (Dart `mediaForLink`'s `plain`).
+    pub(crate) fn poll_jellyfin_link(&mut self) {
+        let Some(service) = self.jellyfin_service.clone() else { return };
+        for (generation, result) in service.poll_probes() {
+            let pending = match &self.jf_link_pending {
+                Some(p) if p.generation == generation => p.clone(),
+                _ => continue,
+            };
+            match result {
+                Ok(info) if !info.id.is_empty() => {
+                    self.resolve_jellyfin_link(generation, &info.id);
+                }
+                _ => {
+                    self.jf_link_pending = None;
+                    self.fallthrough_link_swap(&pending.url.clone());
+                }
+            }
+        }
+        for (generation, result) in service.poll_items() {
+            let server_id = match &self.jf_link_pending {
+                Some(p) if p.generation == generation => p.server_id.clone(),
+                _ => continue,
+            };
+            match result {
+                Ok(item) => {
+                    let ref_ = starsync_core::JellyfinRef::from_item(&item, server_id.as_deref().unwrap_or_default());
+                    self.finish_jellyfin_link_swap(generation, ref_);
+                }
+                Err(e) => {
+                    if e.is_unauthorized() {
+                        if let (Some(store), Some(sid)) = (self.jellyfin_accounts.clone(), server_id.clone()) {
+                            lock(&store).mark_expired(&sid);
+                        }
+                    }
+                    // The bare ref still goes up (Dart keeps it;
+                    // only a 401 additionally marks expired).
+                    if let Some(ref_) = self.bare_link_ref(generation) {
+                        self.finish_jellyfin_link_swap(generation, ref_);
+                    }
+                }
+            }
+        }
+    }
+
+    // -- jellyfin accounts --------------------------------------------
+
+    /// Startup seeding (called from `setup`): validate every stored
+    /// token in the background, and authenticate each
+    /// `STARSYNC_JELLYFIN` env entry (`<baseUrl>|<user>|<password>`,
+    /// `;`-separated — see `jellyfin::accounts`). Failures are
+    /// logged in plain words, never with credentials (Dart's
+    /// `_short`, accounts.dart:371-374).
+    pub(crate) fn seed_jellyfin_env(&mut self, service: &JellyfinService) {
+        let info = match &self.jellyfin_accounts {
+            Some(store) => lock(store).client_info(),
+            None => return,
+        };
+        if let Ok(text) = std::env::var("STARSYNC_JELLYFIN") {
+            for entry in env_accounts(&text) {
+                self.jf_auth_seq += 1;
+                service.start_authenticate(
+                    self.jf_auth_seq,
+                    &entry.base_url,
+                    &entry.username,
+                    &entry.password,
+                    info.clone(),
+                );
+            }
+        }
+        if let Some(store) = &self.jellyfin_accounts {
+            let store = lock(store);
+            for account in store.accounts() {
+                service.start_validate(
+                    &account.server_id,
+                    &account.urls,
+                    &account.token,
+                    &account.user_id,
+                    info.clone(),
+                );
+            }
+        }
+    }
+
+    /// Land finished sign-ins/validations (called from `poll`
+    /// every frame, sync or not): store the account, or mark it
+    /// expired on a 401. An unreachable server leaves the token
+    /// alone (it may still be fine — Dart's `offline`).
+    pub(crate) fn poll_jellyfin_auth(&mut self) {
+        let Some(service) = self.jellyfin_service.clone() else { return };
+        let events = service.poll_auth();
+        if events.is_empty() {
+            return;
+        }
+        let Some(store_arc) = self.jellyfin_accounts.clone() else { return };
+        let mut store = lock(&store_arc);
+        for event in events {
+            match event {
+                AuthEvent::Authenticated { result, .. } => match result {
+                    Ok(done) => {
+                        let server_id = if !done.auth.server_id.is_empty() {
+                            done.auth.server_id.clone()
+                        } else {
+                            done.server.id.clone()
+                        };
+                        if server_id.is_empty() {
+                            eprintln!("starsync: jellyfin sign-in gave no server id");
+                            continue;
+                        }
+                        let mut urls = vec![done.base_url.clone()];
+                        if let Some(old) = store.account(&server_id) {
+                            for u in &old.urls {
+                                if !urls.contains(u) {
+                                    urls.push(u.clone());
+                                }
+                            }
+                        }
+                        store.upsert(JellyfinAccount {
+                            server_id,
+                            server_name: done.server.name,
+                            server_version: done.server.version,
+                            urls,
+                            user_id: done.auth.user.id,
+                            user_name: done.auth.user.name,
+                            user_image_tag: done.auth.user.primary_image_tag,
+                            token: done.auth.access_token,
+                            expired: false,
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("starsync: jellyfin sign-in failed: {}", short_error(&e.message));
+                    }
+                },
+                AuthEvent::Validated { server_id, result } => match result {
+                    Ok(done) => match done.user {
+                        Some(user) => {
+                            if let Some(url) = done.url_used {
+                                store.apply_validated(
+                                    &server_id,
+                                    &url,
+                                    Some(&user.name.clone()),
+                                    user.primary_image_tag.clone(),
+                                );
+                            }
+                        }
+                        None => store.mark_expired(&server_id),
+                    },
+                    Err(_) => {}
+                },
+            }
+        }
     }
 
     /// Land finished through-me probes (called from `poll`): a

@@ -27,11 +27,15 @@
 //! app's source channel (`media::relay_source`). Jellyfin origins
 //! and server-restart restore (`resumeAs`) are later slices.
 //!
-//! Remainders (documented, next slices): Jellyfin own accounts,
+//! Remainders (documented, next slices): serving a Jellyfin origin
+//! to viewers without an account (the relay-feeder seam),
 //! live-stream follow (`_applyLive`), relay recovery
 //! (`media.recover` beyond the source-gone note), server-restart
 //! media restore (`_beginRestore`), out-member unload
-//! (`_holdForOut`), watch/Jellyfin progress reporters, AFK watching.
+//! (`_holdForOut`), AFK watching. Own-account Jellyfin resolve,
+//! `report.jf` and the progress heartbeat are wired here; the
+//! resolve/open/report work itself is the app sink's
+//! (`session_sink::JellyfinPlayback`).
 //!
 //! All clocks are injected local epoch ms; server-clock math goes
 //! through core `ClockSync`/`server_position_at`.
@@ -96,6 +100,41 @@ pub trait PlayerSink {
     fn take_just_opened(&mut self) -> bool {
         false
     }
+    /// Open a Jellyfin ref (Dart `openJellyfin`): this install's own
+    /// account first (the app sink resolves it asynchronously),
+    /// then [server_login], then [member_relay], else blocked.
+    /// [origin_link] is the pasted link this member put the item up
+    /// by; Dart plays it itself when there is no own account
+    /// (`JellyfinOrigin.link`). Default: no-op.
+    fn open_jellyfin(
+        &mut self,
+        _ref: &starsync_core::JellyfinRef,
+        _server_login: Option<&str>,
+        _member_relay: Option<&str>,
+        _origin_link: Option<&str>,
+    ) {
+    }
+    /// How the current Jellyfin media plays here, for `report.jf`:
+    /// `Some(true)` own account, `Some(false)` relayed, `None` no
+    /// plan yet or blocked (Dart `jfAccess`).
+    fn jellyfin_access(&self) -> Option<bool> {
+        None
+    }
+    /// The blocked message for the current Jellyfin media once the
+    /// sink settled it blocked (Dart `BlockedPlay.message`).
+    fn jellyfin_blocked_message(&self) -> Option<String> {
+        None
+    }
+    /// One heartbeat for the progress reporter/watch (the tick's
+    /// ~1 s Jellyfin step): [playing_here] is the group playing
+    /// and this viewer allowed; [present] is this viewer `in`.
+    fn jellyfin_tick(&mut self, _now_ms: i64, _playing_here: bool, _present: bool) {}
+    /// The group transport finished this media: the reporter sends
+    /// its Stopped (Dart `_jellyfinTransport`).
+    fn jellyfin_finished(&mut self, _position: f64) {}
+    /// Transport left `finished` (seeked back from the end): the
+    /// reporter restarts its Playing.
+    fn jellyfin_resumed(&mut self) {}
 }
 
 /// Chat lines kept for the (next slice's) chat panel.
@@ -165,6 +204,19 @@ pub struct Coordinator {
     /// and no Stop since).
     serving_media_id: Option<i64>,
     source_actions: Vec<SourceAction>,
+    /// Server ids this install plays with its own account (linked,
+    /// not expired), refreshed by the app each drain: feeds the
+    /// viewer plan's `ownJellyfin` predicate and `report.jf`'s
+    /// linked set.
+    jf_servers: Vec<String>,
+    /// (server id, media id) of the Jellyfin media last planned
+    /// here, for `report.jf`'s current-item override.
+    jf_current: Option<(String, i64)>,
+    /// (media id, server id, linked set) a blocked Jellyfin
+    /// resolve settled under: retry only when the account picture
+    /// changes (Dart retries on account change).
+    jf_blocked_sig: Option<(i64, String, Vec<String>)>,
+    last_jf_tick_at: Option<i64>,
 }
 
 impl Default for Coordinator {
@@ -201,7 +253,38 @@ impl Coordinator {
             active_origin: None,
             serving_media_id: None,
             source_actions: Vec::new(),
+            jf_servers: Vec::new(),
+            jf_current: None,
+            jf_blocked_sig: None,
+            last_jf_tick_at: None,
         }
+    }
+
+    /// The Jellyfin servers this install plays with its own account
+    /// (the app refreshes from its account store each drain).
+    pub fn set_jellyfin_servers(&mut self, servers: Vec<String>) {
+        self.jf_servers = servers;
+    }
+
+    /// `report.jf` for [state] (Dart `_jfAccessFor`,
+    /// session_coordinator.dart:1886-1895): every linked account
+    /// that works, then how the current Jellyfin item plays here;
+    /// sanitised to ≤8 entries, omitted when empty.
+    fn jf_access_for(
+        &self,
+        state: &StateBroadcast,
+        access: Option<bool>,
+    ) -> Option<std::collections::BTreeMap<String, bool>> {
+        let mut entries: Vec<(String, bool)> =
+            self.jf_servers.iter().map(|id| (id.clone(), true)).collect();
+        if let Some((server_id, media_id)) = &self.jf_current {
+            if *media_id == state.media_id {
+                if let Some(access) = access {
+                    entries.push((server_id.clone(), access));
+                }
+            }
+        }
+        starsync_core::sanitize_jf_access(&entries)
     }
 
     pub fn clock(&self) -> &ClockSync {
@@ -502,6 +585,7 @@ impl Coordinator {
                     .as_ref()
                     .filter(|(id, _)| *id == state.media_id)
                     .map(|(_, origin)| origin.clone());
+                let jf_servers = self.jf_servers.clone();
                 let plan = plan_viewer_media(&ViewerPlanInput {
                     media: Some(media),
                     media_id: state.media_id,
@@ -510,10 +594,12 @@ impl Coordinator {
                     self_id: &self_id,
                     server: &endpoint,
                     can_resolve_pages: self.can_resolve_pages,
-                    // Own-account Jellyfin is the Jellyfin slice's.
-                    own_jellyfin: &|_| false,
+                    own_jellyfin: &|id: &str| jf_servers.iter().any(|s| s == id),
                     origin: claimed_origin.as_ref(),
                 });
+                if let ViewerSource::Jellyfin { ref_, .. } = &plan {
+                    self.jf_current = Some((ref_.server_id.clone(), state.media_id));
+                }
                 // Serving follows the plan (media_pipeline.dart
                 // switchTo :439-450): own file/link starts this
                 // member's relay source for a new media id; any other
@@ -538,7 +624,61 @@ impl Coordinator {
                     }
                 }
                 let is_opened = self.opened_media_id == Some(state.media_id);
-                let open_url: Option<String> = match &plan {
+                // Own-account Jellyfin goes through the sink's
+                // resolve step (async PlaybackInfo in the app):
+                // Dart `openJellyfin` tries this install's account
+                // first, then the fallbacks below. Handled here so
+                // the URL arms below only see relay/blocked plans.
+                let mut jellyfin_handled = false;
+                if let ViewerSource::Jellyfin {
+                    ref_,
+                    own_account,
+                    server_login,
+                    member_relay,
+                    ..
+                } = &plan
+                {
+                    if *own_account && !is_opened {
+                        let sig = (
+                            state.media_id,
+                            ref_.server_id.clone(),
+                            self.jf_servers.clone(),
+                        );
+                        if self.jf_blocked_sig.as_ref() != Some(&sig) {
+                            let origin_link = match &claimed_origin {
+                                Some(MediaOrigin::Jellyfin { link, .. }) => link.clone(),
+                                _ => None,
+                            };
+                            sink.open_jellyfin(
+                                ref_,
+                                server_login.as_deref(),
+                                member_relay.as_deref(),
+                                origin_link.as_deref(),
+                            );
+                            jellyfin_handled = true;
+                            match sink.jellyfin_blocked_message() {
+                                Some(message) => {
+                                    self.jf_blocked_sig = Some(sig);
+                                    self.set_pending_note(state.media_id, &message);
+                                }
+                                None => {
+                                    self.opened_media_id = Some(state.media_id);
+                                    self.diff.reset();
+                                    self.seek_gate.reset();
+                                    self.pending_media_note = None;
+                                    self.pending_media_id = None;
+                                    sink.seek(server_pos);
+                                }
+                            }
+                        } else {
+                            jellyfin_handled = true;
+                        }
+                    }
+                }
+                let open_url: Option<String> = if jellyfin_handled {
+                    None
+                } else {
+                    match &plan {
                     // Own file/link: played direct here (the file
                     // itself; the link through the sink's resolver),
                     // served to everyone else through the relay.
@@ -586,6 +726,7 @@ impl Coordinator {
                         }
                         None
                     }
+                    }
                 };
                 if let Some(url) = open_url {
                     if !is_opened {
@@ -612,8 +753,23 @@ impl Coordinator {
                         self.pending_media_id = None;
                     }
                 }
+                // Jellyfin progress transport (Dart
+                // `_jellyfinTransport`): finished stops the
+                // reporter, anything else (re)starts it.
+                if self
+                    .jf_current
+                    .as_ref()
+                    .is_some_and(|(_, mid)| *mid == state.media_id)
+                {
+                    if state.transport == "finished" {
+                        sink.jellyfin_finished(state.position);
+                    } else {
+                        sink.jellyfin_resumed();
+                    }
+                }
             }
             None => {
+                self.jf_current = None;
                 if self.serving_media_id.take().is_some() {
                     self.source_actions.push(SourceAction::Stop);
                 }
@@ -684,8 +840,47 @@ impl Coordinator {
         // A finished page resolution opens now, before anything
         // reads the player (report position, retry target below).
         sink.poll_pending();
+        // A Jellyfin resolve that settled blocked since the state
+        // that started it: say so, and free the media id so a later
+        // account change retries (Dart `_onAccountsChanged`).
+        if let Some((server_id, media_id)) = self.jf_current.clone() {
+            let for_current = self
+                .last_state
+                .as_ref()
+                .is_some_and(|s| s.media_id == media_id);
+            if for_current {
+                if let Some(message) = sink.jellyfin_blocked_message() {
+                    if self.opened_media_id == Some(media_id) {
+                        self.opened_media_id = None;
+                    }
+                    let sig = (media_id, server_id, self.jf_servers.clone());
+                    if self.jf_blocked_sig.as_ref() != Some(&sig) {
+                        self.jf_blocked_sig = Some(sig);
+                        self.set_pending_note(media_id, &message);
+                    }
+                }
+            }
+        }
         if self.own_token.is_empty() {
             return out;
+        }
+
+        // The Jellyfin watch/progress heartbeat (~1 s, Dart
+        // `_tickJellyfin`): only for the media this member holds.
+        if self.last_jf_tick_at.is_none_or(|t| now_ms - t >= 1_000) {
+            if let Some(state) = self.last_state.clone() {
+                let is_current = self
+                    .jf_current
+                    .as_ref()
+                    .is_some_and(|(_, mid)| *mid == state.media_id);
+                if is_current {
+                    self.last_jf_tick_at = Some(now_ms);
+                    let playing_here = state.transport == "playing"
+                        && local_play_allowed(&state, &self.own_member_id);
+                    let present = self.own_presence == Presence::In;
+                    sink.jellyfin_tick(now_ms, playing_here, present);
+                }
+            }
         }
 
         if self.last_ping_at.is_none_or(|t| now_ms - t >= 1_000) {
@@ -754,7 +949,7 @@ impl Coordinator {
                     event_id: state.event_id,
                     duration: (holds && duration > 0.0).then_some(duration),
                     media_id: Some(if holds { state.media_id } else { 0 }),
-                    jf: None,
+                    jf: self.jf_access_for(&state, sink.jellyfin_access()),
                     error,
                     edge: None,
                     from: None,
@@ -1081,6 +1276,44 @@ impl Coordinator {
         })]
     }
 
+    /// Put a Jellyfin item up by ref, relayed by this member (Dart
+    /// `swapJellyfin` and the `swapLink` jellyfin branch,
+    /// session_coordinator.dart:1647-1652,1747-1751): the swap
+    /// carries the ref, never a URL or path, plus an empty relay;
+    /// this member plays it with its own account (or, for a pasted
+    /// link, the [link] it stays keyed by) once the state claims
+    /// the origin. The app builds the ref (`mediaForLink`).
+    pub fn swap_jellyfin(
+        &mut self,
+        ref_: &starsync_core::JellyfinRef,
+        link: Option<&str>,
+    ) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        self.supersede_serving();
+        self.pending_origin = Some(MediaOrigin::Jellyfin {
+            ref_: ref_.clone(),
+            link: link.map(str::to_owned),
+        });
+        vec![ClientMsg::Swap(starsync_core::SwapIntent {
+            media: starsync_core::Media {
+                name: if ref_.title.is_empty() {
+                    "Jellyfin item".to_owned()
+                } else {
+                    ref_.title.clone()
+                },
+                size: 0,
+                duration: 0.0,
+                url: None,
+                jellyfin: Some(ref_.clone()),
+                relay: Some(starsync_core::MediaRelay::default()),
+                ..starsync_core::Media::default()
+            },
+            queue_id: None,
+            restore: None,
+            extra: Default::default(),
+        })]
+    }
+
     /// Leave the session now (Dart `leave(bye: true)`): one `bye`
     /// frame; the connection drops the socket after it.
     pub fn leave(&mut self) -> Vec<starsync_core::ClientMsg> {
@@ -1127,6 +1360,18 @@ pub struct FakePlayer {
         /// Set by a test to stand in for a late page-resolution open.
         pub just_opened: bool,
         error: Option<String>,
+        /// Refs handed to `open_jellyfin`, in order.
+        pub jf_opens: Vec<starsync_core::JellyfinRef>,
+        /// Scripted `jellyfin_access` answer.
+        pub jf_access_v: Option<bool>,
+        /// Scripted `jellyfin_blocked_message` answer.
+        pub jf_blocked: Option<String>,
+        /// `(now_ms, playing_here, present)` heartbeats received.
+        pub jf_ticks: Vec<(i64, bool, bool)>,
+        /// Positions handed to `jellyfin_finished`.
+        pub jf_finished: Vec<f64>,
+        /// Count of `jellyfin_resumed` calls.
+        pub jf_resumed: usize,
     }
 
 #[cfg(test)]
@@ -1172,6 +1417,30 @@ impl PlayerSink for FakePlayer {
             let just = self.just_opened;
             self.just_opened = false;
             just
+        }
+        fn open_jellyfin(
+            &mut self,
+            ref_: &starsync_core::JellyfinRef,
+            _server_login: Option<&str>,
+            _member_relay: Option<&str>,
+            _origin_link: Option<&str>,
+        ) {
+            self.jf_opens.push(ref_.clone());
+        }
+        fn jellyfin_access(&self) -> Option<bool> {
+            self.jf_access_v
+        }
+        fn jellyfin_blocked_message(&self) -> Option<String> {
+            self.jf_blocked.clone()
+        }
+        fn jellyfin_tick(&mut self, now_ms: i64, playing_here: bool, present: bool) {
+            self.jf_ticks.push((now_ms, playing_here, present));
+        }
+        fn jellyfin_finished(&mut self, position: f64) {
+            self.jf_finished.push(position);
+        }
+        fn jellyfin_resumed(&mut self) {
+            self.jf_resumed += 1;
         }
     }
 
@@ -1637,6 +1906,130 @@ mod tests {
             sink.opened,
             vec!["http://127.0.0.1:18084/r/default/tok1/5/Ep"]
         );
+    }
+
+    fn jellyfin_state(event_id: i64, media_id: i64, server_id: &str, item_id: &str) -> StateBroadcast {
+        let mut st = state(event_id, "held", 0.0, media_id);
+        st.media = Some(Media {
+            name: "Ep".to_owned(),
+            jellyfin: Some(starsync_core::JellyfinRef {
+                server_id: server_id.to_owned(),
+                item_id: item_id.to_owned(),
+                title: "Ep".to_owned(),
+                ..starsync_core::JellyfinRef::default()
+            }),
+            ..Media::default()
+        });
+        st
+    }
+
+    fn report_of(out: &[ClientMsg]) -> Option<ReportMessage> {
+        out.iter().find_map(|m| match m {
+            ClientMsg::Report(r) => Some(r.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn own_account_jellyfin_routes_to_sink_and_reports_jf_true() {
+        // Dart: own account wins over the server's /j/ login
+        // (resolveJellyfinRef), and report.jf says so.
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        c.set_jellyfin_servers(vec!["srv1".to_owned()]);
+        let mut sink = FakePlayer::default();
+        let mut st = jellyfin_state(1, 5, "srv1", "ep1");
+        st.relay = true; // a /j/ login exists too — own still wins
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(sink.jf_opens.len(), 1, "handed to the sink's resolve step");
+        assert_eq!(sink.jf_opens[0].item_id, "ep1");
+        assert!(sink.opened.is_empty(), "no URL opened directly");
+        assert_eq!(c.pending_media_note(), None);
+
+        sink.jf_access_v = Some(true);
+        let out = c.tick(t0() + 1_000, &mut sink);
+        let report = report_of(&out).expect("report");
+        assert_eq!(report.jf.unwrap().get("srv1"), Some(&true));
+    }
+
+    #[test]
+    fn report_jf_linked_only_and_capped_at_eight() {
+        // Dart _jfAccessFor: every linked account that works, no
+        // current-item override without a Jellyfin plan; the wire
+        // cap is 8 entries (jfAccessFromJson).
+        let mut c = welcomed();
+        c.set_jellyfin_servers((0..10).map(|i| format!("s{i}")).collect());
+        let mut sink = FakePlayer::default();
+        let mut st = state(1, "held", 0.0, 3);
+        st.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        let out = c.tick(t0() + 1_000, &mut sink);
+        let jf = report_of(&out).expect("report").jf.expect("jf present");
+        assert_eq!(jf.len(), 8);
+        assert!(jf.values().all(|v| *v));
+    }
+
+    #[test]
+    fn blocked_jellyfin_retries_only_when_account_picture_changes() {
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        c.set_jellyfin_servers(vec!["srv1".to_owned()]);
+        let mut sink = FakePlayer::default();
+        let blocked = "No Jellyfin account here for that Jellyfin server, and nobody is passing it on (could not reach it)";
+        sink.jf_blocked = Some(blocked.to_owned());
+
+        c.on_server_msg(&ServerMsg::State(jellyfin_state(1, 5, "srv1", "ep1")), t0(), &mut sink);
+        assert_eq!(sink.jf_opens.len(), 1);
+        assert_eq!(c.pending_media_note(), Some(blocked));
+
+        // Same media, same accounts: no retry storm.
+        c.on_server_msg(&ServerMsg::State(jellyfin_state(2, 5, "srv1", "ep1")), t0() + 1_000, &mut sink);
+        assert_eq!(sink.jf_opens.len(), 1, "settled blocked media is not retried per state");
+
+        // The account picture changed (a second server linked):
+        // retry (Dart _onAccountsChanged).
+        c.set_jellyfin_servers(vec!["srv1".to_owned(), "srv2".to_owned()]);
+        c.on_server_msg(&ServerMsg::State(jellyfin_state(3, 5, "srv1", "ep1")), t0() + 2_000, &mut sink);
+        assert_eq!(sink.jf_opens.len(), 2);
+    }
+
+    #[test]
+    fn swap_jellyfin_frame_shape_and_origin_claim() {
+        // Dart swapJellyfin: ref + empty relay, never a URL; the
+        // claiming state (relay source = self) plays it own-account.
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        c.set_jellyfin_servers(vec!["srv1".to_owned()]);
+        let ref_ = starsync_core::JellyfinRef {
+            server_id: "srv1".to_owned(),
+            item_id: "ep1".to_owned(),
+            title: "Pilot".to_owned(),
+            ..starsync_core::JellyfinRef::default()
+        };
+        let out = c.swap_jellyfin(&ref_, Some("https://jelly.example.com/web/#/details?id=ep1"));
+        let ClientMsg::Swap(swap) = &out[0] else { panic!("swap frame") };
+        assert_eq!(swap.media.jellyfin.as_ref(), Some(&ref_));
+        assert_eq!(swap.media.url, None);
+        assert_eq!(swap.media.name, "Pilot");
+        assert_eq!(
+            serde_json::to_value(swap.media.relay.as_ref().unwrap()).unwrap(),
+            serde_json::json!({})
+        );
+
+        let mut sink = FakePlayer::default();
+        let mut st = jellyfin_state(1, 9, "srv1", "ep1");
+        st.media.as_mut().unwrap().relay = Some(starsync_core::MediaRelay {
+            source: "m1".to_owned(),
+            live: true,
+            ..starsync_core::MediaRelay::default()
+        });
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(sink.jf_opens.len(), 1, "claimed origin plays own-account");
+        assert_eq!(
+            (sink.jf_opens[0].server_id.as_str(), sink.jf_opens[0].item_id.as_str()),
+            ("srv1", "ep1")
+        );
+        assert!(sink.opened.is_empty(), "not read from the relay buffer");
     }
 
     #[test]

@@ -265,6 +265,32 @@ impl Session {
         }
     }
 
+    /// Select the audio track by mpv id (`aid`).
+    pub fn set_audio_track(&mut self, aid: i64) {
+        match &mut self.0 {
+            Backend::Exported(session) => session.set_audio_track(aid),
+            Backend::Sw(session) => session.set_audio_track(aid),
+        }
+    }
+
+    /// Select the subtitle track by mpv id (`sid`); `None` turns
+    /// subtitles off.
+    pub fn set_subtitle_track(&mut self, sid: Option<i64>) {
+        match &mut self.0 {
+            Backend::Exported(session) => session.set_subtitle_track(sid),
+            Backend::Sw(session) => session.set_subtitle_track(sid),
+        }
+    }
+
+    /// The currently selected mpv track ids (`aid`, `sid`); `None`
+    /// where mpv reports none/off.
+    pub fn current_track_ids(&self) -> (Option<i64>, Option<i64>) {
+        match &self.0 {
+            Backend::Exported(session) => session.current_track_ids(),
+            Backend::Sw(session) => session.current_track_ids(),
+        }
+    }
+
     pub fn position(&self) -> Option<f64> {
         match &self.0 {
             Backend::Exported(session) => session.position(),

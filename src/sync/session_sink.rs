@@ -24,12 +24,23 @@
 //! host (media_pipeline.dart:201-207), so a relay URL whose name has no
 //! media extension is not handed to yt-dlp.
 
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
 use mpv_session::{Session, SessionOptions, fit_render_size};
 use rune::Waker;
-use starsync_core::ResolvedMedia;
+use starsync_core::{JellyfinRef, ResolvedMedia};
 
 use super::coordinator::PlayerSink;
+use crate::jellyfin::{
+    AccountSnap, AccountsStore, JellyfinService, PlayerSnapshot, ReportEvent, Reporter, ResolveEvent,
+    TrackPrefsStore, choose_tracks,
+};
 use crate::media::{MediaOpener, OpenPlan, ResolveOutcome};
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// One playing source behind the sink (the real one wraps the
 /// shell's session slot; tests record opens instead of opening mpv).
@@ -48,6 +59,16 @@ pub trait SessionBackend {
     /// Drop the current media.
     fn stop(&mut self);
     fn take_error(&mut self) -> Option<String>;
+    /// The currently selected mpv track ids (`aid`, `sid`); `None`
+    /// where none/off. Default: no tracks (fakes that don't care).
+    fn track_ids(&self) -> (Option<i64>, Option<i64>) {
+        (None, None)
+    }
+    /// Apply a track carry-over pick: `Some(aid)` selects that
+    /// audio track, `Some(sid)` that subtitle track, and
+    /// [subtitles_off] `true` turns subtitles off. `None` fields
+    /// without off keep the player's choice. Default: no-op.
+    fn set_track_ids(&mut self, _aid: Option<i64>, _sid: Option<i64>, _subtitles_off: bool) {}
 }
 
 /// The real backend: the shell's session slot, opened exported.
@@ -127,6 +148,426 @@ impl SessionBackend for RealBackend<'_> {
     fn take_error(&mut self) -> Option<String> {
         self.session.as_mut().and_then(|s| s.take_error())
     }
+
+    fn track_ids(&self) -> (Option<i64>, Option<i64>) {
+        self.session.as_ref().map_or((None, None), |s| s.current_track_ids())
+    }
+
+    fn set_track_ids(&mut self, aid: Option<i64>, sid: Option<i64>, subtitles_off: bool) {
+        if let Some(session) = self.session.as_mut() {
+            if let Some(aid) = aid {
+                session.set_audio_track(aid);
+            }
+            if subtitles_off {
+                session.set_subtitle_track(None);
+            } else if let Some(sid) = sid {
+                session.set_subtitle_track(Some(sid));
+            }
+        }
+    }
+}
+
+/// What opening a Jellyfin ref decided (Dart's `JellyfinPlan`
+/// outcomes, session_media.dart:182-300).
+pub enum JfStart {
+    /// Own-account resolve is running on the worker; the open
+    /// lands via `poll` (or falls back then).
+    ResolvingOwn,
+    /// A fallback URL opened at once (the server's `/j/` login, a
+    /// member's `/r/`, or this member's own pasted link).
+    RelayOpened,
+    /// No route: the blocked message is on the plan.
+    Blocked,
+    /// A fallback open failed; the error rides the sink's.
+    OpenFailed(String),
+}
+
+enum JfPlan {
+    None,
+    Resolving {
+        ref_: JellyfinRef,
+        account: AccountSnap,
+        fallback: Option<String>,
+    },
+    Own {
+        ref_: JellyfinRef,
+    },
+    Relay {
+        ref_: JellyfinRef,
+    },
+    Blocked {
+        message: String,
+    },
+}
+
+/// What one `poll` of the Jellyfin machine produced for the sink.
+pub struct JfPoll {
+    /// An own-account stream opened just now (seek resync follows,
+    /// like a late page resolution).
+    pub opened_now: bool,
+    /// An open failure in plain words.
+    pub error: Option<String>,
+}
+
+/// Dart `BlockedPlay.message` (session_media.dart:236-240):
+/// "No Jellyfin account here for <where>, and nobody is passing
+/// it on", plus the problem in parens when there is one.
+fn blocked_message(server_name: Option<&str>, problem: Option<&str>) -> String {
+    let where_ = server_name.filter(|n| !n.is_empty()).unwrap_or("that Jellyfin server");
+    let base = format!("No Jellyfin account here for {where_}, and nobody is passing it on");
+    match problem {
+        Some(problem) => format!("{base} ({problem})"),
+        None => base,
+    }
+}
+
+const EXPIRED_PROBLEM: &str = "your sign-in expired, reconnect it in Settings → Library & accounts";
+
+/// The Jellyfin playback state machine behind the sink (Dart
+/// `openJellyfin` + `_playJellyfin` + the progress reporter,
+/// media_pipeline.dart:617-_, session_coordinator.dart:1908-2010):
+/// resolves a ref with this install's account on the worker,
+/// opens the direct stream, applies the viewer's track
+/// carry-over, reports Playing/Progress/Stopped, and falls back
+/// own -> origin link -> server login -> member relay -> blocked
+/// exactly as Dart's resolve does. Owned by the sync side (like
+/// the opener) so it survives the per-drain sink; every open/stop
+/// supersedes it by generation, and a superseded resolve's late
+/// answer is dropped (its reporter's Stopped still goes out
+/// first — the worker is FIFO).
+pub struct JellyfinPlayback {
+    service: JellyfinService,
+    accounts: Arc<Mutex<AccountsStore>>,
+    track_prefs: Arc<Mutex<TrackPrefsStore>>,
+    plan: JfPlan,
+    generation: u64,
+    pending: Option<u64>,
+    reporter: Option<Reporter>,
+    started_at: Instant,
+}
+
+impl JellyfinPlayback {
+    pub fn new(
+        service: JellyfinService,
+        accounts: Arc<Mutex<AccountsStore>>,
+        track_prefs: Arc<Mutex<TrackPrefsStore>>,
+    ) -> Self {
+        Self {
+            service,
+            accounts,
+            track_prefs,
+            plan: JfPlan::None,
+            generation: 0,
+            pending: None,
+            reporter: None,
+            started_at: Instant::now(),
+        }
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.started_at.elapsed().as_millis() as i64
+    }
+
+    fn snapshot<B: SessionBackend>(&self, backend: &B) -> PlayerSnapshot {
+        let (aid, sid) = backend.track_ids();
+        PlayerSnapshot {
+            position: backend.position(),
+            paused: !backend.is_playing(),
+            aid,
+            sid,
+        }
+    }
+
+    fn display_name_for(&self, server_id: &str) -> Option<String> {
+        lock(&self.accounts).account(server_id).map(|a| a.display_name())
+    }
+
+    fn pump_reporter(&mut self) {
+        if let Some(reporter) = &mut self.reporter {
+            if let Some((kind, report)) = reporter.take_next() {
+                let account = reporter.account().clone();
+                self.service.enqueue_report(account, kind, report);
+            }
+        }
+    }
+
+    /// Stop the live reporter with [snapshot] and enqueue
+    /// everything it still owes (Stopped, then played marks). The
+    /// sends are fire-and-forget from here: a 401 among them still
+    /// lands via `poll`'s report events.
+    fn stop_reporter_now(&mut self, snapshot: PlayerSnapshot) {
+        if let Some(mut reporter) = self.reporter.take() {
+            reporter.stop(snapshot);
+            while let Some((kind, report)) = reporter.take_next() {
+                self.service.enqueue_report(reporter.account().clone(), kind, report);
+                let _ = reporter.report_done(kind, &Ok(()));
+            }
+        }
+    }
+
+    /// A newer media (or a stop) arrived: cancel any resolving
+    /// Jellyfin plan and stop its reporter with the position the
+    /// backend still reports.
+    pub fn supersede<B: SessionBackend>(&mut self, backend: &B) {
+        self.generation += 1;
+        self.pending = None;
+        let snapshot = self.snapshot(backend);
+        self.stop_reporter_now(snapshot);
+        self.plan = JfPlan::None;
+    }
+
+    /// Open [ref_] (Dart `resolveJellyfinRef` precedence): own
+    /// account resolve first; then the origin's pasted link (this
+    /// member put it up by link, Dart plays it itself); then the
+    /// server's `/j/` login; then the member relay; else blocked.
+    pub fn start<B: SessionBackend>(
+        &mut self,
+        backend: &mut B,
+        ref_: &JellyfinRef,
+        server_login: Option<&str>,
+        member_relay: Option<&str>,
+        origin_link: Option<&str>,
+    ) -> JfStart {
+        self.supersede(backend);
+        let fallback = origin_link
+            .or(server_login)
+            .or(member_relay)
+            .map(str::to_owned);
+        let (snap, display, expired) = {
+            let store = lock(&self.accounts);
+            match store.account(&ref_.server_id) {
+                Some(a) => {
+                    let display = a.display_name();
+                    if a.expired {
+                        (None, Some(display), true)
+                    } else {
+                        (
+                            Some(AccountSnap {
+                                server_id: a.server_id.clone(),
+                                base_url: a.base_url().to_owned(),
+                                token: a.token.clone(),
+                                user_id: a.user_id.clone(),
+                                client_info: store.client_info(),
+                            }),
+                            Some(display),
+                            false,
+                        )
+                    }
+                }
+                None => (None, None, false),
+            }
+        };
+        if let Some(account) = snap {
+            self.generation += 1;
+            let generation = self.generation;
+            self.pending = Some(generation);
+            self.service
+                .start_resolve(generation, account.clone(), &ref_.item_id, ref_.media_source_id.as_deref());
+            self.plan = JfPlan::Resolving {
+                ref_: ref_.clone(),
+                account,
+                fallback,
+            };
+            return JfStart::ResolvingOwn;
+        }
+        if let Some(url) = fallback {
+            return match backend.open(&url, &[]) {
+                Ok(()) => {
+                    self.plan = JfPlan::Relay { ref_: ref_.clone() };
+                    JfStart::RelayOpened
+                }
+                Err(e) => {
+                    self.plan = JfPlan::Blocked {
+                        message: blocked_message(display.as_deref(), None),
+                    };
+                    JfStart::OpenFailed(e)
+                }
+            };
+        }
+        let problem = expired.then_some(EXPIRED_PROBLEM);
+        self.plan = JfPlan::Blocked {
+            message: blocked_message(display.as_deref(), problem),
+        };
+        JfStart::Blocked
+    }
+
+    /// Drain finished resolves/reports: open a landed own stream
+    /// (and start its reporter + track carry-over), fall back or
+    /// block on a failed resolve, advance the reporter's chain.
+    pub fn poll<B: SessionBackend>(&mut self, backend: &mut B) -> JfPoll {
+        let mut outcome = JfPoll {
+            opened_now: false,
+            error: None,
+        };
+        for event in self.service.poll_reports() {
+            let ReportEvent::Done {
+                kind,
+                server_id,
+                result,
+            } = event;
+            if result.as_ref().is_err_and(|e| e.is_unauthorized()) {
+                lock(&self.accounts).mark_expired(&server_id);
+            }
+            if let Some(reporter) = &mut self.reporter {
+                let _ = reporter.report_done(kind, &result);
+            }
+        }
+        self.pump_reporter();
+        for event in self.service.poll_resolves() {
+            let ResolveEvent::Resolved { generation, result } = event;
+            if self.pending != Some(generation) {
+                continue; // superseded by a newer open or a stop
+            }
+            self.pending = None;
+            let JfPlan::Resolving {
+                ref_,
+                account: snap_account,
+                fallback,
+            } = std::mem::replace(&mut self.plan, JfPlan::None)
+            else {
+                continue;
+            };
+            match result {
+                Ok(resolved) => match backend.open(&resolved.stream_url, &[]) {
+                    Ok(()) => {
+                        let (played, resume_ticks) = resolved.user_data.as_ref().map_or((false, 0), |u| {
+                            (u.played, u.playback_position_ticks)
+                        });
+                        let mut reporter = Reporter::new(
+                            snap_account,
+                            ref_.item_id.clone(),
+                            resolved.source.clone(),
+                            resolved.play_session_id.clone(),
+                            played,
+                            resume_ticks,
+                        );
+                        let snapshot = self.snapshot(backend);
+                        reporter.start(snapshot, self.now_ms());
+                        self.reporter = Some(reporter);
+                        self.plan = JfPlan::Own { ref_: ref_.clone() };
+                        self.pump_reporter();
+                        // The viewer's audio/subtitle carry-over,
+                        // applied at open (Dart `_applyTrackChoice`).
+                        let series_id = resolved.item.as_ref().and_then(|i| i.series_id.clone());
+                        let choice = lock(&self.track_prefs).choice_for(series_id.as_deref());
+                        if let Some(choice) = choice {
+                            let (aid, sid, off) = choose_tracks(&choice, Some(&resolved.source));
+                            backend.set_track_ids(aid, sid, off);
+                        }
+                        outcome.opened_now = true;
+                    }
+                    Err(e) => {
+                        outcome.error = Some(e);
+                        self.plan = JfPlan::Blocked {
+                            message: blocked_message(None, None),
+                        };
+                    }
+                },
+                Err(e) => {
+                    if e.is_unauthorized() {
+                        lock(&self.accounts).mark_expired(&ref_.server_id);
+                    }
+                    let problem = if e.is_unauthorized() {
+                        EXPIRED_PROBLEM
+                    } else if e.status == Some(404) {
+                        "your account cannot see this item"
+                    } else {
+                        "could not reach it"
+                    };
+                    let display = self.display_name_for(&ref_.server_id);
+                    match fallback {
+                        Some(url) => match backend.open(&url, &[]) {
+                            Ok(()) => {
+                                self.plan = JfPlan::Relay { ref_ };
+                            }
+                            Err(open_err) => {
+                                outcome.error = Some(open_err);
+                                self.plan = JfPlan::Blocked {
+                                    message: blocked_message(display.as_deref(), Some(problem)),
+                                };
+                            }
+                        },
+                        None => {
+                            self.plan = JfPlan::Blocked {
+                                message: blocked_message(display.as_deref(), Some(problem)),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        outcome
+    }
+
+    /// The ~1 s heartbeat: feed the watch rule and the reporter's
+    /// due checks, then pump its chain.
+    pub fn tick<B: SessionBackend>(&mut self, backend: &B, playing_here: bool, present: bool) {
+        if self.reporter.as_ref().is_some_and(|r| r.active()) {
+            let snapshot = self.snapshot(backend);
+            let now = self.now_ms();
+            let duration = backend.duration();
+            let playing = backend.is_playing();
+            if let Some(reporter) = &mut self.reporter {
+                reporter.timeline(duration, None);
+                reporter.sample_watch(snapshot.position, playing_here && playing, present, now);
+                reporter.update(snapshot, now, false);
+            }
+        }
+        self.pump_reporter();
+    }
+
+    /// Transport finished: the reporter sends its Stopped with the
+    /// group's final position (Dart `_jellyfinTransport`).
+    pub fn finished<B: SessionBackend>(&mut self, backend: &B, position: f64) {
+        if self.reporter.as_ref().is_some_and(|r| r.active()) {
+            let mut snapshot = self.snapshot(backend);
+            snapshot.position = position;
+            snapshot.paused = true;
+            if let Some(reporter) = &mut self.reporter {
+                reporter.stop(snapshot);
+            }
+        }
+        self.pump_reporter();
+    }
+
+    /// Transport left `finished`: the reporter restarts (no-op
+    /// while already started, Dart's `start` guard).
+    pub fn resumed<B: SessionBackend>(&mut self, backend: &B) {
+        if self.reporter.as_ref().is_some_and(|r| !r.dead()) {
+            let snapshot = self.snapshot(backend);
+            let now = self.now_ms();
+            if let Some(reporter) = &mut self.reporter {
+                reporter.start(snapshot, now);
+            }
+        }
+        self.pump_reporter();
+    }
+
+    /// `report.jf` access for the current plan (Dart `jfAccess`).
+    pub fn access(&self) -> Option<bool> {
+        match &self.plan {
+            JfPlan::Own { .. } => Some(true),
+            JfPlan::Relay { .. } => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The blocked message once settled blocked.
+    pub fn blocked_message(&self) -> Option<String> {
+        match &self.plan {
+            JfPlan::Blocked { message } => Some(message.clone()),
+            _ => None,
+        }
+    }
+
+    /// Leave/stop with a snapshot taken outside a backend (the
+    /// shell's sampled position): Stopped still goes out.
+    pub fn stop_for_leave(&mut self, snapshot: PlayerSnapshot) {
+        self.generation += 1;
+        self.pending = None;
+        self.plan = JfPlan::None;
+        self.stop_reporter_now(snapshot);
+    }
 }
 
 /// Borrowing adapter over the shell's session slot and the media
@@ -142,10 +583,15 @@ pub struct SessionSink<'a, B: SessionBackend = RealBackend<'a>> {
     just_opened: bool,
     /// The dialled server's host:port; its own URLs open directly.
     server: Option<(String, u16)>,
+    /// The Jellyfin playback machine, when this install has
+    /// accounts/service wired (owned by the sync side; borrowed
+    /// here per drain). `None`: Jellyfin refs fall back to their
+    /// relay URLs or block, as before this slice.
+    jellyfin: Option<&'a mut JellyfinPlayback>,
 }
 
 impl<'a, B: SessionBackend> SessionSink<'a, B> {
-    pub fn new(backend: B, opener: &'a mut dyn MediaOpener) -> Self {
+    pub fn new(backend: B, opener: &'a mut dyn MediaOpener, jellyfin: Option<&'a mut JellyfinPlayback>) -> Self {
         Self {
             backend,
             opener,
@@ -156,6 +602,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
             resolved: None,
             just_opened: false,
             server: None,
+            jellyfin,
         }
     }
 
@@ -261,6 +708,9 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         self.pending = None;
         self.resolved = None;
         self.just_opened = false;
+        if let Some(jf) = self.jellyfin.as_deref_mut() {
+            jf.supersede(&self.backend);
+        }
         // This server's own URL (a relay/file/Jellyfin-relay link the
         // coordinator built): direct whatever its name looks like.
         let own_server = self
@@ -296,6 +746,9 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         self.pending = None;
         self.resolved = None;
         self.just_opened = false;
+        if let Some(jf) = self.jellyfin.as_deref_mut() {
+            jf.supersede(&self.backend);
+        }
         self.backend.stop();
     }
 
@@ -308,12 +761,86 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
 
     fn poll_pending(&mut self) {
         self.apply_pending();
+        if let Some(jf) = self.jellyfin.as_deref_mut() {
+            let outcome = jf.poll(&mut self.backend);
+            if outcome.opened_now {
+                self.opened = true;
+                self.just_opened = true;
+            }
+            if let Some(error) = outcome.error {
+                self.pending_error = Some(error);
+            }
+        }
     }
 
     fn take_just_opened(&mut self) -> bool {
         let just = self.just_opened;
         self.just_opened = false;
         just
+    }
+
+    fn open_jellyfin(
+        &mut self,
+        ref_: &JellyfinRef,
+        server_login: Option<&str>,
+        member_relay: Option<&str>,
+        origin_link: Option<&str>,
+    ) {
+        self.generation += 1;
+        self.pending = None;
+        self.resolved = None;
+        self.just_opened = false;
+        if let Some(jf) = self.jellyfin.as_deref_mut() {
+            match jf.start(&mut self.backend, ref_, server_login, member_relay, origin_link) {
+                JfStart::ResolvingOwn => {
+                    // Nothing plays while the own stream resolves
+                    // (Dart pauses/stops the previous media first).
+                    self.backend.stop();
+                }
+                JfStart::RelayOpened => {
+                    self.opened = true;
+                }
+                JfStart::Blocked => {}
+                JfStart::OpenFailed(e) => {
+                    self.pending_error = Some(e);
+                }
+            }
+        } else if let Some(url) = origin_link.or(server_login).or(member_relay) {
+            match self.backend.open(url, &[]) {
+                Ok(()) => {
+                    self.opened = true;
+                }
+                Err(e) => {
+                    self.pending_error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn jellyfin_access(&self) -> Option<bool> {
+        self.jellyfin.as_deref().and_then(|jf| jf.access())
+    }
+
+    fn jellyfin_blocked_message(&self) -> Option<String> {
+        self.jellyfin.as_deref().and_then(|jf| jf.blocked_message())
+    }
+
+    fn jellyfin_tick(&mut self, _now_ms: i64, playing_here: bool, present: bool) {
+        if let Some(jf) = self.jellyfin.as_deref_mut() {
+            jf.tick(&self.backend, playing_here, present);
+        }
+    }
+
+    fn jellyfin_finished(&mut self, position: f64) {
+        if let Some(jf) = self.jellyfin.as_deref_mut() {
+            jf.finished(&self.backend, position);
+        }
+    }
+
+    fn jellyfin_resumed(&mut self) {
+        if let Some(jf) = self.jellyfin.as_deref_mut() {
+            jf.resumed(&self.backend);
+        }
     }
 }
 
@@ -374,6 +901,8 @@ pub struct FakeBackend {
     pub opens: Vec<(String, Vec<(String, String)>)>,
     pub stops: usize,
     pub fail_with: Option<String>,
+    pub tracks: (Option<i64>, Option<i64>),
+    pub set_track_calls: Vec<(Option<i64>, Option<i64>, bool)>,
     position: f64,
     duration: f64,
     buffered: f64,
@@ -395,6 +924,8 @@ impl FakeBackend {
             opens: Vec::new(),
             stops: 0,
             fail_with: None,
+            tracks: (None, None),
+            set_track_calls: Vec::new(),
             position: 0.0,
             duration: 0.0,
             buffered: 0.0,
@@ -442,6 +973,20 @@ impl SessionBackend for FakeBackend {
     fn take_error(&mut self) -> Option<String> {
         self.error.take()
     }
+    fn track_ids(&self) -> (Option<i64>, Option<i64>) {
+        self.tracks
+    }
+    fn set_track_ids(&mut self, aid: Option<i64>, sid: Option<i64>, subtitles_off: bool) {
+        self.set_track_calls.push((aid, sid, subtitles_off));
+        if let Some(aid) = aid {
+            self.tracks.0 = Some(aid);
+        }
+        if subtitles_off {
+            self.tracks.1 = None;
+        } else if let Some(sid) = sid {
+            self.tracks.1 = Some(sid);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -468,7 +1013,7 @@ mod tests {
     #[test]
     fn direct_url_opens_immediately_without_resolver() {
         let mut opener = FakeOpener::new();
-        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener);
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, None);
         sink.open("https://cdn.example/ep06.mkv");
         assert_eq!(
             sink.backend.opens,
@@ -485,7 +1030,7 @@ mod tests {
         let mut opener = FakeOpener::new()
             .plan_url("https://example.com/watch?v=1", OpenPlan::Page)
             .outcome_resolved("https://example.com/watch?v=1", resolved_page());
-        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener);
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, None);
         sink.open("https://cdn.example/old.mkv"); // something playing
         sink.open("https://example.com/watch?v=1");
         assert!(sink.resolving(), "pending until the answer lands");
@@ -520,7 +1065,7 @@ mod tests {
         let mut opener = FakeOpener::new()
             .plan_url("https://example.com/watch?v=1", OpenPlan::Page)
             .outcome_failed("https://example.com/watch?v=1", "Not allowed (403)");
-        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener);
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, None);
         sink.open("https://example.com/watch?v=1");
         sink.poll_pending();
         assert!(!sink.resolving());
@@ -533,7 +1078,7 @@ mod tests {
         let mut opener = FakeOpener::new()
             .plan_url("https://example.com/watch?v=1", OpenPlan::Page)
             .outcome_resolved("https://example.com/watch?v=1", resolved_page());
-        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener);
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, None);
         sink.open("https://example.com/watch?v=1");
         sink.open("https://cdn.example/new.mkv");
         sink.poll_pending();
@@ -557,7 +1102,7 @@ mod tests {
         // scripted Page plan must not send it to the resolver.
         let url = "http://127.0.0.1:18084/r/default/tok1/7/p";
         let mut opener = FakeOpener::new().plan_url(url, OpenPlan::Page);
-        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener);
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, None);
         sink.set_server("127.0.0.1", 18084);
         sink.open(url);
         assert!(!sink.resolving(), "opened at once, not resolving");
@@ -571,7 +1116,7 @@ mod tests {
 
         // Without set_server the same URL goes the opener's way.
         let mut opener = FakeOpener::new().plan_url(url, OpenPlan::Page);
-        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener);
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, None);
         sink.open(url);
         assert!(sink.resolving(), "page-shaped off-server URL resolves");
         drop(sink);
@@ -596,9 +1141,325 @@ mod tests {
         let mut opener = FakeOpener::new();
         let mut backend = FakeBackend::new();
         backend.fail_with = Some("mpv init failed: boom".to_owned());
-        let mut sink = SessionSink::new(backend, &mut opener);
+        let mut sink = SessionSink::new(backend, &mut opener, None);
         sink.open("https://cdn.example/ep06.mkv");
         assert_eq!(sink.take_error().as_deref(), Some("mpv init failed: boom"));
         assert!(!sink.take_opened());
+    }
+
+    // -- Jellyfin playback (real worker against a loopback stub) --
+
+    use std::io::{BufRead, BufReader, Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    struct JfStub {
+        base: String,
+        heads: mpsc::Receiver<String>,
+        stop: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for JfStub {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn jf_stub<F>(respond: F) -> JfStub
+    where
+        F: Fn(&str) -> (u16, &'static str) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let join = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut head = String::new();
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let done = line == "\r\n" || line == "\n";
+                                    head.push_str(&line);
+                                    if done {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let mut length = 0usize;
+                        for line in head.lines() {
+                            if line.to_ascii_lowercase().starts_with("content-length:") {
+                                length = line.split(':').nth(1).unwrap_or("0").trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let take = length.min(1 << 20);
+                        let mut body = vec![0u8; take];
+                        if take > 0 {
+                            let _ = reader.read_exact(&mut body);
+                        }
+                        let _ = tx.send(head.clone());
+                        let (status, payload) = respond(&head);
+                        let response = format!(
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        JfStub {
+            base: format!("http://{addr}"),
+            heads: rx,
+            stop,
+            join: Some(join),
+        }
+    }
+
+    fn jf_account(base: &str, expired: bool) -> crate::jellyfin::JellyfinAccount {
+        crate::jellyfin::JellyfinAccount {
+            server_id: "srv1".to_owned(),
+            server_name: "Example Server".to_owned(),
+            server_version: "10.11.11".to_owned(),
+            urls: vec![base.to_owned()],
+            user_id: "u1".to_owned(),
+            user_name: "alice".to_owned(),
+            user_image_tag: None,
+            token: "TOK".to_owned(),
+            expired,
+        }
+    }
+
+    fn jf_playback(service: JellyfinService, accounts: Arc<Mutex<AccountsStore>>) -> JellyfinPlayback {
+        JellyfinPlayback::new(
+            service,
+            accounts,
+            Arc::new(Mutex::new(crate::jellyfin::TrackPrefsStore::ephemeral())),
+        )
+    }
+
+    fn poll_until<F: FnMut() -> bool>(mut done: F) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("condition not met within deadline");
+    }
+
+    const PLAYBACK_INFO_BODY: &str = r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"ep1","SupportsDirectPlay":true,"RunTimeTicks":14400000000,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264"},{"Index":1,"Type":"Audio","Language":"jpn","Codec":"eac3","Channels":2,"IsDefault":true,"Title":"Japanese"},{"Index":3,"Type":"Subtitle","Language":"eng","Codec":"ass","Title":"Full","IsDefault":true}]}]}"#;
+
+    fn jf_ref() -> JellyfinRef {
+        JellyfinRef {
+            server_id: "srv1".to_owned(),
+            item_id: "ep1".to_owned(),
+            title: "Pilot".to_owned(),
+            ..JellyfinRef::default()
+        }
+    }
+
+    #[test]
+    fn own_account_jellyfin_opens_direct_stream_and_reports_progress() {
+        let stub = jf_stub(|head| {
+            if head.contains("/Items/ep1/PlaybackInfo") {
+                (200, PLAYBACK_INFO_BODY)
+            } else if head.contains("/UserItems/ep1/UserData") {
+                (200, r#"{"Played":false,"PlaybackPositionTicks":0,"PlayCount":0}"#)
+            } else if head.contains("/Items/ep1") {
+                (200, r#"{"Id":"ep1","Name":"Pilot","Type":"Episode","SeriesId":"s1","IndexNumber":1,"ParentIndexNumber":1}"#)
+            } else {
+                (204, "")
+            }
+        });
+        let waker: Waker = Arc::new(|| {});
+        let service = JellyfinService::new(waker);
+        let accounts = Arc::new(Mutex::new(AccountsStore::ephemeral()));
+        lock(&accounts).upsert(jf_account(&stub.base, false));
+        let mut playback = jf_playback(service, accounts);
+        let mut opener = FakeOpener::new();
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, Some(&mut playback));
+
+        sink.open_jellyfin(&jf_ref(), None, Some("http://relay/ep"), None);
+        assert!(sink.backend.opens.is_empty(), "resolving: nothing opened yet");
+        assert_eq!(sink.backend.stops, 1, "previous media stopped while resolving");
+
+        poll_until(|| {
+            sink.poll_pending();
+            sink.jellyfin_access() == Some(true)
+        });
+        assert_eq!(sink.backend.opens.len(), 1);
+        let (url, headers) = &sink.backend.opens[0];
+        assert!(
+            url.starts_with(&format!("{}/Videos/ep1/stream?static=true&mediaSourceId=ep1", stub.base)),
+            "direct stream URL: {url}"
+        );
+        assert!(url.ends_with("&api_key=TOK"), "own token in the stream URL: {url}");
+        assert!(headers.is_empty(), "no headers needed with api_key");
+        assert!(sink.take_just_opened(), "late open flagged for the tick resync");
+        assert!(sink.take_opened());
+
+        // Progress at Dart's cadence: a pause->play change sends at
+        // once (the reporter was started paused: the fake backend
+        // is not playing). Playing went out on the worker.
+        sink.backend.play();
+        sink.jellyfin_tick(0, true, true);
+        let mut saw_playing = false;
+        let mut saw_progress = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !(saw_playing && saw_progress) {
+            sink.poll_pending();
+            while let Ok(head) = stub.heads.try_recv() {
+                saw_playing |= head.starts_with("POST /Sessions/Playing ");
+                saw_progress |= head.starts_with("POST /Sessions/Playing/Progress");
+                if head.starts_with("POST /Sessions/Playing/Progress") {
+                    assert!(head.to_ascii_lowercase().contains("authorization:"), "reports authed: {head}");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_playing, "Playing reported");
+        assert!(saw_progress, "Progress reported after the play-state change");
+
+        // Swap away: the reporter's Stopped goes out (supersede).
+        sink.open("https://cdn.example/other.mkv");
+        let mut saw_stopped = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !saw_stopped {
+            sink.poll_pending();
+            while let Ok(head) = stub.heads.try_recv() {
+                saw_stopped |= head.starts_with("POST /Sessions/Playing/Stopped");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_stopped, "Stopped reported on swap");
+    }
+
+    #[test]
+    fn own_account_failure_falls_back_to_the_relay_url() {
+        // PlaybackInfo 404: Dart falls through to the member relay.
+        let stub = jf_stub(|head| {
+            if head.contains("/Items/ep1/PlaybackInfo") {
+                (404, "Not found")
+            } else {
+                (200, "{}")
+            }
+        });
+        let waker: Waker = Arc::new(|| {});
+        let service = JellyfinService::new(waker);
+        let accounts = Arc::new(Mutex::new(AccountsStore::ephemeral()));
+        lock(&accounts).upsert(jf_account(&stub.base, false));
+        let mut playback = jf_playback(service, accounts);
+        let mut opener = FakeOpener::new();
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, Some(&mut playback));
+
+        sink.open_jellyfin(&jf_ref(), None, Some("http://relay/ep"), None);
+        poll_until(|| {
+            sink.poll_pending();
+            sink.jellyfin_access() == Some(false)
+        });
+        assert_eq!(sink.backend.opens, vec![("http://relay/ep".to_owned(), Vec::new())]);
+        assert_eq!(sink.jellyfin_blocked_message(), None);
+    }
+
+    #[test]
+    fn no_account_and_no_relay_blocks_with_dart_words() {
+        let waker: Waker = Arc::new(|| {});
+        let service = JellyfinService::new(waker);
+        let accounts = Arc::new(Mutex::new(AccountsStore::ephemeral()));
+        let mut playback = jf_playback(service, accounts);
+        let mut opener = FakeOpener::new();
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, Some(&mut playback));
+
+        sink.open_jellyfin(&jf_ref(), None, None, None);
+        assert_eq!(sink.jellyfin_access(), None);
+        assert_eq!(
+            sink.jellyfin_blocked_message().as_deref(),
+            Some("No Jellyfin account here for that Jellyfin server, and nobody is passing it on")
+        );
+        assert!(sink.backend.opens.is_empty());
+        drop(sink);
+
+        // An expired account names the server and the problem.
+        let accounts = Arc::new(Mutex::new(AccountsStore::ephemeral()));
+        lock(&accounts).upsert(jf_account("http://jf:8096", true));
+        let waker: Waker = Arc::new(|| {});
+        let mut playback = jf_playback(JellyfinService::new(waker), accounts);
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, Some(&mut playback));
+        sink.open_jellyfin(&jf_ref(), None, None, None);
+        assert_eq!(
+            sink.jellyfin_blocked_message().as_deref(),
+            Some("No Jellyfin account here for Example Server, and nobody is passing it on (your sign-in expired, reconnect it in Settings → Library & accounts)")
+        );
+    }
+
+    #[test]
+    fn track_carry_over_applies_at_open() {
+        use starsync_core::{StreamType, TrackPreference};
+        let stub = jf_stub(|head| {
+            if head.contains("/Items/ep1/PlaybackInfo") {
+                (200, PLAYBACK_INFO_BODY)
+            } else if head.contains("/UserItems/ep1/UserData") {
+                (200, r#"{"Played":false,"PlaybackPositionTicks":0,"PlayCount":0}"#)
+            } else if head.contains("/Items/ep1") {
+                (200, r#"{"Id":"ep1","Name":"Pilot","Type":"Episode","SeriesId":"s1"}"#)
+            } else {
+                (204, "")
+            }
+        });
+        let waker: Waker = Arc::new(|| {});
+        let service = JellyfinService::new(waker);
+        let accounts = Arc::new(Mutex::new(AccountsStore::ephemeral()));
+        lock(&accounts).upsert(jf_account(&stub.base, false));
+        let prefs = Arc::new(Mutex::new(crate::jellyfin::TrackPrefsStore::ephemeral()));
+        lock(&prefs).save(
+            crate::jellyfin::TrackChoice {
+                audio: Some(TrackPreference {
+                    stream_type: StreamType::Audio,
+                    language: Some("jpn".into()),
+                    ..TrackPreference::default()
+                }),
+                subtitle: None,
+                subtitles_off: true,
+            },
+            Some("s1"),
+        );
+        let mut playback = JellyfinPlayback::new(service, accounts, prefs);
+        let mut opener = FakeOpener::new();
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, Some(&mut playback));
+
+        sink.open_jellyfin(&jf_ref(), None, None, None);
+        poll_until(|| {
+            sink.poll_pending();
+            sink.jellyfin_access() == Some(true)
+        });
+        // mpv ids: audio idx1 -> aid 1; subtitles off -> sid off.
+        assert_eq!(
+            sink.backend.set_track_calls,
+            vec![(Some(1), None, true)],
+            "carry-over applied at open"
+        );
+        assert_eq!(sink.backend.tracks, (Some(1), None));
     }
 }
