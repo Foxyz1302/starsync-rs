@@ -24,7 +24,9 @@ use starsync_core::InviteLink;
 
 use state::{State, SyncSide, refresh_status};
 use sync::coordinator::Coordinator;
-use sync::link::{Link, WsLink};
+use sync::link::WsLink;
+#[cfg(test)]
+use sync::link::Link as _;
 use sync::session_sink::SessionSink;
 use sync::{ConnIntent, Connection, ConnectParams, IdentityStore};
 
@@ -56,51 +58,69 @@ fn audio_for_run() -> (bool, bool, bool) {
     (!headless && !no_audio, headless, no_audio)
 }
 
-/// Where to auto-join, if anywhere: `STARSYNC_SERVER=host:port` wins,
-/// else a `starsync://…` invite link in argv (`extra_args`); the secret
-/// is `STARSYNC_SECRET` else the link's password, the name
-/// `STARSYNC_NAME` else "Rune".
-fn sync_target() -> Option<ConnectParams> {
-    let link = rune::extra_args()
+/// What startup decided, parsed purely from argv + env values (so the
+/// invite-offer path is testable without a process): the clip to open,
+/// an env auto-join, or an invite-link offer awaiting Join.
+pub(crate) struct StartupPlan {
+    pub clip: Option<String>,
+    pub auto_join: Option<ConnectParams>,
+    pub offer: Option<InviteLink>,
+}
+
+/// `STARSYNC_SERVER=host:port` (valid only with a port) auto-joins and
+/// wins over an argv invite link; otherwise a `starsync://…` argv link
+/// becomes an offer, not an auto-join. The secret is `STARSYNC_SECRET`
+/// else the link's password; the name `STARSYNC_NAME` else "Rune".
+pub(crate) fn startup_plan(
+    args: &[String],
+    env_server: Option<&str>,
+    env_secret: Option<&str>,
+    env_name: Option<&str>,
+    env_clip: Option<&str>,
+) -> StartupPlan {
+    let clip = args
         .iter()
-        .find_map(|arg| InviteLink::parse(arg));
-    let from_env = std::env::var("STARSYNC_SERVER")
-        .ok()
+        .find(|arg| !arg.is_empty() && !arg.starts_with('-') && !arg.starts_with("starsync://"))
+        .cloned()
+        .or_else(|| env_clip.filter(|value| !value.is_empty()).map(str::to_owned));
+    let link = args.iter().find_map(|arg| InviteLink::parse(arg));
+    let from_env = env_server
         .filter(|value| !value.trim().is_empty())
         .and_then(|value| {
             let value = value.trim();
             let (host, port) = value.rsplit_once(':')?;
             let port: u16 = port.trim().parse().ok()?;
+            if port == 0 || host.trim().is_empty() {
+                return None;
+            }
             Some((host.trim().to_owned(), port))
         });
-    let (host, port, link_password) = match (from_env, &link) {
-        (Some((host, port)), link) => (
-            host,
-            port,
-            link.as_ref().and_then(|l| l.password.clone()),
-        ),
-        (None, Some(link)) => (
-            link.host.clone(),
-            link.port,
-            link.password.clone(),
-        ),
-        (None, None) => return None,
-    };
-    let secret = std::env::var("STARSYNC_SECRET")
-        .ok()
+    let secret = env_secret
         .filter(|value| !value.is_empty())
-        .or(link_password)
+        .map(str::to_owned)
+        .or_else(|| link.as_ref().and_then(|l| l.password.clone()))
         .unwrap_or_default();
-    let name = std::env::var("STARSYNC_NAME")
-        .ok()
+    let name = env_name
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "Rune".to_owned());
-    Some(ConnectParams {
-        host,
-        port,
-        secret,
-        name,
-    })
+        .unwrap_or("Rune")
+        .to_owned();
+    match from_env {
+        Some((host, port)) => StartupPlan {
+            clip,
+            auto_join: Some(ConnectParams {
+                host,
+                port,
+                secret,
+                name,
+            }),
+            offer: None,
+        },
+        None => StartupPlan {
+            clip,
+            auto_join: None,
+            offer: link,
+        },
+    }
 }
 
 fn apply_intents(side: &mut SyncSide, intents: Vec<ConnIntent>) {
@@ -118,19 +138,23 @@ fn apply_intents(side: &mut SyncSide, intents: Vec<ConnIntent>) {
 
 /// Open the startup clip once: first non-flag `extra_args` entry, else
 /// `STARSYNC_TEST_CLIP`, else no session (the placeholder shows). Then
-/// auto-join a server when env/argv say so.
+/// auto-join a server when the env says so, or show the invite offer
+/// when argv carried a `starsync://` link.
 fn setup(s: &mut State, waker: Waker) {
-    let source = rune::extra_args()
-        .iter()
-        .find(|arg| !arg.is_empty() && !arg.starts_with('-') && !arg.starts_with("starsync://"))
-        .cloned()
-        .or_else(|| {
-            std::env::var("STARSYNC_TEST_CLIP")
-                .ok()
-                .filter(|value| !value.is_empty())
-        });
+    let plan = startup_plan(
+        rune::extra_args(),
+        std::env::var("STARSYNC_SERVER").ok().as_deref(),
+        std::env::var("STARSYNC_SECRET").ok().as_deref(),
+        std::env::var("STARSYNC_NAME").ok().as_deref(),
+        std::env::var("STARSYNC_TEST_CLIP").ok().as_deref(),
+    );
     let (audio, headless, no_audio_env) = audio_for_run();
-    if let Some(source) = source {
+    s.waker = Some(waker.clone());
+    s.audio_flag = audio;
+    s.settings = state::ConnectSettings::load_default();
+    s.prefill_from_settings();
+    s.identity = Some(IdentityStore::load_default());
+    if let Some(source) = plan.clip.clone() {
         let target = fit_render_size((1280, 720), None);
         eprintln!(
             "starsync: audio={audio} (headless_tooling={headless}, STARSYNC_NO_AUDIO={no_audio_env})"
@@ -152,21 +176,16 @@ fn setup(s: &mut State, waker: Waker) {
                 refresh_status(s);
             }
         }
+        if s.session.is_some() && plan.auto_join.is_none() && plan.offer.is_none() {
+            s.local_clip_mode = true;
+        }
     }
-    if let Some(params) = sync_target() {
+    if let Some(params) = plan.auto_join.clone() {
         eprintln!("starsync: auto-join {}:{}", params.host, params.port);
-        let mut side = SyncSide {
-            link: Box::new(WsLink::new(waker.clone())),
-            conn: Connection::new(params, IdentityStore::load_default()),
-            coord: Coordinator::new(),
-            waker,
-            audio,
-        };
-        let now = sync::now_ms();
-        let intents = side.conn.begin(now);
-        apply_intents(&mut side, intents);
-        s.sync = Some(side);
-        refresh_status(s);
+        s.begin_connect_with(params, Box::new(WsLink::new(waker.clone())), waker);
+    } else if let Some(offer) = plan.offer.clone() {
+        eprintln!("starsync: invite offer for {}", offer.address());
+        s.offer_invite(offer);
     }
 }
 
@@ -234,7 +253,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             (s.video_size.1 * scale).round().max(0.0) as u32,
         );
         let mut session_slot = s.session.take();
-        let mut out_msgs: Vec<starsync_core::ClientMsg> = Vec::new();
+        let mut out_msgs: Vec<starsync_core::ClientMsg> = std::mem::take(&mut s.pending_out);
         let drain_changed;
         {
             let side = s.sync.as_mut().expect("checked above");
@@ -302,6 +321,67 @@ mod tests {
         rt
     }
 
+    /// The session screen without a server: local-clip mode (no sync).
+    fn session_runtime() -> Runtime<State> {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut state = State::default();
+        state.local_clip_mode = true;
+        let mut rt = Runtime::new(state, view::view, (960.0, 600.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        rt
+    }
+
+    /// A `Link` double with a shared handle the test can inspect
+    /// after boxing.
+    #[derive(Default)]
+    struct RecInner {
+        connects: Vec<(String, u16, starsync_core::ClientMsg)>,
+        sent: Vec<starsync_core::ClientMsg>,
+        inbound: std::collections::VecDeque<sync::link::LinkEvent>,
+        disconnects: usize,
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingLink(std::sync::Arc<std::sync::Mutex<RecInner>>);
+
+    impl RecordingLink {
+        fn push(&self, event: sync::link::LinkEvent) {
+            self.0.lock().unwrap().inbound.push_back(event);
+        }
+        fn sent(&self) -> Vec<starsync_core::ClientMsg> {
+            self.0.lock().unwrap().sent.clone()
+        }
+        fn connects(&self) -> Vec<(String, u16, starsync_core::ClientMsg)> {
+            self.0.lock().unwrap().connects.clone()
+        }
+    }
+
+    impl sync::link::Link for RecordingLink {
+        fn poll_events(&mut self) -> Vec<sync::link::LinkEvent> {
+            self.0.lock().unwrap().inbound.drain(..).collect()
+        }
+        fn send(&mut self, msg: &starsync_core::ClientMsg) {
+            self.0.lock().unwrap().sent.push(msg.clone());
+        }
+        fn connect(&mut self, host: &str, port: u16, hello: &starsync_core::ClientMsg) {
+            self.0
+                .lock()
+                .unwrap()
+                .connects
+                .push((host.to_owned(), port, hello.clone()));
+        }
+        fn disconnect(&mut self) {
+            self.0.lock().unwrap().disconnects += 1;
+        }
+        fn is_open(&self) -> bool {
+            true
+        }
+    }
+
     fn tap(rt: &mut Runtime<State>, key: &str) {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is mounted"));
         rt.pointer_down(x, y);
@@ -313,7 +393,7 @@ mod tests {
 
     #[test]
     fn play_toggle_flips_state_without_needing_mpv() {
-        let mut rt = runtime();
+        let mut rt = session_runtime();
         assert!(!rt.state.paused);
         tap(&mut rt, "play-toggle");
         assert!(rt.state.paused, "first tap pauses");
@@ -323,7 +403,7 @@ mod tests {
 
     #[test]
     fn status_label_exists_and_view_builds_with_no_session() {
-        let rt = runtime();
+        let rt = session_runtime();
         assert!(rt.state.session.is_none());
         assert!(rt.find("player-status").is_some(), "status label mounted");
         assert!(rt.find("video-area").is_some(), "video area mounted");
@@ -421,7 +501,7 @@ mod tests {
 
     #[test]
     fn volume_buttons_move_within_0_to_150_without_a_session() {
-        let mut rt = runtime();
+        let mut rt = session_runtime();
         assert_eq!(rt.state.volume, 100.0);
         tap(&mut rt, "volume-up");
         assert_eq!(rt.state.volume, 110.0);
@@ -431,5 +511,108 @@ mod tests {
         assert_eq!(rt.state.volume, 150.0, "clamped at 150");
         tap(&mut rt, "volume-down");
         assert_eq!(rt.state.volume, 140.0);
+    }
+
+    #[test]
+    fn home_mounts_fields_connect_and_status() {
+        let rt = runtime();
+        for key in ["server-field", "password-field", "name-field", "connect", "connect-status"] {
+            assert!(rt.find(key).is_some(), "{key} mounted");
+        }
+        assert!(rt.find("play-toggle").is_none(), "session chrome stays off home");
+        assert_eq!(rt.state.connect_status_text(), "not connected");
+    }
+
+    #[test]
+    fn typing_in_home_fields_updates_state() {
+        let mut rt = runtime();
+        tap(&mut rt, "server-field");
+        for ch in "h:1".chars() {
+            rt.key(rune::KeyEvent::from(rune::Key::Text(ch.to_string())));
+            rt.frame(0.0);
+        }
+        assert_eq!(rt.state.home_address.text, "h:1");
+        tap(&mut rt, "name-field");
+        rt.key(rune::KeyEvent::from(rune::Key::Text("Bo".to_owned())));
+        rt.frame(0.0);
+        assert_eq!(rt.state.home_name.text, "Bo");
+    }
+
+    #[test]
+    fn connect_press_dials_and_refusal_offers_retry() {
+        let rec = RecordingLink::default();
+        let mut state = State::default();
+        state.home_address = rune::TextEdit::new("127.0.0.1:18083");
+        state.home_password = rune::TextEdit::new("probe-pw");
+        state.home_name = rune::TextEdit::new("Rune");
+        state.inject_link = Some(Box::new(rec.clone()));
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view::view, (960.0, 600.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        tap(&mut rt, "connect");
+        let connects = rec.connects();
+        assert_eq!(connects.len(), 1, "hello dialled once: {connects:?}");
+        assert_eq!(connects[0].0, "127.0.0.1");
+        assert_eq!(connects[0].1, 18083);
+        assert!(rt.find("cancel").is_some(), "cancel while connecting");
+
+        rec.push(sync::link::LinkEvent::Refused {
+            code: String::new(),
+            message: "host offline — check address and port".to_owned(),
+        });
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.state.connect_status_text().contains("refused"),
+            "status: {}",
+            rt.state.connect_status_text()
+        );
+        assert!(!rt.state.connect_status_text().contains("probe-pw"), "password never in status");
+        assert!(rt.find("retry").is_some(), "retry mounted after refusal");
+        assert_eq!(rt.state.settings.address, "127.0.0.1:18083", "last-used recorded");
+    }
+
+    #[test]
+    fn startup_plan_env_autojoins_and_link_offers() {
+        let link_arg = vec!["starsync://example.org:9000/?name=Bob%27s&pw=hunter2".to_owned()];
+        let plan = startup_plan(&link_arg, None, None, None, None);
+        assert!(plan.auto_join.is_none());
+        let offer = plan.offer.expect("link becomes an offer");
+        assert_eq!(offer.address(), "example.org:9000");
+
+        let plan = startup_plan(&link_arg, Some("192.168.1.5:8080"), Some("envpw"), None, None);
+        assert!(plan.offer.is_none(), "env wins over the offer");
+        let auto = plan.auto_join.expect("env auto-join");
+        assert_eq!(auto.host, "192.168.1.5");
+        assert_eq!(auto.secret, "envpw");
+        assert_eq!(auto.name, "Rune");
+    }
+
+    #[test]
+    fn invite_offer_mounts_and_join_prefills_and_connects() {
+        let rec = RecordingLink::default();
+        let mut state = State::default();
+        let link = InviteLink::parse("starsync://example.org:9000/?name=Bob%27s+server&pw=hunter2")
+            .expect("link parses");
+        state.offer_invite(link);
+        state.inject_link = Some(Box::new(rec.clone()));
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view::view, (960.0, 600.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        assert!(rt.find("join-offer").is_some(), "offer card mounted");
+        tap(&mut rt, "join-offer-join");
+        assert_eq!(rt.state.home_address.text, "example.org:9000");
+        assert_eq!(rt.state.home_password.text, "hunter2");
+        assert_eq!(rec.connects().len(), 1, "join dials");
+        assert!(rt.state.offer.is_none(), "offer consumed");
     }
 }

@@ -590,6 +590,13 @@ impl Coordinator {
         })]
     }
 
+    /// Leave the session now (Dart `leave(bye: true)`): one `bye`
+    /// frame; the connection drops the socket after it.
+    pub fn leave(&mut self) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        vec![ClientMsg::Bye]
+    }
+
     /// A Space-gesture action applied (Dart `space_key.dart:92-111`).
     pub fn apply_space_action(
         &mut self,
@@ -1010,6 +1017,12 @@ mod tests {
         st.media = Some(url_media());
         c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
         assert_eq!(c.user_play_pause(t0()), vec![ClientMsg::Pause]);
+    }
+
+    #[test]
+    fn leave_is_one_bye() {
+        let mut c = welcomed();
+        assert_eq!(c.leave(), vec![ClientMsg::Bye]);
     }
 
     #[test]
