@@ -217,6 +217,25 @@ pub struct Coordinator {
     /// changes (Dart retries on account change).
     jf_blocked_sig: Option<(i64, String, Vec<String>)>,
     last_jf_tick_at: Option<i64>,
+    // -- Up next (queue_controller.dart) ------------------------------
+    /// What adder-only items stand for, by key (never on the wire):
+    /// origin + when registered (Dart `_local`).
+    queue_local: std::collections::HashMap<String, (MediaOrigin, i64)>,
+    /// Items being put up, by id -> when (Dart `_performing`).
+    queue_performing: std::collections::HashMap<String, i64>,
+    /// Media id whose continuation this member added (or is adding).
+    continued_for: i64,
+    /// Media id whose continuation was cleared (`cancel`).
+    hidden_for: i64,
+    /// The auto-advance setting (app-refreshable; Dart default on,
+    /// settings.dart:159).
+    auto_advance: bool,
+    /// The media id `on_state` last decided this member may add the
+    /// continuation for (the app resolves it; see
+    /// `continuation_request`).
+    continuation_pending: Option<i64>,
+    /// Who paused last (feed `pause` actor; Dart `pausedBy`).
+    paused_by: Option<String>,
 }
 
 impl Default for Coordinator {
@@ -257,6 +276,13 @@ impl Coordinator {
             jf_current: None,
             jf_blocked_sig: None,
             last_jf_tick_at: None,
+            queue_local: std::collections::HashMap::new(),
+            queue_performing: std::collections::HashMap::new(),
+            continued_for: -1,
+            hidden_for: -1,
+            auto_advance: true,
+            continuation_pending: None,
+            paused_by: None,
         }
     }
 
@@ -452,6 +478,22 @@ impl Coordinator {
                 if feed.seq > self.feed_after {
                     self.feed_after = feed.seq;
                 }
+                // Who paused last, for the status pill ("Paused by
+                // Bob"; session_coordinator.dart:1064-1065).
+                if feed.action == "pause"
+                    && feed.actor_id.as_deref().is_some_and(|id| id != "server")
+                {
+                    self.paused_by = feed.actor_id.clone();
+                } else if feed.action == "play" {
+                    self.paused_by = None;
+                }
+                // `cancel` from anyone: no continuation for that
+                // media any more (queue_controller.dart:118-121).
+                if feed.action == "advance-cancel" {
+                    if let Some(state) = &self.last_state {
+                        self.hidden_for = state.media_id;
+                    }
+                }
                 // The textless chat dup is dropped (sync_client.dart:188:
                 // chat text arrives on the chat frame).
                 if feed.action != "chat" {
@@ -547,6 +589,12 @@ impl Coordinator {
         {
             self.own_presence = me.presence_parsed();
         }
+
+        // Up next (queue_controller.dart `_onState` :397-415): prune,
+        // put up what the server asks of us, decide the continuation.
+        // (The countdown and warm-preload are display/app concerns.)
+        self.queue_prune(state, now_ms);
+        let queue_out = self.queue_on_state(state, now_ms);
 
         let server_now = self.clock.server_now(now_ms);
         let server_pos = server_position_at(state, server_now);
@@ -825,7 +873,7 @@ impl Coordinator {
 
         self.last_state = Some(state.clone());
         let _ = ClientMsg::Play; // keep the import honest for readers
-        Vec::new()
+        queue_out
     }
 
     /// The 1 s heartbeat (Dart's coordinator ticker + connection ping):
@@ -1182,6 +1230,16 @@ impl Coordinator {
         name: &str,
         size: i64,
     ) -> Vec<starsync_core::ClientMsg> {
+        self.swap_file_q(path, name, size, None)
+    }
+
+    fn swap_file_q(
+        &mut self,
+        path: &str,
+        name: &str,
+        size: i64,
+        queue_id: Option<&str>,
+    ) -> Vec<starsync_core::ClientMsg> {
         use starsync_core::ClientMsg;
         debug_assert_eq!(file_swap_decision(), starsync_core::SwapDecision::Relay);
         self.supersede_serving();
@@ -1197,7 +1255,7 @@ impl Coordinator {
                 relay: Some(starsync_core::MediaRelay::default()),
                 ..starsync_core::Media::default()
             },
-            queue_id: None,
+            queue_id: queue_id.map(str::to_owned),
             restore: None,
             extra: Default::default(),
         })]
@@ -1217,6 +1275,17 @@ impl Coordinator {
         name: &str,
         size: i64,
         tracks: &[starsync_core::LinkTrackSource],
+    ) -> Vec<starsync_core::ClientMsg> {
+        self.swap_link_relayed_q(url, name, size, tracks, None)
+    }
+
+    fn swap_link_relayed_q(
+        &mut self,
+        url: &str,
+        name: &str,
+        size: i64,
+        tracks: &[starsync_core::LinkTrackSource],
+        queue_id: Option<&str>,
     ) -> Vec<starsync_core::ClientMsg> {
         use starsync_core::ClientMsg;
         self.supersede_serving();
@@ -1238,7 +1307,7 @@ impl Coordinator {
                 }),
                 ..starsync_core::Media::default()
             },
-            queue_id: None,
+            queue_id: queue_id.map(str::to_owned),
             restore: None,
             extra: Default::default(),
         })]
@@ -1250,6 +1319,10 @@ impl Coordinator {
     /// not alone) is `swap_link_relayed`; the app routes by
     /// [`Self::link_goes_direct`].
     pub fn swap_url(&mut self, url: &str) -> Vec<starsync_core::ClientMsg> {
+        self.swap_url_q(url, None)
+    }
+
+    fn swap_url_q(&mut self, url: &str, queue_id: Option<&str>) -> Vec<starsync_core::ClientMsg> {
         use starsync_core::ClientMsg;
         let url = url.trim();
         if url.is_empty() {
@@ -1270,7 +1343,7 @@ impl Coordinator {
                 url: Some(url.to_owned()),
                 ..starsync_core::Media::default()
             },
-            queue_id: None,
+            queue_id: queue_id.map(str::to_owned),
             restore: None,
             extra: Default::default(),
         })]
@@ -1287,6 +1360,15 @@ impl Coordinator {
         &mut self,
         ref_: &starsync_core::JellyfinRef,
         link: Option<&str>,
+    ) -> Vec<starsync_core::ClientMsg> {
+        self.swap_jellyfin_q(ref_, link, None)
+    }
+
+    fn swap_jellyfin_q(
+        &mut self,
+        ref_: &starsync_core::JellyfinRef,
+        link: Option<&str>,
+        queue_id: Option<&str>,
     ) -> Vec<starsync_core::ClientMsg> {
         use starsync_core::ClientMsg;
         self.supersede_serving();
@@ -1308,7 +1390,7 @@ impl Coordinator {
                 relay: Some(starsync_core::MediaRelay::default()),
                 ..starsync_core::Media::default()
             },
-            queue_id: None,
+            queue_id: queue_id.map(str::to_owned),
             restore: None,
             extra: Default::default(),
         })]
@@ -1340,6 +1422,346 @@ impl Coordinator {
                 extra: Default::default(),
             })],
         }
+    }
+
+    // -- Up next (queue_controller.dart) ------------------------------
+
+    /// The auto-advance setting gate for the continuation (Dart
+    /// `settings.autoAdvance`, default true).
+    pub fn set_auto_advance(&mut self, on: bool) {
+        self.auto_advance = on;
+    }
+
+    /// Who paused last (the status pill's "Paused by …"; Dart
+    /// `pausedBy`).
+    pub fn paused_by(&self) -> Option<&str> {
+        self.paused_by.as_deref()
+    }
+
+    /// Remember what an adder-only item stands for on this machine
+    /// (Dart `_local`, queue_controller.dart:98-100): the app calls
+    /// this when it builds a through/file add (and `queue_add` too).
+    pub fn register_queue_local(&mut self, key: &str, origin: MediaOrigin, now_ms: i64) {
+        if !key.is_empty() {
+            self.queue_local.insert(key.to_owned(), (origin, now_ms));
+        }
+    }
+
+    /// The origin this machine keeps for [key], if any.
+    pub fn queue_local_origin(&self, key: &str) -> Option<&MediaOrigin> {
+        self.queue_local.get(key).map(|(origin, _)| origin)
+    }
+
+    /// [item]'s link as this app may hand it out (Dart `linkOf`,
+    /// queue_controller.dart:323-330): a direct link (in the state),
+    /// or our own passed-on link. Null otherwise.
+    pub fn queue_link_of(&self, item: &starsync_core::QueueItem) -> Option<String> {
+        use starsync_core::QueueHow;
+        match item.how {
+            QueueHow::Direct => item.media.url.clone().filter(|u| !u.is_empty()),
+            QueueHow::Through if item.by == self.own_member_id && !self.own_member_id.is_empty() => {
+                match self.queue_local_origin(&item.key) {
+                    Some(MediaOrigin::Link { url, .. }) => Some(url.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn queue_prune(&mut self, state: &StateBroadcast, now_ms: i64) {
+        // Dart `_prune` (:420-429): performing marks after 25 s; local
+        // picks no longer queued after a minute.
+        self.queue_performing.retain(|_, at| now_ms - *at <= 25_000);
+        let keys: std::collections::HashSet<&str> =
+            state.queue.iter().map(|q| q.key.as_str()).collect();
+        self.queue_local
+            .retain(|key, (_, at)| keys.contains(key.as_str()) || now_ms - *at <= 60_000);
+    }
+
+    /// Per state (queue_controller.dart `_onState`): the server asks
+    /// for an item (`queuePlay`) — the app that puts it up does; then
+    /// the continuation decision (`_continue`'s gates, minus knowing
+    /// what comes next, which the app resolves).
+    fn queue_on_state(
+        &mut self,
+        state: &StateBroadcast,
+        now_ms: i64,
+    ) -> Vec<starsync_core::ClientMsg> {
+        let mut out = Vec::new();
+        if let Some(play_id) = &state.queue_play {
+            if let Some(item) = state.queue.iter().find(|q| &q.id == play_id).cloned() {
+                let performer = starsync_core::whats_next::queue_performer(
+                    &item.performer_input(),
+                    &state.members,
+                    &state.queue_pass,
+                );
+                if performer.id.as_deref() == Some(self.own_member_id.as_str())
+                    && !self.own_member_id.is_empty()
+                {
+                    out.extend(self.queue_perform(&item, now_ms));
+                }
+            }
+        }
+        // `_continue` (:512-545) gates: setting on, media up, not
+        // already continued/hidden for it, no auto item queued for
+        // it yet, and we may add it (who put it up, else the first
+        // member present). The app then resolves the next episode
+        // (jellyfin adjacent / file next) and calls
+        // `queue_add_continuation`.
+        self.continuation_pending = None;
+        if self.auto_advance && state.media.is_some() {
+            let id = state.media_id;
+            if self.continued_for != id && self.hidden_for != id {
+                if state.queue.iter().any(|q| q.auto && q.for_media == id) {
+                    self.continued_for = id;
+                } else {
+                    let swap_by = state.media.as_ref().and_then(|m| m.swap_by.clone());
+                    if starsync_core::whats_next::may_add_continuation(
+                        &self.own_member_id.clone(),
+                        swap_by.as_deref(),
+                        &state.members,
+                    ) {
+                        self.continuation_pending = Some(id);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The media id this member may add the continuation for right
+    /// now (see `queue_on_state`); the app resolves what comes next
+    /// and answers with `queue_add_continuation` (or
+    /// `note_continuation_done` when there is none).
+    pub fn continuation_request(&self) -> Option<i64> {
+        self.continuation_pending
+    }
+
+    /// Mark the continuation of [media_id] settled without adding
+    /// one (a file with no next episode; Dart sets `_continuedFor`
+    /// before its finder runs, queue_controller.dart:533).
+    pub fn note_continuation_done(&mut self, media_id: i64) {
+        self.continued_for = media_id;
+        if self.continuation_pending == Some(media_id) {
+            self.continuation_pending = None;
+        }
+    }
+
+    /// Add [item] to Up next (`add`, at the end or `next` first;
+    /// Dart `QueueController.add`'s send, :167). [local] registers
+    /// what an adder-only item stands for here.
+    pub fn queue_add(
+        &mut self,
+        item: starsync_core::QueueItem,
+        next: bool,
+        thumb_b64: &str,
+        local: Option<MediaOrigin>,
+        now_ms: i64,
+    ) -> Vec<starsync_core::ClientMsg> {
+        if let Some(local) = local {
+            self.register_queue_local(&item.key.clone(), local, now_ms);
+        }
+        vec![starsync_core::ClientMsg::Queue(starsync_core::QueueIntent::add(
+            item,
+            next,
+            thumb_b64,
+        ))]
+    }
+
+    /// Add the continuation of [media_id] (`auto` + `for`; Dart
+    /// `_addContinuation`, :547-561): marks it so it is not added
+    /// twice for this media.
+    pub fn queue_add_continuation(
+        &mut self,
+        media_id: i64,
+        mut item: starsync_core::QueueItem,
+        thumb_b64: &str,
+        local: Option<MediaOrigin>,
+        now_ms: i64,
+    ) -> Vec<starsync_core::ClientMsg> {
+        item.auto = true;
+        item.for_media = media_id;
+        self.continued_for = media_id;
+        if self.continuation_pending == Some(media_id) {
+            self.continuation_pending = None;
+        }
+        self.queue_add(item, false, thumb_b64, local, now_ms)
+    }
+
+    /// Move [id] to index [to] (Dart `QueueController.move`, :340-343).
+    pub fn queue_move(&mut self, id: &str, to: i64) -> Vec<starsync_core::ClientMsg> {
+        vec![starsync_core::ClientMsg::Queue(
+            starsync_core::QueueIntent::move_to(id, to),
+        )]
+    }
+
+    /// Remove [id] (Dart `QueueController.remove`, :345-348);
+    /// [why] set when it is skipped because it cannot play.
+    pub fn queue_remove(&mut self, id: &str, why: &str) -> Vec<starsync_core::ClientMsg> {
+        vec![starsync_core::ClientMsg::Queue(
+            starsync_core::QueueIntent::remove(id, why),
+        )]
+    }
+
+    /// Cancel the countdown and the continuation for everyone
+    /// (Dart `QueueController.cancelCountdown`, :373-376).
+    pub fn queue_cancel(&mut self) -> Vec<starsync_core::ClientMsg> {
+        vec![starsync_core::ClientMsg::Queue(
+            starsync_core::QueueIntent::cancel(),
+        )]
+    }
+
+    /// "Clear" under "Continues with" (Dart `clearContinuation`,
+    /// :380-384): the continuation goes for everyone and does not
+    /// come back for this media.
+    pub fn queue_clear_continuation(&mut self) -> Vec<starsync_core::ClientMsg> {
+        if let Some(state) = &self.last_state {
+            self.hidden_for = state.media_id;
+        }
+        self.queue_cancel()
+    }
+
+    /// Play [id] now (Dart `playNow`, :352-362): this app puts it up
+    /// when it is the one that can, else it asks the server.
+    pub fn queue_play_now(
+        &mut self,
+        id: &str,
+        now_ms: i64,
+    ) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        let Some(state) = self.last_state.clone() else {
+            return Vec::new();
+        };
+        let Some(item) = state.queue.iter().find(|q| q.id == id).cloned() else {
+            return Vec::new();
+        };
+        let performer = starsync_core::whats_next::queue_performer(
+            &item.performer_input(),
+            &state.members,
+            &[],
+        );
+        if performer.id.as_deref() == Some(self.own_member_id.as_str())
+            && !self.own_member_id.is_empty()
+        {
+            self.queue_perform(&item, now_ms)
+        } else {
+            vec![ClientMsg::Queue(starsync_core::QueueIntent::play(id))]
+        }
+    }
+
+    /// Play what comes next now (Dart `QueueController.skip`,
+    /// :366-369): Up next's first item, else the continuation.
+    pub fn queue_skip(&mut self, now_ms: i64) -> Vec<starsync_core::ClientMsg> {
+        let head = self
+            .last_state
+            .as_ref()
+            .and_then(|s| s.queue.first())
+            .map(|q| q.id.clone());
+        match head {
+            Some(id) => self.queue_play_now(&id, now_ms),
+            None => Vec::new(),
+        }
+    }
+
+    /// Put [item] up from here, once while in flight (Dart
+    /// `_perform`/`_swapTo`, :565-609). When it cannot play after
+    /// all, it is taken off with the reason.
+    fn queue_perform(
+        &mut self,
+        item: &starsync_core::QueueItem,
+        now_ms: i64,
+    ) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        if self.queue_performing.contains_key(&item.id) {
+            return Vec::new();
+        }
+        self.queue_performing.insert(item.id.clone(), now_ms);
+        use starsync_core::QueueHow;
+        let swapped: Result<Vec<ClientMsg>, String> = match item.how {
+            QueueHow::Jellyfin => {
+                let Some(ref_) = item.media.jellyfin.clone() else {
+                    return self.queue_perform_failed(item, "no Jellyfin account here for it");
+                };
+                if !self.jf_servers.iter().any(|id| id == &ref_.server_id) {
+                    return self.queue_perform_failed(item, "no Jellyfin account here for it");
+                }
+                Ok(self.swap_jellyfin_q(&ref_, None, Some(&item.id)))
+            }
+            QueueHow::Direct => {
+                let Some(url) = item.media.url.clone().filter(|u| !u.is_empty()) else {
+                    return self.queue_perform_failed(item, "no link");
+                };
+                Ok(self.swap_url_q(&url, Some(&item.id)))
+            }
+            QueueHow::Server => {
+                self.supersede_serving();
+                Ok(vec![ClientMsg::Swap(starsync_core::SwapIntent {
+                    media: starsync_core::Media {
+                        name: item.title.clone(),
+                        relay: Some(starsync_core::MediaRelay {
+                            fetch: true,
+                            ..starsync_core::MediaRelay::default()
+                        }),
+                        ..starsync_core::Media::default()
+                    },
+                    queue_id: Some(item.id.clone()),
+                    restore: None,
+                    extra: Default::default(),
+                })])
+            }
+            QueueHow::Through | QueueHow::File => {
+                let Some(origin) = self.queue_local_origin(&item.key).cloned() else {
+                    return self
+                        .queue_perform_failed(item, "it isn't on this computer any more");
+                };
+                let name = if !item.media.name.is_empty() {
+                    item.media.name.clone()
+                } else {
+                    item.title.clone()
+                };
+                let mut out = Vec::new();
+                // Only this app can pass it on, and a member who is
+                // out is not watching: in first (:604-606).
+                if self.own_presence.is_out() {
+                    self.own_presence = Presence::In;
+                    out.push(ClientMsg::Presence(PresenceIntent {
+                        target: None,
+                        state: Presence::In,
+                        reason: None,
+                        resume: false,
+                        extra: Default::default(),
+                    }));
+                }
+                out.extend(match &origin {
+                    MediaOrigin::File { path } => {
+                        self.swap_file_q(path, &name, item.media.size, Some(&item.id))
+                    }
+                    MediaOrigin::Link { url, tracks } => {
+                        self.swap_link_relayed_q(url, &name, item.media.size, tracks, Some(&item.id))
+                    }
+                    MediaOrigin::Jellyfin { ref_, link } => {
+                        self.swap_jellyfin_q(ref_, link.as_deref(), Some(&item.id))
+                    }
+                });
+                Ok(out)
+            }
+        };
+        match swapped {
+            Ok(frames) => frames,
+            Err(error) => self.queue_perform_failed(item, &error),
+        }
+    }
+
+    fn queue_perform_failed(
+        &mut self,
+        item: &starsync_core::QueueItem,
+        error: &str,
+    ) -> Vec<starsync_core::ClientMsg> {
+        vec![starsync_core::ClientMsg::Queue(starsync_core::QueueIntent::remove(
+            &item.id,
+            &format!("couldn't play it ({error})"),
+        ))]
     }
 }
 
@@ -2466,5 +2888,413 @@ mod tests {
         assert!(!c.is_alone(), "m2 present in the fixture state");
         assert!(!c.link_goes_direct(false), "others: through me");
         assert!(c.link_goes_direct(true), "live always direct");
+    }
+
+    // -- Up next ----------------------------------------------------
+
+    fn qitem(id: &str, how: starsync_core::QueueHow, by: &str) -> starsync_core::QueueItem {
+        use starsync_core::QueueHow;
+        let media = match how {
+            QueueHow::Direct => Media {
+                name: "Next".to_owned(),
+                url: Some("https://example.org/next.mkv".to_owned()),
+                ..Media::default()
+            },
+            QueueHow::Server => Media {
+                name: "Next".to_owned(),
+                url: Some("https://example.org/next.mkv".to_owned()),
+                relay: Some(starsync_core::MediaRelay {
+                    fetch: true,
+                    ..starsync_core::MediaRelay::default()
+                }),
+                ..Media::default()
+            },
+            QueueHow::Jellyfin => Media {
+                name: "Ep".to_owned(),
+                jellyfin: Some(starsync_core::JellyfinRef {
+                    server_id: "S1".to_owned(),
+                    item_id: "I1".to_owned(),
+                    title: "Ep".to_owned(),
+                    ..starsync_core::JellyfinRef::default()
+                }),
+                ..Media::default()
+            },
+            _ => Media {
+                name: "Next".to_owned(),
+                ..Media::default()
+            },
+        };
+        starsync_core::QueueItem {
+            id: id.to_owned(),
+            media,
+            how,
+            title: "Next".to_owned(),
+            by: by.to_owned(),
+            by_name: "Me".to_owned(),
+            ..starsync_core::QueueItem::default()
+        }
+    }
+
+    fn queue_state(items: Vec<starsync_core::QueueItem>, play: Option<&str>) -> StateBroadcast {
+        let mut st = state(1, "playing", 10.0, 1);
+        st.media = Some(url_media());
+        st.queue = items;
+        st.queue_play = play.map(str::to_owned);
+        st
+    }
+
+    #[test]
+    fn queue_play_swaps_per_how_when_i_am_the_performer() {
+        use starsync_core::QueueHow;
+        // Direct, added by me: the url goes up with the queue id.
+        let mut c = welcomed();
+        let mut sink = FakePlayer::default();
+        let out = c.on_server_msg(
+            &ServerMsg::State(queue_state(vec![qitem("q1", QueueHow::Direct, "m1")], Some("q1"))),
+            t0(),
+            &mut sink,
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(json["t"], "swap");
+        assert_eq!(json["queueId"], "q1");
+        assert_eq!(json["media"]["url"], "https://example.org/next.mkv");
+        // Again at once: in flight, not put up twice (25 s mark).
+        let out = c.on_server_msg(
+            &ServerMsg::State(queue_state(vec![qitem("q1", QueueHow::Direct, "m1")], Some("q1"))),
+            t0() + 1_000,
+            &mut sink,
+        );
+        assert!(out.is_empty(), "still performing: {out:?}");
+        // After the mark expires it is tried again.
+        let out = c.on_server_msg(
+            &ServerMsg::State(queue_state(vec![qitem("q1", QueueHow::Direct, "m1")], Some("q1"))),
+            t0() + 26_000,
+            &mut sink,
+        );
+        assert_eq!(out.len(), 1, "re-asked after 25 s: {out:?}");
+
+        // Server-fetched: no url, relay fetch.
+        let mut c = welcomed();
+        let out = c.on_server_msg(
+            &ServerMsg::State(queue_state(vec![qitem("q2", QueueHow::Server, "m1")], Some("q2"))),
+            t0(),
+            &mut sink,
+        );
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(json["queueId"], "q2");
+        assert_eq!(json["media"]["relay"]["fetch"], true);
+        assert!(json["media"].get("url").is_none(), "{json}");
+
+        // Not my item, someone else can put it up: I do nothing.
+        let mut c = welcomed();
+        let out = c.on_server_msg(
+            &ServerMsg::State(queue_state(vec![qitem("q1", QueueHow::Direct, "m2")], Some("q1"))),
+            t0(),
+            &mut sink,
+        );
+        assert!(out.is_empty(), "Bob puts his own up: {out:?}");
+    }
+
+    #[test]
+    fn queue_play_through_and_file_use_the_local_map() {
+        use starsync_core::QueueHow;
+        let mut sink = FakePlayer::default();
+        // Through-me link registered under its key.
+        let mut c = welcomed();
+        c.register_queue_local(
+            "keylink12345",
+            MediaOrigin::Link {
+                url: "https://site/watch?v=1".to_owned(),
+                tracks: vec![starsync_core::LinkTrackSource {
+                    kind: String::new(),
+                    url: "https://cdn/v.mp4".to_owned(),
+                    headers: Vec::new(),
+                    chunk_size: None,
+                    known_size: Some(42),
+                }],
+            },
+            t0(),
+        );
+        let mut item = qitem("q3", QueueHow::Through, "m1");
+        item.key = "keylink12345".to_owned();
+        let out = c.on_server_msg(
+            &ServerMsg::State(queue_state(vec![item], Some("q3"))),
+            t0(),
+            &mut sink,
+        );
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(json["queueId"], "q3");
+        assert!(json["media"].get("url").is_none(), "the url never leaves: {json}");
+        assert_eq!(json["media"]["relay"], json!({}), "one file: empty relay");
+
+        // File registered under its key.
+        let mut c = welcomed();
+        c.register_queue_local(
+            "keyfile12345",
+            MediaOrigin::File { path: "/shows/Ep 07.mkv".to_owned() },
+            t0(),
+        );
+        let mut item = qitem("q4", QueueHow::File, "m1");
+        item.key = "keyfile12345".to_owned();
+        item.media.name = "Ep 07.mkv".to_owned();
+        item.media.size = 123;
+        let out = c.on_server_msg(
+            &ServerMsg::State(queue_state(vec![item], Some("q4"))),
+            t0(),
+            &mut sink,
+        );
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(json["queueId"], "q4");
+        assert_eq!(json["media"]["name"], "Ep 07.mkv");
+        assert_eq!(json["media"]["size"], 123);
+        assert_eq!(json["media"]["relay"], json!({}));
+
+        // File whose key this app no longer has: taken off with why.
+        let mut c = welcomed();
+        let mut item = qitem("q5", QueueHow::File, "m1");
+        item.key = "keygone12345".to_owned();
+        let out = c.on_server_msg(
+            &ServerMsg::State(queue_state(vec![item], Some("q5"))),
+            t0(),
+            &mut sink,
+        );
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(json["t"], "queue");
+        assert_eq!(json["op"], "remove");
+        assert_eq!(json["id"], "q5");
+        assert_eq!(
+            json["why"],
+            "couldn't play it (it isn't on this computer any more)"
+        );
+    }
+
+    #[test]
+    fn queue_play_jellyfin_needs_my_account_picture() {
+        use starsync_core::QueueHow;
+        let mut sink = FakePlayer::default();
+        let mut st = queue_state(vec![qitem("q6", QueueHow::Jellyfin, "m2")], Some("q6"));
+        // I report jf access for S1, Bob does not: I am the performer.
+        st.members[0].jf = Some(std::collections::BTreeMap::from([("S1".to_owned(), true)]));
+        // But my account picture says nothing linked: cannot play.
+        let mut c = welcomed();
+        let out = c.on_server_msg(&ServerMsg::State(st.clone()), t0(), &mut sink);
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(json["op"], "remove", "{json}");
+        assert_eq!(json["why"], "couldn't play it (no Jellyfin account here for it)");
+        // With the account linked the ref goes up with the queue id.
+        let mut c = welcomed();
+        c.set_jellyfin_servers(vec!["S1".to_owned()]);
+        let out = c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(json["t"], "swap");
+        assert_eq!(json["queueId"], "q6");
+        assert_eq!(json["media"]["jellyfin"]["itemId"], "I1");
+        assert!(json["media"].get("url").is_none());
+    }
+
+    #[test]
+    fn queue_ops_serialize_as_dart_builds_them() {
+        let mut c = welcomed();
+        let mut sink = FakePlayer::default();
+        c.on_server_msg(
+            &ServerMsg::State(queue_state(
+                vec![qitem("q1", starsync_core::QueueHow::Direct, "m2")],
+                None,
+            )),
+            t0(),
+            &mut sink,
+        );
+        // Play now on Bob's item: I ask the server (play intent).
+        let out = c.queue_play_now("q1", t0());
+        assert_eq!(
+            serde_json::to_value(&out[0]).unwrap(),
+            json!({"t":"queue","op":"play","id":"q1"})
+        );
+        // Skip: the head, by the same rule.
+        let out = c.queue_skip(t0());
+        assert_eq!(serde_json::to_value(&out[0]).unwrap(), json!({"t":"queue","op":"play","id":"q1"}));
+        let out = c.queue_move("q1", 0);
+        assert_eq!(
+            serde_json::to_value(&out[0]).unwrap(),
+            json!({"t":"queue","op":"move","id":"q1","to":0})
+        );
+        let out = c.queue_remove("q1", "");
+        assert_eq!(
+            serde_json::to_value(&out[0]).unwrap(),
+            json!({"t":"queue","op":"remove","id":"q1"})
+        );
+        let out = c.queue_cancel();
+        assert_eq!(serde_json::to_value(&out[0]).unwrap(), json!({"t":"queue","op":"cancel"}));
+        // Unknown id: nothing.
+        assert!(c.queue_play_now("nope", t0()).is_empty());
+    }
+
+    #[test]
+    fn continuation_gating_alone_swapper_absent_and_dedup() {
+        let mut sink = FakePlayer::default();
+        let with_swapper = |swap_by: Option<&str>, members: Vec<Member>| {
+            let mut st = state(1, "playing", 10.0, 7);
+            let mut media = url_media();
+            media.swap_by = swap_by.map(str::to_owned);
+            st.media = Some(media);
+            st.members = members;
+            st
+        };
+        // I put it up: I may add what continues it.
+        let mut c = welcomed();
+        c.on_server_msg(
+            &ServerMsg::State(with_swapper(Some("m1"), vec![
+                member("m1", "Me", "in"),
+                member("m2", "Bob", "in"),
+            ])),
+            t0(),
+            &mut sink,
+        );
+        assert_eq!(c.continuation_request(), Some(7));
+        // Adding it marks the media; no second ask.
+        let out = c.queue_add_continuation(
+            7,
+            qitem("", starsync_core::QueueHow::Direct, "m1"),
+            "",
+            None,
+            t0(),
+        );
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(json["item"]["auto"], true);
+        assert_eq!(json["item"]["for"], 7);
+        assert_eq!(c.continuation_request(), None);
+        c.on_server_msg(
+            &ServerMsg::State(with_swapper(Some("m1"), vec![
+                member("m1", "Me", "in"),
+                member("m2", "Bob", "in"),
+            ])),
+            t0() + 500,
+            &mut sink,
+        );
+        assert_eq!(c.continuation_request(), None, "not twice for one media");
+
+        // Bob put it up and is present: not mine.
+        let mut c = welcomed();
+        c.on_server_msg(
+            &ServerMsg::State(with_swapper(Some("m2"), vec![
+                member("m1", "Me", "in"),
+                member("m2", "Bob", "in"),
+            ])),
+            t0(),
+            &mut sink,
+        );
+        assert_eq!(c.continuation_request(), None);
+
+        // Bob put it up but is out: first present is me.
+        let mut c = welcomed();
+        c.on_server_msg(
+            &ServerMsg::State(with_swapper(Some("m2"), vec![
+                member("m1", "Me", "in"),
+                member("m2", "Bob", "out"),
+            ])),
+            t0(),
+            &mut sink,
+        );
+        assert_eq!(c.continuation_request(), Some(7));
+
+        // Setting off: never.
+        let mut c = welcomed();
+        c.set_auto_advance(false);
+        c.on_server_msg(
+            &ServerMsg::State(with_swapper(Some("m1"), vec![
+                member("m1", "Me", "in"),
+                member("m2", "Bob", "in"),
+            ])),
+            t0(),
+            &mut sink,
+        );
+        assert_eq!(c.continuation_request(), None);
+
+        // An auto item already queued for this media: settled.
+        let mut c = welcomed();
+        let mut st = with_swapper(Some("m1"), vec![
+            member("m1", "Me", "in"),
+            member("m2", "Bob", "in"),
+        ]);
+        let mut auto = qitem("q9", starsync_core::QueueHow::Direct, "m2");
+        auto.auto = true;
+        auto.for_media = 7;
+        st.queue = vec![auto];
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(c.continuation_request(), None);
+
+        // Clear (cancel): does not come back for this media.
+        let mut c = welcomed();
+        c.on_server_msg(
+            &ServerMsg::State(with_swapper(Some("m1"), vec![
+                member("m1", "Me", "in"),
+                member("m2", "Bob", "in"),
+            ])),
+            t0(),
+            &mut sink,
+        );
+        assert_eq!(c.continuation_request(), Some(7));
+        let out = c.queue_clear_continuation();
+        assert_eq!(serde_json::to_value(&out[0]).unwrap()["op"], "cancel");
+        c.on_server_msg(
+            &ServerMsg::State(with_swapper(Some("m1"), vec![
+                member("m1", "Me", "in"),
+                member("m2", "Bob", "in"),
+            ])),
+            t0() + 500,
+            &mut sink,
+        );
+        assert_eq!(c.continuation_request(), None, "cleared stays cleared");
+    }
+
+    #[test]
+    fn advance_cancel_feed_hides_the_continuation() {
+        let mut sink = FakePlayer::default();
+        let mut c = welcomed();
+        let mut st = state(1, "playing", 10.0, 7);
+        let mut media = url_media();
+        media.swap_by = Some("m1".to_owned());
+        st.media = Some(media);
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(c.continuation_request(), Some(7));
+        let feed = starsync_core::FeedMessage {
+            action: "advance-cancel".to_owned(),
+            ..starsync_core::FeedMessage::default()
+        };
+        c.on_server_msg(&ServerMsg::Feed(feed), t0(), &mut sink);
+        let mut st = state(2, "playing", 11.0, 7);
+        let mut media = url_media();
+        media.swap_by = Some("m1".to_owned());
+        st.media = Some(media);
+        c.on_server_msg(&ServerMsg::State(st), t0() + 500, &mut sink);
+        assert_eq!(c.continuation_request(), None);
+    }
+
+    #[test]
+    fn paused_by_tracks_pause_and_play_feed() {
+        let mut sink = FakePlayer::default();
+        let mut c = welcomed();
+        let pause = starsync_core::FeedMessage {
+            action: "pause".to_owned(),
+            actor_id: Some("m2".to_owned()),
+            ..starsync_core::FeedMessage::default()
+        };
+        c.on_server_msg(&ServerMsg::Feed(pause), t0(), &mut sink);
+        assert_eq!(c.paused_by(), Some("m2"));
+        // The server's own pause line does not count.
+        let pause = starsync_core::FeedMessage {
+            action: "pause".to_owned(),
+            actor_id: Some("server".to_owned()),
+            ..starsync_core::FeedMessage::default()
+        };
+        c.on_server_msg(&ServerMsg::Feed(pause), t0(), &mut sink);
+        assert_eq!(c.paused_by(), Some("m2"));
+        let play = starsync_core::FeedMessage {
+            action: "play".to_owned(),
+            ..starsync_core::FeedMessage::default()
+        };
+        c.on_server_msg(&ServerMsg::Feed(play), t0(), &mut sink);
+        assert_eq!(c.paused_by(), None);
     }
 }

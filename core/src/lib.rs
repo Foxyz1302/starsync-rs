@@ -46,8 +46,9 @@ pub use protocol::{
     ArtMessage, Caps, ChatMessage, ChatNotice, ClientMsg, ContinueIntent, ErrCode, ErrorFrame,
     FeedMessage, Health, HelloMessage, HoldInfo, JellyfinRef, Media, MediaRelay, Member,
     NudgeIntent, NudgeNotice, PingMessage, PongMessage, PresenceIntent, ProfileIntent,
-    QueueAdvance, QueueIntent, RelayTrackSpec, ReportMessage, SeekIntent, ServerMsg,
-    StateBroadcast, SwapIntent, SwapRestore, User, WelcomeMessage,
+    QueueAdvance, QueueIntent, QueueItem, RelayTrackSpec, ReportMessage, SeekIntent, ServerMsg,
+    StateBroadcast, SwapIntent, SwapRestore, User, WelcomeMessage, clean_queue_text,
+    valid_queue_key,
 };
 pub use media_plan::{
     LinkTrackSource, MediaOrigin, ServerEndpoint, SwapDecision, ViewerPlanInput, ViewerSource,

@@ -4,16 +4,31 @@
 //! advance countdown — pure rules every side reads the same way from
 //! what `state` carries.
 //!
-//! Design choice: `state.queue` is still opaque `serde_json::Value`
-//! in [`crate::protocol::StateBroadcast`], so the performer inputs
-//! are minimal local structs ([`QueueItemInput`]) carrying only the
-//! fields these rules read (`how`, `by`, `by_name`, the Jellyfin
-//! `serverId`). When the queue items get strong-typed in
-//! `protocol.rs`, these rules should move onto that type.
+//! [`QueueItemInput`] carries only the fields these rules read
+//! (`how`, `by`, `by_name`, the Jellyfin `serverId`); a strong-typed
+//! [`crate::protocol::QueueItem`] converts with
+//! [`QueueItem::performer_input`].
 
 use std::cmp::Ordering;
 
-use crate::protocol::{Member, QueueAdvance};
+use crate::protocol::{Member, QueueAdvance, QueueItem};
+
+impl QueueItem {
+    /// The performer-rule fields of this item (see [`QueueItemInput`]).
+    pub fn performer_input(&self) -> QueueItemInput {
+        QueueItemInput {
+            how: self.how,
+            by: self.by.clone(),
+            by_name: self.by_name.clone(),
+            jellyfin_server_id: self
+                .media
+                .jellyfin
+                .as_ref()
+                .map(|r| r.server_id.clone())
+                .filter(|id| !id.is_empty()),
+        }
+    }
+}
 use crate::time::parse_iso8601_utc_ms;
 
 /// How a queued item plays (Dart `QueueHow`, `queue.dart:14-35`):

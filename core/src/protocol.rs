@@ -5,9 +5,9 @@
 //! Field-omission rules mirror the Dart `toJson` methods: a field the
 //! Dart side would not emit is `skip_serializing_if` here, and a field
 //! it defaults on parse is `#[serde(default)]` here. Open-ended maps
-//! (`jf`, queue items in `state`, the `ref`/`art` media blobs) stay
-//! `serde_json::Value` for now; `jellyfin`/`relay` are strong-typed
-//! ([`JellyfinRef`]/[`MediaRelay`]) with Dart's lenient parse rules.
+//! (`jf`, the `ref`/`art` media blobs) stay `serde_json::Value` for
+//! now; `jellyfin`/`relay` and queue items ([`QueueItem`]) are
+//! strong-typed with Dart's lenient parse rules.
 
 use std::collections::BTreeMap;
 
@@ -16,8 +16,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map as JsonMap, Value};
 
 use crate::constants::{
-    MAX_CLIENT_ID_LENGTH, MAX_NAME_LENGTH, MIN_CLIENT_ID_LENGTH, PROTO_MAX, PROTO_MIN,
+    MAX_CLIENT_ID_LENGTH, MAX_NAME_LENGTH, MAX_QUEUE_TEXT_LENGTH, MIN_CLIENT_ID_LENGTH, PROTO_MAX,
+    PROTO_MIN,
 };
+use crate::whats_next::QueueHow;
 use crate::presence::{Presence, PresenceReason};
 
 fn is_false(value: &bool) -> bool {
@@ -850,15 +852,17 @@ pub struct ArtMessage {
 }
 
 /// Client to server: one change to Up next (`op` is `add`, `move`,
-/// `remove`, `play`, `skip` or `cancel`; `item` is opaque `Value` for
-/// now, `at` is `end`/`next`, `thumb` is a base64 picture). Dart
-/// `QueueIntent`; field order follows its `toJson`.
+/// `remove`, `play`, `skip` or `cancel`; `at` is `end`/`next`,
+/// `thumb` is a base64 picture). Dart `QueueIntent`; field order
+/// follows its `toJson`, and the constructors emit exactly its
+/// fields (an `add` always carries `at`, a `move` always `to`, a
+/// `why` only when set).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct QueueIntent {
     #[serde(default)]
     pub op: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub item: Option<Value>,
+    pub item: Option<QueueItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -871,6 +875,65 @@ pub struct QueueIntent {
     pub why: Option<String>,
     #[serde(flatten, default)]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl QueueIntent {
+    /// Dart `QueueIntent.add` (queue.dart:150-151).
+    pub fn add(item: QueueItem, next: bool, thumb: &str) -> Self {
+        Self {
+            op: "add".to_owned(),
+            item: Some(item),
+            at: Some(if next { "next" } else { "end" }.to_owned()),
+            thumb: (!thumb.is_empty()).then(|| thumb.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// Dart `QueueIntent.move` (queue.dart:152).
+    pub fn move_to(id: &str, to: i64) -> Self {
+        Self {
+            op: "move".to_owned(),
+            id: Some(id.to_owned()),
+            to: Some(to),
+            ..Self::default()
+        }
+    }
+
+    /// Dart `QueueIntent.remove` (queue.dart:153); [why] set when
+    /// the item is skipped because it cannot play.
+    pub fn remove(id: &str, why: &str) -> Self {
+        Self {
+            op: "remove".to_owned(),
+            id: Some(id.to_owned()),
+            why: (!why.is_empty()).then(|| why.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// Dart `QueueIntent.play` (queue.dart:154).
+    pub fn play(id: &str) -> Self {
+        Self {
+            op: "play".to_owned(),
+            id: Some(id.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// Dart `QueueIntent.skip` (queue.dart:155).
+    pub fn skip() -> Self {
+        Self {
+            op: "skip".to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Dart `QueueIntent.cancel` (queue.dart:156).
+    pub fn cancel() -> Self {
+        Self {
+            op: "cancel".to_owned(),
+            ..Self::default()
+        }
+    }
 }
 
 /// Client to server frames (`t` on the wire). `play`/`pause` are unit
@@ -1124,6 +1187,218 @@ impl HoldInfo {
     }
 }
 
+/// Display text of a queued item (Dart `cleanQueueText`,
+/// queue.dart:192-194): whitespace runs collapsed to one space,
+/// trimmed, cut at [`MAX_QUEUE_TEXT_LENGTH`] characters. (Dart cuts
+/// by UTF-16 units; chars here — the difference needs surrogate
+/// pairs at exactly the cut, and the server re-cleans on add.)
+pub fn clean_queue_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_was_space = true; // also trims the front
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !last_was_space {
+                out.push(' ');
+                last_was_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_was_space = false;
+        }
+    }
+    let trimmed = out.trim_end();
+    trimmed.chars().take(MAX_QUEUE_TEXT_LENGTH as usize).collect()
+}
+
+/// Whether [key] is a shape the server accepts for an adder-only
+/// queued item (server `cleanQueueAdd`, queue_ops.dart:11:
+/// `^[A-Za-z0-9_-]{8,64}$`).
+pub fn valid_queue_key(key: &str) -> bool {
+    key.len() >= 8
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// One entry of Up next as everyone sees it (Dart `QueueItem`,
+/// queue.dart:44-131). Serializes exactly as Dart's `toJson`:
+/// `id`/`sub`/`thumb`/`by`/`byName`/`key` only when non-empty,
+/// `duration` only when > 0, `auto`+`for` only for the continuation.
+/// Parses as Dart's `fromJson`: not a map, a non-map `media`, or an
+/// unknown `how` is `None` (the item is dropped from the list);
+/// strings default empty, `duration` is 0 unless finite and > 0.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueueItem {
+    pub id: String,
+    pub media: Media,
+    pub how: QueueHow,
+    pub title: String,
+    pub sub: String,
+    pub duration: f64,
+    pub thumb: String,
+    pub by: String,
+    pub by_name: String,
+    pub key: String,
+    pub auto: bool,
+    /// The `mediaId` an `auto` item continues; 0 otherwise.
+    pub for_media: i64,
+}
+
+impl Default for QueueItem {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            media: Media::default(),
+            how: QueueHow::Direct,
+            title: String::new(),
+            sub: String::new(),
+            duration: 0.0,
+            thumb: String::new(),
+            by: String::new(),
+            by_name: String::new(),
+            key: String::new(),
+            auto: false,
+            for_media: 0,
+        }
+    }
+}
+
+impl QueueItem {
+    /// Dart `QueueItem.fromJson` (queue.dart:110-130): `None` when
+    /// [value] is not an item this side can read.
+    pub fn from_value(value: &Value) -> Option<QueueItem> {
+        let map = value.as_object()?;
+        let media_value = map.get("media")?;
+        let media_map = media_value.as_object()?;
+        let how = QueueHow::parse(map.get("how")?.as_str()?)?;
+        let text = |key: &str| match map.get(key) {
+            Some(Value::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let duration = match map.get("duration") {
+            Some(Value::Number(n)) => n
+                .as_f64()
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(0.0),
+            _ => 0.0,
+        };
+        let auto = map.get("auto") == Some(&Value::Bool(true));
+        let for_media = if auto {
+            match map.get("for") {
+                Some(Value::Number(n)) => n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64).unwrap_or(0),
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        // Media parses leniently (jellyfin drops invalid refs); a
+        // shape serde rejects outright (a string size, say) makes
+        // the item unreadable, as Dart's HelloMedia.fromJson throws.
+        let media: Media = serde_json::from_value(Value::Object(media_map.clone())).ok()?;
+        Some(QueueItem {
+            id: text("id"),
+            media,
+            how,
+            title: text("title"),
+            sub: text("sub"),
+            duration,
+            thumb: text("thumb"),
+            by: text("by"),
+            by_name: text("byName"),
+            key: text("key"),
+            auto,
+            for_media,
+        })
+    }
+}
+
+impl Serialize for QueueItem {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut count = 3; // media, how, title
+        if !self.id.is_empty() {
+            count += 1;
+        }
+        if !self.sub.is_empty() {
+            count += 1;
+        }
+        if self.duration > 0.0 {
+            count += 1;
+        }
+        if !self.thumb.is_empty() {
+            count += 1;
+        }
+        if !self.by.is_empty() {
+            count += 1;
+        }
+        if !self.by_name.is_empty() {
+            count += 1;
+        }
+        if !self.key.is_empty() {
+            count += 1;
+        }
+        if self.auto {
+            count += 2;
+        }
+        let mut map = serializer.serialize_map(Some(count))?;
+        if !self.id.is_empty() {
+            map.serialize_entry("id", &self.id)?;
+        }
+        map.serialize_entry("media", &self.media)?;
+        map.serialize_entry("how", self.how.wire())?;
+        map.serialize_entry("title", &self.title)?;
+        if !self.sub.is_empty() {
+            map.serialize_entry("sub", &self.sub)?;
+        }
+        if self.duration > 0.0 {
+            map.serialize_entry("duration", &self.duration)?;
+        }
+        if !self.thumb.is_empty() {
+            map.serialize_entry("thumb", &self.thumb)?;
+        }
+        if !self.by.is_empty() {
+            map.serialize_entry("by", &self.by)?;
+        }
+        if !self.by_name.is_empty() {
+            map.serialize_entry("byName", &self.by_name)?;
+        }
+        if !self.key.is_empty() {
+            map.serialize_entry("key", &self.key)?;
+        }
+        if self.auto {
+            map.serialize_entry("auto", &true)?;
+            map.serialize_entry("for", &self.for_media)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for QueueItem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        QueueItem::from_value(&value).ok_or_else(|| serde::de::Error::custom("not a queue item"))
+    }
+}
+
+/// `state.queue` as Dart reads it (protocol.dart:1390-1391): items
+/// that do not parse are dropped, never a failed frame.
+fn deserialize_queue_items<'de, D>(deserializer: D) -> Result<Vec<QueueItem>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Array(list)) => list.iter().filter_map(QueueItem::from_value).collect(),
+        _ => Vec::new(),
+    })
+}
+
 /// `state.advance`: the shared countdown to Up next's first item. `at`
 /// is an ISO-8601 server-clock string, kept raw.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -1174,8 +1449,12 @@ pub struct StateBroadcast {
     pub relay: bool,
     #[serde(rename = "relayNext", default, skip_serializing_if = "is_false")]
     pub relay_next: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub queue: Vec<Value>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_queue_items"
+    )]
+    pub queue: Vec<QueueItem>,
     #[serde(rename = "queuePlay", default, skip_serializing_if = "Option::is_none")]
     pub queue_play: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1368,7 +1647,7 @@ mod tests {
         msg
     }
 
-    const STATE_JSON: &str = r##"{"t":"state","eventId":7,"transport":"playing","position":12.3,"serverTime":"2026-01-01T00:00:00.000Z","mediaId":1,"media":{"name":"Ep 06.mkv","size":456,"duration":1440.5,"url":"https://example.org/ep06.mkv","swapBy":"m1"},"members":[{"id":"m1","name":"Alice","avatarHash":"abc123","color":"#7e57c2","buffered":6.2,"presence":"brb","since":"2026-01-01T00:00:00.000Z","loading":true,"goneSince":"2026-01-01T00:00:00.000Z","jf":{"srv1":true},"host":true,"error":"Not allowed (403)","rate":1234,"app":"1.3.0","caps":{"jellyfin":true}},{"id":"m2","name":"Bob","buffered":0.0,"presence":"in"}],"seekBy":"m1","seekSeq":3,"relay":true,"relayNext":true,"queue":[{"id":"q3","media":{"name":"Next.mkv","size":0,"duration":0.0,"url":"https://example.org/next.mkv"},"how":"direct","title":"Next","sub":"Sub","duration":213,"thumb":"hash1","by":"m2","byName":"Bob","key":"handle1"}],"queuePlay":"q3","hold":{"brb":["m2"],"video":["m3"],"source":true},"advance":{"id":"q3","at":"2026-01-01T00:00:10.000Z","secs":10},"wish":"play","queuePass":["m2"]}"##;
+    const STATE_JSON: &str = r##"{"t":"state","eventId":7,"transport":"playing","position":12.3,"serverTime":"2026-01-01T00:00:00.000Z","mediaId":1,"media":{"name":"Ep 06.mkv","size":456,"duration":1440.5,"url":"https://example.org/ep06.mkv","swapBy":"m1"},"members":[{"id":"m1","name":"Alice","avatarHash":"abc123","color":"#7e57c2","buffered":6.2,"presence":"brb","since":"2026-01-01T00:00:00.000Z","loading":true,"goneSince":"2026-01-01T00:00:00.000Z","jf":{"srv1":true},"host":true,"error":"Not allowed (403)","rate":1234,"app":"1.3.0","caps":{"jellyfin":true}},{"id":"m2","name":"Bob","buffered":0.0,"presence":"in"}],"seekBy":"m1","seekSeq":3,"relay":true,"relayNext":true,"queue":[{"id":"q3","media":{"name":"Next.mkv","size":0,"duration":0.0,"url":"https://example.org/next.mkv"},"how":"direct","title":"Next","sub":"Sub","duration":213.0,"thumb":"hash1","by":"m2","byName":"Bob","key":"handle1"}],"queuePlay":"q3","hold":{"brb":["m2"],"video":["m3"],"source":true},"advance":{"id":"q3","at":"2026-01-01T00:00:10.000Z","secs":10},"wish":"play","queuePass":["m2"]}"##;
 
     #[test]
     fn hello_literal_round_trips_and_media_is_empty_object() {
@@ -1580,6 +1859,99 @@ mod tests {
         ] {
             client_rt(text);
         }
+    }
+
+    #[test]
+    fn queue_item_from_json_mirrors_dart() {
+        // queue.dart:110-130: unknown how / non-map media -> dropped.
+        for bad in [
+            r#"{"media":{},"how":"carrier-pigeon","title":"x"}"#,
+            r#"{"media":"nope","how":"direct","title":"x"}"#,
+            r#"{"how":"direct","title":"x"}"#,
+            r#""just a string""#,
+            r#"42"#,
+        ] {
+            let value: Value = serde_json::from_str(bad).unwrap();
+            assert_eq!(QueueItem::from_value(&value), None, "{bad}");
+        }
+        // Defaults: strings empty, duration 0 unless finite positive,
+        // forMedia only with auto:true.
+        let value: Value = serde_json::from_str(
+            r#"{"media":{"name":"n"},"how":"file","title":7,"duration":-3,"auto":false,"for":9,"key":"k"}"#,
+        )
+        .unwrap();
+        let item = QueueItem::from_value(&value).unwrap();
+        assert_eq!(item.title, "");
+        assert_eq!(item.duration, 0.0);
+        assert!(!item.auto && item.for_media == 0);
+        assert_eq!(item.key, "k");
+        // toJson omits the empties again (queue.dart:94-107).
+        let out = serde_json::to_value(&item).unwrap();
+        assert_eq!(
+            out,
+            json!({"media":{"name":"n","size":0,"duration":0.0},"how":"file","title":"","key":"k"})
+        );
+        // auto round-trips with its for.
+        let value: Value =
+            serde_json::from_str(r#"{"id":"q1","media":{},"how":"jellyfin","title":"Ep","auto":true,"for":4}"#)
+                .unwrap();
+        let item = QueueItem::from_value(&value).unwrap();
+        assert!(item.auto && item.for_media == 4);
+        assert_eq!(serde_json::to_value(&item).unwrap()["for"], json!(4));
+    }
+
+    #[test]
+    fn queue_item_state_drops_unreadable_entries() {
+        // protocol.dart:1390-1391: whereType drops the bad ones.
+        let text = r#"{"t":"state","eventId":1,"queue":[{"media":{},"how":"direct","title":"ok"},{"media":{},"how":"nope","title":"bad"},5]}"#;
+        let ServerMsg::State(state) = serde_json::from_str::<ServerMsg>(text).unwrap() else {
+            panic!("expected state");
+        };
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.queue[0].title, "ok");
+    }
+
+    #[test]
+    fn queue_intent_constructors_match_dart_to_json() {
+        // queue.dart:160-169 field shapes.
+        let item = QueueItem {
+            media: Media {
+                name: "Next.mkv".to_owned(),
+                url: Some("https://example.org/next.mkv".to_owned()),
+                ..Media::default()
+            },
+            how: QueueHow::Direct,
+            title: "Next".to_owned(),
+            ..QueueItem::default()
+        };
+        let value = serde_json::to_value(ClientMsg::Queue(QueueIntent::add(item.clone(), false, "aGVsbG8="))).unwrap();
+        assert_eq!(value["at"], json!("end"));
+        assert_eq!(value["thumb"], json!("aGVsbG8="));
+        let value = serde_json::to_value(ClientMsg::Queue(QueueIntent::add(item, true, ""))).unwrap();
+        assert_eq!(value["at"], json!("next"));
+        assert!(value.get("thumb").is_none(), "empty thumb omitted: {value}");
+        let value = serde_json::to_value(ClientMsg::Queue(QueueIntent::move_to("q3", 0))).unwrap();
+        assert_eq!(value, json!({"t":"queue","op":"move","id":"q3","to":0}));
+        let value = serde_json::to_value(ClientMsg::Queue(QueueIntent::remove("q3", ""))).unwrap();
+        assert_eq!(value, json!({"t":"queue","op":"remove","id":"q3"}));
+        let value = serde_json::to_value(ClientMsg::Queue(QueueIntent::skip())).unwrap();
+        assert_eq!(value, json!({"t":"queue","op":"skip"}));
+        let value = serde_json::to_value(ClientMsg::Queue(QueueIntent::cancel())).unwrap();
+        assert_eq!(value, json!({"t":"queue","op":"cancel"}));
+    }
+
+    #[test]
+    fn clean_queue_text_and_key_rules() {
+        // queue.dart:187-194 (_cut + cleanQueueText).
+        assert_eq!(clean_queue_text("  a \t b\n\nc  "), "a b c");
+        assert_eq!(clean_queue_text(""), "");
+        let long = "x".repeat(250);
+        assert_eq!(clean_queue_text(&long).chars().count(), 200);
+        // queue_ops.dart:11.
+        assert!(valid_queue_key("0123456789abcdef01234567"));
+        assert!(!valid_queue_key("short"));
+        assert!(!valid_queue_key("has space in it"));
+        assert!(!valid_queue_key(&"a".repeat(65)));
     }
 
     #[test]
