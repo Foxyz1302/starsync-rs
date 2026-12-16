@@ -264,11 +264,13 @@ fn serve_spec(
             .iter()
             .map(|t| ServeTrack {
                 kind: t.kind.clone(),
+                // known_size is swap metadata only; the source
+                // re-probes the authoritative length for its info
+                // (Dart HttpRelayBytes.size), exactly as at swap.
                 source: std::sync::Arc::new(HttpRangeSource::with_chunk(
                     t.url.clone(),
                     t.headers.clone(),
                     t.chunk_size,
-                    t.known_size,
                 )),
             })
             .collect(),

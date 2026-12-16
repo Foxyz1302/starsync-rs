@@ -350,6 +350,8 @@ fn run_resolve(exe: &std::path::Path, url: &str, cookies: Option<&std::path::Pat
 /// tracks are reported (the swapper refuses them this slice).
 fn run_probe(exe: &std::path::Path, url: &str, cookies: Option<&std::path::Path>, shutdown: &AtomicBool) -> Result<ProbedLink, String> {
     if !starsync_core::is_page_url(url) {
+        // A media file: its size is the range probe's answer
+        // (Dart's LinkProbe.file size, link_probe.dart:234-236).
         let src = HttpRangeSource::new(url.to_owned(), Vec::new());
         let size = src.len();
         return Ok(ProbedLink {
@@ -375,19 +377,25 @@ fn run_probe(exe: &std::path::Path, url: &str, cookies: Option<&std::path::Path>
     for track in &info.tracks {
         let format = &track.format;
         let chunk = format.chunk_size.filter(|n| *n > 0).map(|n| n as u64);
-        let known = format.filesize.filter(|n| *n > 0).map(|n| n as u64);
-        let size = match known {
-            Some(n) => Some(n),
-            None if format.is_pieces() => None,
-            None => {
-                let src = HttpRangeSource::with_chunk(
-                    format.url.clone(),
-                    format.headers.clone(),
-                    chunk,
-                    None,
-                );
-                src.len()
-            }
+        // The authoritative size is the range probe's (Dart reads
+        // sizes at the swap check, session_coordinator.dart:1705);
+        // yt-dlp's exact `filesize` is only the fallback metadata
+        // when the probe cannot tell — never `filesize_approx`,
+        // and serving re-probes regardless (HttpRangeSource.len).
+        let size = if format.is_pieces() {
+            None
+        } else {
+            let src = HttpRangeSource::with_chunk(
+                format.url.clone(),
+                format.headers.clone(),
+                chunk,
+            );
+            src.len().or_else(|| {
+                format
+                    .filesize
+                    .filter(|n| *n > 0)
+                    .map(|n| n as u64)
+            })
         };
         tracks.push(ProbedTrack {
             kind: track.kind.clone(),

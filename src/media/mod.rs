@@ -29,10 +29,11 @@ pub enum ResolveOutcome {
 
 /// One relayable stream of a probed link (Dart's `RelayTrack` over
 /// `HttpRelayBytes`): where its bytes live, its headers (never
-/// leaving this machine beyond requests to that URL), and what a
-/// probe learned about its size (yt-dlp `filesize`, else a
-/// `bytes=0-0` range probe on the worker — `None` when neither
-/// told us, e.g. an https URL this slice cannot probe yet).
+/// leaving this machine beyond requests to that URL), and its size
+/// as learned on the worker — a `bytes=0-0` range probe first
+/// (authoritative, as Dart's swap check reads sizes), the exact
+/// yt-dlp `filesize` only as fallback metadata when the probe
+/// cannot tell (`filesize_approx` never). Serving re-probes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProbedTrack {
     pub kind: String,

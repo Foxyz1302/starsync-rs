@@ -78,9 +78,10 @@ pub struct LinkTrackSource {
     /// yt-dlp's `http_chunk_size` for this track's format, bounding
     /// each upstream GET (Dart `HttpRelayBytes.chunkSize`).
     pub chunk_size: Option<u64>,
-    /// The track's byte size when a probe already learned it
-    /// (yt-dlp `filesize` or a range probe), so serving need not
-    /// re-probe for its `info`.
+    /// The track's byte size as the swap-time probe learned it
+    /// (range probe, else exact yt-dlp `filesize`): swap-size
+    /// metadata only — serving re-probes the authoritative length
+    /// for its `info` (Dart `HttpRelayBytes.size`).
     pub known_size: Option<u64>,
 }
 

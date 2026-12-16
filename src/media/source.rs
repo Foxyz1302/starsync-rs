@@ -5,33 +5,42 @@
 //! the source client then frames it in 64 KiB binary frames — so a
 //! pull's bytes sit in memory once; the server's pulls are slices
 //! (256 KiB, possibly a read-ahead run), which bounds this in
-//! practice against the real server.
+//! practice against the real server. **Accepted divergence**: a
+//! cancel landing mid-fetch waits for that fetch to finish (the
+//! trait has no cancel signal) — wire frames are identical once
+//! serving resumes; only upstream bandwidth is wasted.
 //!
 //! Implementations are used only off the UI thread (the source
 //! thread and its pull workers; the link-probe worker for a size
-//! probe). `HttpRangeSource` is plain `http://` over a std
-//! `TcpStream` (one range GET per sub-range, ≤5 redirects, ~10 s
-//! timeouts) — TLS (`https://`) needs the HTTP client a later slice
-//! adopts, and fails here in plain words instead of pretending.
-//! Dart's `HttpRelayBytes` chunks upstream GETs at
-//! `relayUpstreamChunkBytes` (10 MiB, a format's `http_chunk_size`
-//! when yt-dlp gives one) because YouTube throttles longer ranges;
-//! the same chunking applies here inside one `read_range`.
+//! probe). `HttpRangeSource` is ureq 3 (blocking, rustls +
+//! webpki-roots, no platform-verifier per
+//! `docs/notes/2026-12-16-rust-libs-net.md`): one range GET per
+//! sub-range of at most the format's `http_chunk_size` (else
+//! `relayUpstreamChunkBytes`, 10 MiB — YouTube throttles longer
+//! ranges, relay.dart:25-28 of constants), redirects followed by
+//! ureq (≤5, Dart HttpClient's default), ~10 s timeouts. Its
+//! size probe and 200 handling mirror Dart's `HttpRelayBytes`
+//! exactly (relay.dart:147-192): `size()` is a `bytes=0-0` GET
+//! accepting 200 (Content-Length) or 206 (Content-Range total);
+//! a 200 to a pull at offset 0 yields the whole file sliced to
+//! the request, a 200 at any later offset fails the pull
+//! (`upstream ignores Range`).
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use starsync_core::constants::RELAY_UPSTREAM_CHUNK_BYTES;
 
-/// Upstream socket timeouts (Dart's HttpClient reads time out at
-/// 20 s, relay.dart:132-138; ~10 s here per this slice's brief).
+/// Upstream socket timeouts (Dart's HttpClient stages time out at
+/// 20 s, relay.dart:132-138; ~10 s here).
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-/// Redirects one range GET follows (Dart HttpClient's default).
-pub const MAX_REDIRECTS: usize = 5;
+/// Redirects one range GET follows (Dart HttpClient's default;
+/// ureq's own default is 10 — parity wins).
+pub const MAX_REDIRECTS: u32 = 5;
 
 /// A range-readable byte source for the relay channel.
 pub trait ByteSource: Send + Sync {
@@ -54,7 +63,6 @@ impl LocalFileSource {
             path: path.as_ref().to_path_buf(),
         }
     }
-
 }
 
 impl ByteSource for LocalFileSource {
@@ -90,7 +98,7 @@ impl ByteSource for LocalFileSource {
     }
 }
 
-/// An HTTP resource with Range support (Dart `HttpRelayBytes`,
+/// An HTTP(S) resource with Range support (Dart `HttpRelayBytes`,
 /// relay.dart:118-196): a link's stream URL or a file URL, with its
 /// headers (auth/cookies — never leave this machine beyond requests
 /// to this URL). `chunk_size` bounds each upstream GET (a format's
@@ -99,7 +107,10 @@ pub struct HttpRangeSource {
     url: String,
     headers: Vec<(String, String)>,
     chunk_size: u64,
-    /// Probed (or preset) total length: `Once`-filled by [`Self::len`].
+    agent: ureq::Agent,
+    /// Probed total length: `Once`-filled by [`Self::len`]. The
+    /// probe is authoritative (Dart `size()`); no dump-reported
+    /// size is trusted here.
     size: Mutex<Option<Option<u64>>>,
 }
 
@@ -107,22 +118,33 @@ enum RangeBody {
     /// A 206 answer: exactly the bytes asked for.
     Ranged(Vec<u8>),
     /// A 200 answer: the whole resource (the server ignored Range);
-    /// the caller slices its range out of it.
+    /// Dart accepts it only at offset 0 (relay.dart:169-182).
     Full(Vec<u8>),
+}
+
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(HTTP_TIMEOUT))
+        .timeout_send_request(Some(HTTP_TIMEOUT))
+        .timeout_recv_response(Some(HTTP_TIMEOUT))
+        .timeout_recv_body(Some(HTTP_TIMEOUT))
+        .max_redirects(MAX_REDIRECTS)
+        .http_status_as_error(false)
+        .user_agent("starsync-rune/0.1")
+        .build()
+        .new_agent()
 }
 
 impl HttpRangeSource {
     pub fn new(url: impl Into<String>, headers: Vec<(String, String)>) -> Self {
-        Self::with_chunk(url, headers, None, None)
+        Self::with_chunk(url, headers, None)
     }
 
-    /// With an upstream chunk bound and/or a known total length
-    /// (yt-dlp's `filesize` when it gave one — probing then skipped).
+    /// With an upstream chunk bound (yt-dlp `http_chunk_size`).
     pub fn with_chunk(
         url: impl Into<String>,
         headers: Vec<(String, String)>,
         chunk_size: Option<u64>,
-        known_len: Option<u64>,
     ) -> Self {
         Self {
             url: url.into(),
@@ -130,24 +152,25 @@ impl HttpRangeSource {
             chunk_size: chunk_size
                 .filter(|n| *n > 0)
                 .unwrap_or(RELAY_UPSTREAM_CHUNK_BYTES as u64),
-            size: Mutex::new(known_len.map(Some)),
+            agent: http_agent(),
+            size: Mutex::new(None),
         }
     }
 
     /// Probe the total length (Dart `HttpRelayBytes.size`,
     /// relay.dart:148-161): a `bytes=0-0` GET, the total out of its
     /// `Content-Range` (or `Content-Length` on a 200). Cached.
+    /// A text answer is not a media file. `None` when the probe
+    /// cannot tell — the serving side then fails its start in
+    /// plain words rather than guessing from dump metadata.
     fn probe_len(&self) -> Option<u64> {
-        let range = format!("bytes=0-0");
-        let (_reader, status, headers) = self.open(&range).ok()?;
+        let (status, headers) = self.open_head("bytes=0-0").ok()?;
         let header = |name: &str| {
             headers
                 .iter()
                 .find(|(k, _)| k == name)
                 .map(|(_, v)| v.clone())
         };
-        // A web page (YouTube and co.) only a player can resolve,
-        // not a file (relay.dart:153-154).
         let content_type = header("content-type").unwrap_or_default();
         let mime = content_type.split(';').next().unwrap_or("").trim();
         if mime.starts_with("text/") {
@@ -170,79 +193,90 @@ impl HttpRangeSource {
         None
     }
 
-    /// One GET of `range` (following ≤[`MAX_REDIRECTS`] redirects):
-    /// the response reader, status and lower-cased headers. The body
-    /// is not read yet.
-    fn open(
+    /// One GET of `range`, response in hand (redirects followed by
+    /// ureq). The custom headers ride along except the ones ureq
+    /// owns (`Range`/`Accept-Encoding` are set here, the rest are
+    /// hop-by-hop or would clash with ureq's own framing).
+    fn request(
         &self,
         range: &str,
-    ) -> Result<(BufReader<TcpStream>, u16, Vec<(String, String)>), String> {
-        let mut url = self.url.clone();
-        for redirect in 0..=MAX_REDIRECTS {
-            let target = parse_http_url(&url)?;
-            let mut stream = connect(&target)?;
-            let mut request = format!(
-                "GET {} HTTP/1.1\r\nHost: {}\r\n",
-                target.path, target.host_header
-            );
-            for (name, value) in &self.headers {
-                let lower = name.to_ascii_lowercase();
-                if matches!(
-                    lower.as_str(),
-                    "range" | "host" | "content-length" | "accept-encoding" | "connection"
-                ) {
-                    continue;
-                }
-                request.push_str(&format!("{name}: {value}\r\n"));
-            }
-            if !self
-                .headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-            {
-                request.push_str("User-Agent: starsync-rune/0.1\r\n");
-            }
+    ) -> Result<ureq::http::Response<ureq::Body>, String> {
+        if !(self.url.starts_with("http://") || self.url.starts_with("https://")) {
+            return Err(format!("{}: not an http(s) URL", self.url));
+        }
+        ureq::http::Uri::from_str(&self.url)
+            .map_err(|e| format!("{}: bad URL: {e}", self.url))?;
+        let mut req = self
+            .agent
+            .get(&self.url)
+            .header("Range", range)
             // Dart sends Accept-Encoding: identity (relay.dart:137):
             // a gzip body would not be the file's bytes.
-            request.push_str(&format!(
-                "Range: {range}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
-            ));
-            stream
-                .write_all(request.as_bytes())
-                .map_err(|e| format!("{}: {e}", self.url))?;
-            let mut reader = BufReader::new(stream);
-            let (status, headers) = read_head(&mut reader)?;
-            if !matches!(status, 301 | 302 | 303 | 307 | 308) {
-                return Ok((reader, status, headers));
+            .header("Accept-Encoding", "identity");
+        for (name, value) in &self.headers {
+            let lower = name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "range" | "host" | "content-length" | "accept-encoding" | "connection"
+            ) {
+                continue;
             }
-            if redirect == MAX_REDIRECTS {
-                return Err(format!("{}: too many redirects", self.url));
+            if ureq::http::HeaderName::from_str(name).is_err()
+                || ureq::http::HeaderValue::from_str(value).is_err()
+            {
+                return Err(format!("bad header {name}"));
             }
-            let location = headers
-                .iter()
-                .find(|(k, _)| k == "location")
-                .map(|(_, v)| v.clone())
-                .ok_or_else(|| format!("{}: redirect without a location", self.url))?;
-            url = resolve_location(&url, &location)?;
+            req = req.header(name.as_str(), value.as_str());
         }
-        Err(format!("{}: too many redirects", self.url))
+        req.call().map_err(|e| match e {
+            ureq::Error::Timeout(_) => format!("{}: upstream timed out", self.url),
+            other => format!("{}: {other}", self.url),
+        })
+    }
+
+    /// Status + lower-cased headers of one range GET (body unread).
+    fn open_head(&self, range: &str) -> Result<(u16, Vec<(String, String)>), String> {
+        let resp = self.request(range)?;
+        if resp.status().as_u16() != 200 && resp.status().as_u16() != 206 {
+            return Err(format!("upstream HTTP {}", resp.status().as_u16()));
+        }
+        Ok((resp.status().as_u16(), collect_headers(resp.headers())))
     }
 
     /// One range GET's body for [start]..=[end]: ranged bytes on a
     /// 206, the whole resource on a 200 (any other status fails as
-    /// Dart's `UpstreamHttpException`).
+    /// Dart's `UpstreamHttpException`, relay.dart:139-143).
     fn get_range(&self, start: u64, end: u64) -> Result<RangeBody, String> {
         let range = format!("bytes={start}-{end}");
-        let (mut reader, status, headers) = self.open(&range)?;
+        let mut resp = self.request(&range)?;
+        let status = resp.status().as_u16();
         if status != 200 && status != 206 {
             return Err(format!("upstream HTTP {status}"));
         }
-        let body = read_body(&mut reader, &headers)?;
+        let mut body = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .read_to_end(&mut body)
+            .map_err(|e| format!("upstream ended early: {e}"))?;
         if status == 200 {
             return Ok(RangeBody::Full(body));
         }
         Ok(RangeBody::Ranged(body))
     }
+}
+
+fn collect_headers(
+    headers: &ureq::http::HeaderMap,
+) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_ascii_lowercase(),
+                value.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
 }
 
 impl ByteSource for HttpRangeSource {
@@ -265,19 +299,17 @@ impl ByteSource for HttpRangeSource {
             let last = (pos + self.chunk_size - 1).min(end_inclusive);
             match self.get_range(pos, last)? {
                 RangeBody::Full(body) => {
-                    // The whole resource: slice this pull out of it.
-                    // (Dart refuses a 200 mid-resource — relay.dart:
-                    // 170-173 — slicing is strictly more forgiving
-                    // and matches this slice's brief.)
-                    let from = usize::try_from(pos).map_err(|_| "range too large".to_owned())?;
-                    if from >= body.len() {
+                    // Dart (relay.dart:169-182): a 200 is the whole
+                    // file from 0 — take what was asked in this one
+                    // answer; at any later offset the upstream is
+                    // ignoring Range and the pull fails.
+                    if pos > 0 {
+                        return Err("upstream ignores Range".to_owned());
+                    }
+                    if body.len() < want {
                         return Err("upstream ended early".to_owned());
                     }
-                    let take = (want - out.len()).min(body.len() - from);
-                    out.extend_from_slice(&body[from..from + take]);
-                    if out.len() < want {
-                        return Err("upstream ended early".to_owned());
-                    }
+                    out.extend_from_slice(&body[..want]);
                     return Ok(out);
                 }
                 RangeBody::Ranged(mut bytes) => {
@@ -297,203 +329,13 @@ impl ByteSource for HttpRangeSource {
     }
 }
 
-#[derive(Debug)]
-struct ParsedUrl {
-    host: String,
-    port: u16,
-    host_header: String,
-    path: String,
-}
-
-/// Splits an `http://` URL (https fails in plain words: no TLS
-/// client in this slice). Bare hostnames, ports, IPv6 brackets and
-/// user-info are handled; the path keeps its query.
-fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| format!("{url}: not an http URL"))?;
-    match scheme.to_ascii_lowercase().as_str() {
-        "http" => {}
-        "https" => {
-            return Err(format!(
-                "{url}: https needs the TLS client (a later slice)"
-            ))
-        }
-        _ => return Err(format!("{url}: not an http URL")),
-    }
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], rest[i..].to_owned()),
-        None => (rest, "/".to_owned()),
-    };
-    let authority = authority.rsplit('@').next().unwrap_or(authority);
-    let (host, port, host_header) = if let Some(v6) = authority.strip_prefix('[') {
-        let (inside, after) = v6
-            .split_once(']')
-            .ok_or_else(|| format!("{url}: bad address"))?;
-        let port = match after.strip_prefix(':') {
-            Some(p) => p.parse::<u16>().map_err(|_| format!("{url}: bad port"))?,
-            None if after.is_empty() => 80,
-            _ => return Err(format!("{url}: bad address")),
-        };
-        (inside.to_owned(), port, format!("[{inside}]:{port}"))
-    } else {
-        match authority.rsplit_once(':') {
-            Some((h, p)) if p.parse::<u16>().is_ok() => {
-                let port = p.parse::<u16>().unwrap();
-                (h.to_owned(), port, format!("{h}:{port}"))
-            }
-            _ => (authority.to_owned(), 80, authority.to_owned()),
-        }
-    };
-    if host.is_empty() {
-        return Err(format!("{url}: no host"));
-    }
-    Ok(ParsedUrl {
-        host,
-        port,
-        host_header,
-        path,
-    })
-}
-
-/// Resolves a redirect `Location` against the URL that produced it
-/// (absolute, scheme-relative, absolute-path and relative shapes).
-fn resolve_location(base: &str, location: &str) -> Result<String, String> {
-    let location = location.trim();
-    if location.contains("://") {
-        return Ok(location.to_owned());
-    }
-    let scheme = base.split_once("://").map(|(s, _)| s).unwrap_or("http");
-    if let Some(rest) = location.strip_prefix("//") {
-        return Ok(format!("{scheme}://{rest}"));
-    }
-    let authority_end = base.find("://").map(|i| i + 3).unwrap_or(0);
-    let authority = base[authority_end..]
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
-    if location.starts_with('/') {
-        return Ok(format!("{scheme}://{authority}{location}"));
-    }
-    let base_path = base[authority_end + authority.len()..]
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("");
-    let dir = match base_path.rfind('/') {
-        Some(i) => &base_path[..=i],
-        None => "/",
-    };
-    Ok(format!("{scheme}://{authority}{dir}{location}"))
-}
-
-fn connect(target: &ParsedUrl) -> Result<TcpStream, String> {
-    let addrs: Vec<std::net::SocketAddr> = (target.host.as_str(), target.port)
-        .to_socket_addrs()
-        .map_err(|e| format!("{}:{}: {e}", target.host, target.port))?
-        .collect();
-    let addr = addrs
-        .first()
-        .ok_or_else(|| format!("{}:{}: no address", target.host, target.port))?;
-    let stream = TcpStream::connect_timeout(addr, HTTP_TIMEOUT)
-        .map_err(|e| format!("{}:{}: {e}", target.host, target.port))?;
-    let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
-    Ok(stream)
-}
-
-/// Status line + headers (lower-cased names) of one response.
-fn read_head(reader: &mut BufReader<TcpStream>) -> Result<(u16, Vec<(String, String)>), String> {
-    let mut status_line = String::new();
-    let n = reader
-        .read_line(&mut status_line)
-        .map_err(|e| e.to_string())?;
-    if n == 0 {
-        return Err("upstream closed without answering".to_owned());
-    }
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .ok_or_else(|| format!("bad status line: {}", status_line.trim()))?;
-    let mut headers = Vec::new();
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
-        }
-    }
-    Ok((status, headers))
-}
-
-/// The response body by its framing: chunked, `Content-Length`, or
-/// to close (we asked for `Connection: close`).
-fn read_body(
-    reader: &mut BufReader<TcpStream>,
-    headers: &[(String, String)],
-) -> Result<Vec<u8>, String> {
-    let header = |name: &str| {
-        headers
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.clone())
-    };
-    let chunked = header("transfer-encoding")
-        .map(|v| v.to_ascii_lowercase().contains("chunked"))
-        .unwrap_or(false);
-    if chunked {
-        let mut out = Vec::new();
-        loop {
-            let mut size_line = String::new();
-            if reader.read_line(&mut size_line).map_err(|e| e.to_string())? == 0 {
-                return Err("upstream ended inside a chunk".to_owned());
-            }
-            let size_text = size_line.trim().split(';').next().unwrap_or("");
-            let size = usize::from_str_radix(size_text, 16)
-                .map_err(|_| format!("bad chunk size: {size_text}"))?;
-            if size == 0 {
-                // Trailers to the blank line.
-                loop {
-                    let mut line = String::new();
-                    let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-                    if n == 0 || line == "\r\n" || line == "\n" {
-                        break;
-                    }
-                }
-                return Ok(out);
-            }
-            let start = out.len();
-            out.resize(start + size, 0);
-            reader
-                .read_exact(&mut out[start..])
-                .map_err(|e| format!("upstream ended early: {e}"))?;
-            let mut crlf = [0u8; 2];
-            reader
-                .read_exact(&mut crlf)
-                .map_err(|e| format!("upstream ended early: {e}"))?;
-        }
-    }
-    if let Some(len) = header("content-length").and_then(|v| v.trim().parse::<usize>().ok()) {
-        let mut out = vec![0u8; len];
-        reader
-            .read_exact(&mut out)
-            .map_err(|e| format!("upstream ended early: {e}"))?;
-        return Ok(out);
-    }
-    let mut out = Vec::new();
-    reader
-        .read_to_end(&mut out)
-        .map_err(|e| e.to_string())?;
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write as _};
     use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
     fn test_file(name: &str, bytes: &[u8]) -> PathBuf {
@@ -527,9 +369,6 @@ mod tests {
         stop: Arc<AtomicBool>,
         join: Option<std::thread::JoinHandle<()>>,
     }
-
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn stub<F>(respond: F) -> Stub
     where
@@ -642,20 +481,25 @@ mod tests {
     }
 
     #[test]
-    fn http_200_body_is_sliced_client_side_and_len_probes_total() {
-        let stub = stub(|head| {
-            if header_value(head, "range") == Some("bytes=0-0") {
-                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Type: video/mp4\r\n\r\n0123456789".to_vec()
-            } else {
-                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Type: video/mp4\r\n\r\n0123456789".to_vec()
-            }
+    fn http_200_at_zero_slices_but_mid_resource_fails_like_dart() {
+        // Dart HttpRelayBytes.read (relay.dart:169-182): a 200 at
+        // offset 0 is the whole file, take what was asked; a 200
+        // at any later offset throws 'upstream ignores Range'.
+        // The 200 size probe (Content-Length) stays legitimate
+        // (relay.dart:155-157).
+        let stub = stub(|_head| {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Type: video/mp4\r\n\r\n0123456789".to_vec()
         });
         let src = HttpRangeSource::new(stub.url("/v.mp4"), vec![]);
         assert_eq!(src.len(), Some(10), "200 + Content-Length is the size probe");
         let _ = stub.next_request();
-        assert_eq!(src.read_range(3, 6).unwrap(), b"3456", "200 body sliced");
+        assert_eq!(src.read_range(0, 5).unwrap(), b"012345", "200 at 0: whole file sliced");
         let _ = stub.next_request();
-        assert!(src.read_range(8, 99).is_err(), "past the resource ends early");
+        let err = src.read_range(3, 6).unwrap_err();
+        assert_eq!(err, "upstream ignores Range", "Dart's exact words");
+        let _ = stub.next_request();
+        let err = src.read_range(8, 99).unwrap_err();
+        assert_eq!(err, "upstream ignores Range");
         let _ = stub.next_request();
     }
 
@@ -695,41 +539,20 @@ mod tests {
     }
 
     #[test]
-    fn http_errors_are_plain_and_https_is_refused() {
+    fn http_errors_are_plain() {
         let stub = stub(|_| b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_vec());
         let src = HttpRangeSource::new(stub.url("/v"), vec![]);
         assert_eq!(src.read_range(0, 0).unwrap_err(), "upstream HTTP 403");
         let _ = stub.next_request();
 
-        let https = HttpRangeSource::new("https://cdn.example/v.mp4", vec![]);
-        assert!(https.read_range(0, 0).unwrap_err().contains("TLS"), "https fails plainly");
-        assert_eq!(https.len(), None);
-    }
-
-    #[test]
-    fn url_parsing_and_redirect_resolution() {
-        let p = parse_http_url("http://user@[::1]:8080/a/b?x=1").unwrap();
-        assert_eq!((p.host.as_str(), p.port, p.path.as_str()), ("::1", 8080, "/a/b?x=1"));
-        assert_eq!(p.host_header, "[::1]:8080");
-        let p = parse_http_url("http://example.org/v").unwrap();
-        assert_eq!((p.host.as_str(), p.port), ("example.org", 80));
-        assert!(parse_http_url("ftp://x/v").is_err());
-        assert!(parse_http_url("https://x/v").unwrap_err().contains("TLS"));
-        assert_eq!(
-            resolve_location("http://h:9/a/b?x=1", "c/d").unwrap(),
-            "http://h:9/a/c/d"
-        );
-        assert_eq!(
-            resolve_location("http://h:9/a/b", "/abs").unwrap(),
-            "http://h:9/abs"
-        );
-        assert_eq!(
-            resolve_location("http://h:9/a/b", "//other/x").unwrap(),
-            "http://other/x"
-        );
-        assert_eq!(
-            resolve_location("http://h:9/a/b", "https://z/y").unwrap(),
-            "https://z/y"
-        );
+        // A refused connection is a plain transport error, and a
+        // non-http(s) URL never reaches the transport.
+        let dead = HttpRangeSource::new("http://127.0.0.1:1/v", vec![]);
+        assert!(dead.read_range(0, 0).is_err());
+        let ftp = HttpRangeSource::new("ftp://127.0.0.1/v", vec![]);
+        assert!(ftp.read_range(0, 0).unwrap_err().contains("not an http(s) URL"));
+        // https goes through ureq/rustls like Dart's HttpClient;
+        // no local TLS stub exists, so the https path itself is
+        // ureq-standard and unverified here (see slice report).
     }
 }
