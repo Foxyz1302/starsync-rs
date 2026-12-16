@@ -1,0 +1,71 @@
+# Windowed findings #1 (owner, 2026-12-16)
+
+First owner windowed run of the Rune build. Screenshots in session
+history (Updates fold spill; Library page). Fix slice queued
+immediately after packaging (`feat/packaging-linux`) merges.
+
+## 1. Settings fold ("More") not clipped
+
+Expanding a fold (Updates screenshot) spills content outside the
+card: rows/fields overlap the card's bottom edge instead of being
+clipped to the card during/after expansion. Fix: clip fold region
+to card bounds (`clip_rounded` on card/content), height-animate
+per Dart fold motion, snap-verify collapsed/expanding/expanded.
+
+## 2. Scrolling broken (Settings + Library)
+
+- Settings page content taller than the window is unreachable
+  (no vertical scroll).
+- Library page same: rows below the fold unreachable.
+- Expected (Flutter desktop): mouse wheel scrolls the page
+  vertically; horizontal rows drag-scroll with mouse on their
+  axis with physics/momentum; wheel over a row also scrolls page.
+
+Fix: vertical scroll containers for tab bodies (Settings, Library)
+with wheel support per pin scroll APIs; horizontal row drag with
+physics (Rune ScrollSpec/drag semantics at pin — audit first,
+`docs/api-index.md` in pin checkout). Runtime tests simulating
+wheel/drag events if harness allows; snap at small window height.
+
+## 3. Library card text overflow + image loading
+
+- Card titles/subtitles overflow their width and overlap
+  neighbors (long English + CJK titles in screenshot). Need
+  width-constrained single-line text with ellipsis/clip matching
+  Flutter `TextOverflow` behavior (check pin text elision API).
+- Images load slowly, pop in ugly, and load past the visible
+  area (rows not virtualized): fetch queue unbounded, all rows'
+  posters fetched regardless of visibility.
+  Fix: virtualize rows (render/fetch visible range + overscan),
+  priority fetch queue (visible first), decode scaled to card
+  size (`ImageCache::load_scaled`), fade-in if pin supports cheaply.
+  Bounded cache sizes (memory) — posters currently risk holding
+  full-res decodes for every row.
+
+## 4. Tests play sounds (diagnosed, fix ready)
+
+Root cause: `State::audio_flag` defaults true; only `setup()`
+clears it for headless snap flags. Runtime tests construct
+`State::default()` directly, so notify/preview paths in tests
+open the real audio device (`AudioClipPlayer::open` in
+`src/state/sfx.rs` `play_sfx`/`preview_sfx`).
+Fix: `#[cfg(test)]` hard-disable device open (record intent only)
++ default `audio_flag=false` set true only in windowed `setup()`.
+Verify: full test run produces no device opens (code-inspection +
+cfg gate), windowed previews still play.
+
+## 5. Sound quality far from Flutter's
+
+Current synth is a simplified sine blip (8a decision, flagged).
+Owner: ugly/obnoxious vs Flutter. Fix: port Dart synth faithfully
+(`sfx/synth.dart` oscillator/filter/envelope + `synth_sfx.dart`
+per-kind note sequences per preset, `sound_bank.dart` sample
+sets if synthesized-vs-sampled per kind) into `src/state/sfx.rs`,
+conservative gains, A/B by ear is owner-windowed-gate.
+
+## Owner note
+
+"Could just be uncovered areas yet" — expect more findings in
+under-exercised surfaces (player panel, queue panel interactions,
+details panel scrolling, chat scroll). Fix slice includes a
+scroll/overflow sweep of every tab body and panel.

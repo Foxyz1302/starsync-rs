@@ -73,6 +73,12 @@ being re-told.
 9. **Packaging (Linux):** desktop entry + icon, `starsync://` scheme
    handler, single-instance forwarding (std file lock + local
    socket), clipboard invite offers.
+9b. **Windowed-findings fix slice:** fold clipping, settings/library
+   scrolling (wheel + drag physics), card text elision, virtualized
+   poster fetching/scaled decode, test-audio hard gate, faithful
+   Dart synth port. From
+   `docs/notes/2026-12-16-windowed-findings-1.md`. Runs immediately
+   after packaging merges.
 10. **Windows:** mpv-session shared-texture export backend, Windows
     paths/packaging (libmpv bundled). After Linux MVP parity.
 11. **Android:** only after 1:1 desktop parity, and only once the
