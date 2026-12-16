@@ -40,15 +40,25 @@ being re-told.
 3. **Media sources — relay source:** this client serving its file/
    link/Jellyfin item through the server buffer (source channel,
    pull protocol, read-once local opener).
-4. **Jellyfin client:** accounts (sign-in, token storage 0600),
-   browse/search minimal, own-account direct play, watched-progress
-   reporting, Jellyfin-link → ref conversion.
+4. **Jellyfin client + library-first shell:** accounts (sign-in,
+   token storage 0600), browse/search minimal, own-account direct
+   play, watched-progress reporting, Jellyfin-link → ref conversion.
+   Restructure shell to the Flutter reference
+   (`docs/notes/2026-12-16-flutter-ui-reference.md`): Library as
+   home, Join-a-friend popover (recents with live `/health` status,
+   separate address/port fields), details panel. Interim connect
+   screen retires.
 5. **Local library:** folder scan, thumbnails, episode grouping/next
    (port `local_library`/`release_name` basics), file swap via relay
    source from slice 3.
-6. **Queue/Up Next full:** queue UI, countdown display, performer
-   wiring (core rules done), Skip OP/ED (chapters + Jellyfin segments
-   when present), auto-next toggle.
+6. **Queue/Up Next full + Minimal player:** queue UI, countdown
+   display, performer wiring (core rules done), Skip OP/ED (chapters
+   + Jellyfin segments when present), auto-next toggle. Player
+   chrome becomes the Minimal design from the Flutter reference
+   (bottom timeline strip, glass pills, NEXT chip, announcement
+   pills, idle poster/title overlay) — requires a chapter-list API
+   in `mpv-session`. Standard design deferred unless owner says
+   otherwise.
 7. **Live streams:** LiveFollow port (`live_follow.dart`), LIVE/behind
    UI, Go-live, rewind-within-common-window seeks.
 8. **Settings + profile + polish:** settings pages, avatar/color
