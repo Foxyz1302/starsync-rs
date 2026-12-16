@@ -15,6 +15,8 @@ pub mod state_diff;
 pub mod sync_rules;
 pub mod time;
 pub mod user_seek;
+pub mod watch_session;
+pub mod whats_next;
 
 pub use clock_sync::ClockSync;
 pub use invite::InviteLink;
@@ -23,6 +25,8 @@ pub use state_diff::{PlayerAction, StateDiff};
 pub use sync_rules::{Correction, DriftAction, DriftTracker};
 pub use time::{parse_iso8601_utc_ms, parse_iso8601_utc_us};
 pub use user_seek::{SeekRetry, SettledSeek, UserSeekGate};
+pub use watch_session::{WatchOutcome, WatchSession, WatchVerdict};
+pub use whats_next::{QueueHow, QueuePerformer};
 pub use protocol::{
     ArtMessage, Caps, ChatMessage, ChatNotice, ClientMsg, ContinueIntent, ErrCode, ErrorFrame,
     FeedMessage, Health, HelloMessage, HoldInfo, Media, Member, NudgeIntent, NudgeNotice,
