@@ -133,9 +133,24 @@ replaced by the library-shell and Minimal-player slices.
 - Headless proof (debug build): `cargo run -- --snap <png> --tree <json> --realtime`
 - Upstream checkout for reference/examples: `~/sources/rune`
   (`examples/hello` is the minimal pattern this skeleton follows;
-  `docs/api-index.md` indexes the API).
+  `docs/api-index.md` indexes the API). **That checkout goes stale**
+  (it sat 10 days / hundreds of commits behind the pin on
+  2026-12-16 and caused a wrong dmabuf claim). Source of truth for
+  "how to Rune" at our pin is the **pin checkout itself**:
+  `~/.cargo/git/checkouts/rune-c9b805e9ed8a3730/f1e6c9a/` (match the
+  `rev` in `[workspace.dependencies]`), its `docs/` + `examples/`,
+  then runebooru's dated, pin-labeled findings. Before trusting any
+  API claim, verify `git -C ~/sources/rune rev-parse HEAD` against
+  the pin or grep the pin checkout directly.
 
 ## Rune essentials (distilled from runebooru + upstream examples)
+
+Source-of-truth order (owner, 2026-12-16): **official Rune repo at
+the pin (docs + examples + crate sources) first**, then runebooru
+findings (dated/pin-labeled; treat as stale after pin bumps until
+re-verified). When a slice depends on a Rune capability that is
+unclear, send an audit agent to the pin checkout before designing
+around workarounds.
 
 - Entry: `rune::run(AppSpec::new("Name", (w, h), State::default, view))`.
   `State` is a plain struct; `view(&State, &mut Cx<State>) -> El` builds
