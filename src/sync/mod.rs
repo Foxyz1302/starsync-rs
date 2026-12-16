@@ -10,7 +10,7 @@ pub mod link;
 pub mod session_sink;
 
 mod connection;
-pub use connection::{ConnIntent, ConnState, ConnectParams, Connection, IdentityStore};
+pub use connection::{ConnIntent, ConnState, ConnectParams, Connection, IdentityStore, backoff_ms};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
