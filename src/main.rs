@@ -262,7 +262,10 @@ fn setup(s: &mut State, waker: Waker) {
         s.offer_invite(offer);
     }
     // One clipboard invite check after the first frame (Dart reads
-    // it once after runApp, and again on every focus gain).
+    // it once after runApp, and again on every focus gain) —
+    // except under headless tooling, whose host never answers
+    // clipboard reads and would hang the run (A/B vs main).
+    s.clip_checks_enabled = !headless;
     s.request_clipboard_offer_check();
 }
 
@@ -2078,6 +2081,20 @@ mod tests {
         assert!(s.offer.is_none());
         // A different server on the same host is offered.
         assert!(s.offer_from_clipboard_text("starsync://example.org:9001"));
+    }
+
+    #[test]
+    fn clipboard_checks_disabled_never_read() {
+        // Headless tooling disables the checks in setup (its host
+        // never answers reads, which hung --snap runs vs main).
+        let mut rt = runtime();
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        rt.state.clip_checks_enabled = false;
+        rt.state.on_focus_clock(true, 1.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.take_clipboard_read_requests().is_empty());
+        assert!(rt.state.offer.is_none());
     }
 
     #[test]

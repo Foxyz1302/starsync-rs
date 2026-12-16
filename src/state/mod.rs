@@ -358,6 +358,11 @@ pub(crate) struct State {
     pub(crate) clip_check_queued: bool,
     /// A `Tx::read_clipboard` request is in flight.
     pub(crate) clip_read_inflight: bool,
+    /// Clipboard offer checks enabled (setup disables them under
+    /// headless tooling, whose host never answers clipboard reads —
+    /// a pending read blocks tooling completion; verified by A/B
+    /// against main, which has no startup read).
+    pub(crate) clip_checks_enabled: bool,
     /// The single-instance guard claimed in `main()` (lock + handoff
     /// listener); `None` in tests and when opted out.
     pub(crate) instance_guard: Option<crate::platform::InstanceGuard>,
@@ -779,6 +784,7 @@ impl Default for State {
             clip_last_hash: None,
             clip_check_queued: false,
             clip_read_inflight: false,
+            clip_checks_enabled: true,
             instance_guard: None,
             pending_out: Vec::new(),
             local_clip_mode: false,
@@ -1680,7 +1686,7 @@ impl State {
     /// owns a `Tx` (Dart reads on `WindowActivity.focused` and once
     /// after `runApp`).
     pub(crate) fn request_clipboard_offer_check(&mut self) {
-        if !self.clip_read_inflight {
+        if self.clip_checks_enabled && !self.clip_read_inflight {
             self.clip_check_queued = true;
         }
     }

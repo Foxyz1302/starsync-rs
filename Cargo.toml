@@ -2,7 +2,11 @@
 members = [".", "core", "shared/mpv-session", "shared/leaf-ui", "shared/leaf-pasteboard"]
 
 [workspace.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "f1e6c9abc2ff18a69c0dcbe70edd6843c0d2301f" }
+# `tooling` (devtools+headless, both already default deps): without
+# it a release build parses no process flags, so headless tooling
+# values (--frames 120, --snap path) leak into extra_args as a
+# phantom clip (pin app_args.rs doc). Packaging slice, 2026-12-17.
+rune = { git = "https://github.com/anomalyco/rune", rev = "f1e6c9abc2ff18a69c0dcbe70edd6843c0d2301f", features = ["tooling"] }
 
 [package]
 name = "starsync"
