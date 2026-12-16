@@ -11,9 +11,27 @@
 
 use std::time::Duration;
 
+mod sync;
+
 use mpv_session::{Session, SessionOptions, fit_render_size};
 use rune::tok::{self, type_};
 use rune::{AppSpec, Cx, El, SurfaceFit, Tx, Waker, col, el, row, text};
+use starsync_core::InviteLink;
+
+use sync::coordinator::Coordinator;
+use sync::link::{Link, WsLink};
+use sync::session_sink::SessionSink;
+use sync::{ConnIntent, Connection, ConnectParams, IdentityStore};
+
+/// The live connection side: transport + state machine + coordinator.
+/// Created in `setup` when auto-join env/argv say so (see `sync_target`).
+struct SyncSide {
+    link: Box<dyn Link>,
+    conn: Connection,
+    coord: Coordinator,
+    waker: Waker,
+    audio: bool,
+}
 
 struct State {
     session: Option<Session>,
@@ -32,6 +50,10 @@ struct State {
     status: String,
     video_size: (f32, f32),
     last_sample: f64,
+    sync: Option<SyncSide>,
+    /// Chat lines accumulated for the next slice's panel (the buffer
+    /// itself lives in the coordinator).
+    chat_count: usize,
 }
 
 impl Default for State {
@@ -53,8 +75,32 @@ impl Default for State {
             status: "0.0 / 0.0s · buffered 0.0s · hwdec: -".to_owned(),
             video_size: (880.0, 480.0),
             last_sample: 0.0,
+            sync: None,
+            chat_count: 0,
         }
     }
+}
+
+/// The connection segment appended to the status line: state, member
+/// count, media name, who the group waits for, the pending-media note.
+fn sync_status_text(s: &State) -> Option<String> {
+    let side = s.sync.as_ref()?;
+    let mut parts = vec![side.conn.state().label()];
+    if side.conn.state().online() {
+        let count = side.coord.member_count();
+        parts.push(format!("{count} member{}", if count == 1 { "" } else { "s" }));
+        if let Some(name) = side.coord.media_name() {
+            parts.push(name.to_owned());
+        }
+        let waiting = side.coord.waiting_names();
+        if !waiting.is_empty() {
+            parts.push(format!("waiting for {}", waiting.join(", ")));
+        }
+    }
+    if let Some(note) = side.coord.pending_media_note() {
+        parts.push(note.to_owned());
+    }
+    Some(parts.join(" · "))
 }
 
 fn status_text(s: &State) -> String {
@@ -71,7 +117,7 @@ fn status_text(s: &State) -> String {
         Some(modifier) => format!(" · mod {modifier:#x}"),
         None => String::new(),
     };
-    format!(
+    let base = format!(
         "{:.1} / {:.1}s · buffered {:.1}s · hwdec: {} · ao: {} · {}{}",
         s.position,
         s.duration,
@@ -80,7 +126,11 @@ fn status_text(s: &State) -> String {
         ao,
         if s.paused { "paused" } else { "playing" },
         modifier
-    )
+    );
+    match sync_status_text(s) {
+        Some(segment) => format!("{base} · {segment}"),
+        None => base,
+    }
 }
 
 fn refresh_status(s: &mut State) -> bool {
@@ -154,42 +204,117 @@ fn audio_for_run() -> (bool, bool, bool) {
     (!headless && !no_audio, headless, no_audio)
 }
 
+/// Where to auto-join, if anywhere: `STARSYNC_SERVER=host:port` wins,
+/// else a `starsync://…` invite link in argv (`extra_args`); the secret
+/// is `STARSYNC_SECRET` else the link's password, the name
+/// `STARSYNC_NAME` else "Rune".
+fn sync_target() -> Option<ConnectParams> {
+    let link = rune::extra_args()
+        .iter()
+        .find_map(|arg| InviteLink::parse(arg));
+    let from_env = std::env::var("STARSYNC_SERVER")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .and_then(|value| {
+            let value = value.trim();
+            let (host, port) = value.rsplit_once(':')?;
+            let port: u16 = port.trim().parse().ok()?;
+            Some((host.trim().to_owned(), port))
+        });
+    let (host, port, link_password) = match (from_env, &link) {
+        (Some((host, port)), link) => (
+            host,
+            port,
+            link.as_ref().and_then(|l| l.password.clone()),
+        ),
+        (None, Some(link)) => (
+            link.host.clone(),
+            link.port,
+            link.password.clone(),
+        ),
+        (None, None) => return None,
+    };
+    let secret = std::env::var("STARSYNC_SECRET")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or(link_password)
+        .unwrap_or_default();
+    let name = std::env::var("STARSYNC_NAME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "Rune".to_owned());
+    Some(ConnectParams {
+        host,
+        port,
+        secret,
+        name,
+    })
+}
+
+fn apply_intents(side: &mut SyncSide, intents: Vec<ConnIntent>) {
+    for intent in intents {
+        match intent {
+            ConnIntent::Dial(msg) => {
+                if let Some(params) = side.conn.params() {
+                    side.link.connect(&params.host.clone(), params.port, &msg);
+                }
+            }
+            ConnIntent::Drop => side.link.disconnect(),
+        }
+    }
+}
+
 /// Open the startup clip once: first non-flag `extra_args` entry, else
-/// `STARSYNC_TEST_CLIP`, else no session (the placeholder shows).
+/// `STARSYNC_TEST_CLIP`, else no session (the placeholder shows). Then
+/// auto-join a server when env/argv say so.
 fn setup(s: &mut State, waker: Waker) {
     let source = rune::extra_args()
         .iter()
-        .find(|arg| !arg.is_empty() && !arg.starts_with('-'))
+        .find(|arg| !arg.is_empty() && !arg.starts_with('-') && !arg.starts_with("starsync://"))
         .cloned()
         .or_else(|| {
             std::env::var("STARSYNC_TEST_CLIP")
                 .ok()
                 .filter(|value| !value.is_empty())
         });
-    let Some(source) = source else {
-        return;
-    };
-    let target = fit_render_size((1280, 720), None);
     let (audio, headless, no_audio_env) = audio_for_run();
-    eprintln!(
-        "starsync: audio={audio} (headless_tooling={headless}, STARSYNC_NO_AUDIO={no_audio_env})"
-    );
-    let options = SessionOptions { audio };
-    match Session::open_exported(source, Vec::new(), target, waker, options) {
-        Ok(mut session) => {
-            session.set_volume(s.volume);
-            session.set_muted(s.muted);
-            session.set_rate(s.rate);
-            if s.paused {
-                session.pause();
+    if let Some(source) = source {
+        let target = fit_render_size((1280, 720), None);
+        eprintln!(
+            "starsync: audio={audio} (headless_tooling={headless}, STARSYNC_NO_AUDIO={no_audio_env})"
+        );
+        let options = SessionOptions { audio };
+        match Session::open_exported(source, Vec::new(), target, waker.clone(), options) {
+            Ok(mut session) => {
+                session.set_volume(s.volume);
+                session.set_muted(s.muted);
+                session.set_rate(s.rate);
+                if s.paused {
+                    session.pause();
+                }
+                s.session = Some(session);
+                s.status = "opening…".to_owned();
             }
-            s.session = Some(session);
-            s.status = "opening…".to_owned();
+            Err(error) => {
+                s.error = Some(error);
+                refresh_status(s);
+            }
         }
-        Err(error) => {
-            s.error = Some(error);
-            refresh_status(s);
-        }
+    }
+    if let Some(params) = sync_target() {
+        eprintln!("starsync: auto-join {}:{}", params.host, params.port);
+        let mut side = SyncSide {
+            link: Box::new(WsLink::new(waker.clone())),
+            conn: Connection::new(params, IdentityStore::load_default()),
+            coord: Coordinator::new(),
+            waker,
+            audio,
+        };
+        let now = sync::now_ms();
+        let intents = side.conn.begin(now);
+        apply_intents(&mut side, intents);
+        s.sync = Some(side);
+        refresh_status(s);
     }
 }
 
@@ -211,10 +336,15 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if session.poll() {
             changed = true;
         }
-        if let Some(error) = session.take_error() {
-            s.error = Some(error);
-            status_dirty = true;
+        // With a live sync side the coordinator's 1 s report carries the
+        // player error to the server; don't steal it here.
+        if s.sync.is_none() {
+            if let Some(error) = session.take_error() {
+                s.error = Some(error);
+                status_dirty = true;
+            }
         }
+        s.paused = session.is_paused();
         if s.last_sample <= 0.0 || now - s.last_sample >= 0.25 {
             s.last_sample = now;
             if let Some(position) = session.position() {
@@ -240,7 +370,77 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             tx.wake_after(Duration::from_millis(250));
         }
     }
-    if status_dirty && refresh_status(s) {
+
+    // Sync drain: link events -> connection + coordinator -> sink and
+    // back out; then both clocks tick. The session slot is handed to the
+    // sink for the drain (no rendering happens concurrently).
+    if s.sync.is_some() {
+        let now = sync::now_ms();
+        let scale = tx.scale();
+        let target = (
+            (s.video_size.0 * scale).round().max(0.0) as u32,
+            (s.video_size.1 * scale).round().max(0.0) as u32,
+        );
+        let mut session_slot = s.session.take();
+        let mut out_msgs: Vec<starsync_core::ClientMsg> = Vec::new();
+        let drain_changed;
+        {
+            let side = s.sync.as_mut().expect("checked above");
+            let mut sink = SessionSink::new(&mut session_slot, side.waker.clone(), target, side.audio);
+            let events = side.link.poll_events();
+            drain_changed = !events.is_empty();
+            for event in &events {
+                let intents = side.conn.on_event(event, now);
+                for intent in intents {
+                    match intent {
+                        ConnIntent::Dial(msg) => {
+                            if let Some(params) = side.conn.params() {
+                                let (host, port) = (params.host.clone(), params.port);
+                                side.link.connect(&host, port, &msg);
+                            }
+                        }
+                        ConnIntent::Drop => side.link.disconnect(),
+                    }
+                }
+                let msgs = side.coord.on_link_event(event, now, &mut sink);
+                out_msgs.extend(msgs);
+            }
+            let tick_intents = side.conn.tick(now, side.link.is_open());
+            let tick_msgs = side.coord.tick(now, &mut sink);
+            out_msgs.extend(tick_msgs);
+            let opened = sink.take_opened();
+            drop(sink);
+            if opened {
+                if let Some(session) = session_slot.as_mut() {
+                    session.set_volume(s.volume);
+                    session.set_muted(s.muted);
+                    session.set_rate(s.rate);
+                }
+            }
+            for intent in tick_intents {
+                match intent {
+                    ConnIntent::Dial(msg) => {
+                        if let Some(params) = side.conn.params() {
+                            let (host, port) = (params.host.clone(), params.port);
+                            side.link.connect(&host, port, &msg);
+                        }
+                    }
+                    ConnIntent::Drop => side.link.disconnect(),
+                }
+            }
+            for msg in &out_msgs {
+                side.link.send(msg);
+            }
+            s.chat_count = side.coord.chat_lines().len();
+        }
+        s.session = session_slot;
+        tx.wake_after(Duration::from_millis(250));
+        if drain_changed || !out_msgs.is_empty() {
+            changed = true;
+        }
+        let _ = status_dirty;
+    }
+    if refresh_status(s) {
         changed = true;
     }
     changed
@@ -408,6 +608,94 @@ mod tests {
         assert!(rt.find("video-area").is_some(), "video area mounted");
         assert!(rt.find("seek-back").is_some());
         assert!(rt.find("seek-forward").is_some());
+    }
+
+    #[test]
+    fn sync_status_segment_shows_state_members_and_waiting() {
+        use starsync_core::{HoldInfo, Member, StateBroadcast, WelcomeMessage};
+        use sync::link::FakeLink;
+
+        let mut s = State::default();
+        assert!(sync_status_text(&s).is_none(), "no sync side, no segment");
+
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        let mut side = SyncSide {
+            link: Box::new(FakeLink::new()),
+            conn: Connection::with_seed(
+                ConnectParams {
+                    host: "127.0.0.1".to_owned(),
+                    port: 18082,
+                    secret: "pw".to_owned(),
+                    name: "Rune".to_owned(),
+                },
+                IdentityStore::ephemeral(),
+                3,
+            ),
+            coord: Coordinator::new(),
+            waker,
+            audio: false,
+        };
+        side.conn.begin(0);
+        s.sync = Some(side);
+        let seg = sync_status_text(&s).expect("segment");
+        assert_eq!(seg, "connecting");
+
+        // Welcome + a held state: online, members, waiting names.
+        let side = s.sync.as_mut().unwrap();
+        side.conn.on_event(
+            &sync::link::LinkEvent::Frame(starsync_core::ServerMsg::Welcome(
+                WelcomeMessage {
+                    token: "tok".to_owned(),
+                    member_id: "m1".to_owned(),
+                    instance: "boot".to_owned(),
+                    ..WelcomeMessage::default()
+                },
+            )),
+            10,
+        );
+        let mut sink = sync::coordinator::FakePlayer::default();
+        let mut st = StateBroadcast {
+            event_id: 1,
+            transport: "held".to_string(),
+            position: 10.0,
+            server_time: "2026-01-01T12:00:00Z".to_owned(),
+            media_id: 1,
+            wish: "pause".to_owned(),
+            members: vec![
+                Member {
+                    id: "m1".to_owned(),
+                    name: "Me".to_owned(),
+                    ..Member::default()
+                },
+                Member {
+                    id: "m2".to_owned(),
+                    name: "Bob".to_owned(),
+                    presence: "brb".to_owned(),
+                    ..Member::default()
+                },
+            ],
+            hold: Some(HoldInfo {
+                brb: vec!["m2".to_owned()],
+                ..HoldInfo::default()
+            }),
+            ..StateBroadcast::default()
+        };
+        st.media = Some(starsync_core::Media {
+            name: "Ep 06.mkv".to_owned(),
+            ..starsync_core::Media::default()
+        });
+        side.coord
+            .on_server_msg(&starsync_core::ServerMsg::State(st), 10, &mut sink);
+
+        let seg = sync_status_text(&s).expect("segment");
+        assert!(seg.contains("online"), "{seg}");
+        assert!(seg.contains("2 members"), "{seg}");
+        assert!(seg.contains("Ep 06.mkv"), "{seg}");
+        assert!(seg.contains("waiting for Bob"), "{seg}");
+        assert!(
+            seg.contains("media via jellyfin/relay — not supported yet"),
+            "url-less media sets the pending note: {seg}"
+        );
     }
 
     #[test]

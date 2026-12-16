@@ -1,0 +1,1033 @@
+//! The session coordinator's pure core: a port of the logic in Dart
+//! `session/session_coordinator.dart` that needs no Flutter, media
+//! pipeline or Jellyfin — welcome handling (`_onWelcome`, :2100-2139,
+//! presence part), `_applyState` (:794-883) reduced to the diff + gate
+//! stripping + media open/stop, the 1 s report tick (`_sendReport`/
+//! `_tick`, :1091-1164), user seeks (`_userSeek`/`_flushUserSeek`,
+//! :1266-1293), transport/BRB/chat intents (:1298-1366, :1498-1505) and
+//! the seek-landed retry (:1238-1261, via core `SeekRetry`).
+//!
+//! Remainders (documented, next slices): the media pipeline (local
+//! files, yt-dlp links, Jellyfin/relay opening — a `url`-less media only
+//! sets the pending note), live-stream follow (`_applyLive`), relay
+//! recovery (`media.recover`), server-restart media restore
+//! (`_beginRestore`), out-member unload (`_holdForOut`), watch/Jellyfin
+//! progress reporters, AFK watching.
+//!
+//! All clocks are injected local epoch ms; server-clock math goes
+//! through core `ClockSync`/`server_position_at`.
+
+use starsync_core::constants::MAX_MEMBER_ERROR_LENGTH;
+use starsync_core::state_diff::{local_play_allowed, server_position_at};
+use starsync_core::user_seek::flush_position;
+use starsync_core::{
+    ChatMessage, ChatNotice, ClockSync, ContinueIntent, PlayerAction, Presence, PresenceIntent,
+    ReportMessage, SeekIntent, SeekRetry, ServerMsg, SpaceAction, StateBroadcast, StateDiff,
+    UserSeekGate,
+};
+
+use super::link::LinkEvent;
+
+/// The player, as the coordinator needs it (Dart `playback`).
+/// `is_playing` mirrors Dart's `playback.playing` (used by the
+/// flush-position rule); the app adapter reads the session, tests a fake.
+pub trait PlayerSink {
+    fn position(&self) -> f64;
+    fn duration(&self) -> f64;
+    fn buffered_secs(&self) -> f64;
+    fn is_playing(&self) -> bool;
+    fn play(&mut self);
+    fn pause(&mut self);
+    fn seek(&mut self, secs: f64);
+    fn set_rate(&mut self, rate: f64);
+    /// Open `url` from scratch (replacing whatever plays).
+    fn open(&mut self, url: &str);
+    /// Drop the current media.
+    fn stop(&mut self);
+    fn take_error(&mut self) -> Option<String>;
+}
+
+/// Chat lines kept for the (next slice's) chat panel.
+pub const CHAT_CAP: usize = 200;
+/// Feed notice lines kept.
+pub const NOTICE_CAP: usize = 200;
+
+/// The pending-media note for a mezzanine the MVP cannot open yet.
+pub const PENDING_MEDIA_NOTE: &str = "media via jellyfin/relay — not supported yet";
+
+#[derive(Debug)]
+pub struct Coordinator {
+    clock: ClockSync,
+    diff: StateDiff,
+    seek_gate: UserSeekGate,
+    seek_retry: SeekRetry,
+    last_state: Option<StateBroadcast>,
+    own_member_id: String,
+    own_token: String,
+    /// Media this coordinator actually opened in the sink.
+    opened_media_id: Option<i64>,
+    /// Media id a pending note was set for.
+    pending_media_id: Option<i64>,
+    own_presence: Presence,
+    was_play_allowed: bool,
+    last_event_id: i64,
+    chat_lines: Vec<ChatNotice>,
+    notices: Vec<String>,
+    pending_media_note: Option<String>,
+    feed_after: i64,
+    last_ping_at: Option<i64>,
+    last_report_at: Option<i64>,
+}
+
+impl Default for Coordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Coordinator {
+    pub fn new() -> Self {
+        Self {
+            clock: ClockSync::new(),
+            diff: StateDiff::new(),
+            seek_gate: UserSeekGate::new(),
+            seek_retry: SeekRetry::new(),
+            last_state: None,
+            own_member_id: String::new(),
+            own_token: String::new(),
+            opened_media_id: None,
+            pending_media_id: None,
+            own_presence: Presence::In,
+            was_play_allowed: false,
+            last_event_id: -1,
+            chat_lines: Vec::new(),
+            notices: Vec::new(),
+            pending_media_note: None,
+            feed_after: 0,
+            last_ping_at: None,
+            last_report_at: None,
+        }
+    }
+
+    pub fn clock(&self) -> &ClockSync {
+        &self.clock
+    }
+
+    /// Now on the server's clock (Dart `Connection.serverNow`).
+    pub fn server_now_ms(&self, now_ms: i64) -> i64 {
+        self.clock.server_now(now_ms)
+    }
+
+    pub fn last_state(&self) -> Option<&StateBroadcast> {
+        self.last_state.as_ref()
+    }
+
+    pub fn own_member_id(&self) -> &str {
+        &self.own_member_id
+    }
+
+    pub fn own_token(&self) -> &str {
+        &self.own_token
+    }
+
+    pub fn own_presence(&self) -> Presence {
+        self.own_presence
+    }
+
+    pub fn chat_lines(&self) -> &[ChatNotice] {
+        &self.chat_lines
+    }
+
+    pub fn notices(&self) -> &[String] {
+        &self.notices
+    }
+
+    pub fn pending_media_note(&self) -> Option<&str> {
+        self.pending_media_note.as_deref()
+    }
+
+    pub fn feed_after(&self) -> i64 {
+        self.feed_after
+    }
+
+    pub fn member_count(&self) -> usize {
+        self.last_state.as_ref().map_or(0, |s| s.members.len())
+    }
+
+    pub fn media_name(&self) -> Option<&str> {
+        self.last_state
+            .as_ref()
+            .and_then(|s| s.media.as_ref())
+            .map(|m| m.name.as_str())
+            .filter(|name| !name.is_empty())
+    }
+
+    /// Names the group waits for (`state.hold`: BRB, then video) — the
+    /// status line's "waiting for …".
+    pub fn waiting_names(&self) -> Vec<String> {
+        let Some(state) = self.last_state.as_ref() else {
+            return Vec::new();
+        };
+        let Some(hold) = state.hold.as_ref() else {
+            return Vec::new();
+        };
+        hold.members()
+            .iter()
+            .map(|id| {
+                state
+                    .members
+                    .iter()
+                    .find(|m| &m.id == id)
+                    .map(|m| m.name.clone())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| id.clone())
+            })
+            .collect()
+    }
+
+    /// Feed one server frame (Dart's state/feed/chat/pong streams merged
+    /// into one entry point). Returns frames to send back.
+    pub fn on_server_msg(
+        &mut self,
+        msg: &ServerMsg,
+        now_ms: i64,
+        sink: &mut dyn PlayerSink,
+    ) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        match msg {
+            ServerMsg::Welcome(welcome) => {
+                self.own_member_id = welcome.member_id.clone();
+                self.own_token = welcome.token.clone();
+                // The 1 s heartbeat starts at the welcome (Dart's
+                // `_online` starts its ping timer; the report ticker
+                // likewise fires first after ~1 s).
+                self.last_ping_at = Some(now_ms);
+                self.last_report_at = Some(now_ms);
+                let mut out = Vec::new();
+                // A new member after a drop re-reports the standing the
+                // server lost (BRB/AFK/out), Dart _onWelcome:2138. On the
+                // first welcome own_presence is `in`, so nothing sends.
+                if !welcome.resumed && self.own_presence != Presence::In {
+                    out.push(ClientMsg::Presence(PresenceIntent {
+                        target: None,
+                        state: self.own_presence,
+                        reason: None,
+                        resume: false,
+                        extra: Default::default(),
+                    }));
+                }
+                for feed in &welcome.feed {
+                    if feed.seq > self.feed_after {
+                        self.feed_after = feed.seq;
+                    }
+                }
+                if let Some(state) = &welcome.state {
+                    out.extend(self.on_state(state, now_ms, sink));
+                }
+                out
+            }
+            ServerMsg::State(state) => self.on_state(state, now_ms, sink),
+            ServerMsg::Pong(pong) => {
+                self.clock.add(pong.client_ms, pong.server_ms, now_ms);
+                Vec::new()
+            }
+            ServerMsg::Feed(feed) => {
+                if feed.seq > self.feed_after {
+                    self.feed_after = feed.seq;
+                }
+                // The textless chat dup is dropped (sync_client.dart:188:
+                // chat text arrives on the chat frame).
+                if feed.action != "chat" {
+                    let mut parts: Vec<&str> = Vec::new();
+                    if !feed.actor.is_empty() {
+                        parts.push(feed.actor.as_str());
+                    }
+                    if !feed.action.is_empty() {
+                        parts.push(feed.action.as_str());
+                    }
+                    if let Some(target) = feed.target.as_deref().filter(|t| !t.is_empty()) {
+                        parts.push(target);
+                    }
+                    if !feed.reason.is_empty() {
+                        parts.push(feed.reason.as_str());
+                    }
+                    let line = parts.join(" ").trim().to_owned();
+                    if !line.is_empty() {
+                        self.push_notice(line);
+                    }
+                }
+                Vec::new()
+            }
+            ServerMsg::Chat(chat) => {
+                self.chat_lines.push(chat.clone());
+                if self.chat_lines.len() > CHAT_CAP {
+                    let excess = self.chat_lines.len() - CHAT_CAP;
+                    self.chat_lines.drain(..excess);
+                }
+                Vec::new()
+            }
+            ServerMsg::Nudge(nudge) => {
+                let who = if nudge.name.is_empty() {
+                    "Someone".to_owned()
+                } else {
+                    nudge.name.clone()
+                };
+                self.push_notice(format!("{who} nudged you"));
+                Vec::new()
+            }
+            ServerMsg::Err(frame) => {
+                if !frame.message.is_empty() {
+                    self.push_notice(frame.message.clone());
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// A link event routed here wholesale (convenience for the app loop:
+    /// non-`Frame` events are ignored — the `Connection` owns them).
+    pub fn on_link_event(
+        &mut self,
+        event: &LinkEvent,
+        now_ms: i64,
+        sink: &mut dyn PlayerSink,
+    ) -> Vec<starsync_core::ClientMsg> {
+        match event {
+            LinkEvent::Frame(msg) => self.on_server_msg(msg, now_ms, sink),
+            _ => Vec::new(),
+        }
+    }
+
+    fn push_notice(&mut self, line: String) {
+        self.notices.push(line);
+        if self.notices.len() > NOTICE_CAP {
+            let excess = self.notices.len() - NOTICE_CAP;
+            self.notices.drain(..excess);
+        }
+    }
+
+    fn on_state(
+        &mut self,
+        state: &StateBroadcast,
+        now_ms: i64,
+        sink: &mut dyn PlayerSink,
+    ) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+
+        // Track our own standing as the server holds it (_trackSelf).
+        if let Some(me) = state
+            .members
+            .iter()
+            .find(|m| m.id == self.own_member_id && !self.own_member_id.is_empty())
+        {
+            self.own_presence = me.presence_parsed();
+        }
+
+        let server_now = self.clock.server_now(now_ms);
+        let server_pos = server_position_at(state, server_now);
+        let new_event = state.event_id != self.last_event_id;
+        self.last_event_id = state.event_id;
+
+        // Media handling (the pipeline's open step, reduced): a new
+        // mediaId with a URL opens it; a url-less media (Jellyfin/relay)
+        // is the honest pending note; no media stops what plays.
+        match &state.media {
+            Some(media) => match &media.url {
+                Some(url) if !url.is_empty() => {
+                    if self.opened_media_id != Some(state.media_id) {
+                        sink.open(url);
+                        self.opened_media_id = Some(state.media_id);
+                        self.diff.reset();
+                        self.seek_gate.reset();
+                        self.pending_media_note = None;
+                        self.pending_media_id = None;
+                        // Land at the group's moment at once; the diff's
+                        // first-broadcast branch below sets transport.
+                        sink.seek(server_pos);
+                    }
+                }
+                _ => {
+                    if self.pending_media_id != Some(state.media_id)
+                        && self.opened_media_id != Some(state.media_id)
+                    {
+                        self.pending_media_note = Some(PENDING_MEDIA_NOTE.to_owned());
+                        self.pending_media_id = Some(state.media_id);
+                    }
+                }
+            },
+            None => {
+                if self.opened_media_id.is_some() {
+                    sink.stop();
+                    self.opened_media_id = None;
+                }
+                self.pending_media_note = None;
+                self.pending_media_id = None;
+            }
+        }
+
+        self.seek_gate.observe(state, &self.own_member_id.clone());
+
+        // The diff, with Dart _applyState's allowance/gate stripping
+        // (:850-876). Relay recovery and the out-member hold are the
+        // documented remainders.
+        let allowed = local_play_allowed(state, &self.own_member_id);
+        let mut actions = self.diff.diff(state, sink.position(), server_now);
+        if state.transport == "playing" && !allowed {
+            actions.retain(|a| !matches!(a, PlayerAction::Transport { .. }));
+            actions.push(PlayerAction::Transport { playing: false });
+        }
+        if allowed && !self.was_play_allowed && state.transport == "playing" {
+            actions.retain(|a| !matches!(a, PlayerAction::Transport { .. }));
+            actions.push(PlayerAction::Seek(server_pos));
+            actions.push(PlayerAction::Transport { playing: true });
+        }
+        self.was_play_allowed = allowed;
+
+        let own_echo = new_event && self.seek_gate.is_own_echo(state, &self.own_member_id);
+        if self.seek_gate.holds_player(now_ms) || own_echo {
+            actions.retain(|a| !matches!(a, PlayerAction::Seek(_)));
+        }
+
+        if actions.iter().any(|a| matches!(a, PlayerAction::Seek(_))) {
+            self.seek_retry
+                .note_applied_seek(state.event_id, now_ms);
+        }
+        for action in actions {
+            match action {
+                PlayerAction::Seek(pos) => sink.seek(pos),
+                PlayerAction::Transport { playing } => {
+                    if playing {
+                        sink.play();
+                    } else {
+                        sink.pause();
+                    }
+                }
+                PlayerAction::Rate(rate) => sink.set_rate(rate),
+            }
+        }
+
+        self.last_state = Some(state.clone());
+        let _ = ClientMsg::Play; // keep the import honest for readers
+        Vec::new()
+    }
+
+    /// The 1 s heartbeat (Dart's coordinator ticker + connection ping):
+    /// clock ping, position report, user-seek settle, seek-landed retry.
+    pub fn tick(
+        &mut self,
+        now_ms: i64,
+        sink: &mut dyn PlayerSink,
+    ) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        let mut out = Vec::new();
+        if self.own_token.is_empty() {
+            return out;
+        }
+
+        if self.last_ping_at.is_none_or(|t| now_ms - t >= 1_000) {
+            self.last_ping_at = Some(now_ms);
+            out.push(ClientMsg::Ping(starsync_core::PingMessage {
+                client_ms: now_ms,
+            }));
+        }
+
+        if let Some(settled) = self.seek_gate.take_settled(now_ms) {
+            let position = flush_position(settled.position, sink.position(), sink.is_playing());
+            out.push(ClientMsg::Seek(SeekIntent {
+                position,
+                seq: settled.seq,
+                extra: Default::default(),
+            }));
+        }
+
+        if let Some(state) = self.last_state.clone() {
+            let server_now = self.clock.server_now(now_ms);
+            let holds = self.opened_media_id == Some(state.media_id);
+            let target = server_position_at(&state, server_now);
+            let own = sink.position();
+            let gate_holds = self.seek_gate.holds_player(now_ms);
+            if let Some(retry_to) = self.seek_retry.check(
+                now_ms,
+                state.event_id,
+                gate_holds,
+                false,
+                own,
+                target,
+            ) {
+                if holds {
+                    sink.seek(retry_to);
+                }
+            }
+        }
+
+        if self.last_report_at.is_none_or(|t| now_ms - t >= 1_000) {
+            if let Some(state) = self.last_state.clone() {
+                self.last_report_at = Some(now_ms);
+                let holds = self.opened_media_id == Some(state.media_id);
+                let error = sink.take_error().map(|e| {
+                    e.chars()
+                        .take(MAX_MEMBER_ERROR_LENGTH as usize)
+                        .collect::<String>()
+                });
+                let duration = sink.duration();
+                out.push(ClientMsg::Report(ReportMessage {
+                    position: if holds { sink.position() } else { 0.0 },
+                    buffered: if holds {
+                        sink.buffered_secs().max(0.0)
+                    } else {
+                        0.0
+                    },
+                    event_id: state.event_id,
+                    duration: (holds && duration > 0.0).then_some(duration),
+                    media_id: Some(if holds { state.media_id } else { 0 }),
+                    jf: None,
+                    error,
+                    edge: None,
+                    from: None,
+                    extra: Default::default(),
+                }));
+            }
+        }
+        out
+    }
+
+    // -- User intents --------------------------------------------------
+
+    /// The play button (Dart `togglePlay`, :1310-1320): out rejoins,
+    /// else toggle the group's wish.
+    pub fn user_play_pause(&mut self, _now_ms: i64) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        if self.own_presence.is_out() {
+            self.own_presence = Presence::In;
+            return vec![ClientMsg::Presence(PresenceIntent {
+                target: None,
+                state: Presence::In,
+                reason: None,
+                resume: false,
+                extra: Default::default(),
+            })];
+        }
+        let wants_play = self
+            .last_state
+            .as_ref()
+            .is_some_and(|s| s.wants_play());
+        vec![if wants_play {
+            ClientMsg::Pause
+        } else {
+            ClientMsg::Play
+        }]
+    }
+
+    /// Every user seek (Dart `_userSeek`, :1266-1279): the player moves
+    /// at once (scrub preview), the server hears one debounced `seek`
+    /// from `tick` once the user stops.
+    pub fn user_seek(
+        &mut self,
+        position: f64,
+        now_ms: i64,
+        sink: &mut dyn PlayerSink,
+    ) -> Vec<starsync_core::ClientMsg> {
+        if !position.is_finite() || position < 0.0 {
+            return Vec::new();
+        }
+        if self.last_state.is_none() || self.opened_media_id.is_none() {
+            return Vec::new();
+        }
+        self.seek_gate.request(position, now_ms);
+        self.seek_retry.clear();
+        sink.seek(position);
+        Vec::new()
+    }
+
+    /// Self BRB on/off (Dart `brb`/`back`, :1325-1341). `resume` rides
+    /// only when the group was playing at the press (`brbKeepPlay`).
+    pub fn set_brb(&mut self, on: bool, was_playing: bool) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        if on {
+            self.own_presence = Presence::Brb;
+            vec![ClientMsg::Presence(PresenceIntent {
+                target: None,
+                state: Presence::Brb,
+                reason: None,
+                resume: was_playing,
+                extra: Default::default(),
+            })]
+        } else if self.own_presence.is_out() {
+            // Back from AFK/out joins (Dart `back` -> `join`).
+            self.own_presence = Presence::In;
+            vec![ClientMsg::Presence(PresenceIntent {
+                target: None,
+                state: Presence::In,
+                reason: None,
+                resume: false,
+                extra: Default::default(),
+            })]
+        } else if self.own_presence == Presence::Brb {
+            self.own_presence = Presence::In;
+            vec![ClientMsg::Presence(PresenceIntent {
+                target: None,
+                state: Presence::In,
+                reason: None,
+                resume: false,
+                extra: Default::default(),
+            })]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Chat out (Dart `sendChat`, :1498-1505): blanks dropped, cut at
+    /// 500 characters (`MAX_CHAT_LENGTH`).
+    pub fn send_chat(&mut self, text: &str) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        if text.trim().is_empty() {
+            return Vec::new();
+        }
+        let cut: String = text.chars().take(500).collect();
+        vec![ClientMsg::Chat(ChatMessage {
+            text: cut,
+            extra: Default::default(),
+        })]
+    }
+
+    /// A Space-gesture action applied (Dart `space_key.dart:92-111`).
+    pub fn apply_space_action(
+        &mut self,
+        action: SpaceAction,
+    ) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        match action {
+            SpaceAction::Pause => vec![ClientMsg::Pause],
+            SpaceAction::Play => vec![ClientMsg::Play],
+            SpaceAction::BrbKeepPlay => self.set_brb(true, true),
+            SpaceAction::BrbKeepPause | SpaceAction::BrbToo => self.set_brb(true, false),
+            SpaceAction::Back => self.set_brb(false, false),
+            SpaceAction::ContinueWithout => vec![ClientMsg::Continue(ContinueIntent {
+                target: None,
+                extra: Default::default(),
+            })],
+        }
+    }
+}
+
+/// Recording player for tests (also used by the app's runtime test).
+#[cfg(test)]
+#[derive(Default)]
+pub struct FakePlayer {
+        pub position_v: f64,
+        pub duration_v: f64,
+        pub buffered_v: f64,
+        playing: bool,
+        pub seeks: Vec<f64>,
+        pub rates: Vec<f64>,
+        pub opened: Vec<String>,
+        pub stops: usize,
+        pub plays: usize,
+        pub pauses: usize,
+        error: Option<String>,
+    }
+
+#[cfg(test)]
+impl PlayerSink for FakePlayer {
+        fn position(&self) -> f64 {
+            self.position_v
+        }
+        fn duration(&self) -> f64 {
+            self.duration_v
+        }
+        fn buffered_secs(&self) -> f64 {
+            self.buffered_v
+        }
+        fn is_playing(&self) -> bool {
+            self.playing
+        }
+        fn play(&mut self) {
+            self.playing = true;
+            self.plays += 1;
+        }
+        fn pause(&mut self) {
+            self.playing = false;
+            self.pauses += 1;
+        }
+        fn seek(&mut self, secs: f64) {
+            self.position_v = secs;
+            self.seeks.push(secs);
+        }
+        fn set_rate(&mut self, rate: f64) {
+            self.rates.push(rate);
+        }
+        fn open(&mut self, url: &str) {
+            self.opened.push(url.to_owned());
+            self.position_v = 0.0;
+        }
+        fn stop(&mut self) {
+            self.stops += 1;
+        }
+        fn take_error(&mut self) -> Option<String> {
+            self.error.take()
+        }
+    }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use starsync_core::{
+        ClientMsg, Media, Member, PingMessage, PongMessage, PresenceIntent, ReportMessage,
+        SeekIntent, StateBroadcast, WelcomeMessage,
+    };
+
+    const T0_TEXT: &str = "2026-01-01T12:00:00Z";
+
+    fn t0() -> i64 {
+        starsync_core::parse_iso8601_utc_ms(T0_TEXT).unwrap()
+    }
+
+    fn member(id: &str, name: &str, presence: &str) -> Member {
+        Member {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            presence: presence.to_owned(),
+            ..Member::default()
+        }
+    }
+
+    fn state(event_id: i64, transport: &str, position: f64, media_id: i64) -> StateBroadcast {
+        StateBroadcast {
+            event_id,
+            transport: transport.to_string(),
+            position,
+            server_time: T0_TEXT.to_string(),
+            media_id,
+            wish: if transport == "playing" {
+                "play".to_owned()
+            } else {
+                "pause".to_owned()
+            },
+            members: vec![
+                member("m1", "Me", "in"),
+                member("m2", "Bob", "in"),
+            ],
+            ..StateBroadcast::default()
+        }
+    }
+
+    fn welcomed() -> Coordinator {
+        let mut c = Coordinator::new();
+        let mut sink = FakePlayer::default();
+        let welcome = ServerMsg::Welcome(WelcomeMessage {
+            token: "tok1".to_owned(),
+            member_id: "m1".to_owned(),
+            instance: "boot1".to_owned(),
+            ..WelcomeMessage::default()
+        });
+        c.on_server_msg(&welcome, t0(), &mut sink);
+        c
+    }
+
+    fn url_media() -> Media {
+        Media {
+            name: "Ep 06.mkv".to_owned(),
+            url: Some("https://example.org/ep06.mkv".to_owned()),
+            ..Media::default()
+        }
+    }
+
+    #[test]
+    fn media_url_opens_and_seeks_to_extrapolated_server_position() {
+        let mut c = welcomed();
+        let mut sink = FakePlayer::default();
+        let mut st = state(1, "playing", 10.0, 1);
+        st.media = Some(url_media());
+        let out = c.on_server_msg(&ServerMsg::State(st), t0() + 2_500, &mut sink);
+        assert!(out.is_empty());
+        assert_eq!(sink.opened, vec!["https://example.org/ep06.mkv"]);
+        // Playing: 10 + 2.5 s of server time since the stamp.
+        assert!(sink.seeks.contains(&12.5), "seeks: {:?}", sink.seeks);
+        assert!(sink.is_playing());
+        // Same media again: no reopen.
+        let mut st2 = state(1, "playing", 10.0, 1);
+        st2.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(st2), t0() + 3_000, &mut sink);
+        assert_eq!(sink.opened.len(), 1, "opened once");
+    }
+
+    #[test]
+    fn transport_flip_plays_and_pauses_the_sink() {
+        let mut c = welcomed();
+        let mut sink = FakePlayer::default();
+        let mut st = state(1, "held", 10.0, 1);
+        st.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert!(!sink.is_playing());
+        let pauses = sink.pauses;
+        let mut st = state(2, "playing", 10.0, 1);
+        st.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(st), t0() + 500, &mut sink);
+        assert!(sink.is_playing(), "flip to playing plays");
+        let mut st = state(3, "held", 15.0, 1);
+        st.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(st), t0() + 6_000, &mut sink);
+        assert!(!sink.is_playing(), "flip to held pauses");
+        assert!(sink.pauses > pauses);
+    }
+
+    #[test]
+    fn report_and_ping_tick_after_one_second_with_sink_values() {
+        let mut c = welcomed();
+        let mut sink = FakePlayer {
+            duration_v: 1440.0,
+            buffered_v: 6.0,
+            ..FakePlayer::default()
+        };
+        let mut st = state(7, "playing", 100.0, 2);
+        st.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        sink.position_v = 42.0;
+        sink.error = Some("boom".to_owned());
+
+        let early = c.tick(t0() + 999, &mut sink);
+        assert!(early.is_empty(), "nothing before 1 s: {early:?}");
+
+        let out = c.tick(t0() + 1_000, &mut sink);
+        let ping = out.iter().find_map(|m| match m {
+            ClientMsg::Ping(p) => Some(*p),
+            _ => None,
+        });
+        assert_eq!(ping, Some(PingMessage { client_ms: t0() + 1_000 }));
+        let report = out.iter().find_map(|m| match m {
+            ClientMsg::Report(r) => Some(r.clone()),
+            _ => None,
+        });
+        let report: ReportMessage = report.expect("report emitted");
+        assert_eq!(report.position, 42.0);
+        assert_eq!(report.buffered, 6.0);
+        assert_eq!(report.event_id, 7);
+        assert_eq!(report.duration, Some(1440.0));
+        assert_eq!(report.media_id, Some(2));
+        assert_eq!(report.error.as_deref(), Some("boom"));
+        assert_eq!(report.jf, None, "empty jf map omitted");
+    }
+
+    #[test]
+    fn pong_updates_the_server_clock_offset() {
+        let mut c = welcomed();
+        let mut sink = FakePlayer::default();
+        assert_eq!(c.clock().offset_ms(), 0.0);
+        // c=1000 sent, server says 6010, arrived 1020: offset 5000.
+        let pong = ServerMsg::Pong(PongMessage {
+            client_ms: 1_000,
+            server_ms: 6_010,
+        });
+        c.on_server_msg(&pong, 1_020, &mut sink);
+        assert_eq!(c.clock().offset_ms(), 5_000.0);
+        assert_eq!(c.server_now_ms(2_000), 7_000);
+    }
+
+    #[test]
+    fn user_seek_debounces_to_one_seek_with_seq() {
+        let mut c = welcomed();
+        let mut sink = FakePlayer::default();
+        let mut st = state(1, "held", 10.0, 1);
+        st.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+
+        for (pos, at) in [(20.0, 10_000), (30.0, 10_100), (40.0, 10_200)] {
+            let out = c.user_seek(pos, at, &mut sink);
+            assert!(out.is_empty(), "no immediate server seek");
+        }
+        assert_eq!(sink.position(), 40.0, "player moved locally at once");
+
+        let early = c.tick(10_499, &mut sink);
+        assert!(
+            !early.iter().any(|m| matches!(m, ClientMsg::Seek(_))),
+            "still scrubbing"
+        );
+        let out = c.tick(10_500, &mut sink);
+        let seeks: Vec<&SeekIntent> = out
+            .iter()
+            .filter_map(|m| match m {
+                ClientMsg::Seek(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seeks.len(), 1, "one settled seek");
+        assert_eq!(seeks[0].position, 40.0);
+        assert_eq!(seeks[0].seq, 1);
+        // And only once.
+        let out = c.tick(11_500, &mut sink);
+        assert!(!out.iter().any(|m| matches!(m, ClientMsg::Seek(_))));
+    }
+
+    fn presence(state: Presence, resume: bool) -> PresenceIntent {
+        PresenceIntent {
+            target: None,
+            state,
+            reason: None,
+            resume,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn brb_on_off_messages_carry_resume_only_from_play() {
+        let mut c = welcomed();
+        let on_play = c.set_brb(true, true);
+        assert_eq!(
+            on_play,
+            vec![ClientMsg::Presence(presence(Presence::Brb, true))]
+        );
+        let json = serde_json::to_value(&on_play[0]).unwrap();
+        assert_eq!(json["resume"], serde_json::json!(true));
+
+        let off = c.set_brb(false, true);
+        assert_eq!(
+            off,
+            vec![ClientMsg::Presence(presence(Presence::In, false))]
+        );
+
+        let on_pause = c.set_brb(true, false);
+        let json = serde_json::to_value(&on_pause[0]).unwrap();
+        assert!(json.get("resume").is_none(), "resume omitted when paused: {json}");
+        assert_eq!(c.own_presence(), Presence::Brb);
+    }
+
+    #[test]
+    fn chat_is_stored_and_outgoing_chat_is_cut_at_500() {
+        let mut c = welcomed();
+        let mut sink = FakePlayer::default();
+        let chat = ServerMsg::Chat(ChatNotice {
+            text: "hello room".to_owned(),
+            from: "Bob".to_owned(),
+            from_id: "m2".to_owned(),
+            ..ChatNotice::default()
+        });
+        c.on_server_msg(&chat, t0(), &mut sink);
+        assert_eq!(c.chat_lines().len(), 1);
+        assert_eq!(c.chat_lines()[0].text, "hello room");
+
+        let long = "x".repeat(600);
+        let out = c.send_chat(&long);
+        match &out[0] {
+            ClientMsg::Chat(m) => assert_eq!(m.text.chars().count(), 500),
+            other => panic!("expected chat, got {other:?}"),
+        }
+        assert!(c.send_chat("   ").is_empty(), "blank chat dropped");
+    }
+
+    #[test]
+    fn jellyfin_media_sets_pending_note_and_opens_nothing() {
+        let mut c = welcomed();
+        let mut sink = FakePlayer::default();
+        let mut st = state(1, "held", 0.0, 5);
+        st.media = Some(Media {
+            name: "Pilot".to_owned(),
+            jellyfin: Some(serde_json::json!({"serverId": "srv1", "itemId": "abc"})),
+            ..Media::default()
+        });
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert!(sink.opened.is_empty(), "nothing opened");
+        assert_eq!(c.pending_media_note(), Some(PENDING_MEDIA_NOTE));
+        // Media gone from the state: note clears, nothing to stop.
+        let mut st = state(2, "held", 0.0, 0);
+        st.media = None;
+        c.on_server_msg(&ServerMsg::State(st), t0() + 1_000, &mut sink);
+        assert_eq!(c.pending_media_note(), None);
+        assert_eq!(sink.stops, 0, "nothing was opened, nothing stopped");
+    }
+
+    #[test]
+    fn media_removal_stops_the_player() {
+        let mut c = welcomed();
+        let mut sink = FakePlayer::default();
+        let mut st = state(1, "held", 10.0, 1);
+        st.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(sink.opened.len(), 1);
+        let mut st = state(2, "held", 0.0, 0);
+        st.media = None;
+        c.on_server_msg(&ServerMsg::State(st), t0() + 1_000, &mut sink);
+        assert_eq!(sink.stops, 1);
+    }
+
+    #[test]
+    fn welcome_not_resumed_rereports_own_brb_standing() {
+        let mut c = Coordinator::new();
+        let mut sink = FakePlayer::default();
+        c.set_brb(true, false);
+        let welcome = ServerMsg::Welcome(WelcomeMessage {
+            token: "tok2".to_owned(),
+            member_id: "m9".to_owned(),
+            resumed: false,
+            instance: "boot1".to_owned(),
+            ..WelcomeMessage::default()
+        });
+        let out = c.on_server_msg(&welcome, t0(), &mut sink);
+        assert_eq!(
+            out,
+            vec![ClientMsg::Presence(presence(Presence::Brb, false))]
+        );
+        // A resumed welcome re-reports nothing.
+        let mut c = Coordinator::new();
+        c.set_brb(true, false);
+        let welcome = ServerMsg::Welcome(WelcomeMessage {
+            token: "tok2".to_owned(),
+            member_id: "m9".to_owned(),
+            resumed: true,
+            ..WelcomeMessage::default()
+        });
+        let out = c.on_server_msg(&welcome, t0(), &mut sink);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn waiting_names_come_from_hold_and_members() {
+        let mut c = welcomed();
+        let mut sink = FakePlayer::default();
+        let mut st = state(1, "held", 10.0, 1);
+        st.members = vec![
+            member("m1", "Me", "in"),
+            member("m2", "Bob", "brb"),
+            member("m3", "Ann", "in"),
+        ];
+        st.hold = Some(starsync_core::HoldInfo {
+            brb: vec!["m2".to_owned()],
+            video: vec!["m3".to_owned()],
+            source: false,
+            ..starsync_core::HoldInfo::default()
+        });
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(c.waiting_names(), vec!["Bob", "Ann"]);
+        assert_eq!(c.member_count(), 3);
+    }
+
+    #[test]
+    fn play_pause_intent_follows_the_groups_wish() {
+        let mut c = welcomed();
+        let mut sink = FakePlayer::default();
+        // No state yet: wish defaults to pause-side -> Play.
+        assert_eq!(c.user_play_pause(t0()), vec![ClientMsg::Play]);
+        let mut st = state(1, "playing", 10.0, 1);
+        st.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(c.user_play_pause(t0()), vec![ClientMsg::Pause]);
+    }
+
+    #[test]
+    fn space_actions_map_to_coordinator_intents() {
+        let mut c = welcomed();
+        assert_eq!(c.apply_space_action(SpaceAction::Pause), vec![ClientMsg::Pause]);
+        assert_eq!(c.apply_space_action(SpaceAction::Play), vec![ClientMsg::Play]);
+        let brb = c.apply_space_action(SpaceAction::BrbKeepPlay);
+        assert!(matches!(
+            &brb[0],
+            ClientMsg::Presence(p) if p.state == Presence::Brb && p.resume
+        ));
+        let back = c.apply_space_action(SpaceAction::Back);
+        assert!(matches!(
+            &back[0],
+            ClientMsg::Presence(p) if p.state == Presence::In
+        ));
+        let cont = c.apply_space_action(SpaceAction::ContinueWithout);
+        assert!(matches!(cont[0], ClientMsg::Continue(_)));
+    }
+}
