@@ -6,175 +6,27 @@
 //! The clip opens once in `setup` (never in `State::default`, which headless
 //! tests construct directly) from the first non-flag argument, else
 //! `STARSYNC_TEST_CLIP`, else no session.
+//!
+//! Wiring only: the model lives in `state/`, the trees in `view/`,
+//! connection + coordination in `sync/`.
 
 #![forbid(unsafe_code)]
 
 use std::time::Duration;
 
+mod state;
 mod sync;
+mod view;
 
 use mpv_session::{Session, SessionOptions, fit_render_size};
-use rune::tok::{self, type_};
-use rune::{AppSpec, Cx, El, SurfaceFit, Tx, Waker, col, el, row, text};
+use rune::{AppSpec, Tx, Waker};
 use starsync_core::InviteLink;
 
+use state::{State, SyncSide, refresh_status};
 use sync::coordinator::Coordinator;
 use sync::link::{Link, WsLink};
 use sync::session_sink::SessionSink;
 use sync::{ConnIntent, Connection, ConnectParams, IdentityStore};
-
-/// The live connection side: transport + state machine + coordinator.
-/// Created in `setup` when auto-join env/argv say so (see `sync_target`).
-struct SyncSide {
-    link: Box<dyn Link>,
-    conn: Connection,
-    coord: Coordinator,
-    waker: Waker,
-    audio: bool,
-}
-
-struct State {
-    session: Option<Session>,
-    paused: bool,
-    volume: f64,
-    muted: bool,
-    rate: f64,
-    position: f64,
-    duration: f64,
-    buffered: f64,
-    hwdec: String,
-    hwdec_seen: String,
-    ao: String,
-    modifier: Option<u64>,
-    error: Option<String>,
-    status: String,
-    video_size: (f32, f32),
-    last_sample: f64,
-    sync: Option<SyncSide>,
-    /// Chat lines accumulated for the next slice's panel (the buffer
-    /// itself lives in the coordinator).
-    chat_count: usize,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            session: None,
-            paused: false,
-            volume: 100.0,
-            muted: false,
-            rate: 1.0,
-            position: 0.0,
-            duration: 0.0,
-            buffered: 0.0,
-            hwdec: String::new(),
-            hwdec_seen: String::new(),
-            ao: String::new(),
-            modifier: None,
-            error: None,
-            status: "0.0 / 0.0s · buffered 0.0s · hwdec: -".to_owned(),
-            video_size: (880.0, 480.0),
-            last_sample: 0.0,
-            sync: None,
-            chat_count: 0,
-        }
-    }
-}
-
-/// The connection segment appended to the status line: state, member
-/// count, media name, who the group waits for, the pending-media note.
-fn sync_status_text(s: &State) -> Option<String> {
-    let side = s.sync.as_ref()?;
-    let mut parts = vec![side.conn.state().label()];
-    if side.conn.state().online() {
-        let count = side.coord.member_count();
-        parts.push(format!("{count} member{}", if count == 1 { "" } else { "s" }));
-        if let Some(name) = side.coord.media_name() {
-            parts.push(name.to_owned());
-        }
-        let waiting = side.coord.waiting_names();
-        if !waiting.is_empty() {
-            parts.push(format!("waiting for {}", waiting.join(", ")));
-        }
-    }
-    if let Some(note) = side.coord.pending_media_note() {
-        parts.push(note.to_owned());
-    }
-    Some(parts.join(" · "))
-}
-
-fn status_text(s: &State) -> String {
-    if let Some(error) = &s.error {
-        return format!("error: {error}");
-    }
-    let hwdec = if s.hwdec.is_empty() {
-        "-"
-    } else {
-        s.hwdec.as_str()
-    };
-    let ao = if s.ao.is_empty() { "-" } else { s.ao.as_str() };
-    let modifier = match s.modifier {
-        Some(modifier) => format!(" · mod {modifier:#x}"),
-        None => String::new(),
-    };
-    let base = format!(
-        "{:.1} / {:.1}s · buffered {:.1}s · hwdec: {} · ao: {} · {}{}",
-        s.position,
-        s.duration,
-        s.buffered,
-        hwdec,
-        ao,
-        if s.paused { "paused" } else { "playing" },
-        modifier
-    );
-    match sync_status_text(s) {
-        Some(segment) => format!("{base} · {segment}"),
-        None => base,
-    }
-}
-
-fn refresh_status(s: &mut State) -> bool {
-    let text = status_text(s);
-    if text != s.status {
-        s.status = text;
-        true
-    } else {
-        false
-    }
-}
-
-fn toggle_play(s: &mut State) {
-    s.paused = !s.paused;
-    if let Some(session) = &mut s.session {
-        if s.paused {
-            session.pause();
-        } else {
-            session.play();
-        }
-    }
-}
-
-fn seek_by(s: &mut State, delta: f64) {
-    s.position = (s.position + delta).max(0.0);
-    if let Some(session) = &s.session {
-        session.seek(s.position);
-    }
-    refresh_status(s);
-}
-
-fn adjust_volume(s: &mut State, delta: f64) {
-    s.volume = (s.volume + delta).clamp(0.0, 150.0);
-    if let Some(session) = &mut s.session {
-        session.set_volume(s.volume);
-    }
-}
-
-fn toggle_mute(s: &mut State) {
-    s.muted = !s.muted;
-    if let Some(session) = &mut s.session {
-        session.set_muted(s.muted);
-    }
-}
 
 /// Rune headless-tooling flags (`--snap`/`--tree`/`--frames`): checked
 /// in both process args and Rune's extra args (either may carry them).
@@ -391,17 +243,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             drain_changed = !events.is_empty();
             for event in &events {
                 let intents = side.conn.on_event(event, now);
-                for intent in intents {
-                    match intent {
-                        ConnIntent::Dial(msg) => {
-                            if let Some(params) = side.conn.params() {
-                                let (host, port) = (params.host.clone(), params.port);
-                                side.link.connect(&host, port, &msg);
-                            }
-                        }
-                        ConnIntent::Drop => side.link.disconnect(),
-                    }
-                }
+                apply_intents(side, intents);
                 let msgs = side.coord.on_link_event(event, now, &mut sink);
                 out_msgs.extend(msgs);
             }
@@ -417,17 +259,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     session.set_rate(s.rate);
                 }
             }
-            for intent in tick_intents {
-                match intent {
-                    ConnIntent::Dial(msg) => {
-                        if let Some(params) = side.conn.params() {
-                            let (host, port) = (params.host.clone(), params.port);
-                            side.link.connect(&host, port, &msg);
-                        }
-                    }
-                    ConnIntent::Drop => side.link.disconnect(),
-                }
-            }
+            apply_intents(side, tick_intents);
             for msg in &out_msgs {
                 side.link.send(msg);
             }
@@ -446,123 +278,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn transport_button(key: &'static str, label: &str, a11y: &str, t: &tok::Theme) -> El {
-    el().key(key)
-        .role("button")
-        .label(a11y.to_owned())
-        .focusable(true)
-        .px(12.0)
-        .py(6.0)
-        .radius(8.0)
-        .fill(t.control_track)
-        .cursor(rune::Cursor::Pointer)
-        .child(text(label.to_owned()).font(type_::LABEL).color(t.text))
-}
-
-fn view(s: &State, _: &mut Cx<State>) -> El {
-    let t = tok::theme(true);
-    let media: El = match &s.session {
-        Some(session) if session.has_frame() => {
-            if let Some(surface) = session.surface() {
-                el()
-                    .key("video")
-                    .w_full()
-                    .h_full()
-                    .native_surface(surface, SurfaceFit::Fit)
-            } else if let Some(pixels) = session.pixels() {
-                el()
-                    .key("video")
-                    .w_full()
-                    .h_full()
-                    .pixels_fit(pixels, SurfaceFit::Fit)
-            } else {
-                text("loading…")
-                    .font(type_::BODY)
-                    .color(t.text_secondary)
-            }
-        }
-        Some(_) => text("loading…")
-            .font(type_::BODY)
-            .color(t.text_secondary),
-        None => text("pass a video file as argument")
-            .font(type_::BODY)
-            .color(t.text_secondary),
-    };
-    let video_area = col()
-        .key("video-area")
-        .w_full()
-        .grow(1.0)
-        .center()
-        .radius(10.0)
-        .fill(t.card)
-        .on_layout(|s: &mut State, r: [f32; 4]| {
-            s.video_size = (r[2], r[3]);
-        })
-        .child(media);
-    let play_toggle = transport_button(
-        "play-toggle",
-        if s.paused { "Play" } else { "Pause" },
-        "Play or pause",
-        &t,
-    )
-    .on_press(|s: &mut State| toggle_play(s));
-    let transport = row()
-        .key("transport")
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(
-            transport_button("seek-back", "-10s", "Seek back 10 seconds", &t)
-                .on_press(|s: &mut State| seek_by(s, -10.0)),
-        )
-        .child(play_toggle)
-        .child(
-            transport_button("seek-forward", "+10s", "Seek forward 10 seconds", &t)
-                .on_press(|s: &mut State| seek_by(s, 10.0)),
-        )
-        .child(
-            text(format!("vol {:.0}", s.volume))
-                .key("volume-label")
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-        )
-        .child(
-            transport_button("volume-down", "-", "Volume down", &t)
-                .on_press(|s: &mut State| adjust_volume(s, -10.0)),
-        )
-        .child(
-            transport_button("volume-up", "+", "Volume up", &t)
-                .on_press(|s: &mut State| adjust_volume(s, 10.0)),
-        )
-        .child(
-            transport_button(
-                "mute-toggle",
-                if s.muted { "Unmute" } else { "Mute" },
-                "Mute or unmute",
-                &t,
-            )
-            .on_press(|s: &mut State| toggle_mute(s)),
-        );
-    let status = text(s.status.clone())
-        .key("player-status")
-        .font(type_::LABEL)
-        .color(t.text_secondary);
-    col()
-        .w_full()
-        .h_full()
-        .fill(t.bg)
-        .padding(12.0)
-        .gap(8.0)
-        .child(video_area)
-        .child(transport)
-        .child(status)
-}
-
 fn main() {
     rune::run(AppSpec {
         setup: Some(setup),
         poll: Some(poll),
-        ..AppSpec::new("Starsync", (960.0, 600.0), State::default, view)
+        ..AppSpec::new("Starsync", (960.0, 600.0), State::default, view::view)
     });
 }
 
@@ -570,13 +290,14 @@ fn main() {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+    use state::sync_status_text;
 
     fn runtime() -> Runtime<State> {
         let env = Env {
             system_dark: true,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(State::default(), view, (960.0, 600.0), env);
+        let mut rt = Runtime::new(State::default(), view::view, (960.0, 600.0), env);
         rt.frame(0.0);
         rt
     }
