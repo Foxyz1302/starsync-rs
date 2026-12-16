@@ -7,9 +7,9 @@
 //! (interim layer model — Dart's mini player is the q6 layer slice).
 
 pub(crate) mod chat;
-pub(crate) mod home;
 pub(crate) mod icons;
 pub(crate) mod join;
+pub(crate) mod library;
 pub(crate) mod party;
 pub(crate) mod session;
 pub(crate) mod settings;
@@ -104,7 +104,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         ("player", session::session_view(s, cx, dark))
     } else {
         match s.tab {
-            ShellTab::Library => ("library", home::home_view(s, cx, dark)),
+            ShellTab::Library => ("library", library::library_view(s, dark, win_w)),
             ShellTab::Settings => ("settings", settings::settings_view(s, dark)),
         }
     };

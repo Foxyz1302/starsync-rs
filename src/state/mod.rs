@@ -43,7 +43,9 @@ fn short_error(message: &str) -> String {
 }
 
 pub(crate) mod health;
+pub(crate) mod library;
 pub(crate) mod settings;
+pub(crate) use library::{DetailsState, LibraryFake, LibrarySource};
 pub(crate) use health::{FakeHealth, HealthProber, RecentHealth, fake_health, health_key};
 pub(crate) use settings::ConnectSettings;
 
@@ -223,6 +225,41 @@ pub(crate) struct State {
     /// The invite URI built by the last Invite press (test seam for
     /// the copy payload; the callback toasts on settle).
     pub(crate) last_invite_uri: Option<String>,
+    // -- library ------------------------------------------------------
+    pub(crate) library_source: LibrarySource,
+    /// Selected Jellyfin account server id (None = store default).
+    pub(crate) library_account: Option<String>,
+    pub(crate) library_search: TextEdit,
+    pub(crate) library_search_term: Option<String>,
+    pub(crate) search_results: Vec<starsync_core::JellyfinItem>,
+    pub(crate) search_loading: bool,
+    pub(crate) home: Option<crate::jellyfin::HomeData>,
+    pub(crate) home_loading: bool,
+    pub(crate) home_error: Option<String>,
+    /// Server the loaded/loading home belongs to.
+    pub(crate) home_server: Option<String>,
+    pub(crate) details: Option<DetailsState>,
+    pub(crate) jf_home_gen: u64,
+    pub(crate) jf_search_gen: u64,
+    pub(crate) jf_details_gen: u64,
+    pub(crate) jf_episodes_gen: u64,
+    pub(crate) jf_image_gen: u64,
+    /// Poster bytes cache by image URL (bounded, FIFO-evicting).
+    pub(crate) images: library::ImageMap,
+    pub(crate) image_order: library::ImageOrder,
+    /// In-flight image jobs: generation -> URL.
+    pub(crate) image_inflight: std::collections::HashMap<u64, String>,
+    pub(crate) image_cache: Option<rune::ImageCache>,
+    /// Test seam: synchronous fake browse answers.
+    pub(crate) library_fake: Option<Arc<LibraryFake>>,
+    /// Marks landed (item id, played) — diagnostic/test record.
+    pub(crate) jf_marks: Vec<(String, bool)>,
+    /// Link tab field + note (plain words when it cannot open).
+    pub(crate) link_text: TextEdit,
+    pub(crate) link_note: Option<String>,
+    /// Sticky: media has been opened in this session (the player
+    /// body owns the shell until Leave; see `player_open`).
+    pub(crate) media_opened: bool,
 }
 
 impl Default for State {
@@ -297,6 +334,31 @@ impl Default for State {
             health_inflight: Vec::new(),
             health_next_poll: None,
             last_invite_uri: None,
+            library_source: LibrarySource::Jellyfin,
+            library_account: None,
+            library_search: TextEdit::new(""),
+            library_search_term: None,
+            search_results: Vec::new(),
+            search_loading: false,
+            home: None,
+            home_loading: false,
+            home_error: None,
+            home_server: None,
+            details: None,
+            jf_home_gen: 0,
+            jf_search_gen: 0,
+            jf_details_gen: 0,
+            jf_episodes_gen: 0,
+            jf_image_gen: 0,
+            images: std::collections::HashMap::new(),
+            image_order: std::collections::VecDeque::new(),
+            image_inflight: std::collections::HashMap::new(),
+            image_cache: Some(library::new_image_cache()),
+            library_fake: None,
+            jf_marks: Vec::new(),
+            link_text: TextEdit::new(""),
+            link_note: None,
+            media_opened: false,
         }
     }
 }
@@ -458,15 +520,15 @@ impl State {
         }
     }
 
-    /// The player occupies the body (interim layer model): while a
-    /// session is online/retrying or a local clip is open, the body
-    /// is the player and tab presses do not switch pages. Dart's
+    /// The player occupies the body (interim layer model): once
+    /// media is open in a session (or a local clip plays), the body
+    /// is the player and tab presses do not switch pages, until
+    /// Leave. Connected-but-idle browses the Library (Dart shows
+    /// its idle/player layer only once media is up). Dart's
     /// mini-player layer (library reachable while playing) is the
     /// q6 layer slice — flagged deviation, see the slice report.
-    /// Leaving (or playback stopping with the session) clears this
-    /// through `in_session` and lands back on the Library tab.
     pub(crate) fn player_open(&self) -> bool {
-        self.in_session()
+        self.local_clip_mode || (self.in_session() && self.media_opened)
     }
 
     /// A strip tab press. Inert while the player owns the body
@@ -640,6 +702,7 @@ impl State {
         self.stop_source();
         let Some(mut side) = self.sync.take() else {
             self.local_clip_mode = false;
+            self.media_opened = false;
             self.tab = ShellTab::Library;
             return;
         };
@@ -684,6 +747,8 @@ impl State {
         self.scrub_pos = None;
         self.space_cancel();
         self.local_clip_mode = false;
+        self.media_opened = false;
+        self.details = None;
         self.tab = ShellTab::Library;
         self.join_open = false;
         refresh_status(self);

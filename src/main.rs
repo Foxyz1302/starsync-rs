@@ -151,6 +151,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.waker = Some(waker.clone());
     s.pasteboard.set_waker(waker.clone());
     s.health_prober = state::HealthProber::start(waker.clone());
+    s.image_cache = Some(rune::ImageCache::new(waker.clone()));
     s.audio_flag = audio;
     s.settings = state::ConnectSettings::load_default();
     // Spike wiring (like the env auto-join): put this file up
@@ -222,6 +223,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if s.poll_health(now, tx) {
+        changed = true;
+    }
+    if s.poll_library(now, tx) {
         changed = true;
     }
     // Jellyfin auth outcomes land whether or not a sync session is
@@ -399,6 +403,15 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if tx.text_focused() {
         return false;
+    }
+    // `/` focuses library search (the field's `Search  ( / )` hint).
+    if matches!(&key.key, rune::Key::Text(text) if text == "/")
+        && s.tab == state::ShellTab::Library
+        && s.library_source == state::LibrarySource::Jellyfin
+        && !s.player_open()
+    {
+        tx.focus("library-search", false);
+        return true;
     }
     if matches!(key.key, rune::Key::Escape) {
         if s.join_open {
@@ -703,12 +716,16 @@ mod tests {
     }
 
     #[test]
-    fn home_mounts_fields_connect_and_status() {
+    fn library_mounts_segments_and_empty_state_without_account() {
+        // The old standalone connect screen retired with the shell:
+        // the Library body opens on the source segmented control +
+        // the no-account empty state (connect lives in the popover).
         let rt = runtime();
-        for key in ["server-field", "password-field", "name-field", "connect", "connect-status"] {
+        for key in ["library-screen", "source-jellyfin", "source-link", "source-files", "library-server", "library-search", "library-empty", "library-empty-signin"] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }
-        assert!(rt.find("play-toggle").is_none(), "session chrome stays off home");
+        assert!(rt.find("server-field").is_none(), "the home form is gone");
+        assert!(rt.find("play-toggle").is_none(), "session chrome stays off the library");
         assert_eq!(rt.state.connect_status_text(), "not connected");
     }
 
@@ -801,41 +818,44 @@ mod tests {
     }
 
     #[test]
-    fn typing_in_home_fields_updates_state() {
+    fn typing_in_join_fields_updates_state() {
         let mut rt = runtime();
-        tap(&mut rt, "server-field");
-        for ch in "h:1".chars() {
+        tap(&mut rt, "strip-join");
+        frames(&mut rt, 60);
+        tap(&mut rt, "join-password");
+        for ch in "pw".chars() {
             rt.key(rune::KeyEvent::from(rune::Key::Text(ch.to_string())));
             rt.frame(0.0);
         }
-        assert_eq!(rt.state.home_address.text, "h:1");
-        tap(&mut rt, "name-field");
-        rt.key(rune::KeyEvent::from(rune::Key::Text("Bo".to_owned())));
-        rt.frame(0.0);
-        assert_eq!(rt.state.home_name.text, "Bo");
+        assert_eq!(rt.state.join_password.text, "pw");
     }
 
     #[test]
     fn connect_press_dials_and_refusal_offers_retry() {
+        // Via the join popover now (the home form retired): the same
+        // dial/record/refusal contract, in-card keys.
         let rec = RecordingLink::default();
         let mut state = State::default();
-        state.home_address = rune::TextEdit::new("127.0.0.1:18083");
-        state.home_password = rune::TextEdit::new("probe-pw");
+        state.join_address = rune::TextEdit::new("127.0.0.1");
+        state.join_port = rune::TextEdit::new("18083");
+        state.join_password = rune::TextEdit::new("probe-pw");
         state.home_name = rune::TextEdit::new("Rune");
         state.inject_link = Some(Box::new(rec.clone()));
         let env = Env {
             system_dark: true,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(state, view::view, (960.0, 600.0), env);
+        let mut rt = Runtime::new(state, view::view, (1280.0, 720.0), env);
         rt.poll = Some(poll);
         rt.frame(0.0);
-        tap(&mut rt, "connect");
+        tap(&mut rt, "strip-join");
+        frames(&mut rt, 60);
+        tap(&mut rt, "join-submit");
         let connects = rec.connects();
         assert_eq!(connects.len(), 1, "hello dialled once: {connects:?}");
         assert_eq!(connects[0].0, "127.0.0.1");
         assert_eq!(connects[0].1, 18083);
-        assert!(rt.find("cancel").is_some(), "cancel while connecting");
+        assert!(rt.find("join-cancel").is_some(), "cancel while connecting");
 
         rec.push(sync::link::LinkEvent::Refused {
             code: String::new(),
@@ -850,7 +870,8 @@ mod tests {
             rt.state.connect_status_text()
         );
         assert!(!rt.state.connect_status_text().contains("probe-pw"), "password never in status");
-        assert!(rt.find("retry").is_some(), "retry mounted after refusal");
+        assert!(rt.find("join-retry").is_some(), "retry mounted after refusal");
+        assert!(rt.find("join-error").is_some(), "error box in the card");
         assert_eq!(rt.state.settings.address, "127.0.0.1:18083", "last-used recorded");
     }
 
@@ -1026,6 +1047,150 @@ mod tests {
         tap(&mut rt, "strip-invite");
         assert!(rt.state.join_open, "no server: Invite opens Join (flagged deviation)");
         assert!(rt.find("join-popover").is_some());
+    }
+
+    fn jf_item(id: &str, name: &str, item_type: &str) -> starsync_core::JellyfinItem {
+        let mut item = starsync_core::JellyfinItem::default();
+        item.id = id.to_owned();
+        item.name = name.to_owned();
+        item.item_type = item_type.to_owned();
+        item
+    }
+
+    fn library_runtime(fake: state::LibraryFake) -> Runtime<State> {
+        let mut state = State::default();
+        state.library_fake = Some(std::sync::Arc::new(fake));
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(state, view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt
+    }
+
+    fn fake_library() -> state::LibraryFake {
+        use starsync_core::UserData;
+        let ticks = |mins: i64| mins * 60 * 10_000_000;
+        let mut ep = jf_item("ep9", "The Ninth", "Episode");
+        ep.series_id = Some("series1".to_owned());
+        ep.series_name = Some("Star Show".to_owned());
+        ep.season_id = Some("season2".to_owned());
+        ep.parent_index_number = Some(2);
+        ep.index_number = Some(9);
+        ep.run_time_ticks = Some(ticks(24));
+        ep.user_data = UserData { playback_position_ticks: ticks(12), ..UserData::default() };
+
+        let mut series = jf_item("series1", "Star Show", "Series");
+        series.production_year = Some(2024);
+        series.child_count = Some(2);
+        series.recursive_item_count = Some(21);
+
+        let mut season = jf_item("season2", "Season 2", "Season");
+        season.child_count = Some(12);
+
+        let mut movie = jf_item("movie1", "A Film", "Movie");
+        movie.production_year = Some(2023);
+        movie.run_time_ticks = Some(ticks(105));
+
+        let mut view = jf_item("view1", "Shows", "CollectionFolder");
+        view.collection_type = Some("tvshows".to_owned());
+
+        let mut fake = state::LibraryFake::default();
+        fake.home = crate::jellyfin::HomeData {
+            views: vec![view],
+            resume: vec![ep.clone()],
+            next_up: vec![],
+            latest: vec![("view1".to_owned(), "Shows".to_owned(), vec![ep.clone(), movie])],
+        };
+        fake.details = crate::jellyfin::DetailsData {
+            item: series,
+            seasons: vec![season],
+            next: Some(ep.clone()),
+        };
+        fake.episodes = vec![ep];
+        fake
+    }
+
+    #[test]
+    fn library_rows_render_from_fake_data() {
+        let mut rt = library_runtime(fake_library());
+        assert!(rt.find("row-continue-title").is_some(), "Continue row mounted");
+        assert!(rt.find("jf-card-ep9").is_some(), "continue card mounted");
+        assert!(rt.find("row-latest-view1-title").is_some(), "Latest row mounted");
+        assert!(rt.find("jf-card-movie1").is_some(), "latest movie card mounted");
+        // Dart formats: series-first title, "S2E9 · 12 min left" subline.
+        let items = rt.state.continue_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(state::library::card_title(&items[0], true), "Star Show");
+        assert_eq!(state::library::card_subtitle(&items[0], false), "S2E9 · 12 min left");
+        assert_eq!(state::library::format_runtime_secs(24.0 * 60.0), "24 min");
+    }
+
+    #[test]
+    fn library_card_click_opens_details_with_episodes() {
+        let mut rt = library_runtime(fake_library());
+        tap(&mut rt, "jf-card-ep9");
+        let details = rt.state.details.as_ref().expect("details opened");
+        assert_eq!(details.item.id, "series1", "fake details item (the series)");
+        assert_eq!(details.episodes.len(), 1, "episode list landed");
+        assert_eq!(details.episodes[0].id, "ep9");
+        assert!(details.season_id.is_some(), "a season is picked");
+        assert_eq!(rt.state.details_target().map(|i| i.id), Some("ep9".to_string()));
+    }
+
+    #[test]
+    fn library_search_submit_and_slash_focus() {
+        let mut fake = fake_library();
+        fake.search = vec![jf_item("hit1", "Found One", "Movie")];
+        let mut rt = library_runtime(fake);
+        // `/` focuses search (nothing focused, library jellyfin body).
+        rt.key(rune::KeyEvent::from(rune::Key::Text("/".to_owned())));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.presented_focus_key(), Some("library-search"), "/ focuses search");
+        rt.update(|s, _tx| {
+            s.library_search = rune::TextEdit::new("found");
+            s.submit_library_search();
+        });
+        frames(&mut rt, 3);
+        assert!(rt.find("search-results").is_some(), "results mounted");
+        assert!(rt.find("jf-card-hit1").is_some(), "hit card mounted");
+        tap(&mut rt, "search-clear");
+        assert!(rt.state.library_search_term.is_none(), "clear returns to home rows");
+        assert!(rt.find("row-continue-title").is_some());
+    }
+
+    #[test]
+    fn library_link_tab_opens_and_remembers_without_session_note() {
+        let mut rt = library_runtime(fake_library());
+        tap(&mut rt, "source-link");
+        assert!(rt.find("link-url").is_some() && rt.find("link-open").is_some());
+        rt.state.link_text = rune::TextEdit::new("https://example.org/watch?v=1");
+        tap(&mut rt, "link-open");
+        frames(&mut rt, 3);
+        assert_eq!(rt.state.settings.recent_links.len(), 1, "link remembered");
+        assert_eq!(rt.state.settings.recent_links[0].url, "https://example.org/watch?v=1");
+        assert!(rt.find("link-note").is_some(), "no session: plain-words note (flagged deviation)");
+        assert!(rt.find("link-recent-0").is_some(), "recent row mounted");
+    }
+
+    #[test]
+    fn library_files_tab_adds_folder_via_dialog() {
+        let mut rt = library_runtime(fake_library());
+        tap(&mut rt, "source-files");
+        assert!(rt.find("files-empty").is_some(), "honest empty state");
+        tap(&mut rt, "files-add-folder");
+        let (_, options) = rt.file_dialog().expect("the press asked for a folder dialog");
+        assert_eq!(options.title, "Add folder");
+        let dir = std::env::temp_dir().join("starsync-folder-test");
+        rt.resolve_file_dialog(Some(dir.clone())).unwrap();
+        frames(&mut rt, 3);
+        assert_eq!(rt.state.settings.folders.len(), 1);
+        assert!(rt.find("folder-0").is_some(), "folder row listed");
+        tap(&mut rt, "folder-remove-0");
+        assert!(rt.state.settings.folders.is_empty(), "remove drops the folder");
     }
 
     /// An online state over a recording link: welcomed as m1, group
@@ -1344,7 +1509,8 @@ mod tests {
         frames(&mut rt, 4);
         assert!(rec.sent().contains(&ClientMsg::Bye), "bye sent: {:?}", rec.sent());
         assert!(rt.state.sync.is_none());
-        assert!(rt.find("connect").is_some(), "back on the library body's connect form");
+        assert!(rt.find("library-screen").is_some(), "back on the library body");
+        assert!(rt.find("strip-join").is_some(), "alone branch: Join a friend returns");
         assert!(rt.find("party-strip").is_some(), "the strip is persistent (shell)");
         assert!(rt.find("leave").is_none(), "leave goes away with the session");
     }
