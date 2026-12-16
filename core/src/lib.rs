@@ -10,6 +10,7 @@ pub mod clock_sync;
 pub mod constants;
 pub mod invite;
 pub mod jellyfin;
+pub mod library;
 pub mod link_probe;
 pub mod media_plan;
 pub mod presence;
@@ -57,6 +58,13 @@ pub use relay::{
     encode_binary_frame, encode_component, hosted_file_url, is_relay_stop_code, jellyfin_relay_url,
     parse_source_frame, relay_track_url, relay_url, relay_url_name, relay_viewer_url,
     source_frame_json, source_frame_text,
+};
+pub use library::{
+    EpisodeGap, FileKind, FolderHint, LocalEpisode, LocalFile, LocalKind, LocalLibrary, LocalNext,
+    LocalSeason, LocalShow, MatchCandidate, ParsedName, ReleaseKind, VIDEO_EXTENSIONS,
+    SUBTITLE_EXTENSIONS, group_local, kind_of, match_key, movie_match_key, next_after_path,
+    normalize_series, parse_folder_name, parse_release_name, pick_match, read_local_file,
+    score_match, season_marker, title_similarity,
 };
 pub use jellyfin::{
     AuthResult, ImageRef, ImageType, ItemKind, ItemPage, ItemQuery, JellyfinClientInfo, JellyfinItem,
