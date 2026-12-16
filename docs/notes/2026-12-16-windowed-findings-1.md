@@ -132,6 +132,14 @@ and hit:
   runebooru fix commits + assess pin APIs; report destined for
   upstream Rune issue draft. See fix slice for the app-side
   centering corrections themselves.
+  Measured defects (report:
+  `docs/notes/2026-12-16-centering-report.md`): tab underline is
+  horizontally exact but the stack sits 17.75pt high in the 60pt
+  strip (col centres cross-axis only, main-axis flex-start);
+  volume track sits 11pt above capsule centre (wrapper stretches
+  full height and top-pins the slider) and has **no thumb**
+  (knobless grow-fill copied from runebooru; Flutter has an r5
+  thumb). Both fixes queued in 9b.
 - **Hover controls never disappear**: Minimal auto-hide (3s) not
   firing windowed (pointer-move stamps from poll/root handler
   suspect — possibly continuous synthetic moves or stale clock).
