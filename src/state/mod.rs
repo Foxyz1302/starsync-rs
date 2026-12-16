@@ -11,8 +11,10 @@ use starsync_core::{ClientMsg, InviteLink};
 
 use starsync_core::{Presence, SpaceAction, SpaceGesture};
 
+use crate::media::relay_source::{RelaySourceHandle, ServeSpec, ServeTrack, SourceEvent};
+use crate::media::source::{HttpRangeSource, LocalFileSource};
 use crate::media::MediaOpener;
-use crate::sync::coordinator::Coordinator;
+use crate::sync::coordinator::{Coordinator, SourceAction};
 use crate::sync::link::Link;
 use crate::sync::session_sink::{RealBackend, SessionSink};
 use crate::sync::{ConnIntent, Connection, ConnectParams, IdentityStore};
@@ -92,6 +94,15 @@ pub(crate) struct State {
     pub(crate) chat_draft: TextEdit,
     pub(crate) swap_open: bool,
     pub(crate) swap_url_text: TextEdit,
+    /// The relay source channel handle (created on first serve;
+    /// stopped on leave/cancel/new session).
+    pub(crate) relay_source: Option<RelaySourceHandle>,
+    /// Source-channel note for the status line (`passing it on…`,
+    /// cannot-pass-on, stopped warnings), in plain words.
+    pub(crate) source_note: Option<String>,
+    /// `STARSYNC_PUT_UP_FILE` (spike wiring): a file to put up
+    /// relayed as soon as the session is online, then cleared.
+    pub(crate) put_up_pending: Option<String>,
     /// Member id whose person panel is open, if any.
     pub(crate) selected_member: Option<String>,
     /// Local scrub preview position while the seek bar is dragged.
@@ -146,6 +157,9 @@ impl Default for State {
             chat_draft: TextEdit::new(""),
             swap_open: false,
             swap_url_text: TextEdit::new(""),
+            relay_source: None,
+            source_note: None,
+            put_up_pending: None,
             selected_member: None,
             scrub_pos: None,
             seek_width: 0.0,
@@ -191,6 +205,52 @@ pub(crate) fn parse_address(text: &str) -> Option<(String, u16)> {
             Some((text.to_owned(), starsync_core::invite::DEFAULT_INVITE_PORT))
         }
         _ => Some((text.to_owned(), starsync_core::invite::DEFAULT_INVITE_PORT)),
+    }
+}
+
+/// The file name of [path] (Dart `file.uri.pathSegments.last`):
+/// after the last slash, else the whole text.
+pub(crate) fn file_name_of(path: &str) -> String {
+    let tail = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if tail.is_empty() {
+        path.to_owned()
+    } else {
+        tail.to_owned()
+    }
+}
+
+/// The serve spec for a claimed origin (the app side of a
+/// coordinator Start): a file reads locally; a link's tracks read
+/// over HTTP ranges (their headers never leave this machine).
+fn serve_spec(
+    origin: &starsync_core::MediaOrigin,
+    name: &str,
+    duration: f64,
+    host: &str,
+    port: u16,
+    token: &str,
+) -> ServeSpec {
+    use starsync_core::MediaOrigin;
+    let tracks = match origin {
+        MediaOrigin::File { path } => vec![ServeTrack {
+            kind: String::new(),
+            source: std::sync::Arc::new(LocalFileSource::new(path)),
+        }],
+        MediaOrigin::Link { tracks, .. } => tracks
+            .iter()
+            .map(|t| ServeTrack {
+                kind: t.kind.clone(),
+                source: std::sync::Arc::new(HttpRangeSource::new(t.url.clone(), t.headers.clone())),
+            })
+            .collect(),
+    };
+    ServeSpec {
+        host: host.to_owned(),
+        port,
+        token: token.to_owned(),
+        name: name.to_owned(),
+        duration,
+        tracks,
     }
 }
 
@@ -302,6 +362,7 @@ impl State {
     /// Cancel while connecting: drop the socket and the sync side,
     /// back to a clean home form (fields keep what was typed).
     pub(crate) fn cancel_connect(&mut self) {
+        self.stop_source();
         if let Some(mut side) = self.sync.take() {
             for intent in side.conn.cancel() {
                 apply_conn_intent(&mut side, intent);
@@ -314,6 +375,7 @@ impl State {
     /// Leave the session: `bye` goes out now, the socket drops, the
     /// home fields come back prefilled with where we were.
     pub(crate) fn leave_session(&mut self) {
+        self.stop_source();
         let Some(mut side) = self.sync.take() else {
             self.local_clip_mode = false;
             return;
@@ -426,6 +488,9 @@ pub(crate) fn sync_status_text(s: &State) -> Option<String> {
     }
     if let Some(note) = side.coord.pending_media_note() {
         parts.push(note.to_owned());
+    }
+    if let Some(note) = &s.source_note {
+        parts.push(note.clone());
     }
     Some(parts.join(" · "))
 }
@@ -795,6 +860,120 @@ impl State {
         }
         self.swap_open = false;
         self.swap_url_text = TextEdit::new("");
+    }
+
+    /// Stop the relay source (leave/cancel/session end) and forget
+    /// its note.
+    pub(crate) fn stop_source(&mut self) {
+        if let Some(handle) = &mut self.relay_source {
+            handle.stop();
+        }
+        self.source_note = None;
+    }
+
+    /// Drain the coordinator's serve actions into the source
+    /// channel (called from `poll` after each sync drain). A Start
+    /// with no dialled server/token yet is dropped with a note —
+    /// claims only arrive from states, which follow welcome, so
+    /// this is a guard, not an expected path.
+    pub(crate) fn drain_source_actions(&mut self) {
+        let Some(side) = &mut self.sync else { return };
+        let actions = side.coord.take_source_actions();
+        if actions.is_empty() {
+            return;
+        }
+        let host_port = side
+            .conn
+            .params()
+            .map(|p| (p.host.clone(), p.port));
+        let token = side.coord.own_token().to_owned();
+        let waker = side.waker.clone();
+        for action in actions {
+            match action {
+                SourceAction::Start {
+                    origin,
+                    name,
+                    duration,
+                } => {
+                    let Some((host, port)) = host_port.clone() else {
+                        continue;
+                    };
+                    if token.is_empty() {
+                        self.source_note =
+                            Some("cannot pass this on: not connected yet".to_owned());
+                        continue;
+                    }
+                    let spec = serve_spec(&origin, &name, duration, &host, port, &token);
+                    let handle = self
+                        .relay_source
+                        .get_or_insert_with(|| RelaySourceHandle::new(waker.clone()));
+                    handle.start(spec);
+                }
+                SourceAction::Stop => {
+                    if let Some(handle) = &mut self.relay_source {
+                        handle.stop();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fold source-channel events into the status note (the only
+    /// surface this slice adds: Dart's RelayStarted/RelayFailed
+    /// toasts ride the status line until the toast slice).
+    pub(crate) fn poll_source_events(&mut self) {
+        let Some(handle) = &mut self.relay_source else {
+            return;
+        };
+        for event in handle.poll_events() {
+            self.source_note = Some(match event {
+                SourceEvent::Serving => "passing it on through the server".to_owned(),
+                SourceEvent::Failed(e) => format!("cannot pass this on: {e}"),
+                SourceEvent::Stopped { detail, .. } => detail,
+            });
+        }
+    }
+
+    /// Put a local file up, relayed (the Open-file button and the
+    /// env hook share this): Dart `swapFile`'s plain error when the
+    /// file is not there.
+    pub(crate) fn swap_file_path(&mut self, path: &std::path::Path) {
+        let path_text = path.to_string_lossy().into_owned();
+        let name = file_name_of(&path_text);
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                if let Some(side) = &mut self.sync {
+                    let msgs = side.coord.swap_file(&path_text, &name, meta.len() as i64);
+                    self.send_msgs(msgs);
+                }
+            }
+            _ => {
+                self.source_note = Some("file not found — check the path".to_owned());
+            }
+        }
+        self.swap_open = false;
+    }
+
+    /// `STARSYNC_PUT_UP_FILE`: once online (welcome seen), put that
+    /// file up relayed and start serving it (spike wiring for the
+    /// two-process live check; fired at most once per process).
+    pub(crate) fn put_up_file_if_ready(&mut self) {
+        let Some(path) = self.put_up_pending.clone() else {
+            return;
+        };
+        // "Online" here is welcome-seen (the token only arrives
+        // with a welcome): the connection state machine may sit in
+        // retrying through a drop while the swap rightly waits in
+        // the outbound queue for the next welcome.
+        let ready = self
+            .sync
+            .as_ref()
+            .is_some_and(|side| !side.coord.own_token().is_empty());
+        if !ready {
+            return;
+        }
+        self.put_up_pending = None;
+        self.swap_file_path(std::path::Path::new(&path));
     }
 
     // -- chrome --------------------------------------------------------

@@ -372,7 +372,37 @@ pub(crate) fn session_view(s: &State, _: &mut Cx<State>) -> El {
                         "Open".to_owned(),
                         &t,
                         State::submit_swap,
-                    )),
+                    ))
+                    // Sanctioned addition (relay-source slice): put a
+                    // local file up through the relay, inside the
+                    // existing change-video row.
+                    .child(
+                        el().key("open-file")
+                            .role("button")
+                            .label("Open file…")
+                            .focusable(true)
+                            .px(12.0)
+                            .py(6.0)
+                            .radius(8.0)
+                            .fill(t.control_track)
+                            .cursor(rune::Cursor::Pointer)
+                            .on_press(|_s: &mut State, tx: &mut Tx| {
+                                let options = rune::FileDialogOptions {
+                                    title: "Open file".to_owned(),
+                                    ..Default::default()
+                                };
+                                tx.open_file(options, |s: &mut State, result, _tx| {
+                                    if let Ok(Some(path)) = result {
+                                        s.swap_file_path(&path);
+                                    }
+                                });
+                            })
+                            .child(
+                                text("Open file…")
+                                    .font(type_::LABEL)
+                                    .color(t.text),
+                            ),
+                    ),
             );
         }
     }

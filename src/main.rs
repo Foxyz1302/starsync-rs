@@ -150,6 +150,11 @@ fn setup(s: &mut State, waker: Waker) {
     s.waker = Some(waker.clone());
     s.audio_flag = audio;
     s.settings = state::ConnectSettings::load_default();
+    // Spike wiring (like the env auto-join): put this file up
+    // relayed once online, for the two-process relay-source check.
+    s.put_up_pending = std::env::var("STARSYNC_PUT_UP_FILE")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
     s.prefill_from_settings();
     s.identity = Some(IdentityStore::load_default());
     if let Some(source) = plan.clip.clone() {
@@ -321,6 +326,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         s.session = session_slot;
         s.sync_chat_seen();
+        // Relay-source side: the env put-up fires once online; the
+        // coordinator's serve/stop actions drive the source
+        // channel; its events ride the status note.
+        s.put_up_file_if_ready();
+        s.drain_source_actions();
+        s.poll_source_events();
         tx.wake_after(Duration::from_millis(250));
         if drain_changed || !out_msgs.is_empty() {
             changed = true;
@@ -1113,6 +1124,69 @@ mod tests {
         rt.state.duration = 200.0;
         rt.state.skip_forward_90(1.0);
         assert_eq!(rt.state.position, 100.0, "+90s once the duration is known");
+    }
+
+    #[test]
+    fn open_file_button_mounts_and_file_swap_sends_relay_shape() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        tap(&mut rt, "change-video");
+        assert!(rt.find("swap-url").is_some());
+        assert!(rt.find("open-file").is_some(), "the sanctioned Open file button in the swap row");
+        tap(&mut rt, "open-file");
+        let (_, options) = rt.file_dialog().expect("the press asked for a file dialog");
+        assert_eq!(options.title, "Open file");
+        rt.resolve_file_dialog(None).unwrap();
+        frames(&mut rt, 2);
+
+        let path = std::env::temp_dir().join(format!("starsync-open-file-test-{}", std::process::id()));
+        std::fs::write(&path, b"clip-bytes").unwrap();
+        rt.state.swap_file_path(&path);
+        frames(&mut rt, 4);
+        let _ = std::fs::remove_file(&path);
+        let sent = rec.sent();
+        let swap = sent.iter().find_map(|m| match m {
+            ClientMsg::Swap(s) if s.media.name == format!("starsync-open-file-test-{}", std::process::id()) => Some(s),
+            _ => None,
+        });
+        let swap = swap.expect("file swap sent");
+        assert_eq!(swap.media.size, 10);
+        assert_eq!(
+            serde_json::to_value(swap.media.relay.as_ref().unwrap()).unwrap(),
+            serde_json::json!({})
+        );
+        assert!(swap.media.url.is_none(), "a relayed file swap carries no url");
+    }
+
+    #[test]
+    fn env_put_up_file_fires_once_online() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        // Not online/tokenless: nothing fires (a fresh State).
+        let mut bare = State::default();
+        bare.put_up_pending = Some("/media/clip.mp4".to_owned());
+        bare.swap_file_path(std::path::Path::new("/media/clip.mp4"));
+        assert!(bare.put_up_pending.is_some(), "still pending without a session");
+        bare.put_up_file_if_ready();
+        assert!(bare.put_up_pending.is_some(), "not fired before welcome");
+
+        let path = std::env::temp_dir().join(format!("starsync-putup-test-{}", std::process::id()));
+        std::fs::write(&path, b"putup").unwrap();
+        rt.state.put_up_pending = Some(path.to_string_lossy().into_owned());
+        rt.state.put_up_file_if_ready();
+        assert!(rt.state.put_up_pending.is_none(), "fired once");
+        frames(&mut rt, 4);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Swap(s) if s.media.relay.is_some() && s.media.url.is_none()
+            )),
+            "relayed put-up swap sent: {:?}",
+            rec.sent()
+        );
     }
 
     #[test]
