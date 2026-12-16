@@ -115,6 +115,15 @@ impl ConnectSettings {
         self.persist();
     }
 
+    /// Forget one recent by index (the popover's ×; Dart
+    /// `forms.forget`), then persist.
+    pub fn forget_recent(&mut self, index: usize) {
+        if index < self.recents.len() {
+            self.recents.remove(index);
+            self.persist();
+        }
+    }
+
     fn persist(&self) {
         let Some(path) = &self.path else { return };
         let Some(parent) = path.parent() else { return };

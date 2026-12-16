@@ -8,6 +8,8 @@
 
 pub(crate) mod chat;
 pub(crate) mod home;
+pub(crate) mod icons;
+pub(crate) mod join;
 pub(crate) mod party;
 pub(crate) mod session;
 pub(crate) mod settings;
@@ -60,9 +62,11 @@ const WINDOW_CORNER_RADIUS: f32 = 12.0;
 /// pattern (`view/mod.rs:60-111` there): maximized/fullscreen
 /// squares every corner; a tiled edge squares its adjacent corners
 /// (`cx.tiled_edges()`); elsewhere/headless the 12 pt radius stays.
-/// Upstream replacement pending a future pin bump: PR #7948
-/// (single-surface Wayland 4-corner CSD rounding) supersedes this
-/// app-side workaround — not in pin f1e6c9abc, do not bump for it.
+/// Upstream PR #7948 (single-surface Wayland 4-corner CSD rounding)
+/// is already in this pin (75cc05ae8); we keep the app-side pattern
+/// for now (proven on this machine at this pin) and must not stack
+/// extra rounding — double-rounding on GNOME-Wayland is the
+/// owner-windowed-verification keep-vs-retire question (AGENTS.md).
 pub(crate) fn window_corners(el: El, cx: &Cx<State>) -> El {
     if cfg!(target_os = "android") {
         return el;
@@ -142,6 +146,52 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
     }
     root = root.child(body_row);
+    // Join popover: dim barrier + card at the strip's bottom-right
+    // (Dart Alignment(0.8,-0.75), black26 barrier) — runebooru's
+    // proven in-window layer pattern (controls.rs:460-490 there):
+    // a full-window layer, scrim under a `modal(true)` panel with
+    // focus returning to the trigger. (`Tx::popup_menu` is a no-op
+    // on Linux at this pin; `El::anchored` exists at the pin —
+    // crates/rune/src/el/anchor.rs — but its headless hit rects
+    // missed the card in our Runtime tests, so the layer pattern
+    // runebooru ships on this machine wins.)
+    if s.join_open {
+        root = root.child(
+            el().key("join-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .child(
+                    el().key("join-scrim")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .fill(rune::Color::BLACK.alpha(0.26))
+                        .on_press(|s: &mut State| s.close_join_popover()),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .h_full()
+                        .pt(68.0)
+                        .pr(16.0)
+                        .justify_end()
+                        .items_start()
+                        .child(
+                            join::join_card(s, &t, dark)
+                                .role("dialog")
+                                .modal(true, |s: &mut State| s.close_join_popover())
+                                .modal_wheel_outside(false)
+                                .focus_return("strip-join"),
+                        ),
+                ),
+        );
+    }
+    // Join offer: floating top-centre card over the body.
+    if let Some(offer) = join::offer_card(s, &t, dark, win_w) {
+        let card_w = 560.0f32.min((win_w - 32.0).max(240.0));
+        root = root.child(offer.absolute(((win_w - card_w) / 2.0).max(8.0), 72.0));
+    }
     if let Some(toast) = s.toasts.current() {
         if toast.kind.is_none() {
             let pill = toast_pill(

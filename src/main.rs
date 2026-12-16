@@ -150,6 +150,7 @@ fn setup(s: &mut State, waker: Waker) {
     let (audio, headless, no_audio_env) = audio_for_run();
     s.waker = Some(waker.clone());
     s.pasteboard.set_waker(waker.clone());
+    s.health_prober = state::HealthProber::start(waker.clone());
     s.audio_flag = audio;
     s.settings = state::ConnectSettings::load_default();
     // Spike wiring (like the env auto-join): put this file up
@@ -218,6 +219,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if s.poll_pasteboard(tx) {
+        changed = true;
+    }
+    if s.poll_health(now, tx) {
         changed = true;
     }
     // Jellyfin auth outcomes land whether or not a sync session is
@@ -397,6 +401,10 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if matches!(key.key, rune::Key::Escape) {
+        if s.join_open {
+            s.close_join_popover();
+            return true;
+        }
         if s.selected_member.is_some() {
             s.close_person();
             return true;
@@ -471,6 +479,7 @@ fn main() {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
+        fonts: &[include_bytes!("assets/lucide.ttf")],
         ..AppSpec::new("Starsync", (1280.0, 720.0), State::default, view::view)
     })
     .titlebar(rune::Titlebar::new(60.0).own_frame(true))
@@ -882,6 +891,141 @@ mod tests {
         assert_eq!(rt.state.home_password.text, "hunter2");
         assert_eq!(rec.connects().len(), 1, "join dials");
         assert!(rt.state.offer.is_none(), "offer consumed");
+    }
+
+    #[test]
+    fn join_popover_opens_prefills_and_closes_on_scrim() {
+        let mut rt = runtime();
+        assert!(rt.find("join-popover").is_none(), "closed at start");
+        tap(&mut rt, "strip-join");
+        for key in ["join-popover", "join-address", "join-port", "join-password", "join-submit", "join-footer"] {
+            assert!(rt.find(key).is_some(), "{key} mounted in the popover");
+        }
+        assert!(rt.state.join_open);
+        tap(&mut rt, "join-scrim");
+        assert!(!rt.state.join_open, "scrim press closes");
+        assert!(rt.find("join-popover").is_none());
+    }
+
+    #[test]
+    fn join_address_splits_host_port_and_invite_live() {
+        let mut s = State::default();
+        s.join_address = rune::TextEdit::new("example.org:9000");
+        s.on_join_address_edited();
+        assert_eq!(s.join_address.text, "example.org");
+        assert_eq!(s.join_port.text, "9000");
+
+        s.join_address = rune::TextEdit::new("starsync://vps.example.com:8080/?name=Bob%27s&pw=hunter2");
+        s.on_join_address_edited();
+        assert_eq!(s.join_address.text, "vps.example.com");
+        assert_eq!(s.join_port.text, "8080");
+        assert_eq!(s.join_password.text, "hunter2", "invite password fills the field");
+
+        // Typing the same through the Runtime field splits too.
+        let mut rt = runtime();
+        tap(&mut rt, "strip-join");
+        frames(&mut rt, 60);
+        tap(&mut rt, "join-address");
+        for ch in "h:1".chars() {
+            rt.key(rune::KeyEvent::from(rune::Key::Text(ch.to_string())));
+            rt.frame(0.0);
+        }
+        assert_eq!(rt.state.join_address.text, "h");
+        assert_eq!(rt.state.join_port.text, "1", "port split out while typing");
+    }
+
+    #[test]
+    fn join_popover_dials_and_refusal_shows_in_card() {
+        let rec = RecordingLink::default();
+        let mut state = State::default();
+        state.join_address = rune::TextEdit::new("127.0.0.1");
+        state.join_port = rune::TextEdit::new("18083");
+        state.join_password = rune::TextEdit::new("probe-pw");
+        state.inject_link = Some(Box::new(rec.clone()));
+        state.settings.name = "Rune".to_owned();
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(state, view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        tap(&mut rt, "strip-join");
+        frames(&mut rt, 60);
+        tap(&mut rt, "join-submit");
+        let connects = rec.connects();
+        assert_eq!(connects.len(), 1, "popover dialled once: {connects:?}");
+        assert_eq!((connects[0].0.as_str(), connects[0].1), ("127.0.0.1", 18083));
+        assert!(rt.find("join-cancel").is_some(), "busy: Connecting… + Cancel");
+
+        rec.push(sync::link::LinkEvent::Refused {
+            code: String::new(),
+            message: "host offline — check address and port".to_owned(),
+        });
+        frames(&mut rt, 4);
+        assert!(rt.find("join-error").is_some(), "refusal lands in the card");
+        assert!(rt.find("join-retry").is_some(), "retry offered in the card");
+        assert!(rt.state.join_open, "popover stays up on refusal");
+        assert_eq!(rt.state.settings.recents.first().map(|r| r.address.as_str()), Some("127.0.0.1:18083"));
+    }
+
+    #[test]
+    fn recents_render_health_states_and_forget() {
+        use state::health::RecentHealth;
+        let mut state = State::default();
+        state.settings.recents = vec![
+            state::settings::Recent { name: "Bob".to_owned(), address: "example.org:9000".to_owned(), password: "pw".to_owned() },
+            state::settings::Recent { name: String::new(), address: "offline.example:8080".to_owned(), password: String::new() },
+        ];
+        state.health_fake = Some(state::fake_health(&[(
+            "example.org:9000",
+            Ok(starsync_core::Health { ok: true, name: "Bob's server".to_owned(), version: "1.2.0".to_owned(), viewers: 2, ..Default::default() }),
+        )]));
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(state, view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        tap(&mut rt, "strip-join");
+        frames(&mut rt, 60);
+        assert!(rt.find("recent-0").is_some() && rt.find("recent-1").is_some(), "recent rows mounted");
+        match rt.state.health_for("example.org", 9000) {
+            RecentHealth::Online { name, viewers, .. } => {
+                assert_eq!(name, "Bob's server", "health name wins the title");
+                assert_eq!(viewers, 2);
+            }
+            other => panic!("expected Online, got {other:?}"),
+        }
+        assert_eq!(rt.state.health_for("offline.example", 8080), RecentHealth::Offline);
+        // No fake, no prober: Checking is the pre-answer state.
+        assert_eq!(rt.state.health_for("never.example", 1), RecentHealth::Checking);
+        tap(&mut rt, "recent-forget-0");
+        assert_eq!(rt.state.settings.recents.len(), 1, "forget drops the recent");
+        assert_eq!(rt.state.settings.recents[0].address, "offline.example:8080");
+    }
+
+    #[test]
+    fn invite_button_copies_current_server_link_and_toasts() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        tap(&mut rt, "strip-invite");
+        let uri = rt.state.last_invite_uri.clone().expect("invite link built");
+        assert_eq!(uri, "starsync://127.0.0.1:18083/?pw=pw", "current server + its password");
+        frames(&mut rt, 2);
+        let write = rt.take_copy_request().expect("copy queues a clipboard write");
+        let payload = write.content().text().to_owned();
+        assert_eq!(payload, uri, "the queued copy carries the invite link");
+        let id = write.id().expect("completion id");
+        assert!(rt.complete_copy(id, Ok(())));
+        frames(&mut rt, 2);
+        assert_eq!(
+            rt.state.toasts.current().map(|t| t.text.as_str()),
+            Some("Invite link copied"),
+            "toast after the copy settles"
+        );
+    }
+
+    #[test]
+    fn invite_button_alone_opens_the_popover() {
+        let mut rt = runtime();
+        tap(&mut rt, "strip-invite");
+        assert!(rt.state.join_open, "no server: Invite opens Join (flagged deviation)");
+        assert!(rt.find("join-popover").is_some());
     }
 
     /// An online state over a recording link: welcomed as m1, group

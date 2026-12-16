@@ -174,6 +174,25 @@ fn strip_tab(s: &State, t: &tok::Theme, dark: bool, tab: ShellTab, compact: bool
         )
 }
 
+/// The strip Invite button: copies the current server's invite
+/// (connected) or opens the join popover (alone) — see
+/// `State::invite_pressed`. Dart shows Invite on your own server;
+/// ours has none, so online it copies the joined server's link and
+/// sits beside Leave (flagged deviation).
+fn invite_button(t: &tok::Theme, dark: bool) -> El {
+    el().key("strip-invite")
+        .role("button")
+        .label("Invite".to_owned())
+        .focusable(true)
+        .px(14.0)
+        .py(7.0)
+        .radius(8.0)
+        .fill(primary(dark))
+        .cursor(rune::Cursor::Pointer)
+        .on_press(|s: &mut State, tx: &mut Tx| s.invite_pressed(tx))
+        .child(text("Invite".to_owned()).font(type_::LABEL).color(Color::WHITE))
+}
+
 fn strip_button(key: &'static str, label: &str, t: &tok::Theme, filled: bool, dark: bool, press: fn(&mut State)) -> El {
     let (fill, fg) = if filled {
         (primary(dark), Color::WHITE)
@@ -351,17 +370,17 @@ pub(crate) fn party_strip(
         strip = strip
             .child(chat)
             .child(el().w(4.0).h_full().a11y_hidden())
+            .child(invite_button(t, dark))
+            .child(el().w(4.0).h_full().a11y_hidden())
             .child(strip_button("leave", "Leave", t, false, dark, State::leave_session));
     } else {
         let join_label = if compact { "Join" } else { "Join a friend" };
         strip = strip
             .child(strip_button("strip-join", join_label, t, false, dark, |s: &mut State| {
-                s.join_open = true;
+                s.open_join_popover();
             }))
             .child(el().w(8.0).h_full().a11y_hidden())
-            .child(strip_button("strip-invite", "Invite", t, true, dark, |s: &mut State| {
-                s.join_open = true;
-            }));
+            .child(invite_button(t, dark));
     }
     if trailing > 0.0 {
         strip = strip.child(el().w(trailing).h_full().a11y_hidden());
