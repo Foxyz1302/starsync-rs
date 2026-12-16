@@ -17,4 +17,10 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 # /tmp here is a 16G tmpfs — target dirs there are pinned RAM and
 # caused OOMs; never point this at /tmp again.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/home/foxyz/Projects/Apps/starsync/target}"
+# Contain builds in a memory-capped scope: a runaway test binary
+# (anon RSS hit 13.9G on 2026-12-17, killing opencode-serve with it)
+# must only kill the build, never the parent opencode daemon.
+if [ -z "${CARGO_NO_SCOPE:-}" ] && command -v systemd-run >/dev/null 2>&1; then
+  exec systemd-run --user --scope --quiet -p "MemoryMax=${CARGO_MEMORY_MAX:-10G}" cargo "$@"
+fi
 exec cargo "$@"
