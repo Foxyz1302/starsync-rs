@@ -401,7 +401,20 @@ mod tests {
                             }
                         }
                         let _ = tx.send(head.clone());
-                        let response = respond(&head);
+                        let mut response = respond(&head);
+                        // One request per connection here: say so, or
+                        // ureq pools the socket and races our close
+                        // into intermittent connection-reset failures.
+                        let lower: Vec<u8> = response.iter().map(|b| b.to_ascii_lowercase()).collect();
+                        if !lower.windows(16).any(|w| w == b"connection: close") {
+                            if let Some(pos) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let mut owned = Vec::with_capacity(response.len() + 19);
+                                owned.extend_from_slice(&response[..pos + 2]);
+                                owned.extend_from_slice(b"Connection: close\r\n");
+                                owned.extend_from_slice(&response[pos + 2..]);
+                                response = owned;
+                            }
+                        }
                         let _ = stream.write_all(&response);
                         let _ = stream.flush();
                     }
