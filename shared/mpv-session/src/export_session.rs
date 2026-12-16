@@ -78,9 +78,14 @@ impl ExportSession {
         headers: Vec<(String, String)>,
         target: (u32, u32),
         waker: Waker,
+        options: crate::SessionOptions,
     ) -> Result<Self, String> {
         let is_stream = is_stream_source(&source);
         let mut builder = Engine::video()
+            // Embedded determinism: never let the user's mpv.conf
+            // alter hwdec/ao/cache/vo (crate docs). System fontconfig
+            // fonts for subtitles are unaffected by config=no.
+            .property("config", "no")
             .property("vo", "libmpv")
             .property("hwdec", "auto-safe")
             .property("keep-open", "always")
@@ -93,6 +98,10 @@ impl ExportSession {
             .property("volume-max", "150")
             .property("cache-secs", "30")
             .property("demuxer-max-bytes", "64MiB");
+        if !options.audio {
+            // Set before init/load so no audio device is ever opened.
+            builder = builder.property("ao", "null");
+        }
         if is_stream {
             builder = builder
                 .property("cache", "yes")
@@ -270,6 +279,13 @@ impl ExportSession {
 
     /// The decoder mpv actually engaged (`hwdec-current`); empty until
     /// the first frame configures the video chain.
+    /// The `ao` driver mpv actually opened ("null" when silent).
+    pub fn audio_output(&self) -> String {
+        self.engine
+            .get_property::<String>("ao")
+            .unwrap_or_default()
+    }
+
     pub fn hwdec_current(&self) -> String {
         self.engine
             .get_property::<String>("hwdec-current")
