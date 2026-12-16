@@ -3,7 +3,9 @@
 //! whenever we are not online (or reconnecting); the session screen
 //! shows once online.
 
+pub(crate) mod chat;
 pub(crate) mod home;
+pub(crate) mod party;
 pub(crate) mod session;
 
 use rune::{Cx, El};

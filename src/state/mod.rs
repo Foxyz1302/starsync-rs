@@ -9,8 +9,11 @@ use mpv_session::Session;
 use rune::{TextEdit, Waker};
 use starsync_core::{ClientMsg, InviteLink};
 
+use starsync_core::{Presence, SpaceAction, SpaceGesture};
+
 use crate::sync::coordinator::Coordinator;
 use crate::sync::link::Link;
+use crate::sync::session_sink::SessionSink;
 use crate::sync::{ConnIntent, Connection, ConnectParams, IdentityStore};
 
 pub(crate) mod settings;
@@ -74,6 +77,27 @@ pub(crate) struct State {
     /// A clip opened with no sync side (the spike's local-file mode)
     /// shows the session screen instead of home.
     pub(crate) local_clip_mode: bool,
+    // -- session screen ---------------------------------------------
+    pub(crate) space: SpaceGesture,
+    /// `Tx::clock` stamp of the current Space press (hold timing).
+    pub(crate) space_down_clock: Option<f64>,
+    pub(crate) chat_open: bool,
+    pub(crate) chat_seen: usize,
+    pub(crate) chat_draft: TextEdit,
+    pub(crate) swap_open: bool,
+    pub(crate) swap_url_text: TextEdit,
+    /// Member id whose person panel is open, if any.
+    pub(crate) selected_member: Option<String>,
+    /// Local scrub preview position while the seek bar is dragged.
+    pub(crate) scrub_pos: Option<f64>,
+    /// Last laid-out seek-bar width (positions the thumb knob).
+    pub(crate) seek_width: f32,
+    /// `Tx::clock` of the last pointer move over the session screen.
+    pub(crate) last_pointer_at: Option<f64>,
+    pub(crate) transport_visible: bool,
+    pub(crate) fullscreen: bool,
+    /// Last fullscreen value actually applied via `Tx` (polled).
+    pub(crate) fullscreen_applied: bool,
 }
 
 impl Default for State {
@@ -108,6 +132,20 @@ impl Default for State {
             offer: None,
             pending_out: Vec::new(),
             local_clip_mode: false,
+            space: SpaceGesture::new(),
+            space_down_clock: None,
+            chat_open: false,
+            chat_seen: 0,
+            chat_draft: TextEdit::new(""),
+            swap_open: false,
+            swap_url_text: TextEdit::new(""),
+            selected_member: None,
+            scrub_pos: None,
+            seek_width: 0.0,
+            last_pointer_at: None,
+            transport_visible: true,
+            fullscreen: false,
+            fullscreen_applied: false,
         }
     }
 }
@@ -287,6 +325,12 @@ impl State {
         }
         self.pending_out.clear();
         self.chat_count = 0;
+        self.chat_open = false;
+        self.chat_seen = 0;
+        self.selected_member = None;
+        self.swap_open = false;
+        self.scrub_pos = None;
+        self.space_cancel();
         self.local_clip_mode = false;
         refresh_status(self);
     }
@@ -355,6 +399,9 @@ pub(crate) fn sync_status_text(s: &State) -> Option<String> {
     let side = s.sync.as_ref()?;
     let mut parts = vec![side.conn.state().label()];
     if side.conn.state().online() {
+        if let Some(transport) = side.coord.transport() {
+            parts.push(transport.to_owned());
+        }
         let count = side.coord.member_count();
         parts.push(format!("{count} member{}", if count == 1 { "" } else { "s" }));
         if let Some(name) = side.coord.media_name() {
@@ -422,14 +469,6 @@ pub(crate) fn toggle_play(s: &mut State) {
     }
 }
 
-pub(crate) fn seek_by(s: &mut State, delta: f64) {
-    s.position = (s.position + delta).max(0.0);
-    if let Some(session) = &s.session {
-        session.seek(s.position);
-    }
-    refresh_status(s);
-}
-
 pub(crate) fn adjust_volume(s: &mut State, delta: f64) {
     s.volume = (s.volume + delta).clamp(0.0, 150.0);
     if let Some(session) = &mut s.session {
@@ -441,5 +480,318 @@ pub(crate) fn toggle_mute(s: &mut State) {
     s.muted = !s.muted;
     if let Some(session) = &mut s.session {
         session.set_muted(s.muted);
+    }
+}
+
+impl State {
+    /// Duration for the seek bar: the sampled player duration, else
+    /// the broadcast media's.
+    pub(crate) fn effective_duration(&self) -> f64 {
+        if self.duration > 0.0 {
+            return self.duration;
+        }
+        self.sync
+            .as_ref()
+            .map_or(0.0, |side| side.coord.media_duration())
+    }
+
+    /// What the seek bar shows: the scrub preview while dragging,
+    /// else the sampled position.
+    pub(crate) fn display_position(&self) -> f64 {
+        self.scrub_pos.unwrap_or(self.position)
+    }
+
+    /// The play/pause button: group intent through the coordinator
+    /// when syncing, the local toggle in local-clip mode.
+    pub(crate) fn toggle_play_group(&mut self) {
+        if let Some(side) = &mut self.sync {
+            let now = crate::sync::now_ms();
+            let msgs = side.coord.user_play_pause(now);
+            self.send_msgs(msgs);
+        } else {
+            toggle_play(self);
+        }
+    }
+
+    /// A committed user seek (arrow keys, seek-bar release): the
+    /// coordinator's gate path when syncing (local preview now, one
+    /// debounced group seek from its tick), a plain local seek else.
+    pub(crate) fn user_seek_to(&mut self, position: f64, scale: f32) {
+        let position = position.max(0.0);
+        let duration = self.effective_duration();
+        let position = if duration > 0.0 {
+            position.min(duration)
+        } else {
+            position
+        };
+        if self.sync.is_some() {
+            let mut slot = self.session.take();
+            let msgs = {
+                let side = self.sync.as_mut().expect("checked above");
+                let target = (
+                    (self.video_size.0 * scale).round().max(0.0) as u32,
+                    (self.video_size.1 * scale).round().max(0.0) as u32,
+                );
+                let mut sink =
+                    SessionSink::new(&mut slot, side.waker.clone(), target, side.audio);
+                let now = crate::sync::now_ms();
+                side.coord.user_seek(position, now, &mut sink)
+            };
+            self.session = slot;
+            self.send_msgs(msgs);
+        } else if let Some(session) = &self.session {
+            session.seek(position);
+        }
+        self.position = position;
+        refresh_status(self);
+    }
+
+    /// Arrow-key seek ∓5 s from what the bar shows now.
+    pub(crate) fn keyboard_seek(&mut self, delta: f64, scale: f32) {
+        let target = self.display_position() + delta;
+        self.user_seek_to(target, scale);
+    }
+
+    pub(crate) fn set_volume_to(&mut self, volume: f64) {
+        adjust_volume(self, volume - self.volume);
+    }
+
+    // -- Space gesture (core SpaceGesture -> coordinator) ----------
+    fn space_context(&self) -> (Presence, bool, bool) {
+        match &self.sync {
+            Some(side) => {
+                let own = side.coord.own_member_id();
+                let others_brb = side
+                    .coord
+                    .members()
+                    .iter()
+                    .any(|m| m.presence_parsed() == Presence::Brb && m.id != own);
+                let playing = side
+                    .coord
+                    .last_state()
+                    .is_some_and(|state| state.wants_play());
+                (side.coord.own_presence(), others_brb, playing)
+            }
+            None => (Presence::In, false, !self.paused),
+        }
+    }
+
+    fn apply_space_actions(&mut self, actions: Vec<SpaceAction>) {
+        if actions.is_empty() {
+            return;
+        }
+        if self.sync.is_some() {
+            let side = self.sync.as_mut().expect("checked above");
+            let mut out = Vec::new();
+            for action in actions {
+                out.extend(side.coord.apply_space_action(action));
+            }
+            self.send_msgs(out);
+        } else {
+            for action in actions {
+                match action {
+                    SpaceAction::Play if self.paused => toggle_play(self),
+                    SpaceAction::Pause if !self.paused => toggle_play(self),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Space went down at `clock` (never while typing; the caller
+    /// guards with `tx.text_focused()`).
+    pub(crate) fn space_down(&mut self, clock: f64) {
+        if self.space.down() {
+            return;
+        }
+        let (presence, others_brb, playing) = self.space_context();
+        self.space_down_clock = Some(clock);
+        let actions = self.space.key_down(presence, others_brb, playing);
+        self.apply_space_actions(actions);
+    }
+
+    /// Polled while held: a hold past its threshold fires from here
+    /// (BRB at 600 ms plain, continue-without at 2 s while others BRB).
+    pub(crate) fn space_tick(&mut self, clock: f64) {
+        let Some(down) = self.space_down_clock else {
+            return;
+        };
+        if !self.space.down() {
+            return;
+        }
+        let held_ms = ((clock - down) * 1000.0) as i64;
+        let actions = self.space.tick(held_ms);
+        self.apply_space_actions(actions);
+        // Recovery: a key-up eaten by a focused control (Rune routes
+        // it there before the root handler) would leave the press
+        // down forever. Once the gesture is Done its key-up is a
+        // no-op, so dropping an orphaned Done press is safe.
+        if held_ms > 3_000 && self.space.down() && self.space.hold().is_none() {
+            self.space_cancel();
+        }
+    }
+
+    /// Space went up at `clock`: a tap lands here (play when paused,
+    /// BRB-too/back while others BRB).
+    pub(crate) fn space_up(&mut self, clock: f64) {
+        let Some(down) = self.space_down_clock.take() else {
+            self.space.cancel();
+            return;
+        };
+        if !self.space.down() {
+            return;
+        }
+        let held_ms = ((clock - down) * 1000.0).max(0.0) as i64;
+        let actions = self.space.key_up(held_ms);
+        self.apply_space_actions(actions);
+    }
+
+    pub(crate) fn space_cancel(&mut self) {
+        self.space.cancel();
+        self.space_down_clock = None;
+    }
+
+    // -- chat --------------------------------------------------------
+    pub(crate) fn unread_chat(&self) -> usize {
+        if self.chat_open {
+            return 0;
+        }
+        let total = self
+            .sync
+            .as_ref()
+            .map_or(self.chat_count, |side| side.coord.chat_lines().len());
+        total.saturating_sub(self.chat_seen)
+    }
+
+    /// Bookkeeping after each sync drain: while the panel is open
+    /// everything is seen.
+    pub(crate) fn sync_chat_seen(&mut self) {
+        if self.chat_open {
+            self.chat_seen = self.chat_count;
+        }
+    }
+
+    pub(crate) fn toggle_chat(&mut self) {
+        self.chat_open = !self.chat_open;
+        if self.chat_open {
+            self.chat_seen = self.chat_count;
+        }
+    }
+
+    pub(crate) fn close_chat(&mut self) {
+        self.chat_open = false;
+    }
+
+    /// Send the draft (Enter in the field or the Send button); the
+    /// coordinator drops blanks and cuts at 500 chars. The draft
+    /// clears either way, so a double fire ships at most one line.
+    pub(crate) fn send_chat_draft(&mut self) {
+        let text = self.chat_draft.text.clone();
+        if let Some(side) = &mut self.sync {
+            let msgs = side.coord.send_chat(&text);
+            self.send_msgs(msgs);
+        }
+        self.chat_draft = TextEdit::new("");
+    }
+
+    // -- person panel ------------------------------------------------
+    pub(crate) fn select_member(&mut self, id: &str) {
+        self.selected_member = Some(id.to_owned());
+    }
+
+    pub(crate) fn close_person(&mut self) {
+        self.selected_member = None;
+    }
+
+    pub(crate) fn person_wait_for(&mut self, id: &str) {
+        if let Some(side) = &mut self.sync {
+            let msgs = side.coord.wait_for(id);
+            self.send_msgs(msgs);
+        }
+    }
+
+    pub(crate) fn person_dont_wait(&mut self, id: &str) {
+        if let Some(side) = &mut self.sync {
+            let msgs = side.coord.dont_wait_for(id);
+            self.send_msgs(msgs);
+        }
+    }
+
+    /// Back (self only: `in` on others is forbidden by the protocol).
+    pub(crate) fn person_back_self(&mut self) {
+        if let Some(side) = &mut self.sync {
+            // BRB -> in via set_brb(false); out/afk -> in via join_self.
+            let msgs = if side.coord.own_presence().is_out() {
+                side.coord.join_self()
+            } else {
+                side.coord.set_brb(false, false)
+            };
+            self.send_msgs(msgs);
+        }
+    }
+
+    pub(crate) fn person_set_out(&mut self, id: &str) {
+        if let Some(side) = &mut self.sync {
+            let msgs = side.coord.set_out(Some(id));
+            self.send_msgs(msgs);
+        }
+    }
+
+    pub(crate) fn person_nudge(&mut self, id: &str) {
+        if let Some(side) = &mut self.sync {
+            let msgs = side.coord.nudge_member(id);
+            self.send_msgs(msgs);
+        }
+    }
+
+    // -- change video --------------------------------------------------
+    pub(crate) fn toggle_swap(&mut self) {
+        self.swap_open = !self.swap_open;
+    }
+
+    pub(crate) fn submit_swap(&mut self) {
+        let url = self.swap_url_text.text.clone();
+        if let Some(side) = &mut self.sync {
+            let msgs = side.coord.swap_url(&url);
+            self.send_msgs(msgs);
+        }
+        self.swap_open = false;
+        self.swap_url_text = TextEdit::new("");
+    }
+
+    // -- chrome --------------------------------------------------------
+    /// Flip the desired fullscreen state; `poll` applies it through
+    /// `Tx::set_full_screen` (the pinned Rune has no press-with-Tx
+    /// handler, so the button and the F key share this path).
+    pub(crate) fn toggle_fullscreen(&mut self) {
+        self.fullscreen = !self.fullscreen;
+    }
+
+    pub(crate) fn exit_fullscreen(&mut self) {
+        self.fullscreen = false;
+    }
+
+    /// Pointer moved over the session screen: chrome shows now and
+    /// the 3 s auto-hide clock restarts (polled in `poll`).
+    pub(crate) fn note_pointer(&mut self, clock: f64) {
+        self.last_pointer_at = Some(clock);
+        self.transport_visible = true;
+    }
+
+    /// Auto-hide: while playing with no move for 3 s (and no scrub
+    /// running) the transport row hides; paused or scrubbing always
+    /// shows. Simple version — see the slice report.
+    pub(crate) fn update_transport_visibility(&mut self, now: f64) -> bool {
+        let show = self.paused
+            || self.scrub_pos.is_some()
+            || self
+                .last_pointer_at
+                .is_none_or(|at| now - at < 3.0);
+        if show != self.transport_visible {
+            self.transport_visible = show;
+            true
+        } else {
+            false
+        }
     }
 }

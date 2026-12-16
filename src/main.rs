@@ -22,11 +22,9 @@ use mpv_session::{Session, SessionOptions, fit_render_size};
 use rune::{AppSpec, Tx, Waker};
 use starsync_core::InviteLink;
 
-use state::{State, SyncSide, refresh_status};
+use state::{State, SyncSide, refresh_status, toggle_mute};
 use sync::coordinator::Coordinator;
 use sync::link::WsLink;
-#[cfg(test)]
-use sync::link::Link as _;
 use sync::session_sink::SessionSink;
 use sync::{ConnIntent, Connection, ConnectParams, IdentityStore};
 
@@ -194,6 +192,21 @@ fn setup(s: &mut State, waker: Waker) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     let mut status_dirty = false;
+    // Space hold: tick the gesture on the frame clock so a hold fires
+    // BRB / continue-without without waiting for a key event.
+    if s.space.down() {
+        s.space_tick(now);
+        tx.wake_after(Duration::from_millis(50));
+        changed = true;
+    }
+    if s.update_transport_visibility(now) {
+        changed = true;
+    }
+    if s.fullscreen != s.fullscreen_applied {
+        tx.set_full_screen(s.fullscreen);
+        s.fullscreen_applied = s.fullscreen;
+        changed = true;
+    }
     if let Some(session) = &mut s.session {
         let scale = tx.scale();
         let target = fit_render_size(
@@ -285,6 +298,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             s.chat_count = side.coord.chat_lines().len();
         }
         s.session = session_slot;
+        s.sync_chat_seen();
         tx.wake_after(Duration::from_millis(250));
         if drain_changed || !out_msgs.is_empty() {
             changed = true;
@@ -297,10 +311,85 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Session keyboard (Dart GUIDE "Keyboard shortcuts" + `space_key.dart`;
+/// keys never act while typing in a text field — `tx.text_focused()`):
+/// Space is the gesture (down here, up on the session root's
+/// `on_key_up`, holds ticked from `poll`), ←/→ seek ∓5 s, ↑/↓ volume,
+/// M mute, C chat, F fullscreen, Esc closes person panel, then
+/// fullscreen, then chat. Divergences from the GUIDE by task spec:
+/// arrows are 5 s (GUIDE: 10 s) and C toggles chat (GUIDE: Tab).
+fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if tx.text_focused() {
+        return false;
+    }
+    if matches!(key.key, rune::Key::Escape) {
+        if s.selected_member.is_some() {
+            s.close_person();
+            return true;
+        }
+        if s.fullscreen {
+            s.exit_fullscreen();
+            return true;
+        }
+        if s.chat_open {
+            s.close_chat();
+            return true;
+        }
+        return false;
+    }
+    if !s.in_session() {
+        return false;
+    }
+    match &key.key {
+        rune::Key::Text(text) if text == " " => {
+            s.space_down(tx.clock());
+            tx.wake_after(Duration::from_millis(50));
+            true
+        }
+        rune::Key::Left => {
+            s.keyboard_seek(-5.0, tx.scale());
+            true
+        }
+        rune::Key::Right => {
+            s.keyboard_seek(5.0, tx.scale());
+            true
+        }
+        rune::Key::Up => {
+            let next = (s.volume + 5.0).clamp(0.0, 150.0);
+            s.set_volume_to(next);
+            true
+        }
+        rune::Key::Down => {
+            let next = (s.volume - 5.0).clamp(0.0, 150.0);
+            s.set_volume_to(next);
+            true
+        }
+        rune::Key::Text(text) if text.chars().count() == 1 && !key.mods.cmd && !key.mods.ctrl && !key.mods.alt => {
+            match text.chars().next().unwrap().to_ascii_lowercase() {
+                'm' => {
+                    toggle_mute(s);
+                    true
+                }
+                'c' => {
+                    s.toggle_chat();
+                    true
+                }
+                'f' => {
+                    s.toggle_fullscreen();
+                    true
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 fn main() {
     rune::run(AppSpec {
         setup: Some(setup),
         poll: Some(poll),
+        on_key: Some(on_key),
         ..AppSpec::new("Starsync", (960.0, 600.0), State::default, view::view)
     });
 }
@@ -331,6 +420,7 @@ mod tests {
         state.local_clip_mode = true;
         let mut rt = Runtime::new(state, view::view, (960.0, 600.0), env);
         rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
         rt.frame(0.0);
         rt
     }
@@ -407,8 +497,7 @@ mod tests {
         assert!(rt.state.session.is_none());
         assert!(rt.find("player-status").is_some(), "status label mounted");
         assert!(rt.find("video-area").is_some(), "video area mounted");
-        assert!(rt.find("seek-back").is_some());
-        assert!(rt.find("seek-forward").is_some());
+        assert!(rt.find("seek-bar").is_some(), "seek bar replaces the ±10s buttons");
     }
 
     #[test]
@@ -500,17 +589,21 @@ mod tests {
     }
 
     #[test]
-    fn volume_buttons_move_within_0_to_150_without_a_session() {
+    fn volume_keys_move_within_0_to_150_without_a_session() {
         let mut rt = session_runtime();
         assert_eq!(rt.state.volume, 100.0);
-        tap(&mut rt, "volume-up");
-        assert_eq!(rt.state.volume, 110.0);
-        for _ in 0..6 {
-            tap(&mut rt, "volume-up");
+        let key = |rt: &mut Runtime<State>, k: rune::Key| {
+            rt.key(rune::KeyEvent::from(k));
+            rt.frame(0.0);
+        };
+        key(&mut rt, rune::Key::Up);
+        assert_eq!(rt.state.volume, 105.0);
+        for _ in 0..9 {
+            key(&mut rt, rune::Key::Up);
         }
         assert_eq!(rt.state.volume, 150.0, "clamped at 150");
-        tap(&mut rt, "volume-down");
-        assert_eq!(rt.state.volume, 140.0);
+        key(&mut rt, rune::Key::Down);
+        assert_eq!(rt.state.volume, 145.0);
     }
 
     #[test]
@@ -614,5 +707,363 @@ mod tests {
         assert_eq!(rt.state.home_password.text, "hunter2");
         assert_eq!(rec.connects().len(), 1, "join dials");
         assert!(rt.state.offer.is_none(), "offer consumed");
+    }
+
+    /// An online state over a recording link: welcomed as m1, group
+    /// held at 10 s with Bob BRB and Ann loading, media opened (via a
+    /// FakePlayer, so the coordinator's seek gate is armed).
+    fn online_runtime(rec: &RecordingLink) -> Runtime<State> {
+        online_runtime_brb(rec, true)
+    }
+
+    fn online_runtime_brb(rec: &RecordingLink, bob_brb: bool) -> Runtime<State> {
+        use starsync_core::{HoldInfo, Member, StateBroadcast, WelcomeMessage};
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        let mut side = SyncSide {
+            link: Box::new(rec.clone()),
+            conn: Connection::with_seed(
+                ConnectParams {
+                    host: "127.0.0.1".to_owned(),
+                    port: 18083,
+                    secret: "pw".to_owned(),
+                    name: "Rune".to_owned(),
+                },
+                IdentityStore::ephemeral(),
+                3,
+            ),
+            coord: Coordinator::new(),
+            waker: waker.clone(),
+            audio: false,
+        };
+        side.conn.begin(0);
+        let welcome = starsync_core::ServerMsg::Welcome(WelcomeMessage {
+            token: "tok".to_owned(),
+            member_id: "m1".to_owned(),
+            instance: "boot".to_owned(),
+            ..WelcomeMessage::default()
+        });
+        side.conn.on_event(&sync::link::LinkEvent::Frame(welcome.clone()), 10);
+        let mut sink = sync::coordinator::FakePlayer::default();
+        side.coord.on_server_msg(&welcome, 10, &mut sink);
+        let member = |id: &str, name: &str, presence: &str, loading: bool| Member {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            presence: presence.to_owned(),
+            loading,
+            ..Member::default()
+        };
+        let mut st = StateBroadcast {
+            event_id: 1,
+            transport: "held".to_string(),
+            position: 10.0,
+            server_time: "2026-01-01T12:00:00Z".to_owned(),
+            media_id: 1,
+            wish: "pause".to_owned(),
+            members: vec![
+                member("m1", "Me", "in", false),
+                member("m2", "Bob", if bob_brb { "brb" } else { "in" }, false),
+                member("m3", "Ann", "in", true),
+            ],
+            hold: bob_brb.then(|| HoldInfo {
+                brb: vec!["m2".to_owned()],
+                ..HoldInfo::default()
+            }),
+            ..StateBroadcast::default()
+        };
+        st.media = Some(starsync_core::Media {
+            name: "Ep 06.mkv".to_owned(),
+            url: Some("https://example.org/ep06.mkv".to_owned()),
+            duration: 100.0,
+            ..starsync_core::Media::default()
+        });
+        side.coord
+            .on_server_msg(&starsync_core::ServerMsg::State(st), 10, &mut sink);
+
+        let mut state = State::default();
+        state.waker = Some(waker);
+        state.sync = Some(side);
+        state.position = 10.0;
+        state.duration = 100.0;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view::view, (960.0, 600.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn frames(rt: &mut Runtime<State>, count: usize) {
+        for _ in 0..count {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn session_screen_shows_party_chips_and_transport() {
+        let rec = RecordingLink::default();
+        let rt = online_runtime(&rec);
+        for key in [
+            "party-strip",
+            "member-m1",
+            "member-m2",
+            "member-m3",
+            "seek-bar",
+            "play-toggle",
+            "volume-bar",
+            "mute-toggle",
+            "chat-toggle",
+            "change-video",
+            "fullscreen-toggle",
+            "leave",
+            "player-status",
+            "video-area",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} mounted");
+        }
+        assert!(rt.find("chat-panel").is_none(), "chat starts closed");
+    }
+
+    #[test]
+    fn play_toggle_sends_the_group_intent() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        // Group wish is pause-side, so the button asks to play.
+        tap(&mut rt, "play-toggle");
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().contains(&ClientMsg::Play),
+            "sent: {:?}",
+            rec.sent()
+        );
+    }
+
+    #[test]
+    fn chat_unread_increments_and_panel_sends() {
+        use starsync_core::{ClientMsg, ServerMsg};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::Chat(
+            starsync_core::ChatNotice {
+                text: "hi room".to_owned(),
+                from: "Bob".to_owned(),
+                from_id: "m2".to_owned(),
+                ..starsync_core::ChatNotice::default()
+            },
+        )));
+        frames(&mut rt, 6);
+        assert_eq!(rt.state.unread_chat(), 1, "unread while closed");
+        tap(&mut rt, "chat-toggle");
+        assert!(rt.find("chat-panel").is_some());
+        assert!(rt.find("chat-input").is_some());
+        assert_eq!(rt.state.unread_chat(), 0, "opening resets unread");
+        rt.state.chat_draft = rune::TextEdit::new("hello back");
+        tap(&mut rt, "chat-send");
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Chat(c) if c.text == "hello back")),
+            "sent: {:?}",
+            rec.sent()
+        );
+        assert!(rt.state.chat_draft.text.is_empty(), "draft cleared after send");
+    }
+
+    #[test]
+    fn person_panel_opens_on_chip_and_actions_send() {
+        use starsync_core::{ClientMsg, Presence};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        tap(&mut rt, "member-m2");
+        assert!(rt.find("person-panel").is_some(), "panel mounted");
+        assert!(rt.find("person-dont-wait").is_some(), "Bob is BRB: don't-wait offered");
+        assert!(rt.find("person-nudge").is_some());
+        tap(&mut rt, "person-dont-wait");
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Continue(c) if c.target.as_deref() == Some("m2")
+            )),
+            "continue sent: {:?}",
+            rec.sent()
+        );
+        // Self panel: set-out offered, no nudge-self.
+        tap(&mut rt, "member-m1");
+        assert!(rt.find("person-panel").is_some());
+        assert!(rt.find("person-out").is_some());
+        assert!(rt.find("person-nudge").is_none(), "never nudge yourself");
+        tap(&mut rt, "person-close");
+        assert!(rt.find("person-panel").is_none(), "close hides the panel");
+        let _ = Presence::In;
+    }
+
+    #[test]
+    fn space_tap_plays_and_hold_goes_brb() {
+        use starsync_core::{ClientMsg, Presence};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime_brb(&rec, false);
+        let space = || rune::KeyEvent::from(rune::Key::Text(" ".to_owned()));
+        // Tap while the group is paused-side: play on key-up.
+        rt.key(space());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.key_up(space()));
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().contains(&ClientMsg::Play),
+            "tap played: {:?}",
+            rec.sent()
+        );
+        // Hold ≥600 ms: BRB (keep-pause, group was paused-side).
+        rt.key(space());
+        for _ in 0..8 {
+            rt.frame(0.1);
+        }
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Presence(p) if p.state == Presence::Brb && !p.resume
+            )),
+            "hold went BRB: {:?}",
+            rec.sent()
+        );
+        // The release is eaten by the focused control here (Rune
+        // routing); the Done press is dropped by poll past 3 s.
+        let _ = rt.key_up(space());
+        for _ in 0..25 {
+            rt.frame(0.1);
+        }
+        assert!(!rt.state.space.down(), "orphaned Done press recovered");
+    }
+
+    #[test]
+    fn space_while_others_brb_tap_is_brb_too_and_long_hold_continues() {
+        use starsync_core::{ClientMsg, Presence};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec); // Bob BRB
+        let space = || rune::KeyEvent::from(rune::Key::Text(" ".to_owned()));
+        rt.key(space());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.key_up(space()));
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Presence(p) if p.state == Presence::Brb
+            )),
+            "tap while Bob BRB: BRB too: {:?}",
+            rec.sent()
+        );
+        // Hold ≥2 s: continue without them.
+        rt.key(space());
+        for _ in 0..23 {
+            rt.frame(0.1);
+        }
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Continue(_))),
+            "long hold continues without: {:?}",
+            rec.sent()
+        );
+        assert!(rt.key_up(space()));
+    }
+
+    #[test]
+    fn seek_bar_drag_previews_then_commits_on_release() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let ([x, y, w, h], _) = rt.presented("seek-bar").expect("seek bar presented");
+        assert!(w > 100.0, "seek bar has width {w}");
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.frame(0.0);
+        rt.pointer_move(x + w * 0.75, y + h * 0.5);
+        rt.frame(0.0);
+        let preview = rt.state.scrub_pos.expect("scrub preview");
+        assert!((preview - 75.0).abs() < 5.0, "preview at {preview}");
+        rt.pointer_up(x + w * 0.75, y + h * 0.5);
+        rt.frame(0.0);
+        assert!(rt.state.scrub_pos.is_none(), "preview cleared on release");
+        // The gate settles after 300 ms of quiet (wall clock in poll).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
+        while std::time::Instant::now() < deadline
+            && !rec.sent().iter().any(|m| matches!(m, starsync_core::ClientMsg::Seek(_)))
+        {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                starsync_core::ClientMsg::Seek(s) if (s.position - 75.0).abs() < 5.0
+            )),
+            "settled group seek sent: {:?}",
+            rec.sent()
+        );
+    }
+
+    #[test]
+    fn volume_bar_drag_sets_volume_and_leave_returns_home() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let ([x, y, w, h], _) = rt.presented("volume-bar").expect("volume bar presented");
+        rt.pointer_down(x + w * 0.2, y + h * 0.5);
+        rt.frame(0.0);
+        assert!(
+            (rt.state.volume - 30.0).abs() < 12.0,
+            "drag set volume {}",
+            rt.state.volume
+        );
+        rt.pointer_up(x + w * 0.2, y + h * 0.5);
+        tap(&mut rt, "leave");
+        frames(&mut rt, 4);
+        assert!(rec.sent().contains(&ClientMsg::Bye), "bye sent: {:?}", rec.sent());
+        assert!(rt.state.sync.is_none());
+        assert!(rt.find("connect").is_some(), "back on home");
+        assert!(rt.find("party-strip").is_none());
+    }
+
+    #[test]
+    fn keyboard_arrows_mute_and_chat_key() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.key(rune::KeyEvent::from(rune::Key::Left));
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 5.0, "← seeks back 5s");
+        rt.key(rune::KeyEvent::from(rune::Key::Right));
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 10.0, "→ seeks forward 5s");
+        rt.key(rune::KeyEvent::from(rune::Key::Text("m".to_owned())));
+        rt.frame(0.0);
+        assert!(rt.state.muted, "M mutes");
+        rt.key(rune::KeyEvent::from(rune::Key::Text("c".to_owned())));
+        rt.frame(0.0);
+        assert!(rt.state.chat_open, "C opens chat");
+        assert!(rt.find("chat-panel").is_some());
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(0.0);
+        assert!(!rt.state.chat_open, "Esc closes chat first");
+    }
+
+    #[test]
+    fn change_video_sends_swap_with_the_url() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        tap(&mut rt, "change-video");
+        assert!(rt.find("swap-url").is_some());
+        rt.state.swap_url_text = rune::TextEdit::new("https://example.org/new-ep.mkv");
+        tap(&mut rt, "swap-open");
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Swap(s) if s.media.url.as_deref() == Some("https://example.org/new-ep.mkv")
+            )),
+            "swap sent: {:?}",
+            rec.sent()
+        );
     }
 }
