@@ -538,8 +538,41 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 /// M mute, Tab chat, F fullscreen, Esc closes person panel, then
 /// fullscreen, then chat. PgUp/PgDn step chapters as mpv does.
 fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    // The screenshot selection claims every key while it is up
+    // (Dart `ShotOverlay`'s KeyboardClaim): Esc drops/cancels,
+    // Enter picks, T switches the subtitles.
+    if s.shot.is_some() {
+        let modified = key.mods.ctrl || key.mods.alt || key.mods.cmd;
+        let is_t = matches!(&key.key, rune::Key::Text(text) if text.eq_ignore_ascii_case("t"));
+        let shot_key = state::screenshots::shot_key_for(
+            matches!(key.key, rune::Key::Escape),
+            matches!(key.key, rune::Key::Enter),
+            is_t,
+            modified,
+        );
+        if let Some(shot_key) = shot_key {
+            s.shot_key(shot_key, tx);
+        }
+        return true;
+    }
     if tx.text_focused() {
         return false;
+    }
+    // S / Shift+S screenshots (only with a player up; no picture
+    // answers with Dart's ActionFailed words inside).
+    if matches!(&key.key, rune::Key::Text(text) if text.eq_ignore_ascii_case("s"))
+        && !key.mods.ctrl
+        && !key.mods.alt
+        && !key.mods.cmd
+        && s.player_open()
+    {
+        if key.mods.shift {
+            s.shot_whole_frame(tx);
+        } else {
+            let now = tx.clock();
+            s.open_shot_area(now);
+        }
+        return true;
     }
     // Anywhere keys (GUIDE "Keyboard shortcuts"): Ctrl+, opens the
     // last-shown Settings page; Ctrl+Shift+B marks a problem.
@@ -3559,6 +3592,94 @@ mod tests {
         rt.key(rune::KeyEvent::from(rune::Key::Escape));
         rt.frame(0.0);
         assert!(!rt.state.chat_open, "Esc closes chat");
+    }
+
+    #[test]
+    fn screenshot_overlay_drag_pick_saves_and_copies() {
+        use state::screenshots::FrameData;
+        let mut rt = session_runtime();
+        let dir = std::env::temp_dir().join(format!("starsync-shot-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        rt.state.shot_folder_override = Some(dir.clone());
+        let solid = |v: u8| FrameData {
+            width: 160,
+            height: 90,
+            rgba: (0..160 * 90).flat_map(|_| [v, 0, 0, 255]).collect(),
+        };
+        rt.state.shot_fake = Some((solid(200), Some(solid(90))));
+        rt.key(rune::KeyEvent::from(rune::Key::Text("s".to_owned())));
+        rt.frame(0.0);
+        assert!(rt.state.shot.is_some(), "S opens the area selection");
+        assert!(rt.find("shot-area").is_some(), "overlay mounted");
+        assert!(rt.find("shot-subtitles").is_some());
+        assert!(rt.state.shot.as_ref().unwrap().subtitles_on, "starts with subs on");
+        // T switches the subtitles variant.
+        rt.key(rune::KeyEvent::from(rune::Key::Text("t".to_owned())));
+        rt.frame(0.0);
+        assert!(!rt.state.shot.as_ref().unwrap().subtitles_on, "T toggles subtitles off");
+        // Esc with nothing drawn cancels.
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(0.0);
+        assert!(rt.state.shot.is_none(), "Esc cancels the selection");
+        assert!(rt.take_copy_request().is_none(), "cancel copies nothing");
+
+        // Again: drag a selection and let go — pick, save, copy.
+        rt.key(rune::KeyEvent::from(rune::Key::Text("s".to_owned())));
+        rt.frame(0.0);
+        let ([x, y, w, h], _) = rt.presented("shot-area").expect("overlay presented");
+        assert!(w > 100.0 && h > 100.0, "overlay fills the video area {w}x{h}");
+        // The fake frame is 160x90 and the video area keeps the
+        // default 880x480 seed, so the picture is letterboxed
+        // inside it; drag within the middle band.
+        rt.pointer_down(x + w * 0.25, y + h * 0.35);
+        rt.frame(0.0);
+        rt.pointer_move(x + w * 0.5, y + h * 0.65);
+        rt.frame(0.0);
+        assert!(rt.state.shot.as_ref().unwrap().selection().is_some(), "drag draws a selection");
+        assert!(rt.find("shot-selection").is_some(), "selection outline mounted");
+        assert!(rt.find("shot-size").is_some(), "live crop size mounted");
+        rt.pointer_up(x + w * 0.5, y + h * 0.65);
+        rt.frame(0.0);
+        assert!(rt.state.shot.is_none(), "release picks and closes the overlay");
+        frames(&mut rt, 2);
+        let write = rt.take_copy_request().expect("the PNG is queued for the clipboard");
+        let content = write.content().clone();
+        let png = content.image().expect("copied as an image").png().to_vec();
+        let decoded = image::load_from_memory(&png).expect("copied payload is a PNG");
+        assert!(decoded.width() > 0 && decoded.height() > 0, "PNG has size");
+        assert!(decoded.width() < 160, "crop is smaller than the frame: {}x{}", decoded.width(), decoded.height());
+        let id = write.id().expect("completion id");
+        assert!(rt.complete_copy(id, Ok(())));
+        frames(&mut rt, 2);
+        assert_eq!(
+            rt.state.toasts.current().map(|t| t.text.as_str()),
+            Some("Saved and copied"),
+            "toast after save+copy settle"
+        );
+        let saved: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).collect();
+        assert_eq!(saved.len(), 1, "one file saved under the folder: {saved:?}");
+        let name = saved[0].file_name().to_string_lossy().into_owned();
+        assert!(name.ends_with(".png"), "saved as PNG: {name}");
+        let _ = std::fs::remove_dir_all(&dir);
+        // Enter picks the whole frame; a failed copy still saves.
+        rt.state.shot_fake = Some((solid(200), None));
+        rt.key(rune::KeyEvent::from(rune::Key::Text("s".to_owned())));
+        rt.frame(0.0);
+        assert!(rt.state.shot.is_some());
+        rt.key(rune::KeyEvent::from(rune::Key::Enter));
+        rt.frame(0.0);
+        assert!(rt.state.shot.is_none(), "Enter picks");
+        frames(&mut rt, 2);
+        let write = rt.take_copy_request().expect("whole-frame copy queued");
+        let id = write.id().expect("completion id");
+        assert!(rt.complete_copy(id, Err(rune::CopyError::Failed("no clipboard".to_owned()))));
+        frames(&mut rt, 2);
+        assert_eq!(
+            rt.state.toasts.current().map(|t| t.text.as_str()),
+            Some("Saved (couldn't copy it)"),
+            "saved-but-not-copied toast"
+        );
     }
 
     #[test]

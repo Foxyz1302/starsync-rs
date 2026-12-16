@@ -1749,16 +1749,8 @@ fn more_menu(s: &State) -> Option<El> {
         true,
         |s: &mut State, tx: &mut Tx| {
             s.more_menu_open = false;
-            match s.screenshot_current() {
-                Some(path) => {
-                    let now = tx.clock();
-                    s.show_toast_at(now, format!("Screenshot saved: {path}"));
-                }
-                None => {
-                    let now = tx.clock();
-                    s.show_toast_at(now, "Nothing to screenshot yet");
-                }
-            }
+            let now = tx.clock();
+            s.open_shot_area(now);
         },
     ));
     rows.push(menu_row(
@@ -2348,6 +2340,14 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                         .absolute((vw - 312.0 - 12.0).max(0.0), 80.0),
                 ),
         );
+    }
+
+    // The screenshot area selection (S): topmost over everything,
+    // video keeps playing under it for everyone else.
+    if s.shot.is_some() {
+        if let Some(overlay) = crate::view::shot_overlay::shot_overlay(s, vw, vh) {
+            stack = stack.child(overlay);
+        }
     }
 
     col().key("session-screen")

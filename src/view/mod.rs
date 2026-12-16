@@ -14,6 +14,7 @@ pub(crate) mod library;
 pub(crate) mod party;
 pub(crate) mod queue_panel;
 pub(crate) mod session;
+pub(crate) mod shot_overlay;
 pub(crate) mod settings;
 pub(crate) mod settings_party;
 

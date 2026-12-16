@@ -347,8 +347,12 @@ impl ExportSession {
     }
 
     pub fn screenshot_to_file(&self, path: &str) -> bool {
+        self.screenshot_to_file_mode(path, "video")
+    }
+
+    pub fn screenshot_to_file_mode(&self, path: &str, mode: &str) -> bool {
         self.engine
-            .command("screenshot-to-file", &[path, "video"])
+            .command("screenshot-to-file", &[path, mode])
             .is_ok()
     }
 

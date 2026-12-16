@@ -452,6 +452,18 @@ impl Session {
         }
     }
 
+    /// Capture the current frame to [path] in mpv's screenshot [mode]
+    /// (`"video"` clean, `"subtitles"` with subtitles drawn in — the
+    /// two copies the Flutter app's frame grab takes back to back,
+    /// `mpv_frame_grab.dart`). Same flush caveat as
+    /// [`screenshot_to_file`](Self::screenshot_to_file).
+    pub fn screenshot_to_file_mode(&self, path: &str, mode: &str) -> bool {
+        match &self.0 {
+            Backend::Exported(session) => session.screenshot_to_file_mode(path, mode),
+            Backend::Sw(session) => session.screenshot_to_file_mode(path, mode),
+        }
+    }
+
     /// Whether mpv is currently seeking (`seeking` property).
     /// Frame-grabbers use it to not mistake a pre-seek frame for
     /// the seek's result (Dart's thumbnail loop waits the same way:

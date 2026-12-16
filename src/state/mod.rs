@@ -94,6 +94,7 @@ fn short_error(message: &str) -> String {
 
 pub(crate) mod avatars;
 pub(crate) mod diag;
+pub(crate) mod screenshots;
 pub(crate) mod sfx;
 pub(crate) mod files;
 pub(crate) mod health;
@@ -632,6 +633,16 @@ pub(crate) struct State {
     pub(crate) about_licenses_open: bool,
     /// Last connection label diagged (change detection in poll).
     pub(crate) last_conn_diag_label: String,
+    // -- screenshots (8b) ----------------------------------------------
+    /// The area-selection overlay over its frozen frame, if up.
+    pub(crate) shot: Option<screenshots::ShotOverlayState>,
+    /// Test seam: fixed frames `capture_shot` hands out instead of
+    /// grabbing from mpv.
+    pub(crate) shot_fake: Option<(screenshots::FrameData, Option<screenshots::FrameData>)>,
+    /// Counter for grab temp files.
+    pub(crate) shot_seq: u64,
+    /// Test seam: screenshot folder override (else Pictures/Starsync).
+    pub(crate) shot_folder_override: Option<std::path::PathBuf>,
 }
 
 impl Default for State {
@@ -835,6 +846,10 @@ impl Default for State {
             diag_note: TextEdit::new(""),
             about_licenses_open: false,
             last_conn_diag_label: String::new(),
+            shot: None,
+            shot_fake: None,
+            shot_seq: 0,
+            shot_folder_override: None,
         }
     }
 }

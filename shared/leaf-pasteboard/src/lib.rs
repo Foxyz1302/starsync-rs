@@ -336,6 +336,37 @@ impl<S: 'static> Pasteboard<S> {
         });
     }
 
+    /// Copy already-encoded PNG bytes as `image/png`, reporting the
+    /// exact payload size. The caller owns the bytes (a screenshot it
+    /// just encoded itself); oversize payloads fail the callback
+    /// honestly instead of being silently dropped by Rune. Settles
+    /// through `Tx::copy_formats_then` like the inline image path.
+    pub fn copy_png_bytes(&mut self, tx: &mut Tx, png: Vec<u8>, cb: CopyCallback<S>) {
+        if png.len() > MAX_FORMAT_BYTES {
+            // Nothing is queued and the clipboard stays untouched;
+            // the failure settles on the next poll through the stale
+            // lane (one settle per copy, like every other path).
+            self.stale.push(Box::new(move |s: &mut S, _res, tx| {
+                cb(
+                    s,
+                    Err(CopyError::Failed(
+                        "PNG exceeds the clipboard size limit".to_owned(),
+                    )),
+                    tx,
+                );
+            }));
+            return;
+        }
+        let outcome = CopyOutcome {
+            mime: Some("image/png"),
+            bytes: Some(png.len()),
+            width: None,
+            height: None,
+            delivery: Delivery::EncodedPng,
+        };
+        copy_png_then(tx, png, outcome, cb);
+    }
+
     /// Copy a file's original bytes at their sniffed MIME type, read on
     /// the worker. `fallback_image` is the already-decoded image of the
     /// same post when the caller has one: on Android a non-PNG still can

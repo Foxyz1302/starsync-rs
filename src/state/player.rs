@@ -668,26 +668,6 @@ impl State {
         }
     }
 
-    /// Screenshot the current frame to ~/Pictures/starsync/
-    /// (Dart's S key): returns the saved path for the toast.
-    pub(crate) fn screenshot_current(&self) -> Option<String> {
-        let session = self.session.as_ref()?;
-        if !session.has_frame() {
-            return None;
-        }
-        let home = std::env::home_dir()?;
-        let dir = home.join("Pictures").join("starsync");
-        std::fs::create_dir_all(&dir).ok()?;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let path = dir.join(format!("starsync-{stamp}.png"));
-        session
-            .screenshot_to_file(&path.to_string_lossy())
-            .then(|| path.to_string_lossy().into_owned())
-    }
-
     /// Pick a track in the player (Dart `selectTrack`): apply to
     /// mpv, remember the choice (globally; per-series rides the
     /// sink's own-account save at open).
