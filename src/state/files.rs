@@ -585,6 +585,7 @@ impl State {
         // Raw destination: the session fits its render size itself.
         let options = mpv_session::SessionOptions {
             audio: self.audio_flag,
+            live: false,
         };
         self.session = None;
         match mpv_session::Session::open_exported(path, Vec::new(), target, waker, options) {

@@ -173,6 +173,80 @@ pub fn read_tracks(engine: &Engine) -> Vec<Track> {
     tracks
 }
 
+/// What mpv's demuxer cache holds (`demuxer-cache-state`): seekable
+/// ranges in player time (seconds, 250 ms steps), and whether the
+/// last reaches the end of the stream. A live stream's follow/seek
+/// math and the timelines read this (Dart `CachedRanges`,
+/// media_marks.dart:274-330).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CacheRanges {
+    pub ranges: Vec<(f64, f64)>,
+    pub to_end: bool,
+}
+
+/// One 250 ms step in microseconds (Dart `parseCacheState`'s default
+/// `step`).
+const CACHE_STEP_US: i64 = 250_000;
+
+/// A cache-state time in 250 ms steps (Dart `parseCacheState`'s
+/// `q`: round to microseconds, then down to the step).
+fn cache_quantize(secs: f64) -> f64 {
+    let us = (secs * 1_000_000.0).round() as i64;
+    (us - us.rem_euclid(CACHE_STEP_US)) as f64 / 1_000_000.0
+}
+
+/// Raw seekable ranges in start order with Dart `parseCacheState`'s
+/// rules (media_marks.dart:316-329): starts clamped at 0, every end
+/// in 250 ms steps, empty ranges dropped, sorted by start; the first
+/// range starts at the file's start when `bof` says so and it begins
+/// within the 2 s slack — a live stream's EDL holds its start too,
+/// but that start is where the player opened it, far from 0. Empty in
+/// means empty out (`to_end` included), as Dart's `none`.
+pub fn cache_ranges_from_props(raw: &[(f64, f64)], bof: bool, eof: bool) -> CacheRanges {
+    let mut ranges: Vec<(f64, f64)> = raw
+        .iter()
+        .filter(|&&(s, e)| s.is_finite() && e.is_finite())
+        .map(|&(s, e)| (cache_quantize(s.max(0.0)), cache_quantize(e)))
+        .filter(|&(s, e)| e > s)
+        .collect();
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if ranges.is_empty() {
+        return CacheRanges::default();
+    }
+    if bof && ranges[0].0 <= 2.0 {
+        ranges[0].0 = 0.0;
+    }
+    CacheRanges { ranges, to_end: eof }
+}
+
+/// Hard bound on the seekable-range walk (a wedged property must not
+/// loop; real caches hold a handful).
+const MAX_CACHE_RANGES: usize = 64;
+
+/// The playing source's demuxer-cache seekable ranges, read through
+/// the expanded properties the same way chapters/tracks are. Empty
+/// while nothing is loaded or mpv names none.
+pub fn read_cache_ranges(engine: &Engine) -> CacheRanges {
+    let mut raw = Vec::new();
+    for i in 0..MAX_CACHE_RANGES {
+        let base = format!("demuxer-cache-state/seekable-ranges/{i}");
+        let (Ok(start), Ok(end)) = (
+            engine.get_property::<f64>(&format!("{base}/start")),
+            engine.get_property::<f64>(&format!("{base}/end")),
+        ) else {
+            break;
+        };
+        raw.push((start, end));
+    }
+    let bof = engine
+        .get_property::<bool>("demuxer-cache-state/bof-cached")
+        .unwrap_or(false);
+    let eof = engine
+        .get_property::<bool>("demuxer-cache-state/eof-cached")
+        .unwrap_or(false);
+    cache_ranges_from_props(&raw, bof, eof)
+}
+
 /// Dart `PlaybackController.waitForTracks`' readiness rule
 /// (playback_controller.dart:524-533): tracks are known, and the
 /// audio selection has settled (some audio track exists => mpv
@@ -256,6 +330,27 @@ mod tests {
         assert_eq!(TrackKind::parse("sub"), Some(TrackKind::Sub));
         assert_eq!(TrackKind::Audio.wire(), "audio");
         assert_eq!(TrackKind::Sub.wire(), "sub");
+    }
+
+    #[test]
+    fn cache_ranges_mirror_parse_cache_state() {
+        // minimal_controls_test.dart:75-92 (times in seconds here).
+        let c = cache_ranges_from_props(&[(600.0, 700.1), (60.0, 120.0), (700.3, 800.0)], false, false);
+        assert_eq!(c.ranges, vec![(60.0, 120.0), (600.0, 700.0), (700.25, 800.0)]);
+        assert!(!c.to_end);
+        let ends = cache_ranges_from_props(&[(0.4, 100.0), (900.0, 999.6)], true, true);
+        assert_eq!(ends.ranges, vec![(0.0, 100.0), (900.0, 999.5)]);
+        assert!(ends.to_end);
+        // A live stream's EDL starts where it was opened: bof but far
+        // from 0, the start stands.
+        let edl = cache_ranges_from_props(&[(10483.5, 10505.4)], true, false);
+        assert_eq!(edl.ranges, vec![(10483.5, 10505.25)]);
+        assert_eq!(cache_ranges_from_props(&[], true, true), CacheRanges::default());
+        // Negative/degenerate/non-finite entries drop; starts clamp at 0.
+        assert_eq!(
+            cache_ranges_from_props(&[(-5.0, 10.0), (20.0, 20.0), (f64::NAN, 30.0)], false, false).ranges,
+            vec![(0.0, 10.0)]
+        );
     }
 
     #[test]

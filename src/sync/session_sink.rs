@@ -130,7 +130,7 @@ impl SessionBackend for RealBackend<'_> {
         // Raw destination: the session fits its render size itself
         // (capped, or screen-size when sharp video is on).
         let target = self.target;
-        let options = SessionOptions { audio: self.audio };
+        let options = SessionOptions { audio: self.audio, live: false };
         match Session::open_exported(
             load.to_owned(),
             headers.to_vec(),

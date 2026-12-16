@@ -202,7 +202,7 @@ fn setup(s: &mut State, waker: Waker) {
         eprintln!(
             "starsync: audio={audio} (headless_tooling={headless}, STARSYNC_NO_AUDIO={no_audio_env})"
         );
-        let options = SessionOptions { audio };
+        let options = SessionOptions { audio, live: false };
         match Session::open_exported(source, Vec::new(), target, waker.clone(), options) {
             Ok(mut session) => {
                 session.set_render_cap(!s.settings.sharp_video);

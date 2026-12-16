@@ -60,8 +60,49 @@ mod sw_session;
 
 use rune::{NativeSurface, Pixels, Waker};
 
-pub use meta::{Chapter, Track, TrackKind};
+pub use meta::{CacheRanges, Chapter, Track, TrackKind};
 pub use size::{fit_render_size, fit_render_size_capped};
+
+/// How many segments behind its edge a live HLS stream opens
+/// (ffmpeg's default is three; the Flutter app pins six,
+/// `liveOpenSegments` in player_host.dart:258, so the group's live
+/// point — halfway from a player's position to its edge — sits
+/// inside every player's cache).
+pub const LIVE_OPEN_SEGMENTS: i64 = 6;
+
+/// ffmpeg's demuxer option that opens a live HLS stream [segments]
+/// behind its edge (the app's `liveStartOption`, player_host.dart:264);
+/// other formats ignore it.
+pub fn live_start_option(segments: i64) -> String {
+    format!("live_start_index=-{segments}")
+}
+
+/// A player's position in the stream's own time: `time-pos` plus
+/// `demuxer-start-time` (the Flutter app's report and follow math,
+/// session_coordinator.dart:1114 and live_follow.dart:11-12 — the
+/// stream's timestamps, the same for every viewer and rendition).
+/// [time_pos] and [start] are both in seconds.
+pub fn stream_position(time_pos: f64, start: f64) -> f64 {
+    time_pos + start
+}
+
+/// A live player's edge in stream time: the demuxer's `duration`
+/// plus `demuxer-start-time` (the app's report formula,
+/// session_coordinator.dart:1116). mpv's `duration` tracks the
+/// highest timestamp demuxed minus the start time, so this is the
+/// stream end this player has seen — unlike `demuxer-cache-time`,
+/// which ends where the read-ahead stops while playing behind
+/// (verified against mpv 0.42 on a local live HLS stream,
+/// 2026-12-17).
+pub fn stream_edge(duration: f64, start: f64) -> f64 {
+    duration + start
+}
+
+/// The end of the demuxer cache in stream time: `demuxer-cache-time`
+/// (player time, like `time-pos`) plus `demuxer-start-time`.
+pub fn cache_end_stream_time(cache_time: f64, start: f64) -> f64 {
+    cache_time + start
+}
 
 /// Streams get the demuxer cache; local files do not. An `edl://`
 /// source counts: its substreams are network streams the consumer
@@ -78,24 +119,38 @@ pub struct SessionOptions {
     /// Tests, headless/tooling runs and any non-interactive playback
     /// must use `false` ([`SessionOptions::silent`]).
     pub audio: bool,
+    /// The source is a live stream (no end): the engine opens it
+    /// [`LIVE_OPEN_SEGMENTS`] behind its edge and never cache-pauses
+    /// at the edge (a live player is always near the end of its
+    /// cache; pausing for buffer there only stalls it). The
+    /// `live_start_index` pin itself applies to every stream open,
+    /// as in the Flutter app (it pins the player, not the media);
+    /// other formats ignore the option.
+    pub live: bool,
 }
 
 impl Default for SessionOptions {
     /// Audio on — the interactive library-caller default.
     fn default() -> Self {
-        Self { audio: true }
+        Self { audio: true, live: false }
     }
 }
 
 impl SessionOptions {
     /// No audio device is opened (`ao=null`).
     pub fn silent() -> Self {
-        Self { audio: false }
+        Self { audio: false, live: false }
     }
 
     #[must_use]
     pub fn with_audio(mut self, audio: bool) -> Self {
         self.audio = audio;
+        self
+    }
+
+    #[must_use]
+    pub fn with_live(mut self, live: bool) -> Self {
+        self.live = live;
         self
     }
 }
@@ -394,6 +449,71 @@ impl Session {
         }
     }
 
+    /// The stream time of this player's 0 (mpv `demuxer-start-time`),
+    /// `None` until the media is in (the app reads it once per open
+    /// and keeps it, as the Flutter app does). A live stream's
+    /// position in its own time is `time-pos` plus this.
+    pub fn stream_start(&self) -> Option<f64> {
+        match &self.0 {
+            Backend::Exported(session) => session.stream_start(),
+            Backend::Sw(session) => session.stream_start(),
+        }
+    }
+
+    /// This player's position in the stream's own time
+    /// ([`stream_position`]); `None` until both parts are known.
+    pub fn stream_position(&self) -> Option<f64> {
+        match (self.position(), self.stream_start()) {
+            (Some(pos), Some(start)) => Some(stream_position(pos, start)),
+            _ => None,
+        }
+    }
+
+    /// The edge of what this player has of the stream, in stream
+    /// time ([`stream_edge`]: `duration + demuxer-start-time`);
+    /// `None` until both parts are known.
+    pub fn stream_edge(&self) -> Option<f64> {
+        match (self.duration(), self.stream_start()) {
+            (Some(dur), Some(start)) => Some(stream_edge(dur, start)),
+            _ => None,
+        }
+    }
+
+    /// Whether mpv stopped at the end of what it had (`eof-reached`;
+    /// with `keep-open` the player stays there). A live player at
+    /// the stream's end reports the end instead of an edge.
+    pub fn completed(&self) -> bool {
+        match &self.0 {
+            Backend::Exported(session) => session.completed(),
+            Backend::Sw(session) => session.completed(),
+        }
+    }
+
+    /// What mpv's demuxer cache holds, seekable ranges in player
+    /// time (`demuxer-cache-state`, 250 ms steps; empty until the
+    /// media is in). A live stream seeks only inside this.
+    pub fn cached_ranges(&self) -> CacheRanges {
+        match &self.0 {
+            Backend::Exported(session) => session.cached_ranges(),
+            Backend::Sw(session) => session.cached_ranges(),
+        }
+    }
+
+    /// Open the current source again in this same session, starting
+    /// [segments] behind its live edge (`demuxer-lavf-o`
+    /// `live_start_index=-<segments>`, then a reload of mpv's own
+    /// `path`): a live stream seeks only inside its cache, so a
+    /// rewind past it opens it again there. The usual
+    /// [`LIVE_OPEN_SEGMENTS`] option is restored once the reopened
+    /// media reports a position (the app's `reopenLive`). False when
+    /// there is nothing to open again.
+    pub fn reopen_live(&self, segments: i64) -> bool {
+        match &self.0 {
+            Backend::Exported(session) => session.reopen_live(segments),
+            Backend::Sw(session) => session.reopen_live(segments),
+        }
+    }
+
     /// The decoder mpv actually engaged (`hwdec-current`); empty until
     /// the first frame configures the video chain.
     pub fn hwdec_current(&self) -> String {
@@ -451,6 +571,105 @@ mod tests {
         assert!(is_stream_source("edl://!no_clip;%12%http://h/0/x;!new_stream;!no_clip;%12%http://h/1/x"));
         assert!(!is_stream_source("/home/me/ep.mkv"));
         assert!(!is_stream_source("ep.mkv"));
+    }
+
+    #[test]
+    fn live_stream_math_mirrors_the_app_formulas() {
+        // session_coordinator.dart:1114-1116: own = positionSecs +
+        // start, edge = durationSecs + start (stream time).
+        assert!((stream_position(8.923222, 7201.376778) - 7210.3).abs() < 1e-9);
+        assert!((stream_edge(12.004722, 7201.376778) - 7213.3815).abs() < 1e-9);
+        assert!((cache_end_stream_time(11.723222, 7201.376778) - 7213.1).abs() < 1e-9);
+        assert_eq!(live_start_option(LIVE_OPEN_SEGMENTS), "live_start_index=-6");
+        assert_eq!(live_start_option(102), "live_start_index=-102");
+        assert!(!SessionOptions::default().live);
+        assert!(SessionOptions::silent().with_live(true).live);
+    }
+
+    /// A short HLS playlist generated with ffmpeg (lavfi sources,
+    /// 1 s segments, output timestamps offset so `demuxer-start-time`
+    /// is far from 0): the live accessors read back consistent stream
+    /// times on a real engine. Degrades to a skip (vendor-test
+    /// pattern) when ffmpeg or the sw backend is unavailable.
+    #[test]
+    fn live_accessors_on_generated_hls() {
+        let dir = std::env::temp_dir().join(format!("mpv-session-live-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let playlist = dir.join("stream.m3u8");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f", "lavfi", "-i", "color=blue:size=64x32:rate=10",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                "-map", "0:v", "-map", "1:a",
+                "-c:v", "libx264", "-preset", "ultrafast", "-g", "10",
+                "-c:a", "aac",
+                "-t", "4",
+                "-f", "hls", "-hls_time", "1", "-hls_list_size", "0",
+                "-output_ts_offset", "7200",
+            ])
+            .arg(&playlist)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            eprintln!("skipping: ffmpeg unavailable or HLS generation failed");
+            return;
+        }
+        let waker: Waker = Arc::new(|| {});
+        let mut session = match Session::open_sw(
+            playlist.to_string_lossy().into_owned(),
+            Vec::new(),
+            (64, 64),
+            waker,
+            SessionOptions::silent().with_live(true),
+        ) {
+            Ok(session) => session,
+            Err(e) => {
+                eprintln!("skipping: sw backend unavailable: {e}");
+                return;
+            }
+        };
+        // Poll until the media is in and the live reads settle.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut start = None;
+        while Instant::now() < deadline {
+            session.poll();
+            start = session.stream_start();
+            if start.is_some() && session.position().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let start = match start {
+            Some(start) if start > 7000.0 => start,
+            other => panic!(
+                "demuxer-start-time must read back near the 7200 offset, got {other:?} (error: {:?})",
+                session.take_error()
+            ),
+        };
+        // Stream-time reads are the pure formulas over the raw ones.
+        let pos = session.position().expect("position");
+        assert_eq!(session.stream_position(), Some(stream_position(pos, start)));
+        if let Some(dur) = session.duration() {
+            assert_eq!(session.stream_edge(), Some(stream_edge(dur, start)));
+            assert!(session.stream_edge().unwrap() >= session.stream_position().unwrap());
+        }
+        // Cache ranges read back quantized (250 ms steps), when mpv
+        // names any this early.
+        for &(s, e) in &session.cached_ranges().ranges {
+            assert!(e > s, "range {s}..{e}");
+            assert_eq!((s * 4.0).fract(), 0.0, "start {s} on a 250 ms step");
+            assert_eq!((e * 4.0).fract(), 0.0, "end {e} on a 250 ms step");
+        }
+        // The live reopen reloads the same source in-session.
+        assert!(session.reopen_live(1), "reopen_live on a loaded playlist");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && session.stream_start().is_none() {
+            session.poll();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Silent engine smoke test: a real exported session on a

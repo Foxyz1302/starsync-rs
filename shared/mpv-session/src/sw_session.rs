@@ -127,6 +127,9 @@ pub(crate) struct SwSession {
     muted: bool,
     rate: f64,
     error: Option<String>,
+    /// A `reopen_live` is in flight: restore the usual
+    /// `live_start_index` once the reopened media reports a position.
+    live_restore: std::cell::Cell<bool>,
 }
 
 impl SwSession {
@@ -144,6 +147,7 @@ impl SwSession {
         let shared = Shared::new(waker);
         let wake = Arc::clone(&shared);
         let is_stream = is_stream_source(&source);
+        let lavf_live_open = crate::live_start_option(crate::LIVE_OPEN_SEGMENTS);
         let mut builder = Engine::video()
             // Embedded determinism: never let the user's mpv.conf
             // alter hwdec/ao/cache/vo (crate docs). System fontconfig
@@ -162,17 +166,30 @@ impl SwSession {
             // transport exposes 0..=150.
             .property("volume-max", "150")
             .property("cache-secs", "30")
-            .property("demuxer-max-bytes", "64MiB");
+            .property("demuxer-max-bytes", "64MiB")
+            // A live HLS stream opens LIVE_OPEN_SEGMENTS behind its
+            // edge (the app pins this on every player; other formats
+            // ignore the option).
+            .property("demuxer-lavf-o", &lavf_live_open);
         if !options.audio {
             // Set before init/load so no audio device is ever opened.
             builder = builder.property("ao", "null");
         }
         if is_stream {
-            builder = builder
-                .property("cache", "yes")
-                .property("cache-pause", "yes")
-                .property("cache-pause-wait", "0.5")
-                .property("cache-pause-initial", "yes");
+            builder = if options.live {
+                // A live player is always near its cache's end;
+                // cache-pause would stall it there waiting for
+                // buffer that is the stream itself.
+                builder
+                    .property("cache", "yes")
+                    .property("cache-pause", "no")
+            } else {
+                builder
+                    .property("cache", "yes")
+                    .property("cache-pause", "yes")
+                    .property("cache-pause-wait", "0.5")
+                    .property("cache-pause-initial", "yes")
+            };
         } else {
             builder = builder.property("cache", "no");
         }
@@ -218,6 +235,7 @@ impl SwSession {
             muted: false,
             rate: 1.0,
             error: None,
+            live_restore: std::cell::Cell::new(false),
         };
         session.set_volume(100.0);
         session.set_target(target);
@@ -383,6 +401,45 @@ impl SwSession {
             .filter(|value| value.is_finite() && *value > 0.0)
     }
 
+    /// The start time reported by the demuxer (`demuxer-start-time`),
+    /// finite only.
+    pub fn stream_start(&self) -> Option<f64> {
+        self.engine
+            .get_property::<f64>("demuxer-start-time")
+            .ok()
+            .filter(|value| value.is_finite())
+    }
+
+    /// Whether mpv stopped at the end of what it had (`eof-reached`).
+    pub fn completed(&self) -> bool {
+        self.engine.get_property::<bool>("eof-reached").unwrap_or(false)
+    }
+
+    /// The demuxer cache's seekable ranges in player time
+    /// (`demuxer-cache-state` expanded properties).
+    pub fn cached_ranges(&self) -> crate::CacheRanges {
+        meta::read_cache_ranges(&self.engine)
+    }
+
+    /// Reopen the current source [segments] behind its live edge in
+    /// this same session; the usual option is restored by `poll`
+    /// once the reopened media reports a position.
+    pub fn reopen_live(&self, segments: i64) -> bool {
+        let _ = self
+            .engine
+            .set_property("demuxer-lavf-o", crate::live_start_option(segments));
+        let ok = match self.engine.get_property::<String>("path") {
+            Ok(path) if !path.is_empty() => {
+                self.engine.command("loadfile", &[path.as_str()]).is_ok()
+            }
+            _ => false,
+        };
+        if ok {
+            self.live_restore.set(true);
+        }
+        ok
+    }
+
     /// Seconds of demuxer cache ahead of the playhead:
     /// `max(0, demuxer-cache-time - position)`, 0 when either is unavailable.
     pub fn buffered_secs(&self) -> f64 {
@@ -444,6 +501,16 @@ impl SwSession {
     /// Take the newest rendered frame into `pixels`. True when a frame was
     /// taken (the texture updated; a resize also needs a view rebuild).
     pub fn poll(&mut self) -> bool {
+        // A live reopen read its start: back to the usual option for
+        // later opens (the app's reopenLive does the same once its
+        // player reports loaded).
+        if self.live_restore.get() && self.position().is_some() {
+            self.live_restore.set(false);
+            let _ = self.engine.set_property(
+                "demuxer-lavf-o",
+                crate::live_start_option(crate::LIVE_OPEN_SEGMENTS),
+            );
+        }
         for event in self.engine.pump_events() {
             if let mpv_engine::PlaybackEvent::Failed { message, .. } = event {
                 self.error = Some(message);
