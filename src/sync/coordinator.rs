@@ -11,17 +11,27 @@
 //! (`media/`), not here: the coordinator only hands the sink the
 //! media URL and resyncs when a late resolution opens (see `tick`).
 //!
-//! Remainders (documented, next slices): the rest of the media
-//! pipeline (local files, Jellyfin/relay opening — a `url`-less media
-//! only sets the pending note), live-stream follow (`_applyLive`),
-//! relay recovery (`media.recover`), server-restart media restore
-//! (`_beginRestore`), out-member unload (`_holdForOut`), watch/
-//! Jellyfin progress reporters, AFK watching.
+//! What this member opens for incoming media is core's viewer plan
+//! (`media_plan::plan_viewer_media`, Dart `planMedia`'s viewer
+//! branches): a Jellyfin ref through the server's `/j/…` login or the
+//! member relaying it, a relayed media through its `/r/…` URL (waiting
+//! until the relay is live), a direct link, or the hosted file
+//! (`/m/…`). The endpoint (dialled host:port) is set from the
+//! connection each drain; the member token arrives with `welcome` and
+//! rotates with it, so URLs are built at open time from both.
+//!
+//! Remainders (documented, next slices): the source side of the media
+//! pipeline (this member serving its file/link/Jellyfin item, own
+//! accounts), live-stream follow (`_applyLive`), relay recovery
+//! (`media.recover` beyond the source-gone note), server-restart media
+//! restore (`_beginRestore`), out-member unload (`_holdForOut`),
+//! watch/Jellyfin progress reporters, AFK watching.
 //!
 //! All clocks are injected local epoch ms; server-clock math goes
 //! through core `ClockSync`/`server_position_at`.
 
 use starsync_core::constants::MAX_MEMBER_ERROR_LENGTH;
+use starsync_core::media_plan::{ServerEndpoint, ViewerPlanInput, ViewerSource, plan_viewer_media};
 use starsync_core::state_diff::{local_play_allowed, server_position_at};
 use starsync_core::user_seek::flush_position;
 use starsync_core::{
@@ -66,8 +76,28 @@ pub const CHAT_CAP: usize = 200;
 /// Feed notice lines kept.
 pub const NOTICE_CAP: usize = 200;
 
-/// The pending-media note for a mezzanine the MVP cannot open yet.
+/// The pending-media note for media with no openable source at all
+/// (no URL, ref or relay, and no hosted file to name): the residual
+/// case now that viewer plans open Jellyfin/relay/hosted media.
 pub const PENDING_MEDIA_NOTE: &str = "media via jellyfin/relay — not supported yet";
+/// A member relay nobody feeds yet: the status waits for its source
+/// (Dart opens the `/r/…` URL only once `relay.live`,
+/// media_pipeline.dart:451-462; the words here are this port's).
+pub const WAITING_SOURCE_NOTE: &str = "waiting for the source";
+/// The server's own fetch has not read the link yet (same wait).
+pub const WAITING_SERVER_NOTE: &str = "waiting for the server";
+/// No Jellyfin route here: no own account (that slice is later), the
+/// server's login is not relaying (`state.relay` false) and no member
+/// passes it on. Dart `BlockedPlay.message` with no known server name
+/// (session_media.dart `BlockedPlay`).
+pub const JELLYFIN_BLOCKED_NOTE: &str =
+    "No Jellyfin account here for that Jellyfin server, and nobody is passing it on";
+/// The opened relay's source is gone mid-play: mpv keeps playing what
+/// the server buffered (Dart's recovery plays the buffer too,
+/// media_pipeline.dart:724-757); the note only says so. These words
+/// are this port's — Dart's status names the wait through
+/// `state.hold.source` instead.
+pub const SOURCE_GONE_NOTE: &str = "the source is gone — playing what the server has";
 
 #[derive(Debug)]
 pub struct Coordinator {
@@ -78,6 +108,14 @@ pub struct Coordinator {
     last_state: Option<StateBroadcast>,
     own_member_id: String,
     own_token: String,
+    /// The dialled server's host:port, as the connection holds it; the
+    /// token half of the endpoint is `own_token` (set at welcome).
+    server_host: String,
+    server_port: u16,
+    /// This app resolves page links (its yt-dlp opener is always
+    /// present; a missing binary fails at resolve time, in plain
+    /// words, as before).
+    can_resolve_pages: bool,
     /// Media this coordinator actually opened in the sink.
     opened_media_id: Option<i64>,
     /// Media id a pending note was set for.
@@ -109,6 +147,9 @@ impl Coordinator {
             last_state: None,
             own_member_id: String::new(),
             own_token: String::new(),
+            server_host: String::new(),
+            server_port: 0,
+            can_resolve_pages: true,
             opened_media_id: None,
             pending_media_id: None,
             own_presence: Presence::In,
@@ -142,6 +183,14 @@ impl Coordinator {
 
     pub fn own_token(&self) -> &str {
         &self.own_token
+    }
+
+    /// The server this session dialled (the app feeds it from the
+    /// connection's params each drain): `/m/`, `/j/` and `/r/` URLs
+    /// are built against it with `own_token`.
+    pub fn set_server_endpoint(&mut self, host: &str, port: u16) {
+        self.server_host = host.to_owned();
+        self.server_port = port;
     }
 
     pub fn own_presence(&self) -> Presence {
@@ -343,6 +392,14 @@ impl Coordinator {
         }
     }
 
+    /// The status note for media `media_id` that nothing opens yet.
+    /// Reworded freely across states of the same media (waiting ->
+    /// source gone), so it is assigned, not set-once.
+    fn set_pending_note(&mut self, media_id: i64, note: &str) {
+        self.pending_media_note = Some(note.to_owned());
+        self.pending_media_id = Some(media_id);
+    }
+
     fn push_notice(&mut self, line: String) {
         self.notices.push(line);
         if self.notices.len() > NOTICE_CAP {
@@ -373,14 +430,82 @@ impl Coordinator {
         let new_event = state.event_id != self.last_event_id;
         self.last_event_id = state.event_id;
 
-        // Media handling (the pipeline's open step, reduced): a new
-        // mediaId with a URL opens it; a url-less media (Jellyfin/relay)
-        // is the honest pending note; no media stops what plays.
+        // Media handling (the pipeline's plan -> open step, viewer
+        // side): core's plan decides where this app reads the media
+        // from — a direct link, the server's `/j/…` or a member's
+        // `/r/…` for a Jellyfin ref, a relay's `/r/…` URL (once live),
+        // or the hosted file's `/m/…`. A new mediaId opens; a relay
+        // that is not live yet (or a Jellyfin item with no route) only
+        // sets the pending note until a later state opens it; no
+        // media stops what plays.
         match &state.media {
-            Some(media) => match &media.url {
-                Some(url) if !url.is_empty() => {
-                    if self.opened_media_id != Some(state.media_id) {
-                        sink.open(url);
+            Some(media) => {
+                let endpoint = ServerEndpoint {
+                    host: self.server_host.clone(),
+                    port: self.server_port,
+                    token: self.own_token.clone(),
+                };
+                let self_id = self.own_member_id.clone();
+                let plan = plan_viewer_media(&ViewerPlanInput {
+                    media: Some(media),
+                    media_id: state.media_id,
+                    state_relay: state.relay,
+                    members: &state.members,
+                    self_id: &self_id,
+                    server: &endpoint,
+                    can_resolve_pages: self.can_resolve_pages,
+                    // Own-account Jellyfin is the Jellyfin slice's.
+                    own_jellyfin: &|_| false,
+                });
+                let is_opened = self.opened_media_id == Some(state.media_id);
+                let open_url: Option<String> = match &plan {
+                    ViewerSource::Direct { url, .. } | ViewerSource::ServerFile { url } => {
+                        Some(url.clone())
+                    }
+                    ViewerSource::Relayed { url, waiting, .. } if !waiting => Some(url.clone()),
+                    ViewerSource::Relayed { fetch, .. } => {
+                        if !is_opened {
+                            self.set_pending_note(
+                                state.media_id,
+                                if *fetch {
+                                    WAITING_SERVER_NOTE
+                                } else {
+                                    WAITING_SOURCE_NOTE
+                                },
+                            );
+                        }
+                        None
+                    }
+                    ViewerSource::Jellyfin {
+                        server_login: Some(url),
+                        ..
+                    }
+                    | ViewerSource::Jellyfin {
+                        member_relay: Some(url),
+                        ..
+                    } => Some(url.clone()),
+                    ViewerSource::Jellyfin { .. } => {
+                        if !is_opened {
+                            self.set_pending_note(state.media_id, JELLYFIN_BLOCKED_NOTE);
+                        }
+                        None
+                    }
+                    ViewerSource::Unresolvable { reason } => {
+                        if !is_opened {
+                            self.set_pending_note(state.media_id, reason);
+                        }
+                        None
+                    }
+                    ViewerSource::None => {
+                        if !is_opened {
+                            self.set_pending_note(state.media_id, PENDING_MEDIA_NOTE);
+                        }
+                        None
+                    }
+                };
+                if let Some(url) = open_url {
+                    if !is_opened {
+                        sink.open(&url);
                         self.opened_media_id = Some(state.media_id);
                         self.diff.reset();
                         self.seek_gate.reset();
@@ -391,15 +516,19 @@ impl Coordinator {
                         sink.seek(server_pos);
                     }
                 }
-                _ => {
-                    if self.pending_media_id != Some(state.media_id)
-                        && self.opened_media_id != Some(state.media_id)
-                    {
-                        self.pending_media_note = Some(PENDING_MEDIA_NOTE.to_owned());
+                // The opened relay's source went gone mid-play: keep
+                // playing the buffered bytes, say so in the status;
+                // the note clears when the source is back.
+                if self.opened_media_id == Some(state.media_id) {
+                    if media.relay.as_ref().is_some_and(|r| r.source_gone) {
+                        self.pending_media_note = Some(SOURCE_GONE_NOTE.to_owned());
                         self.pending_media_id = Some(state.media_id);
+                    } else if self.pending_media_note.as_deref() == Some(SOURCE_GONE_NOTE) {
+                        self.pending_media_note = None;
+                        self.pending_media_id = None;
                     }
                 }
-            },
+            }
             None => {
                 if self.opened_media_id.is_some() {
                     sink.stop();
@@ -1096,24 +1225,309 @@ mod tests {
     }
 
     #[test]
-    fn jellyfin_media_sets_pending_note_and_opens_nothing() {
+    fn jellyfin_media_without_a_route_sets_blocked_note_and_opens_nothing() {
+        // No own account yet, state.relay false (no /j/ login) and no
+        // member relay: Dart's BlockedPlay words ride the status.
         let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
         let mut sink = FakePlayer::default();
         let mut st = state(1, "held", 0.0, 5);
         st.media = Some(Media {
             name: "Pilot".to_owned(),
-            jellyfin: Some(serde_json::json!({"serverId": "srv1", "itemId": "abc"})),
+            jellyfin: Some(starsync_core::JellyfinRef {
+                server_id: "srv1".to_owned(),
+                item_id: "abc".to_owned(),
+                title: "Pilot".to_owned(),
+                ..starsync_core::JellyfinRef::default()
+            }),
             ..Media::default()
         });
         c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
         assert!(sink.opened.is_empty(), "nothing opened");
-        assert_eq!(c.pending_media_note(), Some(PENDING_MEDIA_NOTE));
+        assert_eq!(c.pending_media_note(), Some(JELLYFIN_BLOCKED_NOTE));
         // Media gone from the state: note clears, nothing to stop.
         let mut st = state(2, "held", 0.0, 0);
         st.media = None;
         c.on_server_msg(&ServerMsg::State(st), t0() + 1_000, &mut sink);
         assert_eq!(c.pending_media_note(), None);
         assert_eq!(sink.stops, 0, "nothing was opened, nothing stopped");
+    }
+
+    fn relay_state(
+        event_id: i64,
+        media_id: i64,
+        relay: starsync_core::MediaRelay,
+        name: &str,
+    ) -> StateBroadcast {
+        let mut st = state(event_id, "held", 0.0, media_id);
+        st.media = Some(Media {
+            name: name.to_owned(),
+            relay: Some(relay),
+            ..Media::default()
+        });
+        st
+    }
+
+    fn relay(source: &str, live: bool) -> starsync_core::MediaRelay {
+        starsync_core::MediaRelay {
+            source: source.to_owned(),
+            live,
+            ..starsync_core::MediaRelay::default()
+        }
+    }
+
+    #[test]
+    fn relay_single_file_opens_its_r_url() {
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        let st = relay_state(1, 7, relay("m2", true), "f.mkv");
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(
+            sink.opened,
+            vec!["http://127.0.0.1:18084/r/default/tok1/7/f.mkv"]
+        );
+        assert_eq!(c.pending_media_note(), None);
+        // Same media again: no reopen.
+        let st = relay_state(1, 7, relay("m2", true), "f.mkv");
+        c.on_server_msg(&ServerMsg::State(st), t0() + 1_000, &mut sink);
+        assert_eq!(sink.opened.len(), 1, "opened once");
+    }
+
+    #[test]
+    fn relay_not_live_waits_then_live_state_opens_same_media() {
+        // Dart: a silent relay URL is never opened (mpv gives up after
+        // 5 s); the viewer waits for relay.live on the same mediaId.
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        let st = relay_state(1, 7, relay("m2", false), "f.mkv");
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert!(sink.opened.is_empty(), "nothing opened while waiting");
+        assert_eq!(c.pending_media_note(), Some(WAITING_SOURCE_NOTE));
+
+        let st = relay_state(2, 7, relay("m2", true), "f.mkv");
+        c.on_server_msg(&ServerMsg::State(st), t0() + 1_000, &mut sink);
+        assert_eq!(
+            sink.opened,
+            vec!["http://127.0.0.1:18084/r/default/tok1/7/f.mkv"]
+        );
+        assert_eq!(c.pending_media_note(), None, "note clears on open");
+    }
+
+    #[test]
+    fn relay_fetch_not_read_waits_for_the_server() {
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        let fetch = |live: bool| starsync_core::MediaRelay {
+            fetch: true,
+            live,
+            ..starsync_core::MediaRelay::default()
+        };
+        let st = relay_state(1, 7, fetch(false), "p");
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert!(sink.opened.is_empty());
+        assert_eq!(c.pending_media_note(), Some(WAITING_SERVER_NOTE));
+
+        let st = relay_state(2, 7, fetch(true), "p");
+        c.on_server_msg(&ServerMsg::State(st), t0() + 1_000, &mut sink);
+        assert_eq!(
+            sink.opened,
+            vec!["http://127.0.0.1:18084/r/default/tok1/7/p"]
+        );
+    }
+
+    #[test]
+    fn relay_tracks_open_one_edl_and_pieces_open_the_playlist() {
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        let mut r = relay("m2", true);
+        r.tracks = vec![
+            starsync_core::RelayTrackSpec::new("video", false),
+            starsync_core::RelayTrackSpec::new("audio", false),
+        ];
+        let st = relay_state(1, 7, r, "Ep");
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(sink.opened.len(), 1);
+        let edl = &sink.opened[0];
+        let u0 = "http://127.0.0.1:18084/r/default/tok1/7/0/Ep";
+        let u1 = "http://127.0.0.1:18084/r/default/tok1/7/1/Ep";
+        assert_eq!(
+            *edl,
+            format!(
+                "edl://!no_clip;%{}%{};!new_stream;!no_clip;%{}%{}",
+                u0.len(),
+                u0,
+                u1.len(),
+                u1
+            ),
+            "tracks open as Dart's mpvEdl of the track URLs"
+        );
+
+        // One pieces track: its .m3u8 playlist URL, opened as-is.
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        let mut r = relay("m2", true);
+        r.tracks = vec![starsync_core::RelayTrackSpec::new("video", true)];
+        let st = relay_state(1, 7, r, "Ep");
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(
+            sink.opened,
+            vec!["http://127.0.0.1:18084/r/default/tok1/7/0/Ep.m3u8"]
+        );
+    }
+
+    #[test]
+    fn relay_queue_id_promoted_warm_relay_uses_the_queue_key() {
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        let mut r = relay("m2", true);
+        r.queue_id = "q3".to_owned();
+        let st = relay_state(1, 7, r, "p");
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(
+            sink.opened,
+            vec!["http://127.0.0.1:18084/r/default/tok1/q3/p"]
+        );
+    }
+
+    #[test]
+    fn jellyfin_with_state_relay_opens_j_url_and_member_relay_opens_r() {
+        // state.relay: the server's Jellyfin login (/j/default/tok/item).
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        let mut st = state(1, "held", 0.0, 5);
+        st.relay = true;
+        st.media = Some(Media {
+            name: "Ep".to_owned(),
+            jellyfin: Some(starsync_core::JellyfinRef {
+                server_id: "srv1".to_owned(),
+                item_id: "abc".to_owned(),
+                ..starsync_core::JellyfinRef::default()
+            }),
+            ..Media::default()
+        });
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(
+            sink.opened,
+            vec!["http://127.0.0.1:18084/j/default/tok1/abc"]
+        );
+        assert_eq!(c.pending_media_note(), None);
+
+        // No state.relay, but a member passes it on: the /r/ URL.
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        let mut st = state(1, "held", 0.0, 5);
+        st.media = Some(Media {
+            name: "Ep".to_owned(),
+            jellyfin: Some(starsync_core::JellyfinRef {
+                server_id: "srv1".to_owned(),
+                item_id: "abc".to_owned(),
+                ..starsync_core::JellyfinRef::default()
+            }),
+            relay: Some(relay("m2", true)),
+            ..Media::default()
+        });
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(
+            sink.opened,
+            vec!["http://127.0.0.1:18084/r/default/tok1/5/Ep"]
+        );
+    }
+
+    #[test]
+    fn hosted_file_media_opens_m_url_from_the_dialled_host() {
+        // A bare name (the host's --media file): /m/default/tok/name.
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        let mut st = state(1, "held", 0.0, 3);
+        st.media = Some(Media {
+            name: "Ep 1.mkv".to_owned(),
+            ..Media::default()
+        });
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(
+            sink.opened,
+            vec!["http://127.0.0.1:18084/m/default/tok1/Ep%201.mkv"]
+        );
+    }
+
+    #[test]
+    fn ipv6_endpoint_host_is_bracketed_in_built_urls() {
+        let mut c = welcomed();
+        c.set_server_endpoint("::1", 18084);
+        let mut sink = FakePlayer::default();
+        let st = relay_state(1, 7, relay("m2", true), "f.mkv");
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(
+            sink.opened,
+            vec!["http://[::1]:18084/r/default/tok1/7/f.mkv"]
+        );
+    }
+
+    #[test]
+    fn token_rotation_on_rewelcome_rebuilds_the_next_media_url() {
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        let st = relay_state(1, 7, relay("m2", true), "f.mkv");
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(sink.opened.len(), 1);
+
+        // A new member after a drop (token rotates): the media already
+        // open is not reopened…
+        let welcome = ServerMsg::Welcome(WelcomeMessage {
+            token: "tok2".to_owned(),
+            member_id: "m1".to_owned(),
+            instance: "boot1".to_owned(),
+            ..WelcomeMessage::default()
+        });
+        c.on_server_msg(&welcome, t0() + 1_000, &mut sink);
+        let st = relay_state(2, 7, relay("m2", true), "f.mkv");
+        c.on_server_msg(&ServerMsg::State(st), t0() + 2_000, &mut sink);
+        assert_eq!(sink.opened.len(), 1, "same media keeps its player");
+
+        // …but the next media builds its URL with the new token.
+        let st = relay_state(3, 8, relay("m2", true), "g.mkv");
+        c.on_server_msg(&ServerMsg::State(st), t0() + 3_000, &mut sink);
+        assert_eq!(
+            sink.opened[1],
+            "http://127.0.0.1:18084/r/default/tok2/8/g.mkv"
+        );
+    }
+
+    #[test]
+    fn source_gone_mid_play_keeps_playing_and_notes_it() {
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        let st = relay_state(1, 7, relay("m2", true), "f.mkv");
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(sink.opened.len(), 1);
+
+        // Source drops (gone, in its grace): no reopen, no stop — the
+        // buffered bytes keep playing; the status says so.
+        let mut gone = relay("m2", true);
+        gone.source_gone = true;
+        gone.source_gone_since = Some("2026-01-01T12:00:00Z".to_owned());
+        let st = relay_state(2, 7, gone, "f.mkv");
+        c.on_server_msg(&ServerMsg::State(st), t0() + 1_000, &mut sink);
+        assert_eq!(sink.opened.len(), 1, "not reopened");
+        assert_eq!(sink.stops, 0, "not stopped");
+        assert_eq!(c.pending_media_note(), Some(SOURCE_GONE_NOTE));
+
+        // Source back: the note clears, still the same player.
+        let st = relay_state(3, 7, relay("m2", true), "f.mkv");
+        c.on_server_msg(&ServerMsg::State(st), t0() + 2_000, &mut sink);
+        assert_eq!(c.pending_media_note(), None);
+        assert_eq!(sink.opened.len(), 1);
     }
 
     #[test]

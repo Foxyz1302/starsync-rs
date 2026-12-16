@@ -377,6 +377,28 @@ mod tests {
     }
 
     #[test]
+    fn plan_classifies_pages_files_and_edl() {
+        // The default MediaOpener plan (media/mod.rs): page URLs
+        // resolve, media files and EDLs open direct. An own-server
+        // /r/ URL named without an extension still classifies as a
+        // page here — excluding it is the sink's job (set_server).
+        let waker: Waker = Arc::new(|| {});
+        let resolver = YtDlpResolver::missing(waker);
+        use super::super::OpenPlan;
+        assert_eq!(resolver.plan("https://site/watch?v=1"), OpenPlan::Page);
+        assert_eq!(resolver.plan("https://cdn/v.mkv"), OpenPlan::Direct);
+        assert_eq!(
+            resolver.plan("edl://!no_clip;%12%http://h/0/x;!new_stream;!no_clip;%12%http://h/1/x"),
+            OpenPlan::Direct
+        );
+        assert_eq!(
+            resolver.plan("http://127.0.0.1:18084/r/default/tok/7/p"),
+            OpenPlan::Page,
+            "page-shaped until the sink's own-server exclusion"
+        );
+    }
+
+    #[test]
     fn missing_binary_fails_now_with_plain_words() {
         let waker: Waker = Arc::new(|| {});
         let mut resolver = YtDlpResolver::missing(waker);
