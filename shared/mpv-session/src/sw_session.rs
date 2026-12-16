@@ -217,6 +217,7 @@ impl SwSession {
         self.size
     }
 
+    #[allow(dead_code)] // facade exposes has_frame via size()
     pub fn has_frame(&self) -> bool {
         self.size().0 > 0
     }

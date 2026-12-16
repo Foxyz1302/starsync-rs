@@ -437,7 +437,7 @@ impl ExportSession {
     }
 }
 
-impl Drop for Session {
+impl Drop for ExportSession {
     fn drop(&mut self) {
         // Release the surface's frame first (its on_read closure holds
         // an ExportedFrame), then detach: dropping the engine joins
