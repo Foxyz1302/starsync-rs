@@ -1,5 +1,8 @@
 [workspace]
-members = ["core"]
+members = [".", "core", "shared/mpv-session"]
+
+[workspace.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "f1e6c9abc2ff18a69c0dcbe70edd6843c0d2301f" }
 
 [package]
 name = "starsync"
@@ -9,7 +12,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "f1e6c9abc2ff18a69c0dcbe70edd6843c0d2301f" }
+rune.workspace = true
+mpv-session = { path = "shared/mpv-session" }
 
 [profile.dev]
 debug = "line-tables-only"
