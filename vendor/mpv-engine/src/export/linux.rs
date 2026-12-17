@@ -578,6 +578,13 @@ struct GbmAlloc {
     planes: Vec<PlaneLayout>,
 }
 
+// An RGB buffer can carry extra compression metadata planes (AMD DCC).
+// ExportedFrame passes one fd, offset and stride to its consumer. Never
+// publish just plane zero of a layout that needs additional planes.
+fn exportable_layout(modifier: u64, planes: c_int, force_linear: bool) -> bool {
+    planes == 1 && modifier != MODIFIER_INVALID && (!force_linear || modifier == MODIFIER_LINEAR)
+}
+
 /// Preserve native explicit layouts (including NVIDIA scanout tiling).
 /// Retry the entire EGL setup with linear storage if this attempt fails.
 fn create_bo(gbm: *mut GbmDevice, width: u32, height: u32, force_linear: bool) -> Result<GbmAlloc> {
@@ -609,10 +616,7 @@ fn create_bo(gbm: *mut GbmDevice, width: u32, height: u32, force_linear: bool) -
         // only reads its layout.
         let modifier = unsafe { gbm_bo_get_modifier(bo) };
         let plane_count = unsafe { gbm_bo_get_plane_count(bo) };
-        if modifier == MODIFIER_INVALID
-            || !(1..=4).contains(&plane_count)
-            || (force_linear && (modifier != MODIFIER_LINEAR || plane_count != 1))
-        {
+        if !exportable_layout(modifier, plane_count, force_linear) {
             unsafe { gbm_bo_destroy(bo) };
             continue;
         }
@@ -641,7 +645,7 @@ fn create_bo(gbm: *mut GbmDevice, width: u32, height: u32, force_linear: bool) -
 }
 
 /// Export each plane's fd. `gbm_bo_get_fd` is the plane-0 fast path; a
-/// multi-plane bo (not produced by AR24/XR24, but handled defensively)
+/// multi-plane bo (currently filtered by the public export contract)
 /// needs one export per plane.
 fn export_plane_fds(bo: *mut GbmBo, plane_count: usize) -> Result<Vec<OwnedFd>> {
     let mut fds = Vec::with_capacity(plane_count);
@@ -957,8 +961,7 @@ fn gl_proc_address(name: &str) -> *mut c_void {
 /// the Linux wgpu import and the frame's public dmabuf accessors.
 impl SurfaceBuffer {
     pub(crate) fn dma_buf_fd(&self) -> BorrowedFd<'_> {
-        // AR24/XR24 are single-plane formats; the public export contract
-        // exposes plane 0 (and multi-plane bos are not produced by them).
+        // create_bo verified that this layout needs exactly one plane.
         self.planes[0].fd.as_fd()
     }
 
@@ -993,5 +996,24 @@ fn dma_buf_sync(fd: &OwnedFd, flags: u64) {
     let sync = flags;
     unsafe {
         libc::ioctl(fd.as_raw_fd(), DMA_BUF_IOCTL_SYNC, &raw const sync);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_requires_an_explicit_self_contained_plane() {
+        let tiled = 0x0300_0000_004f_e014;
+        assert!(exportable_layout(tiled, 1, false));
+        assert!(!exportable_layout(tiled, 1, true));
+        assert!(!exportable_layout(0x0200_0000_0056_bb03, 2, false));
+        for linear in [false, true] {
+            assert!(!exportable_layout(MODIFIER_INVALID, 1, linear));
+            assert!(!exportable_layout(MODIFIER_LINEAR, 0, linear));
+            assert!(!exportable_layout(MODIFIER_LINEAR, 2, linear));
+            assert!(exportable_layout(MODIFIER_LINEAR, 1, linear));
+        }
     }
 }
