@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Package the Windows release: dist/starsync-<version>-windows-x64.zip
 # (or .tar.gz when zip is unavailable) containing one top-level folder
-# with starsync-rs.exe, libmpv-2.dll and packaging notes. See scripts/sign-update.py for separate signed release assets.
+# with starsync-rs.exe, starsync-server.exe, libmpv-2.dll, update.bat,
+# third-party licenses and packaging notes. See scripts/sign-update.py for
+# separate signed release assets.
 #
 # Usage: scripts/package-windows.sh [--stage-only] [--skip-build]
-#   --stage-only   assemble the package from a prebuilt exe + DLL
+#   --stage-only   assemble the package from prebuilt exes + DLL
 #                  (no cargo invocation; used to verify staging)
-#   --skip-build   reuse the existing release exe for $TARGET
+#   --skip-build   reuse the existing release exes for $TARGET
 #
 # Toolchain (TARGET env, default by host):
 #   - On a Windows host (MSYS2/MINGW/Cygwin shell): x86_64-pc-windows-msvc.
@@ -26,7 +28,11 @@
 # in its packages. The script verifies presence and name and
 # prints this note; it cannot verify the build flags from the DLL.
 # MPV_LICENSE_PATH (optional) copies the DLL's license text in as
-# libmpv-licenses.txt.
+# libmpv-licenses.txt and includes it in THIRD_PARTY_LICENSES.txt.
+#
+# Both exes are stamped with VERSION: starsync-rs reads
+# STARSYNC_RELEASE_VERSION, the dedicated server (server-core) reads
+# APP_VERSION, so the build sets both.
 #
 # The build goes through scripts/cargo.sh (OOM guardrails: -j2,
 # shared on-disk target, MemoryMax scope).
@@ -82,16 +88,22 @@ if command -v file >/dev/null 2>&1; then
 fi
 export MPV_LIBRARY_DIR="${MPV_LIBRARY_DIR:-$(dirname "$MPV_DLL_PATH")}"
 
-# --- exe ---
+# --- exes ---
 TARGET_DIR="${CARGO_TARGET_DIR:-/home/foxyz/Projects/Apps/starsync/target}"
 EXE="$TARGET_DIR/$TARGET/release/starsync-rs.exe"
+SERVER_EXE="$TARGET_DIR/$TARGET/release/starsync-server.exe"
 if [[ "$STAGE_ONLY" != "1" && "$SKIP_BUILD" != "1" ]]; then
-  STARSYNC_RELEASE_VERSION="$VERSION" "$ROOT/scripts/cargo.sh" build --release --target "$TARGET" -p "$NAME"
+  STARSYNC_RELEASE_VERSION="$VERSION" APP_VERSION="$VERSION" \
+    "$ROOT/scripts/cargo.sh" build --release --target "$TARGET" -p starsync -p starsync-server
 fi
 if [[ ! -f "$EXE" && -f "$ROOT/target/$TARGET/release/starsync-rs.exe" ]]; then
   EXE="$ROOT/target/$TARGET/release/starsync-rs.exe"
 fi
+if [[ ! -f "$SERVER_EXE" && -f "$ROOT/target/$TARGET/release/starsync-server.exe" ]]; then
+  SERVER_EXE="$ROOT/target/$TARGET/release/starsync-server.exe"
+fi
 [[ -f "$EXE" ]] || { echo "error: release exe missing (build first): $EXE" >&2; exit 1; }
+[[ -f "$SERVER_EXE" ]] || { echo "error: release server exe missing (build first): $SERVER_EXE" >&2; exit 1; }
 
 FOLDER="$NAME-$VERSION-windows-$ARCH"
 DIST="$ROOT/dist"
@@ -101,11 +113,20 @@ rm -rf "$STAGE_ROOT"
 mkdir -p "$STAGE" "$DIST"
 
 install -m 755 "$EXE" "$STAGE/starsync-rs.exe"
+install -m 755 "$SERVER_EXE" "$STAGE/starsync-server.exe"
 install -m 644 "$MPV_DLL_PATH" "$STAGE/libmpv-2.dll"
+install -m 644 "$ROOT/packaging/windows/update.bat" "$STAGE/update.bat"
+install -m 644 "$ROOT/packaging/update.py" "$STAGE/update.py"
 install -m 644 "$ROOT/packaging/windows/README.packaging.txt" "$STAGE/README.packaging.txt"
 if [[ -n "${MPV_LICENSE_PATH:-}" ]]; then
   [[ -f "$MPV_LICENSE_PATH" ]] || { echo "error: MPV_LICENSE_PATH not found: $MPV_LICENSE_PATH" >&2; exit 1; }
   install -m 644 "$MPV_LICENSE_PATH" "$STAGE/libmpv-licenses.txt"
+  python3 "$ROOT/scripts/third-party-licenses.py" windows "$STAGE/THIRD_PARTY_LICENSES.txt" \
+    --root "$ROOT" --target "$TARGET" --libmpv-licenses "$MPV_LICENSE_PATH"
+else
+  echo "warning: MPV_LICENSE_PATH not set; THIRD_PARTY_LICENSES.txt has no libmpv license text" >&2
+  python3 "$ROOT/scripts/third-party-licenses.py" windows "$STAGE/THIRD_PARTY_LICENSES.txt" \
+    --root "$ROOT" --target "$TARGET"
 fi
 if [[ -f "$ROOT/LICENSE" ]]; then
   install -m 644 "$ROOT/LICENSE" "$STAGE/LICENSE"

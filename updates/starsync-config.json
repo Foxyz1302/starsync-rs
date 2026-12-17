@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "serial": 1,
+  "configUrls": [
+    "https://raw.githubusercontent.com/Foxyz1302/starsync-rs/main/updates/starsync-config.json"
+  ],
+  "updates": {
+    "stable": [
+      "https://raw.githubusercontent.com/Foxyz1302/starsync-rs/main/updates/manifest.json"
+    ],
+    "dev": [
+      "https://raw.githubusercontent.com/Foxyz1302/starsync-rs/main/updates/manifest-dev.json"
+    ]
+  }
+}
