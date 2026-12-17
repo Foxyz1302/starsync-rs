@@ -67,11 +67,20 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
                 el().w_full().h_full().center().child(text("loading…").font(type_::LABEL).color(t.text_secondary))
             }
         }
-        _ => el().w_full().h_full().center().child(
-            text(if s.local_play.is_some() { "loading…" } else { "nothing playing" })
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-        ),
+        _ => match s.now_playing() {
+            Some(now) => crate::view::session::start_backdrop(
+                s,
+                &now.banner_hash,
+                &now.poster_hash,
+                "mini-backdrop",
+                w.min(h) * 1.2,
+            ),
+            None => el().w_full().h_full().center().child(
+                text(if s.local_play.is_some() { "loading…" } else { "nothing playing" })
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            ),
+        },
     };
 
     let title = s
@@ -89,12 +98,18 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
         starsync_core::format_clock(dur)
     );
     let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let cached_frac = if dur > 0.0 {
+        ((pos + s.buffered.max(0.0)) / dur).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    }
+    .max(frac);
 
     let is_out = s.self_is_out();
     let mut out_el: Option<El> = None;
-    let mut overlay = col().w_full().h_full().px(12.0).pt(6.0).pb(2.0).group_opacity(0.0, 1.0);
+    let mut overlay = col().key("mini-overlay").w_full().h_full().group_opacity(0.0, 1.0);
     overlay = overlay.child(
-        row().items_start().gap(4.0)
+        row().w_full().pl(12.0).pr(6.0).pt(6.0).items_start().gap(4.0)
             .child(
                 text(title)
                     .key("mini-title")
@@ -133,7 +148,7 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
         }
     }
     overlay = overlay.child(
-        row().items_center().gap(8.0)
+        row().w_full().pl(8.0).pr(12.0).pb(2.0).items_center().gap(8.0)
             .child(
                 mini_button(
                     "mini-play",
@@ -161,9 +176,12 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
                     .color(Color::WHITE.alpha(0.7)),
             ),
     );
-    // The seek line (Dart `_MiniSeekBar`): drag to seek for everyone.
+    // The seek line (Dart `_MiniSeekBar`): a 4 px bar at the bottom
+    // edge while hovered (8 pt padding above it in Flutter; the 16 pt
+    // drag box keeps a generous hit area), with the cached part and
+    // track shown; drag to seek for everyone.
     overlay = overlay.child(
-        el().key("mini-seek")
+        row().key("mini-seek")
             .role("slider")
             .label("Seek".to_owned())
             .range_value(pos, 0.0, dur.max(0.01))
@@ -172,7 +190,7 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
             .cursor(rune::Cursor::Pointer)
             .w_full()
             .h(16.0)
-            .items_center()
+            .items_end()
             .on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
                 if drag.w > 0.0 && s.effective_duration() > 0.0 {
                     let target = f64::from((drag.x / drag.w).clamp(0.0, 1.0)) * s.effective_duration();
@@ -180,13 +198,21 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
                 }
             })
             .child(
-                row().w_full().h(3.0).radius(2.0).fill(Color::WHITE.alpha(0.3)).a11y_hidden()
+                row().key("mini-seek-track").w_full().h(4.0).fill(Color::WHITE.alpha(0.18)).a11y_hidden()
                     .child(el().grow(frac.max(0.0001)).h_full().fill(primary(dark)))
-                    .child(el().grow((1.0 - frac).max(0.0001)).h_full()),
+                    .child(
+                        el().grow((cached_frac - frac).max(0.0001)).h_full()
+                            .fill(Color::WHITE.alpha(0.3)),
+                    )
+                    .child(el().grow((1.0 - cached_frac).max(0.0001)).h_full()),
             ),
     );
 
-    let thin_bar = row().absolute(0.0, (h - 3.0).max(0.0)).w(w).h(3.0).a11y_hidden()
+    let thin_bar = row().key("mini-thin-bar")
+        .absolute(0.0, (h - 3.0).max(0.0)).w(w).h(3.0)
+        .group_opacity(1.0, 0.0)
+        .group_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+        .a11y_hidden()
         .child(el().w((w * frac).max(0.001)).h_full().fill(primary(dark)))
         .child(el().grow(1.0).h_full().fill(Color::WHITE.alpha(0.18)));
     let mut root = el().key("mini-player")

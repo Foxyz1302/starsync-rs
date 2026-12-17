@@ -2420,6 +2420,96 @@ fn end_card(s: &State, dark: bool) -> Option<El> {
     Some(card.transition(Transition::opacity()).transition_motion(ease_tween(0.32), ease_tween(0.32)))
 }
 
+/// Dart `StartCard` backdrop stack: dark base; the banner cover-fit at
+/// full opacity, else the poster at half opacity (pin has no image
+/// blur, so the cover shows flat — flagged), else the soft radial
+/// fallback; then the vertical bottom scrim and left title scrim.
+pub(crate) fn start_backdrop(
+    s: &State,
+    banner_hash: &str,
+    poster_hash: &str,
+    key: &str,
+    radial_radius: f32,
+) -> El {
+    let banner = (!banner_hash.is_empty())
+        .then(|| s.art_image(banner_hash))
+        .flatten();
+    let poster = (!poster_hash.is_empty())
+        .then(|| s.art_image(poster_hash))
+        .flatten();
+    let mut layer = el().key(key)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(Color::srgba(0x0C0D11FF));
+    if let Some(image) = banner {
+        layer = layer.child(
+            el().key(format!("{key}-img"))
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .child(
+                    el().w_full().h_full()
+                        .pixels_fit(image.pixels(), SurfaceFit::Fill)
+                        .a11y_hidden(),
+                )
+                .a11y_hidden(),
+        );
+    } else if let Some(image) = poster {
+        layer = layer.child(
+            el().key(format!("{key}-img"))
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .opacity(0.5)
+                .child(
+                    el().w_full().h_full()
+                        .pixels_fit(image.pixels(), SurfaceFit::Fill)
+                        .a11y_hidden(),
+                )
+                .a11y_hidden(),
+        );
+    } else {
+        // Flutter RadialGradient center Alignment(-0.7, 0.5) radius
+        // 1.2: normalized centre [0.15, 0.75], radius shortest-side*1.2.
+        layer = layer.radial_gradient(
+            [0.15, 0.75],
+            radial_radius.max(1.0),
+            [
+                (0.0, Color::srgba(0x23262EFF)),
+                (1.0, Color::srgba(0x0C0D11FF)),
+            ],
+        );
+    }
+    layer
+        .child(
+            el().key(format!("{key}-vgrad"))
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .linear_gradient(
+                    std::f32::consts::PI,
+                    [
+                        (0.0, Color::BLACK.alpha(0.33)),
+                        (0.35, Color::BLACK.alpha(0.13)),
+                        (1.0, Color::BLACK.alpha(0.9)),
+                    ],
+                )
+                .a11y_hidden(),
+        )
+        .child(
+            el().key(format!("{key}-hgrad"))
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .linear_gradient(
+                    std::f32::consts::FRAC_PI_2,
+                    [(0.0, Color::BLACK.alpha(0.6)), (0.65, Color::TRANSPARENT)],
+                )
+                .a11y_hidden(),
+        )
+}
+
 fn start_card(s: &State) -> Option<El> {
     if !s.start_card_showing() {
         return None;
@@ -2435,7 +2525,7 @@ fn start_card(s: &State) -> Option<El> {
         (vh * 0.05).clamp(22.0, 44.0)
     };
     let cover_w = (vh * 0.26).clamp(84.0, 240.0) / 1.5;
-    let mut bottom_row = row().items_end();
+    let mut bottom_row = row().w_full().items_end();
     // Dart: a thumbnail already fills the card as the banner —
     // no separate cover then (start_banner.dart:87).
     if !small && !now.thumbnail {
@@ -2443,20 +2533,22 @@ fn start_card(s: &State) -> Option<El> {
             .child(cover_el(s, cover_w, cover_w * 1.5, 8.0, "start-card-cover"))
             .child(el().w(24.0));
     }
-    let mut texts = col().min_w(0.0);
+    let mut texts = col().grow(1.0).min_w(0.0);
     texts = texts.child(
         text(now.title.clone())
             .key("start-card-title")
             .font(TextStyle::new(title_size, 800.0))
             .color(WHITE)
             .wrap()
+            .max_lines(2)
             .min_w(0.0),
     );
-    if let Some(ep) = &now.episode {
+    if let Some(ep) = now.episode.as_ref().filter(|ep| !ep.is_empty()) {
         texts = texts
             .child(el().h(6.0))
             .child(
                 text(ep.clone())
+                    .key("start-card-episode")
                     .truncate()
                     .font(TextStyle::new(title_size * 0.42, 400.0))
                     .color(dim())
@@ -2464,45 +2556,17 @@ fn start_card(s: &State) -> Option<El> {
             );
     }
     bottom_row = bottom_row.child(texts);
-    // Backdrop (Dart start_banner.dart: its banner cover-fit,
-    // else a blurred cover at half opacity — pin has no image
-    // blur, so the cover shows flat at 0.5 opacity: flagged).
-    let backdrop = if !now.banner_hash.is_empty() {
-        s.art_image(&now.banner_hash).cloned().map(|img| (img, 1.0f32))
-    } else if !now.poster_hash.is_empty() {
-        s.art_image(&now.poster_hash).cloned().map(|img| (img, 0.5f32))
-    } else {
-        None
-    };
-    let mut card = el().key("start-banner")
+    let card = el().key("start-banner")
         .w_full()
         .h_full()
-        .fill(Color::srgba(0x0C0D11FF));
-    if let Some((image, opacity)) = backdrop {
-        card = card.child(
-            el().key("start-card-backdrop")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .opacity(opacity)
-                .child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden())
-                .a11y_hidden(),
-        );
-    }
-    card = card.child(
-        el().absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .linear_gradient(
-                std::f32::consts::PI,
-                [
-                    (0.0, Color::BLACK.alpha(0.33)),
-                    (0.35, Color::BLACK.alpha(0.13)),
-                    (1.0, Color::BLACK.alpha(0.9)),
-                ],
-            )
-            .a11y_hidden(),
-    );
+        .fill(Color::srgba(0x0C0D11FF))
+        .child(start_backdrop(
+            s,
+            &now.banner_hash,
+            &now.poster_hash,
+            "start-card-backdrop",
+            vw.min(vh) * 1.2,
+        ));
     Some(
         card.child(
                 col().w_full().h_full()
