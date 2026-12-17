@@ -234,6 +234,8 @@ pub struct Coordinator {
     /// Media id a pending note was set for.
     pending_media_id: Option<i64>,
     own_presence: Presence,
+    // Server-confirmed standing, independent of optimistic Join/Out.
+    playback_unloaded: bool,
     was_play_allowed: bool,
     last_event_id: i64,
     chat_lines: Vec<ChatNotice>,
@@ -382,6 +384,7 @@ impl Coordinator {
             opened_media_id: None,
             pending_media_id: None,
             own_presence: Presence::In,
+            playback_unloaded: false,
             was_play_allowed: false,
             last_event_id: -1,
             chat_lines: Vec::new(),
@@ -499,6 +502,46 @@ impl Coordinator {
 
     pub fn notices(&self) -> &[String] {
         &self.notices
+    }
+
+    pub(crate) fn playback_unloaded(&self) -> bool {
+        self.playback_unloaded
+    }
+
+    /// Release the viewer only. The relay source and the room connection
+    /// have independent lifetimes. A fresh diff on re-entry follows the
+    /// latest broadcast even when media and event numbers never changed.
+    fn unload_viewer(&mut self, sink: &mut dyn PlayerSink) {
+        if self.opened_media_id.take().is_some() {
+            // Cancels late page/Jellyfin opens and finalizes progress
+            // before the real backend drops its mpv session.
+            sink.stop();
+        }
+        self.diff.reset();
+        self.was_play_allowed = false;
+        self.seek_gate.reset();
+        self.seek_retry.clear();
+        self.pending_resume = None;
+        self.pending_media_id = None;
+        self.pending_media_note = None;
+        self.jf_current = None;
+        self.jf_blocked_sig = None;
+        self.last_jf_tick_at = None;
+        self.live_for = -1;
+        self.live_event_seen = -1;
+        self.live_reload_at = None;
+        self.live_reopen = None;
+        self.live_loading = false;
+        self.live_loading_since = None;
+        self.live_back_at_live_until = None;
+        self.live_seek_target = None;
+        self.live_seek_next = None;
+        self.live_seek_sent_at = None;
+        self.live_start = None;
+        self.live_window = starsync_core::LiveWindow::new();
+        self.growing = false;
+        self.lengths.clear();
+        self.lengths_for = -1;
     }
 
     /// The merged activity log (chat + feed, oldest first) the chat
@@ -827,6 +870,11 @@ impl Coordinator {
             .find(|m| m.id == self.own_member_id && !self.own_member_id.is_empty())
         {
             self.own_presence = me.presence_parsed();
+            let away = self.own_presence.is_out();
+            if away && !self.playback_unloaded {
+                self.unload_viewer(sink);
+            }
+            self.playback_unloaded = away;
         }
 
         // Live resume note + per-media live tracking reset (Dart
@@ -940,6 +988,13 @@ impl Coordinator {
                     if self.serving_media_id.take().is_some() {
                         self.source_actions.push(SourceAction::Stop);
                     }
+                }
+                // Keep source planning above this gate. People watching
+                // our upload still need it when this viewer sits out.
+                if self.playback_unloaded {
+                    self.jf_current = None;
+                    self.last_state = Some(state.clone());
+                    return queue_out;
                 }
                 let is_opened = self.opened_media_id == Some(state.media_id);
                 // Own-account Jellyfin goes through the sink's
@@ -1104,6 +1159,10 @@ impl Coordinator {
             }
         }
 
+        if self.playback_unloaded {
+            self.last_state = Some(state.clone());
+            return queue_out;
+        }
         self.seek_gate.observe(state, &self.own_member_id.clone());
 
         // A live stream: no diff; the player plays or pauses with the
@@ -1643,7 +1702,7 @@ impl Coordinator {
         let Some(state) = self.last_state.clone() else {
             return Vec::new();
         };
-        if !is_live_state(&state) || state.transport == "finished" {
+        if self.playback_unloaded || !is_live_state(&state) || state.transport == "finished" {
             return Vec::new();
         }
         let server_now = self.clock.server_now(now_ms);
@@ -1743,7 +1802,7 @@ impl Coordinator {
         let Some(state) = self.last_state.clone() else {
             return Vec::new();
         };
-        if !is_live_state(&state) || state.transport == "finished" {
+        if self.playback_unloaded || !is_live_state(&state) || state.transport == "finished" {
             return Vec::new();
         }
         let top = starsync_core::live_top_of(&state, self.clock.server_now(now_ms));
@@ -2380,7 +2439,7 @@ impl Coordinator {
     /// `_noteLiveResume`, session_coordinator.dart:1012-1020).
     fn note_live_resume(&mut self, before: Option<&StateBroadcast>, state: &StateBroadcast, now_ms: i64) {
         let Some(before) = before else { return };
-        if !is_live_state(state) || before.media_id != state.media_id {
+        if self.playback_unloaded || !is_live_state(state) || before.media_id != state.media_id {
             return;
         }
         if before.transport != "held" || before.position <= 0.0 || state.transport != "playing" {
@@ -3978,6 +4037,124 @@ mod tests {
         st.media = Some(url_media());
         c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
         assert_eq!(c.user_play_pause(t0()), vec![ClientMsg::Pause]);
+    }
+
+    mod sit_out_cases {
+        use super::*;
+
+        fn broadcast(
+            c: &mut Coordinator,
+            sink: &mut FakePlayer,
+            st: &StateBroadcast,
+            presence: &str,
+            ms: i64,
+        ) {
+            let mut st = st.clone();
+            st.members[0].presence = presence.into();
+            c.on_server_msg(&ServerMsg::State(st), t0() + ms, sink);
+        }
+        #[test]
+        fn release_once_cancel_scrub_and_follow_same_event_on_return() {
+            for away in ["out", "afk"] {
+                let mut c = welcomed();
+                let mut sink = FakePlayer::default();
+                let mut st = state(3, "playing", 10., 7);
+                st.media = Some(url_media());
+                broadcast(&mut c, &mut sink, &st, "in", 0);
+                c.user_seek(90., t0() + 5, &mut sink);
+                broadcast(&mut c, &mut sink, &st, away, 10);
+                broadcast(&mut c, &mut sink, &st, away, 20);
+                assert_eq!(sink.stops, 1);
+                assert_eq!(sink.opened.len(), 1);
+                let out = c.tick(t0() + 1500, &mut sink);
+                assert!(!out.iter().any(|m| matches!(m, ClientMsg::Seek(_))));
+                let report = report_of(&out).unwrap();
+                assert_eq!(
+                    (report.media_id, report.buffered, report.position),
+                    (Some(0), 0., 0.)
+                );
+                c.join_self();
+                c.tick(t0() + 1700, &mut sink);
+                assert_eq!(sink.opened.len(), 1);
+                broadcast(&mut c, &mut sink, &st, "in", 2000);
+                assert_eq!(sink.opened.len(), 2);
+                assert_eq!(sink.position_v, 12.);
+                assert!(sink.playing);
+            }
+        }
+        #[test]
+        fn brb_keeps_player_and_out_skips_intermediate_swaps() {
+            let mut c = welcomed();
+            c.set_jellyfin_servers(vec!["s".into()]);
+            let mut sink = FakePlayer::default();
+            let old = jellyfin_state(2, 1, "s", "first");
+            broadcast(&mut c, &mut sink, &old, "in", 0);
+            broadcast(&mut c, &mut sink, &old, "brb", 1);
+            assert_eq!(sink.stops, 0);
+            broadcast(&mut c, &mut sink, &old, "out", 2);
+            broadcast(
+                &mut c,
+                &mut sink,
+                &jellyfin_state(3, 2, "s", "skipped"),
+                "out",
+                3,
+            );
+            let mut current = jellyfin_state(4, 3, "s", "next");
+            current.position = 105.;
+            broadcast(&mut c, &mut sink, &current, "out", 4);
+            c.tick(t0() + 1500, &mut sink);
+            assert!(sink.jf_ticks.is_empty());
+            assert_eq!(sink.jf_opens.len(), 1);
+            broadcast(&mut c, &mut sink, &current, "in", 2000);
+            assert_eq!(sink.jf_opens.len(), 2);
+            assert_eq!(sink.jf_opens[1].item_id, "next");
+            assert_eq!(sink.position_v, 105.);
+            assert!(!sink.playing);
+        }
+        #[test]
+        fn relay_keeps_feeding_while_away_until_room_switches() {
+            let mut c = welcomed();
+            let mut sink = FakePlayer::default();
+            c.swap_file("/private/a", "a", 100);
+            let st = relay_state(1, 1, relay("m1", true), "a");
+            broadcast(&mut c, &mut sink, &st, "in", 0);
+            assert!(matches!(
+                c.take_source_actions().as_slice(),
+                [SourceAction::Start { .. }]
+            ));
+            broadcast(&mut c, &mut sink, &st, "out", 1);
+            assert_eq!(sink.stops, 1);
+            assert!(c.take_source_actions().is_empty());
+            broadcast(&mut c, &mut sink, &st, "in", 2);
+            assert_eq!(sink.opened, ["/private/a", "/private/a"]);
+            assert!(c.take_source_actions().is_empty());
+            let next = relay_state(2, 2, relay("m2", true), "b");
+            broadcast(&mut c, &mut sink, &next, "out", 3);
+            assert_eq!(c.take_source_actions(), [SourceAction::Stop]);
+            assert_eq!(sink.opened.len(), 2);
+        }
+        #[test]
+        fn live_seek_is_cancelled_and_return_reads_a_fresh_stream_start() {
+            let mut c = welcomed();
+            let mut sink = live_sink();
+            let mut st = live_state(1, "playing", 1010., 1000., 10.);
+            broadcast(&mut c, &mut sink, &st, "in", 0);
+            c.seek_live(1004., t0() + 5, &mut sink);
+            c.seek_live(1003., t0() + 6, &mut sink);
+            broadcast(&mut c, &mut sink, &st, "out", 7);
+            assert!(c.go_live(t0() + 10, &mut sink).is_empty());
+            assert!(c.seek_live(1008., t0() + 11, &mut sink).is_empty());
+            assert!(
+                !c.tick(t0() + 1200, &mut sink)
+                    .iter()
+                    .any(|m| matches!(m, ClientMsg::Seek(_)))
+            );
+            sink.stream_start_v = Some(2000.);
+            st.position = 2010.;
+            broadcast(&mut c, &mut sink, &st, "in", 2000);
+            assert_eq!(sink.opened.len(), 2);
+            assert_eq!(c.live_start, Some(2000.));
+        }
     }
 
     #[test]

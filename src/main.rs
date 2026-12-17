@@ -550,6 +550,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let sub_pos_now = s.current_sub_pos();
         let mut notice_events: Vec<state::notify::NoticeEvent> = Vec::new();
         let drain_changed;
+        let mut viewer_unloaded = false;
         {
             // Disjoint field borrows: the sink holds the opener while
             // the connection/coordinator borrow their own fields.
@@ -602,7 +603,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 let intents = conn.on_event(event, now);
                 apply_intents(conn, &mut **link, intents);
+                let was_unloaded = coord.playback_unloaded();
                 let msgs = coord.on_link_event(event, now, &mut sink);
+                viewer_unloaded |= !was_unloaded && coord.playback_unloaded();
                 out_msgs.extend(msgs);
             }
             let tick_intents = conn.tick(now, link.is_open());
@@ -633,6 +636,24 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             s.chat_count = coord.chat_lines().len();
             notice_events.extend(coord.take_notice_events());
+        }
+        if viewer_unloaded {
+            // The out card reads the room clock. Clear samples belonging
+            // to the released player before showing any replacement.
+            s.paused = true;
+            s.position = 0.0;
+            s.duration = 0.0;
+            s.buffered = 0.0;
+            s.last_sample = 0.0;
+            s.cached_ranges = Default::default();
+            s.scrub_pos = None;
+            s.timeline_hover = None;
+            s.tracks.clear();
+            s.chapters.clear();
+            s.hwdec.clear();
+            s.ao.clear();
+            s.modifier = None;
+            s.close_player_overlays();
         }
         // The notifier: feed/chat/nudge events through the policy
         // (toasts + sounds, gated by the notice/sound settings),
@@ -5200,6 +5221,36 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires FFmpeg and software mpv"]
+    fn sit_out_releases_real_session_on_room_echo() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("playing.mkv");
+        assert!(std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "color=size=64x64:duration=10", "-c:v", "ffv1"])
+            .arg(&clip).status().unwrap().success());
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let mut player = mpv_session::Session::open_sw(
+            clip.to_string_lossy().into_owned(), Vec::new(), (64, 64),
+            std::sync::Arc::new(|| {}), mpv_session::SessionOptions::silent(),
+        ).unwrap();
+        player.play();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while player.position().unwrap_or_default() < 0.1 {
+            player.poll();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        rt.state.session = Some(player);
+        let mut room = rt.state.sync.as_ref().unwrap().coord.last_state().unwrap().clone();
+        room.members[0].presence = "out".into();
+        rec.push(sync::link::LinkEvent::Frame(starsync_core::ServerMsg::State(room)));
+        frames(&mut rt, 3);
+        assert!(rt.state.session.is_none());
+        assert!(rt.find("out-join").is_some());
+    }
+
+    #[test]
     fn out_scrim_and_card_mount_in_player_and_join_fires() {
         use starsync_core::{ClientMsg, Presence, PresenceIntent};
         let rec = RecordingLink::default();
@@ -5211,7 +5262,13 @@ mod tests {
             let msgs = side.coord.set_out_self(None);
             s.send_msgs(msgs);
         });
+        let mut room = rt.state.sync.as_ref().unwrap().coord.last_state().unwrap().clone();
+        room.members[0].presence = "out".into();
+        rt.state.buffered = 12.0;
+        rec.push(sync::link::LinkEvent::Frame(starsync_core::ServerMsg::State(room)));
         frames(&mut rt, 4);
+        assert_eq!((rt.state.duration, rt.state.position, rt.state.buffered), (0.0, 0.0, 0.0));
+        assert!(rt.state.paused);
         assert!(rt.find("out-scrim").is_some(), "out scrim mounted");
         assert!(rt.find("out-card").is_some(), "out card mounted");
         assert!(rt.find("out-title").is_some(), "You're out title");
