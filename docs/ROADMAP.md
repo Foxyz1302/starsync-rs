@@ -49,9 +49,10 @@ being re-told.
 
 ## In flight
 
-- None. Queue exhausted except Android (item 11, gated on upstream
-  blank-render issue #8604 + owner go-ahead) and the owner gates
-  below.
+- **Handover state: `docs/notes/2026-12-17-handover.md`** — read it
+  first in a fresh session. Summary: lib2 verification run in
+  flight, then merge it; friend PRs #8–#13 open (#9 rebasing by
+  friend); Android gated.
 
 ## Queue (in order)
 
