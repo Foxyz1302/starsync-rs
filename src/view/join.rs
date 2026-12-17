@@ -276,7 +276,7 @@ pub(crate) fn join_card(s: &State, t: &tok::Theme, dark: bool) -> El {
             .fill(t.control_track)
             .child(text(error).font(type_::LABEL).color(t.text));
         if refused {
-            box_el = box_el.child(
+            let mut actions = row().gap(6.0).items_center().child(
                 el().key("join-retry")
                     .role("button")
                     .label("Retry".to_owned())
@@ -290,6 +290,27 @@ pub(crate) fn join_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .on_press(State::retry_connect)
                     .child(text("Retry").font(type_::LABEL).color(t.text)),
             );
+            if s.join_update_offer() {
+                actions = actions.child(
+                    el().key("join-update")
+                        .role("button")
+                        .label("Check for the update".to_owned())
+                        .focusable(true)
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(8.0)
+                        .fill(t.card)
+                        .cursor(rune::Cursor::Pointer)
+                        .hover(ix::HOVER)
+                        .on_press(|s: &mut State, _tx: &mut rune::Tx| s.check_updates())
+                        .child(
+                            row().gap(4.0).items_center()
+                                .child(icon_text(glyphs::CLOUD_DOWNLOAD, 14.0, t.text))
+                                .child(text("Check for the update").font(type_::LABEL).color(t.text)),
+                        ),
+                );
+            }
+            box_el = box_el.child(actions);
         }
         card = card.child(box_el);
     }

@@ -695,27 +695,61 @@ fn hwdec_row(s: &State, t: &tok::Theme, _dark: bool) -> El {
 
 // -- Updates page ------------------------------------------------------
 
+fn segment_button(key: &str, label: &str, selected: bool, t: &tok::Theme, dark: bool, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    el().key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .a11y_selected(selected)
+        .focusable(true)
+        .px(12.0)
+        .py(6.0)
+        .radius(8.0)
+        .fill(if selected { primary(dark).alpha(0.28) } else { Color::TRANSPARENT })
+        .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
+        .on_press(press)
+        .child(
+            text(label.to_owned())
+                .font(type_::LABEL)
+                .color(if selected { t.text } else { t.text_secondary }),
+        )
+}
+
 fn updates_page(s: &State, t: &tok::Theme, dark: bool) -> El {
     let channel = s.settings.update_channel.as_str();
     let channel_label = if channel == "dev" { "Dev" } else { "Stable" };
     let channel_help = format!(
         "On {channel_label}, running {}. {}",
-        crate::sync::APP_VERSION,
+        s.updater.current_version(),
         if channel == "dev" {
             "Test builds and releases, whichever is newer; stays on Dev after a release"
         } else {
             "Releases only"
         }
     );
+    let segmented = row().key("update-channel").gap(2.0).items_center().px(2.0).py(2.0)
+        .radius(10.0).fill(t.control_track)
+        .child(segment_button(
+            "update-channel-stable",
+            "Stable",
+            channel != "dev",
+            t,
+            dark,
+            |s: &mut State, _tx: &mut Tx| s.choose_update_channel("stable"),
+        ))
+        .child(segment_button(
+            "update-channel-dev",
+            "Dev",
+            channel == "dev",
+            t,
+            dark,
+            |s: &mut State, _tx: &mut Tx| s.choose_update_channel("dev"),
+        ));
     let mut more = col().w_full();
     more = more.child(setting_row(
         "Update channel",
         Some(&channel_help),
-        select_control("update-channel", channel_label, t, |s: &mut State, _tx: &mut Tx| {
-            let next = if s.settings.update_channel == "dev" { "stable" } else { "dev" };
-            s.updater.reset();
-            s.settings.set_update_channel(next);
-        }),
+        segmented,
         None,
         t,
     ));
@@ -739,33 +773,73 @@ fn updates_page(s: &State, t: &tok::Theme, dark: bool) -> El {
     }
     more = more.child(setting_row(
         "Config address",
-        Some("Optional HTTPS address for a signed list of update mirrors. Leave empty to use the official feed."),
+        Some("A mirror of where Starsync finds its updates, tried first. What it serves must still be signed by Starsync's developer. Leave empty if unsure"),
         el().a11y_hidden(),
         Some(config_col),
         t,
     ));
+
     let updater = &s.updater;
-    let status = if updater.message.is_empty() {
-        format!("Starsync RS {} · {channel_label}", crate::sync::APP_VERSION)
-    } else {
-        updater.message.clone()
-    };
-    let mut body = col().w_full().gap(12.0)
-        .child(text(status).key("update-status").font(type_::BODY).color(t.text).w_full().wrap());
-    if !updater.busy() && !updater.installed {
-        let mut actions = row().gap(8.0).items_center();
-        if let Some(label) = updater.offer_label() {
-            actions = actions.child(action_button("updates-install", &label, true, t, dark,
-                |s, _| s.install_update()));
-        }
-        body = body.child(actions.child(action_button("updates-check-now", "Check now", false, t, dark,
-            |s, _| s.check_updates())));
+    let checking = updater.checking();
+    let status = updater.status_line();
+    let mut actions = row().w_full().gap(8.0).items_center();
+    actions = actions.child(
+        text(status)
+            .key("update-status")
+            .font(type_::BODY)
+            .color(t.text_secondary)
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap(),
+    );
+    if updater.status.phase != crate::update::UpdatePhase::Idle
+        && updater.status.manifest.is_some()
+    {
+        actions = actions.child(
+            el().key("updates-show")
+                .role("button")
+                .label("Show update".to_owned())
+                .focusable(true)
+                .px(12.0)
+                .py(7.0)
+                .radius(8.0)
+                .fill(primary(dark).alpha(0.18))
+                .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
+                .on_press(|s: &mut State, _tx: &mut Tx| s.open_update_dialog())
+                .child(text("Show update").font(type_::LABEL).color(t.text)),
+        );
     }
-    if !updater.installed && !updater.installing {
-        body = body.child(muted_text(
-            "Checks run on request. Installing replaces the executable after signature and checksum verification. Restart when convenient.", t,
-        )).child(fold(s, "updates-more", "More", t, more));
-    }
+    actions = actions.child(
+        el().key("updates-check-now")
+            .role("button")
+            .label("Check now".to_owned())
+            .focusable(true)
+            .px(12.0)
+            .py(7.0)
+            .radius(8.0)
+            .fill(t.control_track)
+            .cursor(if checking { rune::Cursor::Default } else { rune::Cursor::Pointer })
+            .hover(ix::HOVER)
+            .on_press(|s: &mut State, _tx: &mut Tx| {
+                if !s.updater.checking() {
+                    s.check_now_update();
+                }
+            })
+            .child(
+                text("Check now")
+                    .font(type_::LABEL)
+                    .color(if checking { t.text_secondary } else { t.text }),
+            ),
+    );
+    let body = col().w_full().gap(4.0)
+        .child(actions)
+        .child(text("Checked when the app opens and every few hours; nothing installs without asking.")
+            .key("updates-help")
+            .font(TextStyle::new(12.0, 400.0))
+            .color(t.text_secondary)
+            .wrap())
+        .child(fold(s, "updates-more", "More", t, more));
     panel("updates-panel", "Updates", t, body)
 }
 

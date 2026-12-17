@@ -819,10 +819,7 @@ fn profile_footer(s: &State, t: &tok::Theme, _dark: bool) -> Vec<El> {
     let library_trailing = text(if linked == 0 { "none".to_owned() } else { format!("{linked} linked") })
         .font(small())
         .color(t.text_secondary);
-    let offer_version = s
-        .updater
-        .offer_label()
-        .and_then(|label| label.strip_prefix("Install ").map(str::to_owned));
+    let offer_version = s.updater.offer_version();
     let (updates_label, updates_trailing) = match offer_version {
         Some(version) => (
             format!("Update to {version}"),

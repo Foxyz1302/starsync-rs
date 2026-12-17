@@ -95,9 +95,9 @@ pub const SEEN_INVITES_CAP: usize = 30;
 pub const RECENT_FILES_CAP: usize = 30;
 
 /// Dart's default update channel for a running version: dev for a test
-/// build (a `-` suffix marks one, core `isDevBuild`), else stable.
+/// build (`1.1.3-dev.4`, core `isDevBuild`), else stable.
 pub fn default_update_channel(running_version: &str) -> &'static str {
-    if running_version.contains('-') {
+    if running_version.contains("-dev.") {
         "dev"
     } else {
         "stable"
@@ -205,8 +205,12 @@ pub struct ConnectSettings {
     pub anime_flow_address: String,
     /// What's new: the version whose card was shown ('' none).
     pub whats_new_seen: String,
-    /// What's new notes as one opaque preserved string (Dart map).
+    /// What's new notes as JSON (Dart `whatsNewNotes` map preserved as
+    /// text; `ReleaseNotes` from the signed manifest).
     pub whats_new_notes: String,
+    /// The settings file was missing/empty at load: a fresh install
+    /// (Dart `AppSettings.freshInstall`); in-memory only.
+    pub fresh_install: bool,
     // -- profile (identity.dart Profile) ------------------------------
     /// Your colour as sent in hello/profile updates (`#rrggbb`;
     /// default the first swatch, deepPurple).
@@ -306,6 +310,7 @@ impl ConnectSettings {
             anime_flow_address: String::new(),
             whats_new_seen: String::new(),
             whats_new_notes: String::new(),
+            fresh_install: false,
             profile_color: starsync_core::settings_schema::DEFAULT_PROFILE_COLOR.to_owned(),
             avatar_png_b64: String::new(),
             host_port: "8080".to_owned(),
@@ -328,7 +333,11 @@ impl ConnectSettings {
         let mut legacy_sharp: Option<bool> = None;
         let mut legacy_mpv_controls: Option<bool> = None;
         let mut stored_skin: Option<String> = None;
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        let text = std::fs::read_to_string(&path).ok();
+        settings.fresh_install = text
+            .as_deref()
+            .is_none_or(|text| text.trim().is_empty());
+        if let Some(text) = text {
             for line in text.lines() {
                 let Some((key, raw_value)) = line.split_once('=') else {
                     continue;
@@ -965,10 +974,21 @@ impl ConnectSettings {
         self.persist();
     }
 
-    /// Record the version whose What's-new card was shown (or
-    /// installed fresh) and the notes it carried.
-    pub fn set_whats_new_seen(&mut self, version: &str, notes: &str) {
+    /// Record the version whose What's-new card was shown (or installed
+    /// fresh), keeping the notes it carried.
+    pub fn set_whats_new_seen_only(&mut self, version: &str) {
+        if self.whats_new_seen == version {
+            return;
+        }
         self.whats_new_seen = version.to_owned();
+        self.persist();
+    }
+
+    /// Keep notes for an installed or current version (`WhatsNew` notes).
+    pub fn set_whats_new_notes(&mut self, notes: &str) {
+        if self.whats_new_notes == notes {
+            return;
+        }
         self.whats_new_notes = notes.to_owned();
         self.persist();
     }

@@ -106,6 +106,9 @@ fs2 = "0.4"
 # Diagnostics session-log upload: gzip of each POST /l batch
 # (PROTOCOL "Diagnostics"; already transitive, now direct).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Whole-bundle updates: signed release archives are .tar.gz / .zip.
+tar.workspace = true
+zip.workspace = true
 
 [profile.dev]
 debug = "line-tables-only"

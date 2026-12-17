@@ -2,19 +2,20 @@
 //! This client requires a different product and raw executable assets.
 //! A valid Flutter archive must never replace a Rune executable.
 use super::{
-    Result,
+    Result, UpdateChannel,
+    notes::{ReleaseChanges, ReleaseNotes, release_highlights},
     remote::{self, RemoteConfig, RemoteConfigSource},
 };
 use crate::state::settings::{base64_decode, base64_encode};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use semver::Version;
 use serde_json::Value;
-use std::{io::Read, time::Duration};
+use std::{cmp::Ordering, io::Read, path::PathBuf, time::Duration};
 
 pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const ROOT: &str = "https://raw.githubusercontent.com/Foxyz1302/starsync-rs/main/updates";
-const REFUSED: &str = "Update refused. The publisher signature is missing or invalid.";
-const INVALID: &str = "Update refused. Invalid Starsync RS release metadata.";
+const REFUSED: &str = "Update refused: it is not signed by Starsync's developer";
+const INVALID: &str = "Update refused: invalid Starsync RS release metadata.";
 const NO_ASSET: &str = "No update for this platform.";
 const MISSING: &str = "No signed release feed is available for this channel.";
 // distribution.dart public key. Forks pin their own at build time.
@@ -24,17 +25,41 @@ pub const PUBLIC_KEY: &str = match option_env!("STARSYNC_UPDATE_PUBLIC_KEY") {
     None => "+uteUAH5TdDH7P3dFdf/hxw6IuSsB0aXIsBp9EcvmVk=",
 };
 
-#[derive(Clone, Debug)]
-pub struct Release {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Bundle {
+    pub url: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Release {
     pub version: Version,
     pub protocol: u64,
     pub notes: String,
+    pub changes: Option<ReleaseChanges>,
+    pub highlights: Vec<String>,
+    /// Raw standalone executable asset for this platform.
     pub url: String,
     pub digest: String,
     pub bytes: u64,
+    /// Whole-install archive when the signed manifest carries
+    /// `bundles.<platform>`.
+    pub bundle: Option<Bundle>,
 }
 
-pub fn platform() -> Result<&'static str> {
+impl Release {
+    /// Newer wire protocol: this build cannot join servers running it.
+    pub(crate) fn is_required(&self) -> bool {
+        self.protocol > starsync_core::constants::PROTO_VERSION as u64
+    }
+
+    pub(crate) fn notes(&self) -> ReleaseNotes {
+        ReleaseNotes::of(self)
+    }
+}
+
+pub(crate) fn platform() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Ok("linux-x64"),
         ("windows", "x86_64") => Ok("windows-x64"),
@@ -42,7 +67,7 @@ pub fn platform() -> Result<&'static str> {
     }
 }
 
-pub fn https(value: &str) -> bool {
+pub(crate) fn https(value: &str) -> bool {
     url::Url::parse(value).is_ok_and(|u| {
         u.scheme() == "https"
             && u.host_str().is_some()
@@ -138,6 +163,14 @@ fn document(
     signed_with(keys, &body, &signature)
 }
 
+fn hex_sha(value: &str) -> Result<String> {
+    if value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit()) {
+        Ok(value.to_ascii_lowercase())
+    } else {
+        Err(INVALID)
+    }
+}
+
 fn release(value: &Value, channel: &str, platform: &str) -> Result<Release> {
     if value["artifact"] != "executable" || value["channel"] != channel {
         return Err(INVALID);
@@ -156,37 +189,75 @@ fn release(value: &Value, channel: &str, platform: &str) -> Result<Release> {
         .as_u64()
         .filter(|n| (1..=MAX_BYTES).contains(n))
         .ok_or(INVALID)?;
-    if !https(url) || digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+    if !https(url) {
         return Err(INVALID);
     }
+    let digest = hex_sha(digest)?;
+    let bundle = match value.get("bundles") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(bundles)) => match bundles.get(platform) {
+            None => None,
+            Some(Value::Object(entry)) => {
+                let url = entry.get("url").and_then(Value::as_str).ok_or(INVALID)?;
+                let sha = entry.get("sha256").and_then(Value::as_str).ok_or(INVALID)?;
+                let bytes = entry
+                    .get("bytes")
+                    .and_then(Value::as_u64)
+                    .filter(|n| (1..=MAX_BYTES).contains(n))
+                    .ok_or(INVALID)?;
+                if !https(url) {
+                    return Err(INVALID);
+                }
+                Some(Bundle {
+                    url: url.to_owned(),
+                    bytes,
+                    sha256: hex_sha(sha)?,
+                })
+            }
+            Some(_) => return Err(INVALID),
+        },
+        Some(_) => return Err(INVALID),
+    };
+    let notes = value["notes"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .take(1200)
+        .collect();
     Ok(Release {
         version,
         protocol,
+        notes,
+        changes: value
+            .get("changes")
+            .and_then(ReleaseChanges::from_json),
+        highlights: release_highlights(value.get("highlights")),
         url: url.into(),
+        digest,
         bytes,
-        digest: digest.to_ascii_lowercase(),
-        notes: value["notes"]
-            .as_str()
-            .unwrap_or_default()
-            .chars()
-            .take(1200)
-            .collect(),
+        bundle,
     })
 }
 
-pub fn check(dev: bool, mirror: &str) -> Result<Option<Release>> {
-    let mut source = RemoteConfigSource::with_defaults(
-        Some(crate::platform::paths::data_dir_current()),
-        Some(mirror.to_owned()),
-    );
+/// Checks the feed for `channel` and returns the latest manifest on it
+/// (newer than, equal to or older than [current] — the controller decides
+/// how to present it). `mirror` is Settings → Updates → More, "Config
+/// address"; empty: only the signed config's / built-in addresses.
+pub(crate) fn check(
+    channel: UpdateChannel,
+    mirror: &str,
+    current: &str,
+    config_dir: Option<PathBuf>,
+) -> Result<Release> {
+    let mut source = RemoteConfigSource::with_defaults(config_dir, Some(mirror.to_owned()));
     let config = source.refresh();
     let keys = source.keys().to_vec();
     check_resolved(
         &fetch,
         &keys,
         platform()?,
-        crate::sync::APP_VERSION,
-        dev,
+        current,
+        channel,
         &config,
     )
 }
@@ -196,9 +267,9 @@ fn check_with(
     key: &str,
     platform: &str,
     current: &str,
-    dev: bool,
+    channel: UpdateChannel,
     mirror: &str,
-) -> Result<Option<Release>> {
+) -> Result<Release> {
     let mut source = RemoteConfigSource::new(
         None,
         Some(mirror.to_owned()),
@@ -208,7 +279,7 @@ fn check_with(
     );
     let config = source.refresh_with(&get);
     let keys = source.keys().to_vec();
-    check_resolved(&get, &keys, platform, current, dev, &config)
+    check_resolved(&get, &keys, platform, current, channel, &config)
 }
 
 fn check_resolved(
@@ -216,25 +287,27 @@ fn check_resolved(
     keys: &[String],
     platform: &str,
     current: &str,
-    dev: bool,
+    channel: UpdateChannel,
     config: &RemoteConfig,
-) -> Result<Option<Release>> {
-    let current = Version::parse(current).map_err(|_| "Cannot compare this build's version.")?;
-    let mut best: Option<Release> = None;
+) -> Result<Release> {
+    let _current = Version::parse(current).map_err(|_| "Cannot compare this build's version.")?;
+    let mut stable: Option<Release> = None;
+    let mut dev: Option<Release> = None;
     let mut found = false;
     let mut unavailable = MISSING;
-    for channel in if dev {
-        &["stable", "dev"][..]
+    let channels: &[UpdateChannel] = if channel == UpdateChannel::Dev {
+        &[UpdateChannel::Stable, UpdateChannel::Dev]
     } else {
-        &["stable"][..]
-    } {
-        let configured = if *channel == "stable" {
+        &[UpdateChannel::Stable]
+    };
+    for &ch in channels {
+        let configured = if ch == UpdateChannel::Stable {
             &config.stable
         } else {
             &config.dev
         };
         let mut urls: Vec<String> = configured.iter().take(3).cloned().collect();
-        let fallback = if *channel == "stable" {
+        let fallback = if ch == UpdateChannel::Stable {
             format!("{ROOT}/manifest.json")
         } else {
             format!("{ROOT}/manifest-dev.json")
@@ -247,7 +320,7 @@ fn check_resolved(
                 Err(MISSING) => continue,
                 result => result?,
             };
-            let candidate = match release(&doc, channel, platform) {
+            let candidate = match release(&doc, ch.as_str(), platform) {
                 Err(NO_ASSET) => {
                     unavailable = NO_ASSET;
                     continue;
@@ -255,12 +328,9 @@ fn check_resolved(
                 result => result?,
             };
             found = true;
-            if candidate.version.cmp_precedence(&current).is_gt()
-                && best
-                    .as_ref()
-                    .is_none_or(|b| candidate.version.cmp_precedence(&b.version).is_gt())
-            {
-                best = Some(candidate);
+            match ch {
+                UpdateChannel::Stable => stable = Some(candidate),
+                UpdateChannel::Dev => dev = Some(candidate),
             }
             break;
         }
@@ -268,7 +338,94 @@ fn check_resolved(
     if !found {
         return Err(unavailable);
     }
-    Ok(best)
+    let chosen = match channel {
+        UpdateChannel::Stable => stable.ok_or(unavailable)?,
+        UpdateChannel::Dev => match (stable, dev) {
+            (Some(stable), Some(dev)) => {
+                if dev.version.cmp_precedence(&stable.version) == Ordering::Greater {
+                    dev
+                } else {
+                    stable
+                }
+            }
+            (Some(stable), None) => stable,
+            (None, Some(dev)) => dev,
+            (None, None) => return Err(unavailable),
+        },
+    };
+    Ok(chosen)
+}
+
+/// CLI check path: signed config refresh (optional saved dir/mirror) plus
+/// manifest fetch for [channel], with optional test address/key overrides.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fetch_latest_with(
+    get: &dyn Fn(&str, usize) -> Result<Vec<u8>>,
+    keys: Vec<String>,
+    platform: &str,
+    current: &str,
+    channel: UpdateChannel,
+    config_dir: Option<PathBuf>,
+    extra_config_url: Option<String>,
+    manifest_urls: Option<Vec<String>>,
+    dev_urls: Option<Vec<String>>,
+) -> Result<Release> {
+    let mut source = RemoteConfigSource::new(
+        config_dir,
+        extra_config_url,
+        keys,
+        vec![remote::CONFIG_URL.to_owned()],
+        RemoteConfig::built_in(),
+    );
+    let mut config = source.refresh_with(|url, limit| get(url, limit));
+    let keys = source.keys().to_vec();
+    if let Some(urls) = manifest_urls {
+        config.stable = urls;
+    }
+    if let Some(urls) = dev_urls {
+        config.dev = urls;
+    }
+    let fetch = |url: &str, limit: usize| get(url, limit);
+    check_resolved(&fetch, &keys, platform, current, channel, &config)
+}
+
+/// The latest stable release when it is older than this test build
+/// (`stableToGoBackTo`); `None` when it is not, or the check failed.
+pub(crate) fn stable_to_go_back_to(
+    mirror: &str,
+    current: &str,
+    config_dir: Option<PathBuf>,
+) -> Option<Release> {
+    let mut source = RemoteConfigSource::with_defaults(config_dir, Some(mirror.to_owned()));
+    let config = source.refresh();
+    let keys = source.keys().to_vec();
+    let platform = platform().ok()?;
+    let release = check_resolved(
+        &fetch,
+        &keys,
+        platform,
+        current,
+        UpdateChannel::Stable,
+        &config,
+    )
+    .ok()?;
+    is_stable_behind(current, &release).then_some(release)
+}
+
+/// Whether `latest` is newer than `current` by semver precedence (build
+/// metadata ignored; a release outranks its prereleases).
+pub(crate) fn is_newer_version(current: &str, latest: &Version) -> bool {
+    Version::parse(current).is_ok_and(|current| latest.cmp_precedence(&current).is_gt())
+}
+
+/// A stable `latest` older than this running test build: offered only
+/// after asking ("Go back to stable X?"), never as an update.
+pub(crate) fn is_stable_behind(current_version: &str, latest: &Release) -> bool {
+    if !super::is_dev_build(current_version) || super::is_dev_build(&latest.version.to_string()) {
+        return false;
+    }
+    Version::parse(current_version)
+        .is_ok_and(|current| latest.version.cmp_precedence(&current) == Ordering::Less)
 }
 
 #[cfg(test)]
