@@ -689,11 +689,32 @@ impl State {
     }
 
     /// Pick a track in the player (Dart `selectTrack`): apply to
-    /// mpv, remember the choice (globally; per-series rides the
-    /// sink's own-account save at open).
+    /// mpv, remember the choice per series and overall
+    /// (session_coordinator.dart:2012-2026: the series key is the
+    /// own-account item's series, when there is one).
     pub(crate) fn pick_track(&mut self, kind: mpv_session::TrackKind, id: Option<i64>) {
-        if let Some(session) = &mut self.session {
-            session.select_track(kind, id);
+        let ready = match &mut self.session {
+            Some(session) => {
+                session.select_track(kind, id);
+                session.tracks_ready()
+            }
+            None => false,
+        };
+        if self.session.is_some() && !ready {
+            // The menu raced demux: stash beside any open-time
+            // pick so `apply_pending_track` re-applies this user
+            // choice once the list settles (it would otherwise be
+            // dropped by mpv for naming a not-yet-demuxed id).
+            let (mut aid, mut sid, mut off) = self.pending_track_pick.unwrap_or((None, None, false));
+            match kind {
+                mpv_session::TrackKind::Audio => aid = id,
+                mpv_session::TrackKind::Sub => {
+                    sid = id;
+                    off = id.is_none();
+                }
+                _ => {}
+            }
+            self.pending_track_pick = Some((aid, sid, off));
         }
         self.tracks = self
             .session
@@ -701,8 +722,13 @@ impl State {
             .map(|s| s.tracks())
             .unwrap_or_else(|| self.tracks.clone());
         if let Some(store) = &self.jellyfin_prefs {
+            let series_id = self
+                .sync
+                .as_ref()
+                .and_then(|side| side.jellyfin.as_ref())
+                .and_then(|pb| pb.series_id().map(str::to_owned));
             let choice = crate::jellyfin::TrackChoice::of_mpv(&self.tracks);
-            lock(store).save(choice, None);
+            lock(store).save(choice, series_id.as_deref());
         }
     }
 

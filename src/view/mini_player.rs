@@ -34,7 +34,14 @@ fn mini_button(key: &'static str, glyph: &'static str, label: &str, accent: bool
 pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El {
     let w = MINI_W.min(body_w.max(0.0));
     let h = MINI_H.min(body_h.max(0.0));
-    let (x, y) = s.mini_pos.unwrap_or_else(|| s.mini_snapped_pos(body_w, body_h));
+    // Dart: `_drag ?? _cornerPos(...)` — the stored drag position
+    // only holds during a live pan; resting, the mini re-snaps to
+    // its corner in the current body-minus-chat area.
+    let (x, y) = if s.mini_dragging {
+        s.mini_pos.unwrap_or_else(|| s.mini_snapped_pos(body_w, body_h))
+    } else {
+        s.mini_snapped_pos(body_w, body_h)
+    };
     let t = crate::view::theme(dark);
 
     let media: El = match &s.session {

@@ -3582,6 +3582,20 @@ mod tests {
         rt
     }
 
+    /// `online_runtime_brb` rebuilt at a custom window size (the
+    /// 1280-wide docked-details cases).
+    fn online_runtime_brb_w(rec: &RecordingLink, bob_brb: bool, w: f32, h: f32) -> Runtime<State> {
+        let mut rt = online_runtime_brb(rec, bob_brb);
+        // Rebuild at the requested size with the same seeded state.
+        let state = std::mem::replace(&mut rt.state, State::default());
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt2 = Runtime::new(state, view::view, (w, h), env);
+        rt2.poll = Some(poll);
+        rt2.on_key = Some(on_key);
+        rt2.frame(0.0);
+        rt2
+    }
+
     /// A welcomed room watching a live stream: the coordinator
     /// seeded through a scripted fake player (stream start 42000,
     /// player at 550), the clock ponged so the server clock reads
@@ -4574,6 +4588,289 @@ mod tests {
             !rec.sent().iter().any(|m| matches!(m, starsync_core::ClientMsg::Art(_))),
             "no Art for another member's swap"
         );
+    }
+
+    /// Mini placement matrix vs Dart `_playerLayer`/`_cornerPos`
+    /// (app_shell.dart): the mini snaps in the body-minus-chat area
+    /// (margin 16) and overlays a docked details panel; only an
+    /// actually-open chat reserves its 300. A stored drag position
+    /// never freezes it against an old body width.
+    #[test]
+    fn mini_positions_by_chat_and_details_matrix() {
+        let right_edge = |rt: &Runtime<State>| {
+            let (r, _) = rt.presented("mini-player").expect("mini presented");
+            r[0] + r[2]
+        };
+        let mut rt = online_runtime_brb_w(&RecordingLink::default(), false, 1280.0, 720.0);
+        rt.state.library_fake = Some(std::sync::Arc::new(fake_library()));
+        rt.state.library_source = state::LibrarySource::Jellyfin;
+        frames(&mut rt, 10);
+        // Tab to Library: full player shrinks to the mini.
+        tap(&mut rt, "tab-library");
+        frames(&mut rt, 40);
+        let edge = right_edge(&rt);
+        assert!((edge - (1280.0 - 16.0)).abs() <= 2.0, "chat closed: mini at body right corner, edge={edge}");
+        // Details dock opens: the mini overlays it (no reserve).
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 40);
+        assert!(rt.find("details-dock").is_some(), "details docked at 1280");
+        let edge = right_edge(&rt);
+        assert!((edge - (1280.0 - 16.0)).abs() <= 2.0, "details docked: mini still at window corner, edge={edge}");
+        // Chat actually open: reserve 300.
+        rt.update(|s, _tx| s.toggle_chat());
+        frames(&mut rt, 40);
+        assert!(rt.find("chat-panel").is_some(), "chat panel open");
+        let edge = right_edge(&rt);
+        assert!(
+            (edge - (1280.0 - 300.0 - 16.0)).abs() <= 2.0,
+            "chat open: mini avoids the chat dock, edge={edge}"
+        );
+        // Chat closed again: back to the window corner.
+        rt.update(|s, _tx| s.toggle_chat());
+        frames(&mut rt, 40);
+        let edge = right_edge(&rt);
+        assert!((edge - (1280.0 - 16.0)).abs() <= 2.0, "chat closed again: mini back at corner, edge={edge}");
+    }
+
+    /// Multi-track lavfi fixture: video + jpn/eng audio + embedded
+    /// eng subs + external sidecar .srt (spa). None when ffmpeg
+    /// or the software backend is unavailable (smoke pattern).
+    fn multi_track_fixture() -> Option<std::path::PathBuf> {
+        let dir = std::env::temp_dir().join(format!("starsync-tracks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).ok()?;
+        let srt = dir.join("fixture.srt");
+        std::fs::write(
+            &srt,
+            "1\n00:00:00,500 --> 00:00:02,500\nExternal subtitle line\n\n2\n00:00:02,600 --> 00:00:03,000\nSecond line\n",
+        )
+        .ok()?;
+        let clip = dir.join("fixture.mkv");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc=size=640x360:rate=12:duration=3",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                "-f", "lavfi", "-i", "sine=frequency=220:duration=3",
+                "-i",
+            ])
+            .arg(&srt)
+            .args([
+                "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:s",
+                "-metadata:s:a:0", "language=jpn",
+                "-metadata:s:a:1", "language=eng",
+                "-metadata:s:s:0", "language=eng",
+                "-c:v", "libx264", "-preset", "ultrafast",
+                "-c:a", "aac", "-c:s", "srt", "-shortest",
+            ])
+            .arg(&clip)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        Some(clip)
+    }
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static TRACK_FIXTURE_SKIP: AtomicBool = AtomicBool::new(false);
+
+    #[test]
+    fn track_switching_end_to_end_with_prefs_and_pending_reapply() {
+        // Owner-flagged track switching, verified headlessly end to
+        // end: real silent mpv session on a multi-track fixture,
+        // Minimal subs/audio menus drive pick_track into mpv
+        // (aid/sid read back), the waitForTracks pending pick
+        // re-applies after open, and the choice persists global +
+        // per-series. Skips (not fails) when ffmpeg/mpv absent.
+        if TRACK_FIXTURE_SKIP.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(clip) = multi_track_fixture() else {
+            eprintln!("skipping: ffmpeg fixture unavailable");
+            TRACK_FIXTURE_SKIP.store(true, Ordering::SeqCst);
+            return;
+        };
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        let session = match mpv_session::Session::open_sw(
+            clip.to_string_lossy().into_owned(),
+            Vec::new(),
+            (640, 360),
+            waker,
+            mpv_session::SessionOptions { audio: false, live: false },
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("skipping: software mpv session unavailable: {e}");
+                TRACK_FIXTURE_SKIP.store(true, Ordering::SeqCst);
+                let _ = std::fs::remove_dir_all(clip.parent().unwrap());
+                return;
+            }
+        };
+        let mut rt = session_runtime();
+        // Per-series save wiring: session_runtime has no sync
+        // side; attach a minimal one whose JellyfinPlayback
+        // claims series s1 (the prefs path only needs it).
+        if rt.state.sync.is_none() {
+            let waker2: rune::Waker = std::sync::Arc::new(|| {});
+            let service = crate::jellyfin::JellyfinService::new(waker2);
+            let accounts = std::sync::Arc::new(std::sync::Mutex::new(crate::jellyfin::AccountsStore::ephemeral()));
+            let prefs = rt.state.jellyfin_prefs.clone().expect("prefs store");
+            let mut playback = sync::session_sink::JellyfinPlayback::new(service, accounts, prefs);
+            playback.set_series_for_test(Some("s1".to_owned()));
+            let side = SyncSide {
+                link: Box::new(sync::link::FakeLink::new()),
+                conn: sync::Connection::new(
+                    sync::ConnectParams { host: "127.0.0.1".into(), port: 9, secret: String::new(), name: "T".into() },
+                    sync::IdentityStore::ephemeral(),
+                ),
+                coord: sync::coordinator::Coordinator::new(),
+                waker: std::sync::Arc::new(|| {}),
+                audio: false,
+                opener: Box::new(media::FakeOpener::new()),
+                jellyfin: Some(playback),
+            };
+            rt.state.sync = Some(side);
+        }
+        rt.update(|s, _tx| s.session = Some(session));
+        // Immediate pending pick (the open-time waitForTracks path):
+        // applied by poll once tracks settle, cleared after.
+        rt.update(|s, _tx| {
+            let eng_audio = s
+                .session
+                .as_ref()
+                .map(|se| se.tracks())
+                .unwrap_or_default()
+                .into_iter()
+                .find(|t| t.ty == mpv_session::TrackKind::Audio && t.lang == "eng")
+                .map(|t| t.id);
+            if let Some(aid) = eng_audio {
+                s.pending_track_pick = Some((Some(aid), None, false));
+            }
+        });
+        // Wait (real demux on mpv's thread) for the sampler to
+        // land >=2 audio + >=2 subs (embedded + external sidecar).
+        let mut tracks_ok = false;
+        for _ in 0..300 {
+            rt.frame(1.0 / 60.0);
+            let audios = rt.state.tracks.iter().filter(|t| t.ty == mpv_session::TrackKind::Audio).count();
+            let subs = rt.state.tracks.iter().filter(|t| t.ty == mpv_session::TrackKind::Sub).count();
+            if audios >= 2 && subs >= 2 {
+                tracks_ok = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(tracks_ok, "multi-track fixture demuxed: {:?}", rt.state.tracks);
+        let find_track = |rt: &Runtime<State>, ty: mpv_session::TrackKind, lang: &str| {
+            rt.state
+                .tracks
+                .iter()
+                .find(|t| t.ty == ty && t.lang == lang)
+                .map(|t| t.id)
+                .unwrap_or_else(|| panic!("{lang:?} {:?} track present", ty))
+        };
+        let jpn_a = find_track(&rt, mpv_session::TrackKind::Audio, "jpn");
+        let eng_a = find_track(&rt, mpv_session::TrackKind::Audio, "eng");
+        let eng_s = find_track(&rt, mpv_session::TrackKind::Sub, "eng");
+        let spa_s = rt
+            .state
+            .tracks
+            .iter()
+            .find(|t| t.ty == mpv_session::TrackKind::Sub && t.external)
+            .map(|t| t.id)
+            .expect("external sidecar sub");
+        let track_ids = |rt: &Runtime<State>| rt.state.session.as_ref().map(|s| s.current_track_ids());
+        // The pending open-time pick landed (aid == eng) and cleared.
+        assert_eq!(track_ids(&rt).map(|(a, _)| a), Some(Some(eng_a)), "pending pick applied after ready");
+        assert!(rt.state.pending_track_pick.is_none(), "pending cleared after apply");
+        let _ = jpn_a;
+        // Subtitle switch to the external track via the menu.
+        tap(&mut rt, "control-subtitles");
+        assert!(rt.find("subtitles-menu").is_some());
+        tap(&mut rt, &format!("track-sub-{spa_s}"));
+        for _ in 0..100 {
+            rt.frame(1.0 / 60.0);
+            if track_ids(&rt).map(|(_, s)| s) == Some(Some(spa_s)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(track_ids(&rt).map(|(_, s)| s), Some(Some(spa_s)), "sid switched to external sub");
+        // Audio switch via the menu.
+        tap(&mut rt, "control-audio");
+        assert!(rt.find("audio-menu").is_some());
+        tap(&mut rt, &format!("track-audio-{jpn_a}"));
+        for _ in 0..100 {
+            rt.frame(1.0 / 60.0);
+            if track_ids(&rt).map(|(a, _)| a) == Some(Some(jpn_a)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(track_ids(&rt).map(|(a, _)| a), Some(Some(jpn_a)), "aid switched to jpn");
+        // Subtitles off.
+        tap(&mut rt, "control-subtitles");
+        tap(&mut rt, "track-off");
+        for _ in 0..100 {
+            rt.frame(1.0 / 60.0);
+            if track_ids(&rt).map(|(_, s)| s) == Some(None) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(track_ids(&rt).map(|(_, s)| s), Some(None), "subs off");
+        // Subtitle render diff: at a cue moment, sid=eng paints
+        // text pixels the sid=off frame lacks (lower band).
+        {
+            let session = rt.state.session.as_mut().expect("session");
+            session.seek(1.2);
+            session.set_subtitle_track(None);
+            let mut off_rgba: Vec<u8> = Vec::new();
+            for _ in 0..100 {
+                session.poll();
+                if let Some(p) = session.pixels() {
+                    let rgba = p.rgba();
+                    if !rgba.is_empty() {
+                        off_rgba = rgba;
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            session.set_subtitle_track(Some(eng_s));
+            session.seek(1.2);
+            let mut on_rgba: Vec<u8> = Vec::new();
+            for _ in 0..100 {
+                session.poll();
+                if let Some(p) = session.pixels() {
+                    let rgba = p.rgba();
+                    if !rgba.is_empty() && rgba != off_rgba {
+                        on_rgba = rgba;
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(!on_rgba.is_empty(), "a frame painted with subs on");
+            let w = 640usize;
+            let diff = on_rgba
+                .chunks_exact(4)
+                .zip(off_rgba.chunks_exact(4))
+                .enumerate()
+                .filter(|(i, (a, b))| a != b && (*i / w) >= 300)
+                .count();
+            assert!(diff > 20, "subtitle text pixels differ in the lower band: {diff}");
+        }
+        // Prefs: the last picks saved global + per-series.
+        let store = rt.state.jellyfin_prefs.clone().expect("prefs");
+        let saved = store.lock().unwrap_or_else(|e| e.into_inner()).choice_for(Some("s1")).expect("per-series choice saved");
+        assert_eq!(saved.audio.as_ref().map(|a| a.language.as_deref()), Some(Some("jpn")));
+        assert!(saved.subtitles_off, "subs-off choice saved");
+        assert!(store.lock().unwrap_or_else(|e| e.into_inner()).choice_for(None).is_some(), "global choice saved too");
+        let _ = std::fs::remove_dir_all(clip.parent().unwrap());
     }
 
     #[test]

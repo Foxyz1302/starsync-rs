@@ -831,6 +831,9 @@ pub(crate) struct State {
     pub(crate) mini_corner: (bool, bool),
     /// Grab offset inside the mini while dragging (set on Down).
     pub(crate) mini_grab: (f32, f32),
+    /// A mini drag is live (Down seen, Up not yet): `mini_pos` only
+    /// positions the mini while this holds (Dart `_drag` scope).
+    pub(crate) mini_dragging: bool,
     /// The leave-server confirm (mini Esc, Dart `_confirmLeave`).
     pub(crate) leave_confirm_open: bool,
     /// The player's quick-chat box (Enter; Dart `_quickChatBox`).
@@ -1093,6 +1096,7 @@ impl Default for State {
             mini_pos: None,
             mini_corner: (true, true),
             mini_grab: (0.0, 0.0),
+            mini_dragging: false,
             leave_confirm_open: false,
             quick_chat_open: false,
         }
@@ -1398,12 +1402,20 @@ impl State {
     }
 
     /// Mini drag: pointer down inside the mini (element-local).
+    /// Dart's `_drag` lives only between pan start and end; the
+    /// resting position always derives from the snapped corner, so
+    /// chat/details changes re-snap it (a stored drag position used
+    /// to freeze the mini against the old body width).
     pub(crate) fn mini_drag_down(&mut self, x: f32, y: f32) {
         self.mini_grab = (x, y);
+        self.mini_dragging = true;
     }
 
     /// Mini drag move (window coords), clamped to the body.
     pub(crate) fn mini_drag_move(&mut self, window_x: f32, window_y: f32, body_w: f32, body_h: f32) {
+        if !self.mini_dragging {
+            return;
+        }
         let w = MINI_W.min(body_w.max(0.0));
         let h = MINI_H.min(body_h.max(0.0));
         let x = (window_x - self.mini_grab.0).clamp(0.0, (body_w - w).max(0.0));
@@ -1414,6 +1426,7 @@ impl State {
     /// Mini drag end (Dart `onPanEnd`): snap to the corner nearest
     /// the mini's centre.
     pub(crate) fn mini_drag_end(&mut self, body_w: f32, body_h: f32) {
+        self.mini_dragging = false;
         if let Some((x, y)) = self.mini_pos.take() {
             let w = MINI_W.min(body_w.max(0.0));
             let h = MINI_H.min(body_h.max(0.0));

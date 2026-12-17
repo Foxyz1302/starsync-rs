@@ -114,17 +114,11 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
             ShellTab::Settings => ("settings", settings::settings_view(s, dark, win_w)),
         }
     };
-    // The floating mini player over the tab body (Dart's player
-    // layer): 384×216 at a body corner, chat dock excluded.
+    // The mini's snap area (Dart `_playerLayer(area)`): the tab body
+    // minus the chat dock only while chat is actually open. The
+    // details dock does not reserve — the mini overlays it.
     let body_w = (win_w - if s.chat_open && s.sync.is_some() { 300.0 } else { 0.0 }).max(1.0);
     let body_h = (win_h - 60.0).max(1.0);
-    let body: El = if mode == crate::state::PlayerMode::Mini {
-        el().w_full().h_full()
-            .child(body)
-            .child(mini_player::mini_player(s, dark, body_w, body_h))
-    } else {
-        body
-    };
     // Fade-through approximation: 360 ms fade + 0.985 scale, keyed by
     // what the body shows (motion.dart:20-54; two-phase dead-time not
     // replicable at this pin).
@@ -181,6 +175,13 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if s.chat_open && s.sync.is_some() {
         body_row = body_row.child(chat::chat_panel(s, &t));
+    }
+    // The floating mini player (Dart's `_playerLayer`): absolute over
+    // the whole body row — outside the tab body's fade-through
+    // wrapper and the details dock alike, snapped in the
+    // body-minus-chat area above.
+    if mode == crate::state::PlayerMode::Mini {
+        body_row = body_row.child(mini_player::mini_player(s, dark, body_w, body_h));
     }
 
     let mut root = col()
