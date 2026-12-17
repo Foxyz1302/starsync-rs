@@ -243,7 +243,7 @@ fn setup(s: &mut State, waker: Waker) {
                 session.set_render_cap(!s.settings.screen_res_video);
                 session.set_sub_scale(s.settings.sub_scale);
                 session.set_hwdec(&s.settings.effective_hwdec());
-                session.set_glsl_shaders(&state::glsl_shaders_value(&s.settings));
+                let _ = session.set_glsl_shaders(&state::glsl_shaders_value(&s.settings));
                 session.set_volume(s.volume);
                 session.set_muted(s.muted);
                 session.set_rate(s.rate);
@@ -366,6 +366,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     let mut player_error_diag: Option<String> = None;
+    let mut shader_log_diag: Option<String> = None;
     if let Some(session) = &mut s.session {
         let scale = tx.scale();
         // Raw destination: the session fits its render size itself
@@ -377,6 +378,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         session.set_target(target);
         if session.poll() {
             changed = true;
+        }
+        if shader_log_diag.is_none() {
+            shader_log_diag = session.take_shader_error();
         }
         // With a live sync side the coordinator's 1 s report carries the
         // player error to the server; don't steal it here.
@@ -430,6 +434,16 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if let Some(line) = player_error_diag {
         s.diag(&line);
+    }
+    // A shader that failed in mpv (render-error log) turns shaders
+    // off with a toast (Dart `_onLog`); a saved choice that cannot
+    // run is reported at the first poll with a player up.
+    if let Some(text) = shader_log_diag {
+        s.shader_log_failed(&text, now);
+        changed = true;
+    }
+    if s.session.is_some() && s.shader_failure_at_open(now) {
+        changed = true;
     }
     // The open-time track pick re-applies once the list settles
     // (waitForTracks gate).
@@ -4290,6 +4304,99 @@ mod tests {
             Some("Saved (couldn't copy it)"),
             "saved-but-not-copied toast"
         );
+    }
+
+    #[test]
+    fn shader_choice_problems_mirror_dart() {
+        use starsync_core::settings_schema::ShaderPreset;
+        let mut s = State::default();
+        // Custom with no files picked.
+        s.settings.set_shader_preset(ShaderPreset::Custom);
+        let (paths, problem) = state::shader_choice(&s.settings);
+        assert!(paths.is_empty());
+        assert_eq!(problem.as_deref(), Some("no custom shader files picked"));
+        assert_eq!(state::glsl_shaders_value(&s.settings), "", "problem -> off value");
+        // A missing custom file.
+        s.settings
+            .set_custom_shaders(vec!["/nonexistent-dir-xyz/gone.glsl".to_owned()]);
+        let (paths, problem) = state::shader_choice(&s.settings);
+        assert!(paths.is_empty());
+        assert_eq!(problem.as_deref(), Some("\"gone.glsl\" not found"));
+        let dir = std::env::temp_dir()
+            .join(format!("starsync-shader-choice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A path holding the list separator (':' off Windows): mpv
+        // would split it into different files.
+        if !cfg!(windows) {
+            let colon = dir.join("a:b.glsl");
+            std::fs::write(&colon, "//").unwrap();
+            s.settings
+                .set_custom_shaders(vec![colon.to_string_lossy().into_owned()]);
+            let (paths, problem) = state::shader_choice(&s.settings);
+            assert!(paths.is_empty());
+            assert_eq!(problem.as_deref(), Some("\"a:b.glsl\" has \":\" in its path"));
+        }
+        // A good custom file passes through untouched.
+        let good = dir.join("ok.glsl");
+        std::fs::write(&good, "//").unwrap();
+        let good_s = good.to_string_lossy().into_owned();
+        s.settings.set_custom_shaders(vec![good_s.clone()]);
+        let (paths, problem) = state::shader_choice(&s.settings);
+        assert_eq!(problem, None);
+        assert_eq!(paths, vec![good_s.clone()]);
+        assert_eq!(state::glsl_shaders_value(&s.settings), good_s);
+        // Off is empty with no problem.
+        s.settings.set_shader_preset(ShaderPreset::Off);
+        let (paths, problem) = state::shader_choice(&s.settings);
+        assert!(paths.is_empty() && problem.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shader_failure_at_open_turns_off_with_dart_toast() {
+        use starsync_core::settings_schema::ShaderPreset;
+        let mut s = State::default();
+        s.settings.set_shader_preset(ShaderPreset::Custom);
+        s.settings
+            .set_custom_shaders(vec!["/nonexistent-dir-xyz/gone.glsl".to_owned()]);
+        assert!(s.shader_failure_at_open(10.0), "bad saved choice reported");
+        assert_eq!(s.settings.shader_preset, ShaderPreset::Off, "saved off");
+        assert_eq!(
+            s.toasts.current().map(|t| t.text.as_str()),
+            Some("Custom shaders failed: \"gone.glsl\" not found — turned off")
+        );
+        assert!(!s.shader_failure_at_open(11.0), "already off: nothing to report");
+    }
+
+    #[test]
+    fn shader_log_failure_turns_off_with_dart_toast() {
+        use starsync_core::settings_schema::ShaderPreset;
+        let mut s = State::default();
+        s.settings.set_shader_preset(ShaderPreset::A);
+        s.shader_log_failed("fragment shader source:", 10.0);
+        assert_eq!(s.settings.shader_preset, ShaderPreset::Off, "saved off");
+        assert_eq!(
+            s.toasts.current().map(|t| t.text.as_str()),
+            Some("Shaders failed in mpv (fragment shader source:) — turned off")
+        );
+        // Already off: later render-error lines do not re-toast.
+        s.shader_log_failed("again", 11.0);
+        assert_eq!(
+            s.toasts.current().map(|t| t.text.as_str()),
+            Some("Shaders failed in mpv (fragment shader source:) — turned off")
+        );
+    }
+
+    #[test]
+    fn shader_live_change_without_player_only_stores() {
+        // Dart `_applyShaders` returns early with no player: the
+        // choice is saved, nothing is verified or announced (the
+        // open-time check reports a bad choice once media opens).
+        use starsync_core::settings_schema::ShaderPreset;
+        let mut s = State::default();
+        s.set_shader_preset_live(ShaderPreset::Custom, 10.0);
+        assert_eq!(s.settings.shader_preset, ShaderPreset::Custom);
+        assert!(s.toasts.current().is_none(), "no player, no toast");
     }
 
     #[test]

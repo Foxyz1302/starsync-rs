@@ -77,6 +77,17 @@ pub enum PlaybackEvent {
         /// user-facing copy.
         message: String,
     },
+    /// One mpv log line at `error` level or above (the engine requests
+    /// error-level log messages at build; see `PATCHES.md`). Consumers
+    /// that ignore this variant see no behavior change.
+    Log {
+        /// mpv log module prefix (e.g. `libmpv_render`).
+        prefix: String,
+        /// The log level name (`fatal` or `error`).
+        level: String,
+        /// The log line text.
+        text: String,
+    },
 }
 
 /// Why playback ended (mpv's `mpv_end_file_reason`).
@@ -249,6 +260,11 @@ impl EngineBuilder {
             builder = builder.set_property(name, value.as_str())?;
         }
         let mpv = Arc::new(builder.build()?);
+        // Starsync patch (PATCHES.md): request error-level log
+        // messages so `pump_events` can surface them as
+        // `PlaybackEvent::Log` (shader compile failures arrive only
+        // as log lines). Best-effort: a refusal changes nothing else.
+        let _ = mpv.request_log_messages("error");
         Ok(Engine {
             render: Mutex::new(None),
             attach: Mutex::new(()),
@@ -695,6 +711,11 @@ impl Engine {
                 }
                 Event::EndFile { reason, .. } => out.push(PlaybackEvent::Ended {
                     reason: end_reason(reason),
+                }),
+                Event::LogMessage(msg) => out.push(PlaybackEvent::Log {
+                    prefix: msg.prefix,
+                    level: msg.level,
+                    text: msg.text,
                 }),
                 Event::PlaybackRestart => out.push(PlaybackEvent::PlaybackRestart),
                 Event::PropertyChange {

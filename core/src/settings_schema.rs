@@ -647,6 +647,83 @@ pub fn shader_list_matches(paths: &[String], got: Option<&str>) -> bool {
     }
 }
 
+fn highp_read_re() -> &'static fancy_regex::Regex {
+    static RE: std::sync::OnceLock<&'static fancy_regex::Regex> = std::sync::OnceLock::new();
+    *RE.get_or_init(|| {
+        Box::leak(Box::new(
+            fancy_regex::Regex::new(r"\b\w+_tex(?:Off)?\((?:[^()]|\([^()]*\))*\)")
+                .expect("highp read regex compiles"),
+        ))
+    })
+}
+
+fn highp_define_re() -> &'static fancy_regex::Regex {
+    static RE: std::sync::OnceLock<&'static fancy_regex::Regex> = std::sync::OnceLock::new();
+    *RE.get_or_init(|| {
+        Box::leak(Box::new(
+            fancy_regex::Regex::new(r"^#define g(?:o)?_\d+\b").expect("highp define regex compiles"),
+        ))
+    })
+}
+
+/// [glsl] (an Anime4K file) with its convolutions computed at full
+/// precision on an OpenGL ES context, as they are on desktop OpenGL
+/// (shader_assets.dart `highpAnime4k`, stamp for stamp).
+///
+/// mpv declares `precision mediump sampler2D` on OpenGL ES: a texture
+/// read is mediump, and Anime4K's weights are bare literals, so every
+/// `mat4(...) * go_0(...)` of a network ran at half precision. The
+/// large (VL) networks overflow and round there: shifted colours,
+/// posterised areas and a regular grid. Each pass gets an identity
+/// function with a highp parameter and result, and every `go_N` /
+/// `g_N` read goes through it, so the products and sums that follow
+/// are highp. Desktop GLSL ignores precision qualifiers, so nothing
+/// changes there (verified: desktop-GL output is pixel-identical
+/// with and without the rewrite; GLES with it equals desktop).
+/// Anything that is not such a read is left as it is.
+pub fn highp_anime4k(glsl: &str) -> String {
+    let read = highp_read_re();
+    let define = highp_define_re();
+    let mut out: Vec<String> = Vec::new();
+    let mut in_header = false;
+    let mut helper = false;
+    for line in glsl.lines() {
+        if line.starts_with("//!") {
+            // A new pass starts at the first `//!` line after code.
+            if !in_header {
+                helper = false;
+            }
+            in_header = true;
+            out.push(line.to_owned());
+            continue;
+        }
+        in_header = false;
+        if define.is_match(line).unwrap_or(false) {
+            if !helper {
+                out.push("highp vec4 starsync_hp(highp vec4 v) { return v; }".to_owned());
+                helper = true;
+            }
+            let mut rewritten = String::with_capacity(line.len() + 16);
+            let mut last = 0;
+            for m in read.find_iter(line) {
+                let Ok(m) = m else { continue };
+                rewritten.push_str(&line[last..m.start()]);
+                rewritten.push_str("starsync_hp(");
+                rewritten.push_str(m.as_str());
+                rewritten.push(')');
+                last = m.end();
+            }
+            rewritten.push_str(&line[last..]);
+            out.push(rewritten);
+            continue;
+        }
+        out.push(line.to_owned());
+    }
+    let mut joined = out.join("\n");
+    joined.push('\n');
+    joined
+}
+
 /// mpv `sub-pos` (100 = where the file puts them) that lifts bottom
 /// subtitles clear of what covers the bottom of the view (video_view.dart
 /// `subtitleLiftPos`): only as far as the letterbox under the picture
@@ -770,6 +847,56 @@ mod tests {
         assert!(shader_list_matches(&paths, Some("/a/b.glsl,/c.glsl")));
         assert!(!shader_list_matches(&paths, Some("/a/b.glsl")));
         assert!(!shader_list_matches(&paths, None));
+    }
+
+    #[test]
+    fn highp_anime4k_matches_dart_golden() {
+        // shaders_test.dart's synthetic two-pass source, expect for
+        // expect: one helper per pass, every network read wrapped,
+        // other code left as it is.
+        let src = "// header\n\
+             //!DESC pass 1\n\
+             //!HOOK MAIN\n\
+             //!BIND MAIN\n\
+             #define go_0(x_off, y_off) (MAIN_texOff(vec2(x_off, y_off)))\n\
+             vec4 hook() { return mat4(1.0) * go_0(0.0, 0.0); }\n\
+             //!DESC pass 2\n\
+             //!HOOK MAIN\n\
+             //!BIND conv2d_tf\n\
+             #define go_0(x_off, y_off) (max((conv2d_tf_texOff(vec2(x_off, y_off))), 0.0))\n\
+             #define go_1(x_off, y_off) (max(-(conv2d_tf_texOff(vec2(x_off, y_off))), 0.0))\n\
+             #define g_0 (max((conv2d_tf_tex(conv2d_tf_pos)), 0.0))\n\
+             vec4 hook() { return go_0(0.0, 0.0) + go_1(0.0, 0.0) + g_0 + MAIN_tex(MAIN_pos); }\n";
+        let out = highp_anime4k(src);
+        assert_eq!(out.matches("highp vec4 starsync_hp(").count(), 2, "one helper per pass:\n{out}");
+        assert!(
+            out.contains("#define go_0(x_off, y_off) (starsync_hp(MAIN_texOff(vec2(x_off, y_off))))"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "(max(-(starsync_hp(conv2d_tf_texOff(vec2(x_off, y_off)))), 0.0))"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("#define g_0 (max((starsync_hp(conv2d_tf_tex(conv2d_tf_pos))), 0.0))"),
+            "{out}"
+        );
+        assert!(
+            out.contains("+ g_0 + MAIN_tex(MAIN_pos); }"),
+            "other code stays as it is:\n{out}"
+        );
+        // No network defines: unchanged apart from the trailing
+        // newline the Dart join always adds.
+        assert_eq!(highp_anime4k("// hi\nvec4 x;\n"), "// hi\nvec4 x;\n");
+        assert_eq!(highp_anime4k("// hi\nvec4 x;"), "// hi\nvec4 x;\n");
+        // A define with no texture read still gets its helper (Dart
+        // inserts before the first define of the pass regardless).
+        assert_eq!(
+            highp_anime4k("#define g_0 1.0\n"),
+            "highp vec4 starsync_hp(highp vec4 v) { return v; }\n#define g_0 1.0\n"
+        );
     }
 
     #[test]

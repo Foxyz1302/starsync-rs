@@ -427,10 +427,36 @@ impl Session {
         self.set_property_str("sub-pos", &format!("{pos:.2}"));
     }
 
-    /// The upscaling shaders (mpv `glsl-shaders`): the joined path
-    /// list, '' for off (Dart `applyShaders`).
-    pub fn set_glsl_shaders(&self, shaders: &str) {
+    /// The upscaling shaders (mpv `glsl-shaders`): set the joined
+    /// path list ('' for off, Dart `applyShaders`) and return mpv's
+    /// read-back of the property, so the caller can verify the list
+    /// actually took (`shaderListMatches` accepts mpv's `,`, `;` and
+    /// `:` joined forms). `None` when the read-back fails.
+    pub fn set_glsl_shaders(&self, shaders: &str) -> Option<String> {
         self.set_property_str("glsl-shaders", shaders);
+        self.glsl_shaders()
+    }
+
+    /// mpv's current `glsl-shaders` read-back (the joined path list,
+    /// '' for off), or `None` when unreadable.
+    pub fn glsl_shaders(&self) -> Option<String> {
+        match &self.0 {
+            Backend::Exported(session) => session.glsl_shaders(),
+            Backend::Sw(session) => session.glsl_shaders(),
+        }
+    }
+
+    /// The first render error mpv logged since the last call
+    /// (`libmpv_render` prefix at error level — a shader that failed
+    /// to load or compile; mpv renders without it and the property
+    /// still reads back as set, so the log is the only signal, as in
+    /// Dart's `_onLog`). Drained by `poll`. The software backend
+    /// never compiles user shaders and always returns `None`.
+    pub fn take_shader_error(&mut self) -> Option<String> {
+        match &mut self.0 {
+            Backend::Exported(session) => session.take_shader_error(),
+            Backend::Sw(_) => None,
+        }
     }
 
     /// The source this session opened (load string + headers), for
@@ -814,7 +840,7 @@ mod tests {
         session.set_sub_scale(1.5);
         session.set_hwdec("no");
         session.set_sub_pos(85.0);
-        session.set_glsl_shaders("");
+        let _ = session.set_glsl_shaders("");
         session.poll();
         assert!(session.take_error().is_none(), "property setters must not error");
         let _ = std::fs::remove_file(&clip);
@@ -969,5 +995,142 @@ mod tests {
             Err(e) => eprintln!("skipping: exported backend unavailable: {e}"),
         }
         let _ = std::fs::remove_file(&clip);
+    }
+
+    /// `glsl-shaders` through the exported backend, end to end: a
+    /// generated clip paused on one frame, a tiny invert shader
+    /// written by the test (no app assets in this shared crate).
+    /// The read-back is mpv's string form of the list; the shader
+    /// visibly applies (screenshot pixels change, and clearing
+    /// restores the exact frame); a broken shader still reads back
+    /// as set but surfaces through `take_shader_error`. Degrades to
+    /// a skip when ffmpeg or the exported backend is unavailable.
+    #[test]
+    fn glsl_shaders_apply_and_report_errors_on_exported() {
+        let dir =
+            std::env::temp_dir().join(format!("mpv-session-glsl-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let clip = dir.join("testsrc2.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x240:rate=5:duration=3",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&clip)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            eprintln!("skipping: ffmpeg unavailable");
+            return;
+        }
+        let waker: Waker = Arc::new(|| {});
+        let mut session = match Session::open_exported(
+            clip.to_string_lossy().into_owned(),
+            Vec::new(),
+            (320, 240),
+            waker,
+            SessionOptions::silent(),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("skipping: exported backend unavailable: {e}");
+                return;
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !session.has_frame() && Instant::now() < deadline {
+            session.poll();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(session.has_frame(), "frame expected (error: {:?})", session.take_error());
+        // Freeze one frame so screenshots compare deterministically.
+        session.pause();
+        session.seek(0.6);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            session.poll();
+            if session.position().is_some_and(|p| p >= 0.55) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        session.poll();
+        let shot = |session: &mut Session, name: &str| -> Vec<u8> {
+            let path = dir.join(format!("{name}.png"));
+            assert!(session.screenshot_to_file(&path.to_string_lossy()), "screenshot {name}");
+            let mut last = 0usize;
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_millis(100));
+                let n = std::fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
+                if n > 0 && n == last {
+                    break;
+                }
+                last = n;
+            }
+            std::fs::read(&path).expect("png readable")
+        };
+        let settle = |session: &mut Session| {
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until {
+                session.poll();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let none = shot(&mut session, "none");
+        let invert = dir.join("invert.glsl");
+        std::fs::write(
+            &invert,
+            "//!DESC invert (test)\n//!HOOK MAIN\n//!BIND MAIN\n\
+             vec4 hook() { vec4 c = MAIN_tex(MAIN_pos); return vec4(1.0 - c.rgb, c.a); }\n",
+        )
+        .unwrap();
+        let invert_path = invert.to_string_lossy().into_owned();
+        let got = session.set_glsl_shaders(&invert_path);
+        assert_eq!(
+            got.as_deref(),
+            Some(invert_path.as_str()),
+            "read-back is the set list (one path: exact)"
+        );
+        settle(&mut session);
+        let inverted = shot(&mut session, "invert");
+        assert_ne!(inverted, none, "the shader visibly applies on the exported path");
+        assert_eq!(session.glsl_shaders().as_deref(), Some(invert_path.as_str()));
+        let got = session.set_glsl_shaders("");
+        assert_eq!(got.as_deref(), Some(""), "cleared reads back empty");
+        settle(&mut session);
+        assert_eq!(shot(&mut session, "cleared"), none, "clearing restores the frame");
+        // A broken shader: property takes, compile fails — the log
+        // is the only signal, surfaced by take_shader_error.
+        let broken = dir.join("broken.glsl");
+        std::fs::write(
+            &broken,
+            "//!DESC broken\n//!HOOK MAIN\n//!BIND MAIN\nvec4 hook() { return vec4(1.0, 2.0, ; }\n",
+        )
+        .unwrap();
+        let got = session.set_glsl_shaders(&broken.to_string_lossy());
+        assert!(got.is_some(), "broken shader still reads back as set");
+        let mut shader_err = None;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            session.poll();
+            if let Some(e) = session.take_shader_error() {
+                shader_err = Some(e);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(shader_err.is_some(), "broken shader surfaces via take_shader_error");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

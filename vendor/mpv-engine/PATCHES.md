@@ -123,3 +123,19 @@ Additive API only; the GPUI path is unchanged and does not call it. Verified by
 `rune/app/src/video.rs::tests::the_fixture_clip_renders_a_frame`: the fixture clip reports
 `duration 3.0`, and 0.8 s of polling advances `time-pos` to 0.79 s.
 
+## Starsync addition: error-level log events (`PlaybackEvent::Log`)
+
+Shader compile/load failures in mpv surface only as log lines (the
+`glsl-shaders` property still reads back as set, and mpv renders
+without the shader). Starsync's shader failure path (mirroring the
+Flutter app) needs to observe them, so:
+
+- `EngineBuilder::build` requests error-level log messages
+  (`mpv_request_log_messages("error")`, best-effort).
+- `pump_events` maps `Event::LogMessage` to the new additive
+  `PlaybackEvent::Log { prefix, level, text }` variant instead of
+  dropping it.
+
+Consumers that ignore the variant are unaffected. Removal condition:
+upstream surfaces log messages (or a shader-failure property) itself.
+
