@@ -7290,6 +7290,38 @@ mod tests {
     /// feature: the pin presenter answered Err and the callbacks
     /// swallowed it silently).
     #[test]
+    fn zen_browser_can_be_selected_in_settings() {
+        // Fresh settings window so playback from the video picker does
+        // not leave a floating mini player over the profile controls.
+        let mut rt = library_runtime(fake_library());
+        let profile = tempfile::tempdir().unwrap();
+        rt.state.settings = state::settings::ConnectSettings::load(profile.path().join("settings.txt"));
+        tap(&mut rt, "tab-settings");
+        tap(&mut rt, "settings-library");
+        frames(&mut rt, 40);
+        tap(&mut rt, "ytdlp-cookies-browser");
+        // The expanded picker may extend below the 720pt viewport,
+        // especially with linked accounts or extra Jellyfin settings.
+        rt.set_wheel_glide(false);
+        for _ in 0..6 {
+            if rt.find("cookies-browser-use").is_some_and(|(_,y)| y < 690.0) {
+                break;
+            }
+            rt.wheel(400.0, 150.0, -180.0);
+            frames(&mut rt, 12);
+        }
+        tap(&mut rt, "cookies-browser-pick");
+        assert_eq!(rt.state.cookies_browser_pick, "zen");
+        rt.state.cookies_profile_text = rune::TextEdit::new(profile.path().to_str().unwrap());
+        tap(&mut rt, "cookies-browser-use");
+        assert_eq!(rt.state.settings.ytdlp_cookies_browser, "zen");
+        assert!(rt.state.settings.ytdlp_cookies_file.is_empty());
+        state::settings::flush_persist_worker();
+        let saved = state::settings::ConnectSettings::load(profile.path().join("settings.txt"));
+        assert_eq!(saved.ytdlp_cookies_browser, "zen");
+    }
+
+    #[test]
     fn file_dialog_buttons_drive_state_through_real_presses() {
         // Files → Browse… plays the picked file.
         let mut rt = library_runtime(fake_library());
@@ -7364,23 +7396,6 @@ mod tests {
         assert_eq!(std::path::Path::new(&rt.state.settings.ytdlp_cookies_file),
             crate::media::cookies::managed_path(profile.path()));
         assert_eq!(rt.state.cookies_summary, "1 cookie for example.test");
-        tap(&mut rt, "ytdlp-cookies-browser");
-        // The expanded picker may extend below the 720pt viewport,
-        // especially with linked accounts or extra Jellyfin settings.
-        rt.set_wheel_glide(false);
-        for _ in 0..6 {
-            if rt.find("cookies-browser-use").is_some_and(|(_,y)| y < 690.0) {
-                break;
-            }
-            rt.wheel(400.0, 150.0, -180.0);
-            frames(&mut rt, 12);
-        }
-        tap(&mut rt, "cookies-browser-pick");
-        assert_eq!(rt.state.cookies_browser_pick, "zen");
-        rt.state.cookies_profile_text = rune::TextEdit::new(profile.path().to_str().unwrap());
-        tap(&mut rt, "cookies-browser-use");
-        assert_eq!(rt.state.settings.ytdlp_cookies_browser, "zen");
-        assert!(rt.state.settings.ytdlp_cookies_file.is_empty());
         state::settings::flush_persist_worker();
 
         // Settings → Player → Picture → More → Add .glsl files.
