@@ -168,7 +168,10 @@ impl State {
     /// bound oldest-first among non-live hashes.
     fn insert_art(&mut self, hash: String, bytes: Vec<u8>, scale: f32) {
         if let Some(cache) = &self.image_cache {
-            let image = cache.load_scaled(bytes.clone(), 320.0, scale);
+            // Art feeds both the small covers and the full-window
+            // StartCard backdrop (banner cap 1280 wide); never decode
+            // it down to cover size.
+            let image = cache.load_scaled(bytes.clone(), 1280.0, scale.max(1.0));
             if !self.art_images.contains_key(&hash) {
                 self.art_order.push_back(hash.clone());
             }
