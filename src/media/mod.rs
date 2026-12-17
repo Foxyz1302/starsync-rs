@@ -50,8 +50,13 @@ pub struct ProbedTrack {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProbedLink {
     pub title: String,
+    /// The page's uploader/channel (yt-dlp `uploader`); empty for
+    /// direct media files. The Link preview's second line.
+    pub uploader: String,
     pub duration: Option<f64>,
     pub is_live: bool,
+    /// A web page (yt-dlp resolved it) vs a direct media file.
+    pub is_page: bool,
     pub tracks: Vec<ProbedTrack>,
     /// The page's thumbnail URL (yt-dlp `thumbnail`; the send
     /// side's link art source, Dart `thumbnailArt`).

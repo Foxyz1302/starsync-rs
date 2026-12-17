@@ -190,6 +190,42 @@ pub fn format_iso8601_utc_ms(ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
+/// "3:07", "1:02:03" (Dart `clockText`, library_link.dart:246-250):
+/// [`seconds`] rounded to the nearest second.
+pub fn clock_text(seconds: f64) -> String {
+    let s = seconds.round().max(0.0) as i64;
+    let h = s / 3600;
+    let m = (s % 3600) / 60;
+    let sec = s % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{sec:02}")
+    } else {
+        format!("{m}:{sec:02}")
+    }
+}
+
+/// "today", "yesterday", "3 days ago", "last week", "5 weeks ago",
+/// "3 months ago", "over a year ago" (Dart `agoText`,
+/// library_link.dart:320-329). Both instants are epoch milliseconds.
+pub fn ago_text(at_ms: i64, now_ms: i64) -> String {
+    let d = (now_ms - at_ms).div_euclid(86_400_000);
+    if d < 1 {
+        "today".to_owned()
+    } else if d < 2 {
+        "yesterday".to_owned()
+    } else if d < 7 {
+        format!("{d} days ago")
+    } else if d < 14 {
+        "last week".to_owned()
+    } else if d < 60 {
+        format!("{} weeks ago", d / 7)
+    } else if d < 365 {
+        format!("{} months ago", d / 30)
+    } else {
+        "over a year ago".to_owned()
+    }
+}
+
 /// Reads exactly `count` ASCII digits at `*pos`.
 fn parse_digits(bytes: &[u8], pos: &mut usize, count: usize) -> Option<i64> {
     if *pos + count > bytes.len() {
@@ -336,6 +372,23 @@ mod tests {
         // Century rule: 2000 leaps, 1900 does not.
         assert!(parse_iso8601_utc_ms("2000-02-29T00:00:00Z").is_some());
         assert_eq!(parse_iso8601_utc_ms("1900-02-29T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn clock_and_ago_text_match_dart() {
+        assert_eq!(clock_text(187.0), "3:07");
+        assert_eq!(clock_text(3723.0), "1:02:03");
+        assert_eq!(clock_text(0.0), "0:00");
+        assert_eq!(clock_text(59.6), "1:00");
+        let day = 86_400_000;
+        let now = 100 * day;
+        assert_eq!(ago_text(now, now), "today");
+        assert_eq!(ago_text(now - day, now), "yesterday");
+        assert_eq!(ago_text(now - 3 * day, now), "3 days ago");
+        assert_eq!(ago_text(now - 10 * day, now), "last week");
+        assert_eq!(ago_text(now - 35 * day, now), "5 weeks ago");
+        assert_eq!(ago_text(now - 90 * day, now), "3 months ago");
+        assert_eq!(ago_text(now - 400 * day, now), "over a year ago");
     }
 
     #[test]

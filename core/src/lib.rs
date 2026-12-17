@@ -43,7 +43,7 @@ pub use presence::{Presence, PresencePolicy, PresenceReason, Purpose};
 pub use space_gesture::{HoldKind, HoldView, SpaceAction, SpaceGesture, SpaceTiming};
 pub use state_diff::{PlayerAction, StateDiff};
 pub use sync_rules::{Correction, DriftAction, DriftTracker};
-pub use time::{format_iso8601_utc_ms, parse_iso8601_utc_ms, parse_iso8601_utc_us};
+pub use time::{ago_text, clock_text, format_iso8601_utc_ms, parse_iso8601_utc_ms, parse_iso8601_utc_us};
 pub use user_seek::{SeekRetry, SettledSeek, UserSeekGate};
 pub use watch_session::{WatchOutcome, WatchSession, WatchVerdict};
 pub use media_marks::{
@@ -61,7 +61,8 @@ pub use live_window::{
 };
 pub use whats_next::{QueueHow, QueuePerformer};
 pub use link_probe::{
-    html_title, is_page_url, looks_like_media_file, may_need_sign_in, play_error_text, with_cookie_note,
+    has_media_extension, html_title, is_page_url, looks_like_media_file, may_need_sign_in, play_error_text,
+    with_cookie_note,
 };
 pub use yt_dlp::{
     cookie_header_of, mpv_edl, pick_pieces, pick_single_file, pick_split, pick_tracks, yt_dlp_error_text, ResolvedMedia,

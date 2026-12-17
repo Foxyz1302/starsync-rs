@@ -391,8 +391,10 @@ fn run_probe(
         let size = src.len();
         return Ok(ProbedLink {
             title: String::new(),
+            uploader: String::new(),
             duration: None,
             is_live: false,
+            is_page: false,
             thumbnail: None,
             tracks: vec![ProbedTrack {
                 kind: String::new(),
@@ -444,8 +446,10 @@ fn run_probe(
     }
     Ok(ProbedLink {
         title: info.title.clone(),
+        uploader: info.uploader.clone(),
         duration: info.duration,
         is_live: info.is_live,
+        is_page: true,
         thumbnail: info.thumbnail.clone(),
         tracks,
     })

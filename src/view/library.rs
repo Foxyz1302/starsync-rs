@@ -106,7 +106,7 @@ pub(crate) fn library_view(s: &State, dark: bool, win_w: f32) -> El {
 
     root = match s.library_source {
         LibrarySource::Jellyfin => root.child(jellyfin_body(s, &t, dark, win_w)),
-        LibrarySource::Link => root.child(link_body(s, &t, dark)),
+        LibrarySource::Link => root.child(link_body(s, &t, dark, win_w)),
         LibrarySource::Files => root.child(files_body(s, &t, dark, win_w)),
     };
     root
@@ -830,73 +830,253 @@ fn link_mode_card(s: &State, t: &tok::Theme, dark: bool, mode: starsync_core::Li
         )
 }
 
-fn link_body(s: &State, t: &tok::Theme, dark: bool) -> El {
+fn link_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
     let prim = primary(dark);
-    let mut body = col().key("library-link").w_full().min_h(0.0).grow(1.0).px(20.0).gap(12.0)
+    let alone = s.sync.as_ref().is_none_or(|side| side.coord.is_alone());
+    let in_server = s.sync.is_some();
+    let url = s.link_text.text.trim().to_owned();
+    let preview = if s.link_preview_url == url { s.link_preview.clone() } else { None };
+    let can_force = preview.as_ref().and_then(|p| p.problem.as_ref()).is_some();
+    // The centred 780 column (Dart: SingleChildScrollView padding
+    // 24/32, ConstrainedBox maxWidth 780).
+    let mut inner = col().key("link-inner").w_full().max_w(780.0).px(24.0).pt(32.0).pb(32.0)
         .child(
-            row().w_full().gap(10.0).items_center()
-                .child(
-                    el().grow(1.0).min_w(0.0).child(
-                        text_input(&s.link_text, type_::BODY)
-                            .key("link-url")
-                            .label("Link".to_owned())
-                            .placeholder("https://…".to_owned(), t.text_secondary)
-                            .color(t.text)
-                            .h(36.0)
-                            .py(9.0)
-                            .px(12.0)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .radius(12.0)
-                            .fill(t.control_track)
-                            .single_line()
-                            .on_edit(|s: &mut State| &mut s.link_text)
-                            .on_submit(|s: &mut State, _tx: &mut Tx| s.open_link_from_library()),
-                    ),
-                )
-                .child(
-                    el().key("link-open")
-                        .role("button")
-                        .label("Open".to_owned())
-                        .focusable(true)
-                        .px(16.0)
-                        .py(9.0)
-                        .radius(8.0)
-                        .fill(prim)
-                        .cursor(rune::Cursor::Pointer)
-                        .on_press(|s: &mut State| s.open_link_from_library())
-                        .child(text("Open").font(type_::LABEL).color(Color::WHITE)),
-                ),
+            row().w_full().justify_center().child(
+                el().key("link-hero-icon")
+                    .size(64.0, 64.0)
+                    .radius(18.0)
+                    .fill(prim.alpha(0.12))
+                    .center()
+                    .child(icon_text(glyphs::LINK, 32.0, prim)),
+            ),
         )
+        .child(el().h(14.0))
+        .child(text("Watch from a link").key("link-title").w_full().align(rune::Align::Center).font(TextStyle::new(24.0, 400.0)).color(t.text))
+        .child(el().h(6.0))
         .child(
-            text("Paste a video page or direct link. In a room, Open puts it up for everyone — through you when others are watching, direct when you're alone.")
+            text("A video file, a page (YouTube, X, …) or a Jellyfin link. Ctrl+V or drop it anywhere to bring it here.")
                 .key("link-help")
                 .w_full()
+                .align(rune::Align::Center)
                 .wrap()
                 .font(type_::BODY)
                 .color(t.text_secondary),
+        )
+        .child(el().h(24.0));
+    // Field + buttons (Dart: the row stacks below 460pt).
+    let field = el().grow(1.0).min_w(0.0).child(
+        text_input(&s.link_text, TextStyle::new(16.0, 400.0))
+            .key("link-url")
+            .label("Link".to_owned())
+            .placeholder("https://…".to_owned(), t.text_secondary)
+            .color(t.text)
+            .h(56.0)
+            .px(16.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .radius(16.0)
+            .fill(t.control_track)
+            .single_line()
+            .on_edit(|s: &mut State| &mut s.link_text)
+            .on_submit(|s: &mut State, _tx: &mut Tx| s.open_link_from_library()),
+    );
+    let paste_btn = el().key("link-paste")
+        .role("button")
+        .label("Paste".to_owned())
+        .focusable(true)
+        .size(56.0, 56.0)
+        .radius(16.0)
+        .fill(t.control_track)
+        .cursor(rune::Cursor::Pointer)
+        .center()
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.diag("clipboard read requested (Link field Paste)");
+            tx.read_clipboard(|s: &mut State, content, _tx| {
+                let text = content.text().trim().to_owned();
+                s.diag(&format!(
+                    "clipboard read result (Link field Paste): {} chars, {} files",
+                    text.chars().count(),
+                    content.files().len()
+                ));
+                if !text.is_empty() {
+                    s.link_text = rune::TextEdit::new(&text);
+                }
+            });
+        })
+        .child(icon_text(glyphs::CLIPBOARD_PASTE, 20.0, t.text_secondary));
+    let put_label = if alone { "Play" } else { "Put it up" };
+    let put_btn = el().key("link-open")
+        .role("button")
+        .label(put_label.to_owned())
+        .focusable(true)
+        .h(56.0)
+        .px(20.0)
+        .radius(16.0)
+        .fill(prim)
+        .cursor(rune::Cursor::Pointer)
+        .center()
+        .on_press(|s: &mut State| s.open_link_from_library())
+        .child(
+            row().gap(8.0).items_center()
+                .child(icon_text(glyphs::PLAY, 18.0, Color::WHITE))
+                .child(text(put_label.to_owned()).font(type_::LABEL).color(Color::WHITE)),
         );
-    if let Some(note) = &s.link_note {
-        body = body.child(
-            el().key("link-note")
-                .w_full()
-                .padding(10.0)
-                .radius(8.0)
-                .fill(t.control_track)
-                .child(text(note.clone()).font(type_::LABEL).color(t.text)),
-        );
+    let queue_btn = if in_server {
+        Some(
+            el().key("link-add-queue")
+                .role("button")
+                .label("Add to queue".to_owned())
+                .focusable(true)
+                .h(56.0)
+                .px(16.0)
+                .radius(16.0)
+                .border(1.0, t.separator)
+                .cursor(rune::Cursor::Pointer)
+                .center()
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    let now = tx.clock();
+                    s.queue_link_from_library(false, now);
+                })
+                .child(
+                    row().gap(7.0).items_center()
+                        .child(icon_text(glyphs::LIST_PLUS, 18.0, t.text))
+                        .child(text("Add to queue").font(type_::LABEL).color(t.text)),
+                ),
+        )
+    } else {
+        None
+    };
+    // The body box is the window minus the chat dock (the centred
+    // column lives inside it, as Dart's LayoutBuilder box does).
+    let body_w = win_w - if s.chat_open && in_server { crate::view::chat::CHAT_PANEL_WIDTH } else { 0.0 };
+    let inner_w = (body_w - 48.0).min(780.0).max(1.0);
+    if inner_w < 460.0 {
+        let mut stack = col().key("link-field-row").w_full().gap(10.0)
+            .child(field)
+            .child(row().gap(10.0).items_center().child(paste_btn).child(put_btn));
+        if let Some(q) = queue_btn {
+            stack = stack.child(q);
+        }
+        inner = inner.child(stack);
+    } else {
+        let mut field_row = row().key("link-field-row").w_full().gap(12.0).items_center()
+            .child(field)
+            .child(paste_btn)
+            .child(put_btn);
+        if let Some(q) = queue_btn {
+            field_row = field_row.child(q);
+        }
+        inner = inner.child(field_row);
+    }
+    // Hint / error line (Dart: alone hint or the put-up error,
+    // centred, error colour when present) + Put it up anyway.
+    let hint: Option<(String, bool)> = if let Some(note) = &s.link_note {
+        Some((note.clone(), true))
+    } else if alone {
+        Some(("Plays just for you. Invite friends any time; it keeps playing.".to_owned(), false))
+    } else if can_force {
+        Some((preview.as_ref().and_then(|p| p.problem.clone()).unwrap_or_default(), true))
+    } else {
+        None
+    };
+    if let Some((hint_text, is_error)) = hint {
+        inner = inner
+            .child(el().h(8.0))
+            .child(
+                text(hint_text)
+                    .key("link-hint")
+                    .w_full()
+                    .align(rune::Align::Center)
+                    .wrap()
+                    .font(type_::LABEL)
+                    .color(if is_error { Color::srgba(0xFFF2B8B5) } else { t.text_secondary }),
+            );
+        if can_force {
+            inner = inner.child(
+                row().w_full().justify_center().child(
+                    el().key("link-put-up-anyway")
+                        .role("button")
+                        .label(if alone { "Play it anyway".to_owned() } else { "Put it up anyway".to_owned() })
+                        .focusable(true)
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(8.0)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut State| s.open_link_from_library_anyway())
+                        .child(text(if alone { "Play it anyway" } else { "Put it up anyway" }).font(type_::LABEL).color(prim)),
+                ),
+            );
+        }
+    }
+    // The preview card (Dart `_PreviewCard`): thumb 160×90, title +
+    // subtitle; a spinner while probing (the loader glyph stands in
+    // for Dart's progress indicator).
+    if !url.is_empty() {
+        let loading = s.link_preview_loading && s.link_preview_url == url && preview.is_none();
+        let (title, subtitle, thumb_url, problem) = match &preview {
+            Some(p) => (p.title.clone(), p.subtitle.clone(), p.thumb.clone(), p.problem.clone()),
+            None => (
+                "Not a link".to_owned(),
+                "Paste an http(s) address".to_owned(),
+                None,
+                None,
+            ),
+        };
+        let thumb_img = thumb_url.as_deref().and_then(|u| s.poster(u));
+        let mut thumb = el().key("link-preview-thumb")
+            .size(160.0, 90.0)
+            .radius(10.0)
+            .clip_rounded(10.0)
+            .fill(t.control_track);
+        if let Some(image) = thumb_img {
+            thumb = thumb.child(el().w_full().h_full().pixels_fit(image.pixels(), rune::SurfaceFit::Fill).a11y_hidden());
+        } else {
+            thumb = thumb.center().child(icon_text(glyphs::FILM, 24.0, t.text_secondary));
+        }
+        let menu_url = url.clone();
+        let mut texts = col().grow(1.0).min_w(0.0);
+        if loading {
+            texts = texts.child(icon_text(glyphs::LOADER, 18.0, t.text_secondary));
+        } else {
+            texts = texts
+                .child(text(title).key("link-preview-title").w_full().wrap().max_lines(2).font(TextStyle::new(16.0, 600.0)).color(t.text))
+                .child(el().h(4.0))
+                .child(
+                    text(subtitle)
+                        .key("link-preview-subtitle")
+                        .w_full()
+                        .wrap()
+                        .max_lines(2)
+                        .font(type_::BODY)
+                        .color(if problem.is_some() { Color::srgba(0xFFF2B8B5) } else { t.text_secondary }),
+                );
+        }
+        inner = inner
+            .child(el().h(14.0))
+            .child(
+                row().key("link-preview")
+                    .w_full()
+                    .padding(12.0)
+                    .radius(16.0)
+                    .fill(t.control_track)
+                    .gap(16.0)
+                    .items_center()
+                    .on_secondary_press(move |s: &mut State, _p, _tx: &mut Tx| {
+                        s.link_menu_url = Some(menu_url.clone());
+                    })
+                    .child(thumb)
+                    .child(texts),
+            );
     }
     // How the others get it (Dart library_link.dart:742-807): hidden
     // when alone (the link plays direct). Through me is the main
     // card; the other two sit behind "Other ways" (open while one is
     // picked; closing with one picked returns to Through me).
-    let alone = s
-        .sync
-        .as_ref()
-        .is_none_or(|side| side.coord.is_alone());
     if !alone {
         let mut modes = col().key("link-modes").w_full().gap(6.0)
+            .child(el().h(22.0))
             .child(text("How the others get it").key("link-modes-title").font(type_::LABEL).color(t.text))
+            .child(el().h(4.0))
             .child(link_mode_card(s, t, dark, starsync_core::LinkRelay::Me, false));
         let open = s.link_other_ways || s.link_relay != starsync_core::LinkRelay::Me;
         modes = modes.child(
@@ -925,9 +1105,18 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool) -> El {
                 ),
         );
         if open {
-            modes = modes
-                .child(link_mode_card(s, t, dark, starsync_core::LinkRelay::Direct, true))
-                .child(link_mode_card(s, t, dark, starsync_core::LinkRelay::Server, true));
+            if inner_w < 560.0 {
+                modes = modes
+                    .child(link_mode_card(s, t, dark, starsync_core::LinkRelay::Direct, true))
+                    .child(link_mode_card(s, t, dark, starsync_core::LinkRelay::Server, true));
+            } else {
+                let card_w = (inner_w - 10.0) / 2.0;
+                modes = modes.child(
+                    row().w_full().gap(10.0).items_start()
+                        .child(el().w(card_w).child(link_mode_card(s, t, dark, starsync_core::LinkRelay::Direct, true)))
+                        .child(el().w(card_w).child(link_mode_card(s, t, dark, starsync_core::LinkRelay::Server, true))),
+                );
+            }
         }
         modes = modes.child(
             text(s.link_relay.help().to_owned())
@@ -937,53 +1126,213 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .font(type_::LABEL)
                 .color(t.text_secondary),
         );
-        body = body.child(modes);
+        inner = inner.child(modes);
     }
-    if s.settings.recent_links.is_empty() {
-        body = body.child(text("Links you open will show up here.").key("link-recents-empty").font(type_::BODY).color(t.text_secondary));
+    // Recent links (Dart `_RecentGrid`): 3 columns over 600pt else
+    // 2, gap 12; 16:9 thumb, title, host · ago. Tap fills the
+    // field; right-click opens the link menu. A small × removes
+    // (this port's addition; Dart removes only by the cap).
+    if !s.settings.recent_links.is_empty() {
+        let now_ms = crate::sync::now_ms();
+        let cols: usize = if inner_w > 600.0 { 3 } else { 2 };
+        let gap = 12.0f32;
+        let card_w = (inner_w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let mut grid = col().key("link-recents").w_full().gap(12.0)
+            .child(el().h(20.0))
+            .child(text("Recent").key("link-recents-title").font(type_::LABEL).color(t.text))
+            .child(el().h(4.0));
+        for chunk in s.settings.recent_links.chunks(cols) {
+            let mut grid_row = row().key("link-recents-row").w_full().gap(gap).items_start();
+            for link in chunk {
+                let index = s.settings.recent_links.iter().position(|l| l.url == link.url).unwrap_or(0);
+                grid_row = grid_row.child(recent_link_card(s, t, link, index, card_w, now_ms));
+            }
+            grid = grid.child(grid_row);
+        }
+        inner = inner.child(grid);
+    }
+    // Bounded scroll viewport (settings.rs pattern: `min_h(0)` +
+    // grow keeps the viewport bounded while the centred column
+    // sizes to its content and overflows into scroll).
+    col().key("library-link").w_full().min_h(0.0).grow(1.0).items_center()
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(inner)
+}
+
+/// One Recent card (`_RecentGrid`): thumb, title, host · ago, with
+/// the port's remove × at its corner; tap fills the field,
+/// right-click opens the link menu.
+fn recent_link_card(
+    s: &State,
+    t: &tok::Theme,
+    link: &crate::state::settings::RecentLink,
+    index: usize,
+    card_w: f32,
+    now_ms: i64,
+) -> El {
+    let thumb_h = (card_w * 9.0 / 16.0).max(1.0);
+    let img = link.thumb.as_deref().and_then(|u| s.poster(u));
+    let mut thumb = el().key(format!("link-recent-thumb-{index}"))
+        .w(card_w)
+        .h(thumb_h)
+        .radius(12.0)
+        .clip_rounded(12.0)
+        .fill(t.control_track);
+    if let Some(image) = img {
+        thumb = thumb.child(el().w_full().h_full().pixels_fit(image.pixels(), rune::SurfaceFit::Fill).a11y_hidden());
     } else {
-        let mut list = col().key("link-recents").w_full().gap(4.0)
-            .child(headline(t, "Recent", "link-recents-title"));
-        for (index, link) in s.settings.recent_links.iter().enumerate() {
-            let title = if link.title.is_empty() { link.url.clone() } else { link.title.clone() };
-            list = list.child(
-                row().key(format!("link-recent-{index}"))
-                    .role("button")
-                    .label(title.clone())
-                    .focusable(true)
-                    .w_full()
-                    .px(10.0)
-                    .py(8.0)
-                    .gap(10.0)
-                    .items_center()
-                    .radius(8.0)
-                    .fill(t.control_track)
-                    .cursor(rune::Cursor::Pointer)
-                    .on_press(move |s: &mut State| s.reopen_recent_link(index))
-                    .child(icon_text(glyphs::LINK, 16.0, t.text_secondary))
-                    .child(
-                        col().grow(1.0).gap(1.0)
-                            .child(text(title).font(type_::BODY).color(t.text))
-                            .child(text(link.url.clone()).font(type_::LABEL).color(t.text_secondary)),
-                    )
-                    .child(
+        thumb = thumb.center().child(icon_text(glyphs::FILM, 24.0, t.text_secondary));
+    }
+    let sub = [State::link_host(&link.url), starsync_core::ago_text(link.at_ms, now_ms)]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let menu_url = link.url.clone();
+    el().key(format!("link-recent-{index}"))
+        .role("button")
+        .label(link.title.clone())
+        .focusable(true)
+        .w(card_w)
+        .radius(12.0)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State| s.reopen_recent_link(index))
+        .on_secondary_press(move |s: &mut State, _p, _tx: &mut Tx| {
+            s.link_menu_url = Some(menu_url.clone());
+        })
+        .child(
+            col().w_full().gap(6.0)
+                .child(
+                    el().w_full().child(thumb).child(
                         el().key(format!("link-recent-remove-{index}"))
                             .role("button")
                             .label("Remove".to_owned())
                             .focusable(true)
-                            .px(6.0)
-                            .py(4.0)
+                            .absolute(card_w - 30.0, 6.0)
+                            .size(24.0, 24.0)
+                            .radius(8.0)
+                            .fill(Color::BLACK.alpha(0.45))
+                            .center()
                             .cursor(rune::Cursor::Pointer)
                             .on_press(move |s: &mut State| s.settings.remove_recent_link(index))
-                            .child(icon_text(glyphs::CLOSE, 15.0, t.text_secondary)),
+                            .child(icon_text(glyphs::CLOSE, 13.0, Color::WHITE)),
                     ),
-            );
-        }
-        body = body.child(list);
-    }
-    // Dart `LibraryLinkSource` is a SingleChildScrollView.
-    body.scroll(ScrollSpec { stick_bottom: false })
+                )
+                .child(text(link.title.clone()).key(format!("link-recent-title-{index}")).w_full().truncate().font(TextStyle::new(13.0, 600.0)).color(t.text))
+                .child(text(sub).w_full().truncate().font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
+        )
 }
+
+/// The recent-link / preview context menu (Dart `_linkMenu`,
+/// library_link.dart:571-599): Put it up (Play when alone), Add to
+/// queue, Play next, Copy link, Copy title, Open in browser — plus
+/// this port's Remove for a recent. Rendered as a centred layer by
+/// `view/mod.rs` (placement deviates from Dart's anchored menu).
+
+/// One row of the link menu (see `link_menu_card`).
+fn link_menu_row<F>(t: &tok::Theme, key: &'static str, label: String, press: F) -> El
+where
+    F: Fn(&mut State, &mut Tx) + 'static,
+{
+    el().key(key)
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .radius(8.0)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(press)
+        .child(text(label).font(type_::BODY).color(t.text))
+}
+
+pub(crate) fn link_menu_card(s: &State, t: &tok::Theme, dark: bool, url: &str) -> El {
+    let prim = primary(dark);
+    let alone = s.sync.as_ref().is_none_or(|side| side.coord.is_alone());
+    let in_server = s.sync.is_some();
+    let recent_index = s.settings.recent_links.iter().position(|l| l.url == url);
+    let title = recent_index
+        .map(|i| s.settings.recent_links[i].title.clone())
+        .filter(|t| !t.is_empty())
+        .or_else(|| s.link_preview.as_ref().filter(|p| s.link_preview_url == url).map(|p| p.title.clone()));
+    let owned = url.to_owned();
+    let mut card = col().key("link-menu").w(280.0).padding(8.0).gap(2.0).radius(14.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(text(url.to_owned()).key("link-menu-url").w_full().truncate().font(type_::LABEL).color(t.text_secondary));
+    card = card.child(link_menu_row(t, 
+        "link-menu-put-up",
+        if alone { "Play".to_owned() } else { "Put it up".to_owned() },
+        |s: &mut State, _tx: &mut Tx| {
+            if let Some(u) = s.link_menu_url.take() {
+                s.link_text = rune::TextEdit::new(&u);
+                s.link_preview_seen_url = String::new();
+                let _ = &u;
+                s.open_link_from_library();
+            }
+        },
+    ));
+    if in_server {
+        let u = owned.clone();
+        card = card.child(link_menu_row(t, "link-menu-queue", "Add to queue".to_owned(), move |s: &mut State, tx: &mut Tx| {
+            let now = tx.clock();
+            if let Some(i) = s.settings.recent_links.iter().position(|l| l.url == *u) {
+                s.queue_recent_link(i, false, now);
+            } else {
+                s.link_text = rune::TextEdit::new(&*u);
+                s.queue_link_from_library(false, now);
+            }
+            s.link_menu_url = None;
+        }));
+        let u2 = owned.clone();
+        card = card.child(link_menu_row(t, "link-menu-next", "Play next".to_owned(), move |s: &mut State, tx: &mut Tx| {
+            let now = tx.clock();
+            if let Some(i) = s.settings.recent_links.iter().position(|l| l.url == *u2) {
+                s.queue_recent_link(i, true, now);
+            } else {
+                s.link_text = rune::TextEdit::new(&*u2);
+                s.queue_link_from_library(true, now);
+            }
+            s.link_menu_url = None;
+        }));
+    }
+    let copy_owned = owned.clone();
+    card = card.child(link_menu_row(t, "link-menu-copy", "Copy link".to_owned(), move |s: &mut State, tx: &mut Tx| {
+        let copy = copy_owned.clone();
+        s.link_menu_url = None;
+        s.pasteboard.copy_text(tx, copy, Box::new(|s: &mut State, res, tx| {
+            if res.is_ok() {
+                s.show_toast_at(tx.clock(), "Link copied");
+            }
+        }));
+    }));
+    if let Some(title_text) = title {
+        card = card.child(link_menu_row(t, "link-menu-copy-title", "Copy title".to_owned(), move |s: &mut State, tx: &mut Tx| {
+            let copy = title_text.clone();
+            s.link_menu_url = None;
+            s.pasteboard.copy_text(tx, copy, Box::new(|s: &mut State, res, tx| {
+                if res.is_ok() {
+                    s.show_toast_at(tx.clock(), "Title copied");
+                }
+            }));
+        }));
+    }
+    let open_owned = owned.clone();
+    card = card.child(link_menu_row(t, "link-menu-open", "Open in browser".to_owned(), move |s: &mut State, _tx: &mut Tx| {
+        s.open_url_external(&open_owned);
+        s.link_menu_url = None;
+    }));
+    if let Some(index) = recent_index {
+        card = card.child(link_menu_row(t, "link-menu-remove", "Remove".to_owned(), move |s: &mut State, _tx: &mut Tx| {
+            s.settings.remove_recent_link(index);
+            s.link_menu_url = None;
+        }));
+    }
+    let _ = prim;
+    card
+}
+
 // ---------------------------------------------------------------------
 // Files tab (Dart files_page.dart + library_view.dart + file_tiles.dart
 // + thumb.dart). Layout mirrored from those sources; see the slice

@@ -55,6 +55,19 @@ pub(crate) struct DetailsState {
     pub page_fresh_down: bool,
 }
 
+/// What the Link field's URL turned out to be (Dart `LinkPreview`,
+/// library_link.dart:126-145): the preview card + the recent kept
+/// after putting it up.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LinkPreviewState {
+    pub title: String,
+    pub subtitle: String,
+    pub thumb: Option<String>,
+    /// Why this computer cannot open it (plain words); null when it
+    /// looks playable. Gates Put it up ("anyway" overrides).
+    pub problem: Option<String>,
+}
+
 /// Synchronous fake browse answers (tests + `--snap` seeding):
 /// every request lands immediately from these fields.
 #[derive(Debug, Clone, Default)]
@@ -1387,25 +1400,315 @@ impl State {
 
     // -- Link tab -----------------------------------------------------
 
+    /// The URL's host without `www.` (Dart `_host`,
+    /// library_link.dart:243).
+    pub(crate) fn link_host(url: &str) -> String {
+        let host = url
+            .split("://")
+            .nth(1)
+            .unwrap_or(url)
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .split('@')
+            .last()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("");
+        host.strip_prefix("www.").unwrap_or(host).to_owned()
+    }
+
+    /// What a probed link is for the preview card (Dart
+    /// `previewLink`, library_link.dart:256-287): a Jellyfin link
+    /// needs no probe; a media file shows its name + host; a page
+    /// shows yt-dlp's title/uploader/duration/thumb; an unopenable
+    /// link carries its problem in plain words.
+    pub(crate) fn link_preview_from_outcome(
+        url: &str,
+        outcome: &crate::media::ProbeOutcome,
+    ) -> Option<LinkPreviewState> {
+        let trimmed = url.trim();
+        let rest = trimmed.split("://").nth(1)?;
+        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) || rest.is_empty() {
+            return None;
+        }
+        let host = Self::link_host(trimmed);
+        if host.is_empty() {
+            return None;
+        }
+        if starsync_core::parse_jellyfin_link(trimmed).is_some() {
+            return Some(LinkPreviewState {
+                title: host.clone(),
+                subtitle: format!("{host} · Jellyfin"),
+                thumb: None,
+                problem: None,
+            });
+        }
+        let label = super::link_swap_name(trimmed);
+        match outcome {
+            crate::media::ProbeOutcome::Failed(text) => Some(LinkPreviewState {
+                title: label,
+                subtitle: format!("{host} · {text}"),
+                thumb: None,
+                problem: Some(text.clone()),
+            }),
+            crate::media::ProbeOutcome::Probed(link) => {
+                if !link.is_page {
+                    return Some(LinkPreviewState {
+                        title: label,
+                        subtitle: host,
+                        thumb: None,
+                        problem: None,
+                    });
+                }
+                if link.tracks.is_empty() {
+                    let title = if link.title.is_empty() { host.clone() } else { link.title.clone() };
+                    let title = if starsync_core::has_media_extension(trimmed) { label } else { title };
+                    return Some(LinkPreviewState {
+                        subtitle: format!("{host} · Not a video"),
+                        title,
+                        thumb: None,
+                        problem: Some("Not a video".to_owned()),
+                    });
+                }
+                let mut parts = vec![host];
+                if !link.uploader.is_empty() {
+                    parts.push(link.uploader.clone());
+                }
+                if let Some(d) = link.duration.filter(|d| *d > 0.0) {
+                    parts.push(starsync_core::clock_text(d));
+                }
+                Some(LinkPreviewState {
+                    title: if link.title.is_empty() { parts[0].clone() } else { link.title.clone() },
+                    subtitle: parts.join(" · "),
+                    thumb: link.thumbnail.clone(),
+                    problem: None,
+                })
+            }
+        }
+    }
+
+    /// What [url] was found to be before: the kept preview, else
+    /// what its Recent card showed, else a Jellyfin link's
+    /// no-probe preview (Dart `_known` + `previewLink`'s JF branch).
+    /// Returns the preview and when it was found (epoch ms).
+    pub(crate) fn known_link_preview(&self, url: &str) -> Option<(LinkPreviewState, i64)> {
+        if let Some(p) = self.settings.link_preview(url) {
+            return Some((
+                LinkPreviewState {
+                    title: p.title.clone(),
+                    subtitle: p.subtitle.clone(),
+                    thumb: p.thumb.clone(),
+                    problem: None,
+                },
+                p.at_ms,
+            ));
+        }
+        if let Some(recent) = self.settings.recent_links.iter().find(|l| l.url == url) {
+            return Some((
+                LinkPreviewState {
+                    title: recent.title.clone(),
+                    subtitle: recent.subtitle.clone().unwrap_or_else(|| Self::link_host(url)),
+                    thumb: recent.thumb.clone(),
+                    problem: None,
+                },
+                recent.at_ms,
+            ));
+        }
+        if starsync_core::parse_jellyfin_link(url).is_some() {
+            let host = Self::link_host(url);
+            return Some((
+                LinkPreviewState {
+                    title: host.clone(),
+                    subtitle: format!("{host} · Jellyfin"),
+                    thumb: None,
+                    problem: None,
+                },
+                crate::sync::now_ms(),
+            ));
+        }
+        None
+    }
+
+    /// Create the preview resolver once (windowed `setup` calls
+    /// this; tests inject a fake by setting the field directly, so
+    /// no test ever spawns a real yt-dlp probe).
+    pub(crate) fn ensure_preview_opener(&mut self) {
+        if self.preview_opener.is_some() {
+            return;
+        }
+        let waker = self.waker.clone().unwrap_or_else(|| std::sync::Arc::new(|| {}) as rune::Waker);
+        let mut opener: Box<dyn crate::media::MediaOpener> =
+            Box::new(crate::media::YtDlpResolver::new(waker));
+        let file = self.settings.ytdlp_cookies_file.trim();
+        let file = (!file.is_empty() && std::path::Path::new(file).is_file())
+            .then(|| std::path::PathBuf::from(file));
+        let browser = self.settings.ytdlp_cookies_browser.trim();
+        let browser = (!browser.is_empty()).then(|| {
+            if self.settings.ytdlp_cookies_profile.trim().is_empty() {
+                browser.to_owned()
+            } else {
+                format!("{browser}:{}", self.settings.ytdlp_cookies_profile.trim())
+            }
+        });
+        opener.set_cookies(file, browser);
+        self.preview_opener = Some(opener);
+    }
+
+    /// Link-field preview work (Dart `_typed`/`_preview`/`_refresh`):
+    /// a kept preview shows at once (a stale one refreshes behind
+    /// it); a new URL probes after the 350 ms debounce.
+    pub(crate) fn poll_link_preview(&mut self, now: f64) -> bool {
+        let mut changed = false;
+        let url = self.link_text.text.trim().to_owned();
+        if url != self.link_preview_seen_url {
+            self.link_preview_seen_url = url.clone();
+            self.link_preview_changed_at = now;
+            self.link_preview_url = url.clone();
+            self.link_preview_inflight = false;
+            match self.known_link_preview(&url) {
+                Some((preview, at)) => {
+                    self.link_preview_at_ms = at;
+                    self.link_preview = Some(preview);
+                    self.link_preview_loading = false;
+                }
+                None => {
+                    self.link_preview = None;
+                    self.link_preview_at_ms = 0;
+                    self.link_preview_loading = !url.is_empty();
+                }
+            }
+            changed = true;
+        }
+        // Land a finished preview probe (other consumers' outcomes
+        // go back to the stash for their polls).
+        if self.link_preview_inflight {
+            let mut outcomes = std::mem::take(&mut self.probe_stash);
+            if let Some(opener) = &mut self.preview_opener {
+                outcomes.extend(opener.poll_probes());
+            }
+            for (generation, outcome) in outcomes {
+                if generation != self.link_preview_seq {
+                    self.probe_stash.push((generation, outcome));
+                    continue;
+                }
+                self.link_preview_inflight = false;
+                self.link_preview_loading = false;
+                changed = true;
+                let fresh = url == self.link_preview_url;
+                if fresh {
+                    if let Some(preview) = Self::link_preview_from_outcome(&url, &outcome) {
+                        let keep_old = matches!(outcome, crate::media::ProbeOutcome::Failed(_))
+                            && self.link_preview.is_some()
+                            && self.link_preview_at_ms > 0
+                            && crate::sync::now_ms() - self.link_preview_at_ms
+                                > crate::state::settings::LINK_PREVIEW_FRESH_MS;
+                        if !keep_old {
+                            let at_ms = crate::sync::now_ms();
+                            self.link_preview_at_ms = at_ms;
+                            if preview.problem.is_none() {
+                                self.settings.put_link_preview(
+                                    &url,
+                                    crate::state::settings::StoredLinkPreview {
+                                        title: preview.title.clone(),
+                                        subtitle: preview.subtitle.clone(),
+                                        thumb: preview.thumb.clone(),
+                                        at_ms,
+                                    },
+                                );
+                            } else {
+                                self.settings.forget_link_preview(&url);
+                            }
+                            self.link_preview = Some(preview);
+                        }
+                    }
+                }
+            }
+        }
+        // Debounce, then probe (or refresh a stale kept preview).
+        if !url.is_empty()
+            && !self.link_preview_inflight
+            && url == self.link_preview_seen_url
+            && now - self.link_preview_changed_at >= 0.35
+        {
+            let needs_probe = match &self.link_preview {
+                None => starsync_core::parse_jellyfin_link(&url).is_none(),
+                Some(_) => {
+                    self.link_preview_at_ms > 0
+                        && crate::sync::now_ms() - self.link_preview_at_ms
+                            > crate::state::settings::LINK_PREVIEW_FRESH_MS
+                }
+            };
+            if needs_probe && self.preview_opener.is_none() {
+                // No resolver here (tests without an injected
+                // opener): the card keeps its fallback texts.
+                self.link_preview_loading = false;
+            }
+            if needs_probe && self.preview_opener.is_some() {
+                self.link_preview_seq += 1;
+                let generation = self.link_preview_seq;
+                self.link_preview_inflight = true;
+                self.link_preview_loading = self.link_preview.is_none();
+                if let Some(opener) = &mut self.preview_opener {
+                    opener.start_probe(&url, generation);
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Remember a just-put-up link as a Recent with what it showed
+    /// (Dart `recentLinkFor`): the current preview when it matches,
+    /// else the kept preview, else the URL's tail as title.
+    pub(crate) fn remember_put_up_link(&mut self, url: &str) {
+        let url = url.trim();
+        if url.is_empty() {
+            return;
+        }
+        let (title, thumb, subtitle) = if self.link_preview_url == url {
+            match &self.link_preview {
+                Some(p) => (
+                    p.title.clone(),
+                    p.thumb.clone(),
+                    if p.problem.is_none() { Some(p.subtitle.clone()) } else { None },
+                ),
+                None => (super::link_swap_name(url), None, None),
+            }
+        } else if let Some((p, _)) = self.known_link_preview(url) {
+            (p.title, p.thumb, Some(p.subtitle))
+        } else {
+            (super::link_swap_name(url), None, None)
+        };
+        self.settings
+            .add_recent_link(url, &title, thumb, subtitle, crate::sync::now_ms());
+    }
+
     /// Open the Link tab's URL through the existing swap paths
-    /// (Jellyfin-link ref / through-me probe / direct), remembering
-    /// it as a recent. Without a session there is nowhere to put
-    /// it up (flagged: no local-only play in this slice).
+    /// (Jellyfin-link ref / through-me probe / direct, by the
+    /// picker mode). A preview problem refuses it first (Dart
+    /// `_go`): "Put it up anyway" is offered instead.
     pub(crate) fn open_link_from_library(&mut self) {
+        self.open_link_inner(false);
+    }
+
+    /// "Put it up anyway": the probe's problem does not stop this.
+    pub(crate) fn open_link_from_library_anyway(&mut self) {
+        self.open_link_inner(true);
+    }
+
+    fn open_link_inner(&mut self, anyway: bool) {
         let url = self.link_text.text.trim().to_owned();
         if url.is_empty() {
             return;
         }
-        let title = url
-            .split(['?', '#'])
-            .next()
-            .unwrap_or(&url)
-            .rsplit('/')
-            .next()
-            .filter(|t| !t.is_empty())
-            .unwrap_or(&url)
-            .to_owned();
-        self.settings.add_recent_link(&url, &title);
+        if !anyway && self.link_preview_url == url {
+            if let Some(problem) = self.link_preview.as_ref().and_then(|p| p.problem.clone()) {
+                self.link_note = Some(problem);
+                return;
+            }
+        }
         if self.sync.is_none() {
             self.link_note = Some("Connect to a server first — then Open puts this up for everyone there.".to_owned());
             return;
@@ -1417,10 +1720,41 @@ impl State {
         self.submit_swap();
     }
 
+    /// A Recent card tap fills the field (Dart `_RecentGrid.onPick`:
+    /// the preview shows, then Play/Put it up acts).
     pub(crate) fn reopen_recent_link(&mut self, index: usize) {
         let Some(link) = self.settings.recent_links.get(index).cloned() else { return };
         self.link_text = TextEdit::new(&link.url);
+    }
+
+    /// The recent-link context menu's Put it up: fill, then open.
+    pub(crate) fn put_up_recent_link(&mut self, index: usize) {
+        let Some(link) = self.settings.recent_links.get(index).cloned() else { return };
+        self.link_text = TextEdit::new(&link.url);
+        self.link_preview_seen_url = String::new();
         self.open_link_from_library();
+    }
+
+    /// The recent-link menu's Add to queue / Play next (the chosen
+    /// mode, Dart `_linkMenu` queue/next).
+    pub(crate) fn queue_recent_link(&mut self, index: usize, next: bool, now: f64) {
+        let Some(link) = self.settings.recent_links.get(index).cloned() else { return };
+        match self.add_link_to_queue_mode(&link.url, next, now, self.link_relay) {
+            Ok(()) => self.link_note = None,
+            Err(e) => self.link_note = Some(e),
+        }
+    }
+
+    /// The Link tab's Add to queue (the field's URL, chosen mode).
+    pub(crate) fn queue_link_from_library(&mut self, next: bool, now: f64) {
+        let url = self.link_text.text.trim().to_owned();
+        if url.is_empty() {
+            return;
+        }
+        match self.add_link_to_queue_mode(&url, next, now, self.link_relay) {
+            Ok(()) => self.link_note = None,
+            Err(e) => self.link_note = Some(e),
+        }
     }
 
     pub(crate) fn add_folder_path(&mut self, path: &str) {

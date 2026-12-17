@@ -559,6 +559,20 @@ pub(crate) struct State {
     /// Probe outcomes drained by the queue-add poll that belong to
     /// a swap probe (and vice versa): one drain, two consumers.
     pub(crate) probe_stash: Vec<(u64, crate::media::ProbeOutcome)>,
+    /// Link tab preview (Dart `LibraryLinkSource` state): the URL
+    /// being shown, its preview, debounce/probe bookkeeping, and a
+    /// dedicated opener (the swap probes keep theirs in SyncSide).
+    pub(crate) link_preview_seen_url: String,
+    pub(crate) link_preview_changed_at: f64,
+    pub(crate) link_preview_seq: u64,
+    pub(crate) link_preview_url: String,
+    pub(crate) link_preview: Option<crate::state::library::LinkPreviewState>,
+    pub(crate) link_preview_at_ms: i64,
+    pub(crate) link_preview_loading: bool,
+    pub(crate) link_preview_inflight: bool,
+    pub(crate) preview_opener: Option<Box<dyn crate::media::MediaOpener>>,
+    /// Recent-link context menu open for this URL (the menu layer).
+    pub(crate) link_menu_url: Option<String>,
     /// `Tx::clock` of the last pointer move over the session screen.
     pub(crate) last_pointer_at: Option<f64>,
     /// Window coords of the last stamped pointer move (the
@@ -1004,6 +1018,16 @@ impl Default for State {
             queue_add_pending: None,
             queue_add_note: None,
             probe_stash: Vec::new(),
+            link_preview_seen_url: String::new(),
+            link_preview_changed_at: -10.0,
+            link_preview_seq: 2_000_000, // disjoint from swap/queue generations
+            link_preview_url: String::new(),
+            link_preview: None,
+            link_preview_at_ms: 0,
+            link_preview_loading: false,
+            link_preview_inflight: false,
+            preview_opener: None,
+            link_menu_url: None,
             fullscreen: false,
             fullscreen_applied: false,
             jellyfin_accounts: Some(Arc::new(std::sync::Mutex::new(AccountsStore::ephemeral()))),
@@ -2868,6 +2892,7 @@ impl State {
             if let Some(side) = &mut self.sync {
                 let msgs = side.coord.swap_url(url);
                 self.send_msgs(msgs);
+                self.remember_put_up_link(url);
                 // Send-side art: the resolved thumbnail once the
                 // opener lands it (Dart `_probeFor(link).thumbnail`).
                 self.note_pending_art(crate::state::art::ArtKind::LinkPage(url.to_owned()));
@@ -2996,6 +3021,7 @@ impl State {
         if let Some(side) = &mut self.sync {
             let msgs = side.coord.swap_jellyfin(&ref_, Some(&pending.url));
             self.send_msgs(msgs);
+            self.remember_put_up_link(&pending.url);
         }
         // Send-side art when the item fetch gave us its refs.
         if let Some(item) = item {
@@ -4025,6 +4051,31 @@ impl State {
         );
     }
 
+    /// Open a URL in the system browser (Linux `xdg-open` /
+    /// Windows `explorer`; Dart `openLink`).
+    pub(crate) fn open_url_external(&mut self, url: &str) {
+        #[cfg(target_os = "linux")]
+        {
+            if std::process::Command::new("xdg-open")
+                .arg(url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+            {
+                return;
+            }
+        }
+        #[cfg(windows)]
+        {
+            if std::process::Command::new("explorer").arg(url).spawn().is_ok() {
+                return;
+            }
+        }
+        self.diag(&format!("open in browser failed for {url}"));
+    }
+
     /// Open the logs/data folder (Linux `xdg-open` / Windows
     /// `explorer` the data dir; elsewhere the path is copied with
     /// Dart's fallback words).
@@ -4076,7 +4127,7 @@ impl State {
     /// session_coordinator.dart:1709-1711).
     pub(crate) fn poll_link_probes(&mut self) {
         enum Landed {
-            Send(Vec<ClientMsg>, Option<String>),
+            Send(Vec<ClientMsg>, Option<String>, String),
             Note(String),
         }
         let mut landed: Vec<Landed> = Vec::new();
@@ -4110,9 +4161,9 @@ impl State {
                         if link.is_live {
                             // A live stream is never passed on
                             // (session_coordinator.dart:1666-1672).
-                            landed.push(Landed::Send(side.coord.swap_url(&url), link.thumbnail.clone()));
+                            landed.push(Landed::Send(side.coord.swap_url(&url), link.thumbnail.clone(), url.clone()));
                         } else if mode == starsync_core::LinkRelay::Direct {
-                            landed.push(Landed::Send(side.coord.swap_url(&url), link.thumbnail.clone()));
+                            landed.push(Landed::Send(side.coord.swap_url(&url), link.thumbnail.clone(), url.clone()));
                         } else if mode == starsync_core::LinkRelay::Server {
                             if link.tracks.is_empty() {
                                 landed.push(Landed::Note(
@@ -4136,6 +4187,7 @@ impl State {
                                 landed.push(Landed::Send(
                                     side.coord.swap_link_server_fetch(&url, &name, size, None),
                                     link.thumbnail.clone(),
+                                    url.clone(),
                                 ));
                             }
                         } else if link.tracks.is_empty() {
@@ -4174,6 +4226,7 @@ impl State {
                             landed.push(Landed::Send(
                                 side.coord.swap_link_relayed(&url, &name, size, &tracks),
                                 link.thumbnail.clone(),
+                                url.clone(),
                             ));
                         }
                     }
@@ -4182,8 +4235,9 @@ impl State {
         }
         for item in landed {
             match item {
-                Landed::Send(msgs, thumb_url) => {
+                Landed::Send(msgs, thumb_url, sent_url) => {
                     self.probe_from_library = false;
+                    self.remember_put_up_link(&sent_url);
                     self.send_msgs(msgs);
                     // Send-side art: the probe's thumbnail
                     // (Dart `_sendArt`'s web-link branch).

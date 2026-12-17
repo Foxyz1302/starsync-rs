@@ -154,6 +154,7 @@ fn setup(s: &mut State, waker: Waker) {
     );
     let (audio, headless, no_audio_env) = audio_for_run();
     s.waker = Some(waker.clone());
+    s.ensure_preview_opener();
     s.pasteboard.set_waker(waker.clone());
     s.health_prober = state::HealthProber::start(waker.clone());
     s.image_cache = Some(rune::ImageCache::new(waker.clone()));
@@ -588,6 +589,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // coordinator's serve/stop actions drive the source
         // channel; its events ride the status note.
         s.put_up_file_if_ready();
+        if s.poll_link_preview(clock_now) {
+            changed = true;
+        }
         s.poll_link_probes();
         s.poll_jellyfin_link();
         if s.poll_queue_probes(clock_now) {
@@ -949,6 +953,39 @@ fn scene_join_popover(s: &mut State) {
 
 fn scene_library_demo(s: &mut State) {
     s.library_fake = Some(std::sync::Arc::new(state::library::demo_fake_library()));
+}
+
+/// Demo seed for `--scene link-demo` (parity-2): the Link tab
+/// populated — a probed preview in the field and recent cards
+/// with thumbnails absent (the film fallback shows).
+fn scene_link_demo(s: &mut State) {
+    s.library_source = state::LibrarySource::Link;
+    s.link_text = rune::TextEdit::new("https://www.youtube.com/watch?v=demo");
+    s.link_preview_seen_url = "https://www.youtube.com/watch?v=demo".to_owned();
+    s.link_preview_url = "https://www.youtube.com/watch?v=demo".to_owned();
+    s.link_preview = Some(state::library::LinkPreviewState {
+        title: "A nice video".to_owned(),
+        subtitle: "youtube.com · Some Channel · 3:07".to_owned(),
+        thumb: None,
+        problem: None,
+    });
+    let now = sync::now_ms();
+    s.settings.recent_links = vec![
+        state::settings::RecentLink {
+            url: "https://www.youtube.com/watch?v=demo".to_owned(),
+            title: "A nice video".to_owned(),
+            thumb: None,
+            subtitle: Some("youtube.com · Some Channel · 3:07".to_owned()),
+            at_ms: now - 3 * 86_400_000,
+        },
+        state::settings::RecentLink {
+            url: "https://example.org/movie.mkv".to_owned(),
+            title: "movie.mkv".to_owned(),
+            thumb: None,
+            subtitle: Some("example.org".to_owned()),
+            at_ms: now - 86_400_000,
+        },
+    ];
 }
 
 fn scene_details_demo(s: &mut State) {
@@ -1592,6 +1629,7 @@ fn main() {
             ("library-demo", scene_library_demo),
             ("details-demo", scene_details_demo),
             ("episode-page", scene_episode_page),
+            ("link-demo", scene_link_demo),
             ("player-panel", scene_player_panel),
             ("offer", scene_offer),
             ("files-demo", scene_files_demo),
@@ -1771,6 +1809,11 @@ mod tests {
         tap(&mut rt, "control-settings");
         assert!(rt.find("player-panel").is_some(), "panel mounted");
         assert!(rt.state.settings.screen_res_video, "Dart default: screen-res on");
+        // Sharp video lives in the default-closed Troubleshooting
+        // fold (player_panel.dart:107-110).
+        scroll_panel_to(&mut rt, "panel-fold-troubleshooting");
+        tap(&mut rt, "panel-fold-troubleshooting");
+        frames(&mut rt, 30);
         scroll_panel_to(&mut rt, "panel-sharp-video");
         tap(&mut rt, "panel-sharp-video");
         assert!(!rt.state.settings.screen_res_video, "sharp toggle persisted in settings");
@@ -3370,10 +3413,164 @@ mod tests {
         rt.state.link_text = rune::TextEdit::new("https://example.org/watch?v=1");
         tap(&mut rt, "link-open");
         frames(&mut rt, 3);
-        assert_eq!(rt.state.settings.recent_links.len(), 1, "link remembered");
-        assert_eq!(rt.state.settings.recent_links[0].url, "https://example.org/watch?v=1");
-        assert!(rt.find("link-note").is_some(), "no session: plain-words note (flagged deviation)");
-        assert!(rt.find("link-recent-0").is_some(), "recent row mounted");
+        // Dart remembers a link only once it goes up (`_go` adds the
+        // recent on success); with nowhere to put it up, the note
+        // shows and no recent is kept.
+        assert_eq!(rt.state.settings.recent_links.len(), 0, "not remembered until sent");
+        assert!(rt.find("link-hint").is_some(), "no session: plain-words hint line (flagged deviation)");
+        assert!(rt.find("link-recents").is_none(), "no recents grid while empty (Dart)");
+    }
+
+    #[test]
+    fn link_preview_card_shows_probe_metadata_and_recents_capture_it() {
+        use media::{ProbedLink, ProbedTrack};
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let page = ProbedLink {
+            title: "A nice video".to_owned(),
+            uploader: "Some Channel".to_owned(),
+            duration: Some(187.0),
+            is_live: false,
+            is_page: true,
+            thumbnail: Some("https://img.example/thumb.jpg".to_owned()),
+            tracks: vec![ProbedTrack {
+                kind: "video".to_owned(),
+                url: "https://cdn.example/v.mp4".to_owned(),
+                headers: vec![],
+                chunk_size: None,
+                size: Some(10),
+                is_pieces: false,
+            }],
+        };
+        rt.state.preview_opener = Some(Box::new(
+            media::FakeOpener::new().outcome_probed("https://www.youtube.com/watch?v=x", page.clone()),
+        ));
+        rt.state.sync.as_mut().unwrap().opener =
+            Box::new(media::FakeOpener::new().outcome_probed("https://www.youtube.com/watch?v=x", page));
+        tap(&mut rt, "tab-library");
+        frames(&mut rt, 6);
+        tap(&mut rt, "source-link");
+        rt.state.link_text = rune::TextEdit::new("https://www.youtube.com/watch?v=x");
+        frames(&mut rt, 30);
+        assert!(rt.find("link-preview").is_some(), "preview card mounted");
+        let text_of = |rt: &Runtime<State>, key: &str| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .and_then(|e| e.text.as_deref())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert_eq!(text_of(&rt, "link-preview-title"), "A nice video");
+        assert_eq!(
+            text_of(&rt, "link-preview-subtitle"),
+            "youtube.com · Some Channel · 3:07",
+            "host · uploader · clock"
+        );
+        // Putting it up captures the metadata on the recent.
+        tap(&mut rt, "link-open");
+        frames(&mut rt, 6);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Swap(_))),
+            "swap sent after probe: {:?}",
+            rec.sent()
+        );
+        let recent = &rt.state.settings.recent_links[0];
+        assert_eq!(recent.title, "A nice video");
+        assert_eq!(recent.thumb.as_deref(), Some("https://img.example/thumb.jpg"));
+        assert_eq!(recent.subtitle.as_deref(), Some("youtube.com · Some Channel · 3:07"));
+        assert!(recent.at_ms > 0, "recent stamped");
+        assert!(rt.state.settings.link_preview("https://www.youtube.com/watch?v=x").is_some(), "preview kept");
+        // A recent card tap fills the field and shows its preview at once.
+        rt.state.link_text = rune::TextEdit::new("");
+        frames(&mut rt, 3);
+        // The card sits below the fold: wheel the page to it (on
+        // presented rects, not layout ones).
+        rt.set_wheel_glide(false);
+        for _ in 0..16 {
+            let (r, _) = rt.presented("link-recent-0").expect("recent card presented");
+            if r[1] >= 80.0 && r[1] + r[3] <= 560.0 {
+                break;
+            }
+            rt.wheel(480.0, 300.0, -240.0);
+            frames(&mut rt, 2);
+        }
+        let (r, _) = rt.presented("link-recent-0").expect("recent card presented");
+        rt.pointer_down(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_up(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        frames(&mut rt, 4);
+        assert_eq!(rt.state.link_text.text, "https://www.youtube.com/watch?v=x", "tap fills the field");
+        frames(&mut rt, 3);
+        assert_eq!(text_of(&rt, "link-preview-title"), "A nice video", "kept preview shows at once");
+        // Right-click opens the menu; Remove takes it off.
+        let (x, y) = rt.find("link-recent-0").unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frames(&mut rt, 3);
+        assert!(rt.find("link-menu").is_some(), "link menu mounted");
+        assert!(rt.find("link-menu-put-up").is_some());
+        assert!(rt.find("link-menu-queue").is_some());
+        assert!(rt.find("link-menu-remove").is_some());
+        tap(&mut rt, "link-menu-remove");
+        frames(&mut rt, 3);
+        assert!(rt.state.settings.recent_links.is_empty(), "menu Remove forgets the recent");
+    }
+
+    #[test]
+    fn link_preview_problem_gates_put_up_until_anyway() {
+        use media::{ProbedLink, ProbedTrack};
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.state.preview_opener = Some(Box::new(
+            media::FakeOpener::new().outcome_probe_failed("https://site/watch", "Sign-in required to watch this"),
+        ));
+        rt.state.sync.as_mut().unwrap().opener = Box::new(media::FakeOpener::new().outcome_probed(
+            "https://site/watch",
+            ProbedLink {
+                title: "Watch".to_owned(),
+                uploader: String::new(),
+                duration: None,
+                is_live: false,
+                is_page: true,
+                thumbnail: None,
+                tracks: vec![ProbedTrack {
+                    kind: "video".to_owned(),
+                    url: "https://cdn.example/v.mp4".to_owned(),
+                    headers: vec![],
+                    chunk_size: None,
+                    size: Some(10),
+                    is_pieces: false,
+                }],
+            },
+        ));
+        tap(&mut rt, "tab-library");
+        frames(&mut rt, 6);
+        tap(&mut rt, "source-link");
+        rt.state.link_text = rune::TextEdit::new("https://site/watch");
+        frames(&mut rt, 30);
+        assert!(rt.find("link-preview").is_some(), "problem preview card mounted");
+        assert!(rt.find("link-put-up-anyway").is_some(), "anyway offered on a problem preview");
+        tap(&mut rt, "link-open");
+        frames(&mut rt, 4);
+        assert!(
+            !rec.sent().iter().any(|m| matches!(m, ClientMsg::Swap(_))),
+            "problem refuses the put-up: {:?}",
+            rec.sent()
+        );
+        assert_eq!(
+            rt.state.link_note.as_deref(),
+            Some("Sign-in required to watch this"),
+            "plain-words problem under the field"
+        );
+        tap(&mut rt, "link-put-up-anyway");
+        frames(&mut rt, 6);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Swap(_))),
+            "anyway puts it up: {:?}",
+            rec.sent()
+        );
     }
 
     #[test]
@@ -6889,8 +7086,10 @@ mod tests {
             "https://example.org/new-ep.mkv",
             ProbedLink {
                 title: "new-ep.mkv".to_owned(),
+                uploader: String::new(),
                 duration: None,
                 is_live: false,
+                is_page: true,
                 thumbnail: None,
                 tracks: vec![ProbedTrack {
                     kind: String::new(),
@@ -6957,8 +7156,10 @@ mod tests {
             "https://site/live",
             ProbedLink {
                 title: "Live".to_owned(),
+                uploader: String::new(),
                 duration: None,
                 is_live: true,
+                is_page: true,
                 thumbnail: None,
                 tracks: vec![ProbedTrack {
                     kind: "video".to_owned(),
@@ -7002,7 +7203,12 @@ mod tests {
         assert!(rt.find("link-mode-server").is_some(), "Server fetches it card");
         tap(&mut rt, "link-mode-direct");
         assert_eq!(rt.state.link_relay, LinkRelay::Direct, "picker selects Direct");
-        tap(&mut rt, "link-mode-server");
+        // The mini player overlays the card's centre in this
+        // runtime; tap its visible left strip.
+        let r = element_rect(&rt, "link-mode-server").expect("server card rect");
+        rt.pointer_down(r[0] + 16.0, r[1] + r[3] * 0.5);
+        rt.pointer_up(r[0] + 16.0, r[1] + r[3] * 0.5);
+        frames(&mut rt, 4);
         assert_eq!(rt.state.link_relay, LinkRelay::Server, "picker selects Server");
         assert!(rt.find("link-mode-help").is_some(), "mode help line mounted");
 
@@ -7011,8 +7217,10 @@ mod tests {
                 "https://example.org/clip.mkv",
                 ProbedLink {
                     title: "clip.mkv".to_owned(),
+                    uploader: String::new(),
                     duration: None,
                     is_live: false,
+                    is_page: true,
                     thumbnail: None,
                     tracks: vec![ProbedTrack {
                         kind: "video".to_owned(),
@@ -7074,8 +7282,10 @@ mod tests {
             "https://example.org/clip.mkv",
             ProbedLink {
                 title: "clip.mkv".to_owned(),
+                uploader: String::new(),
                 duration: None,
                 is_live: false,
+                is_page: true,
                 thumbnail: None,
                 tracks: vec![ProbedTrack {
                     kind: "video".to_owned(),

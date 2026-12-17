@@ -409,6 +409,29 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         );
     }
+    // Recent-link context menu (Dart `_linkMenu`): a centred card
+    // over a dim scrim (placement deviates from Dart's anchored
+    // menu; the actions are Dart's).
+    if let Some(menu_url) = s.link_menu_url.clone() {
+        root = root.child(
+            el().key("link-menu-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .child(
+                    el().key("link-menu-scrim")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .fill(rune::Color::BLACK.alpha(0.26))
+                        .on_press(|s: &mut State| s.link_menu_url = None),
+                )
+                .child(
+                    row().w_full().h_full().justify_center().items_center().padding(16.0)
+                        .child(library::link_menu_card(s, &t, dark, &menu_url)),
+                ),
+        );
+    }
     if let Some(toast) = s.toasts.current() {
         if toast.kind.is_none() {
             let pill = toast_pill(

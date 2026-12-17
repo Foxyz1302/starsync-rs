@@ -4198,7 +4198,8 @@ mod tests {
         );
         assert_eq!(out.len(), 1, "re-asked after 25 s: {out:?}");
 
-        // Server-fetched: no url, relay fetch.
+        // Server-fetched: the url goes up with relay fetch (the
+        // server downloads it; Dart swapLink server branch).
         let mut c = welcomed();
         let out = c.on_server_msg(
             &ServerMsg::State(queue_state(vec![qitem("q2", QueueHow::Server, "m1")], Some("q2"))),
@@ -4208,7 +4209,7 @@ mod tests {
         let json = serde_json::to_value(&out[0]).unwrap();
         assert_eq!(json["queueId"], "q2");
         assert_eq!(json["media"]["relay"]["fetch"], true);
-        assert!(json["media"].get("url").is_none(), "{json}");
+        assert_eq!(json["media"]["url"], "https://example.org/next.mkv", "{json}");
 
         // Not my item, someone else can put it up: I do nothing.
         let mut c = welcomed();

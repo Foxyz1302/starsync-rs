@@ -53,13 +53,36 @@ pub struct Recent {
     pub password: String,
 }
 
-/// A link put up from the Library Link tab before (Dart
-/// `RecentLink`, library_link.dart; newest first, capped).
+/// A link put up before, newest first (Dart `RecentLink`,
+/// library_link.dart:23-57): what it showed when put up — title,
+/// thumbnail URL, the preview's second line — and when.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecentLink {
     pub url: String,
     pub title: String,
+    pub thumb: Option<String>,
+    pub subtitle: Option<String>,
+    /// Put up at (epoch ms); 0 for entries kept before it was.
+    pub at_ms: i64,
 }
+
+/// What a link turned out to be, kept by URL (Dart `LinkPreview` +
+/// `StoredLinkPreview`, library_link.dart:126-148): display text
+/// only, never a resolved stream URL or cookie.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredLinkPreview {
+    pub title: String,
+    pub subtitle: String,
+    pub thumb: Option<String>,
+    /// Found at (epoch ms).
+    pub at_ms: i64,
+}
+
+/// Kept link previews at most (Dart `LinkPreviewStore.maxEntries`).
+pub const LINK_PREVIEW_CAP: usize = 200;
+/// A kept preview shows as-is this long; older, it refreshes
+/// quietly behind it (Dart `linkPreviewFreshFor`, 1 day).
+pub const LINK_PREVIEW_FRESH_MS: i64 = 86_400_000;
 
 /// Recent links kept (Dart `maxRecentLinks`).
 pub const RECENT_LINKS_CAP: usize = 12;
@@ -95,6 +118,9 @@ pub struct ConnectSettings {
     /// `FolderStore.recent`).
     pub recent_files: Vec<String>,
     pub recent_links: Vec<RecentLink>,
+    /// Kept link previews by URL, oldest first (Dart
+    /// `LinkPreviewStore` in the same box).
+    pub link_previews: Vec<(String, StoredLinkPreview)>,
     /// An episode this install puts up is continued by the next one
     /// (Dart `autoAdvance`, settings.dart:159; default on).
     pub auto_advance: bool,
@@ -243,6 +269,7 @@ impl ConnectSettings {
             folders: Vec::new(),
             recent_files: Vec::new(),
             recent_links: Vec::new(),
+            link_previews: Vec::new(),
             auto_advance: true,
             time_remaining: false,
             player_volume: PLAYER_VOLUME_DEFAULT,
@@ -340,14 +367,41 @@ impl ConnectSettings {
                         }
                     }
                     "link" => {
-                        let mut parts = value.splitn(2, '\t');
+                        // url \t title [\t thumb [\t subtitle [\t at_ms]]]
+                        // (older 2-field lines read with defaults).
+                        let mut parts = value.splitn(5, '\t');
                         if let Some(url) = parts.next() {
-                            let title = parts.next().unwrap_or("");
+                            let title = parts.next().unwrap_or("").to_owned();
+                            let thumb = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
+                            let subtitle = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
+                            let at_ms = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
                             if !url.is_empty() {
                                 settings.recent_links.push(RecentLink {
                                     url: url.to_owned(),
-                                    title: title.to_owned(),
+                                    title,
+                                    thumb,
+                                    subtitle,
+                                    at_ms,
                                 });
+                            }
+                        }
+                    }
+                    "linkpreview" => {
+                        // url \t at_ms \t title \t subtitle [\t thumb]
+                        let mut parts = value.splitn(5, '\t');
+                        if let (Some(url), Some(at), Some(title), Some(sub)) =
+                            (parts.next(), parts.next(), parts.next(), parts.next())
+                        {
+                            if !url.is_empty() && !title.is_empty() {
+                                settings.link_previews.push((
+                                    url.to_owned(),
+                                    StoredLinkPreview {
+                                        title: title.to_owned(),
+                                        subtitle: sub.to_owned(),
+                                        thumb: parts.next().filter(|s| !s.is_empty()).map(str::to_owned),
+                                        at_ms: at.parse().unwrap_or(0),
+                                    },
+                                ));
                             }
                         }
                     }
@@ -587,9 +641,17 @@ impl ConnectSettings {
         self.persist();
     }
 
-    /// Remember a just-opened link (newest first, deduped by URL,
-    /// capped — Dart `pushRecentLink`), then persist.
-    pub fn add_recent_link(&mut self, url: &str, title: &str) {
+    /// Remember a just-put-up link with what it showed (newest
+    /// first, deduped by URL, capped at 12 — Dart `pushRecentLink` +
+    /// `recentLinkFor`), then persist. [at_ms] is epoch ms.
+    pub fn add_recent_link(
+        &mut self,
+        url: &str,
+        title: &str,
+        thumb: Option<String>,
+        subtitle: Option<String>,
+        at_ms: i64,
+    ) {
         let url = url.trim();
         if url.is_empty() {
             return;
@@ -600,10 +662,40 @@ impl ConnectSettings {
             RecentLink {
                 url: url.to_owned(),
                 title: title.to_owned(),
+                thumb,
+                subtitle,
+                at_ms,
             },
         );
         self.recent_links.truncate(RECENT_LINKS_CAP);
         self.persist();
+    }
+
+    /// A kept preview for [url] (Dart `LinkPreviewStore.lookup`).
+    pub fn link_preview(&self, url: &str) -> Option<&StoredLinkPreview> {
+        self.link_previews.iter().rev().find(|(u, _)| u == url).map(|(_, p)| p)
+    }
+
+    /// Keep what [url] turned out to be (Dart `LinkPreviewStore.put`):
+    /// a put moves the entry to the newest end; at most
+    /// [`LINK_PREVIEW_CAP`], oldest go. Display text only.
+    pub fn put_link_preview(&mut self, url: &str, preview: StoredLinkPreview) {
+        self.link_previews.retain(|(u, _)| u != url);
+        self.link_previews.push((url.to_owned(), preview));
+        while self.link_previews.len() > LINK_PREVIEW_CAP {
+            self.link_previews.remove(0);
+        }
+        self.persist();
+    }
+
+    /// Forget a kept preview (a probe with a problem forgets what
+    /// was kept, Dart `put` with problem != null).
+    pub fn forget_link_preview(&mut self, url: &str) {
+        let before = self.link_previews.len();
+        self.link_previews.retain(|(u, _)| u != url);
+        if self.link_previews.len() != before {
+            self.persist();
+        }
     }
 
     pub fn remove_recent_link(&mut self, index: usize) {
@@ -1038,9 +1130,22 @@ impl ConnectSettings {
         }
         for link in &self.recent_links {
             body.push_str(&format!(
-                "link={}\t{}\n",
+                "link={}\t{}\t{}\t{}\t{}\n",
                 escape(&link.url),
-                escape(&link.title)
+                escape(&link.title),
+                escape(link.thumb.as_deref().unwrap_or("")),
+                escape(link.subtitle.as_deref().unwrap_or("")),
+                link.at_ms
+            ));
+        }
+        for (url, preview) in &self.link_previews {
+            body.push_str(&format!(
+                "linkpreview={}\t{}\t{}\t{}\t{}\n",
+                escape(url),
+                preview.at_ms,
+                escape(&preview.title),
+                escape(&preview.subtitle),
+                escape(preview.thumb.as_deref().unwrap_or(""))
             ));
         }
         let flag = |on: bool| if on { 1 } else { 0 };
@@ -1556,6 +1661,54 @@ mod tests {
         assert_eq!(s.host_port, "8080");
         let timing = s.space_timing();
         assert_eq!((timing.brb_hold_ms, timing.continue_hold_ms, timing.tap_max_ms), (600, 2000, 300));
+    }
+
+    #[test]
+    fn recent_links_and_previews_round_trip_with_metadata() {
+        let dir = test_dir("linkmeta");
+        let path = dir.join("settings.txt");
+        let mut s = ConnectSettings::load(path.clone());
+        s.add_recent_link(
+            "https://www.youtube.com/watch?v=x",
+            "A nice video",
+            Some("https://img.example/t.jpg".to_owned()),
+            Some("youtube.com · Some Channel · 3:07".to_owned()),
+            1_700_000_000_000,
+        );
+        s.put_link_preview(
+            "https://www.youtube.com/watch?v=x",
+            StoredLinkPreview {
+                title: "A nice video".to_owned(),
+                subtitle: "youtube.com · Some Channel · 3:07".to_owned(),
+                thumb: Some("https://img.example/t.jpg".to_owned()),
+                at_ms: 1_700_000_000_000,
+            },
+        );
+        // Older 2-field link lines still read (title only).
+        flush_persist_worker();
+        let reloaded = ConnectSettings::load(path.clone());
+        assert_eq!(reloaded.recent_links.len(), 1);
+        let recent = &reloaded.recent_links[0];
+        assert_eq!(recent.thumb.as_deref(), Some("https://img.example/t.jpg"));
+        assert_eq!(recent.subtitle.as_deref(), Some("youtube.com · Some Channel · 3:07"));
+        assert_eq!(recent.at_ms, 1_700_000_000_000);
+        let preview = reloaded.link_preview("https://www.youtube.com/watch?v=x").expect("preview kept");
+        assert_eq!(preview.title, "A nice video");
+        assert_eq!(preview.at_ms, 1_700_000_000_000);
+        // Cap: 200 previews, oldest go.
+        let mut s2 = ConnectSettings::ephemeral();
+        for i in 0..205 {
+            s2.link_previews.push((
+                format!("https://x/{i}"),
+                StoredLinkPreview { title: format!("t{i}"), subtitle: "x".to_owned(), thumb: None, at_ms: i },
+            ));
+        }
+        s2.put_link_preview(
+            "https://x/new",
+            StoredLinkPreview { title: "new".to_owned(), subtitle: "x".to_owned(), thumb: None, at_ms: 999 },
+        );
+        assert_eq!(s2.link_previews.len(), LINK_PREVIEW_CAP);
+        assert_eq!(s2.link_previews[0].0, "https://x/6", "oldest dropped past the cap");
     }
 
     #[test]
