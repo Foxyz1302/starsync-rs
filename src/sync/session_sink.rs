@@ -111,6 +111,9 @@ pub struct RealBackend<'a> {
     /// The next open is a live stream's (opened live: never
     /// cache-paused at its edge).
     pub live: bool,
+    /// Test seam: accept opens without touching mpv.
+    #[cfg(test)]
+    pub(crate) no_player: bool,
 }
 
 impl SessionBackend for RealBackend<'_> {
@@ -155,6 +158,11 @@ impl SessionBackend for RealBackend<'_> {
     }
 
     fn open(&mut self, load: &str, headers: &[(String, String)]) -> Result<(), String> {
+        #[cfg(test)]
+        if self.no_player {
+            let _ = (load, headers);
+            return Ok(());
+        }
         // Drop first: one source per Session, and the drop joins the old
         // backend's render thread before the new engine starts.
         *self.session = None;

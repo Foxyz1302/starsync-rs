@@ -135,10 +135,23 @@ pub(crate) mod queue;
 pub(crate) mod library;
 pub(crate) mod menu;
 pub(crate) mod settings;
+pub(crate) mod your_server;
 pub(crate) use files::FilesPlace;
 pub(crate) use library::{DetailsState, LibraryFake, LibrarySource};
 pub(crate) use health::{FakeHealth, HealthProber, RecentHealth, health_key};
 pub(crate) use settings::ConnectSettings;
+
+/// Which server this app's client is in (Dart `Navigation.place`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Place {
+    /// None yet (starting, or between two servers).
+    #[default]
+    None,
+    /// Your own server (`YourServer`): home.
+    Home,
+    /// A friend's (joined from the Join card).
+    Friend,
+}
 
 /// Where a join offer came from (Dart `OfferSource`,
 /// join_offers.dart).
@@ -494,6 +507,20 @@ pub(crate) struct State {
     pub(crate) render_target_settle: RenderTargetSettle,
     pub(crate) last_sample: f64,
     pub(crate) sync: Option<SyncSide>,
+    /// Which server this app's client is in (Dart `Navigation.place`):
+    /// home on its own server, a friend's joined from Join, or none.
+    pub(crate) place: Place,
+    /// The embedded own server this app runs for its whole life (Dart
+    /// `YourServer` + `ServerIsolate`).
+    pub(crate) your_server: your_server::OwnServer,
+    /// Host key for the next connect (own server only; taken by
+    /// `begin_connect_with`).
+    pub(crate) next_host_key: Option<String>,
+    /// Test seam: a sync-drain player backend that records nothing and
+    /// opens no mpv (so loopback e2e tests can exercise the real server
+    /// and media plans without a window/engine).
+    #[cfg(test)]
+    pub(crate) no_player: bool,
     /// Chat lines accumulated for the next slice's panel (the buffer
     /// itself lives in the coordinator).
     pub(crate) chat_count: usize,
@@ -1192,6 +1219,11 @@ impl Default for State {
             render_target_settle: Default::default(),
             last_sample: 0.0,
             sync: None,
+            place: Place::None,
+            your_server: your_server::OwnServer::default(),
+            next_host_key: None,
+            #[cfg(test)]
+            no_player: false,
             chat_count: 0,
             waker: None,
             audio_flag: false,
@@ -1767,13 +1799,18 @@ impl State {
         self.player_mode_field = PlayerMode::None;
     }
 
-    /// Mini Esc (Dart `_confirmLeave`): a friend's server asks
-    /// first; local-only playback just closes.
+    /// Mini Esc (Dart `_confirmLeave`): a friend's server asks first;
+    /// your own server/the player simply closes; local-only playback
+    /// just closes.
     pub(crate) fn mini_escape(&mut self) {
-        if self.local_play.is_some() && self.sync.is_none() {
+        if self.sync.is_some() {
+            if self.place == Place::Friend {
+                self.leave_confirm_open = true;
+            } else {
+                self.close_player();
+            }
+        } else if self.local_play.is_some() {
             self.close_player();
-        } else if self.sync.is_some() {
-            self.leave_confirm_open = true;
         }
     }
 
@@ -2025,6 +2062,7 @@ impl State {
             .identity
             .take()
             .unwrap_or_else(IdentityStore::ephemeral);
+        let next_host_key = self.next_host_key.take();
         let audio = self.audio_flag;
         let mut opener: Box<dyn MediaOpener> = match self.inject_opener.take() {
             Some(opener) => opener,
@@ -2061,6 +2099,9 @@ impl State {
         // the coordinator starts from the stored auto-advance.
         side.conn
             .set_hello_profile(&self.hello_avatar(), Some(self.hello_color()));
+        if let Some(key) = next_host_key {
+            side.conn.set_host_key(&key);
+        }
         side.coord.set_auto_advance(self.settings.auto_advance);
         if let Some(params) = side.conn.params() {
             self.diag(&format!("connecting to {}:{} as {}", params.host, params.port, params.name));
@@ -2133,9 +2174,10 @@ impl State {
         refresh_status(self);
     }
 
-    /// Cancel while connecting: drop the socket and the sync side,
-    /// back to a clean home form (fields keep what was typed).
+    /// Cancel while connecting: drop the socket and the sync side; when
+    /// the own server is running, go back home; else a clean home form.
     pub(crate) fn cancel_connect(&mut self) {
+        let had_side = self.sync.is_some();
         self.stop_source();
         if let Some(mut side) = self.sync.take() {
             for intent in side.conn.cancel() {
@@ -2143,79 +2185,31 @@ impl State {
             }
             self.identity = Some(side.conn.identity().clone());
         }
+        if had_side && self.place != Place::Home {
+            self.place = Place::None;
+            if self.has_own_server_home() {
+                self.go_home();
+            }
+        }
         refresh_status(self);
     }
 
-    /// Leave the session: `bye` goes out now, the socket drops, the
-    /// home fields come back prefilled with where we were.
+    /// Leave the current server (Dart `nav.leaveFriend` / `_confirmLeave`):
+    /// on the own server there is nothing to leave — the player closes;
+    /// leaving a friend's server runs the session teardown and, when the
+    /// own server is available, returns home.
     pub(crate) fn leave_session(&mut self) {
-        self.page_request = Default::default();
-        // Session-log upload: what waits goes now (best effort).
-        self.flush_diag_now();
-        self.stop_source();
-        self.preload = Default::default();
-        if self.local_play.is_some() {
-            self.checkpoint_local();
-            self.local_play = None;
-            self.pending_local_open = None;
-        }
-        self.now_playing_file = None;
-        let Some(mut side) = self.sync.take() else {
-            self.local_clip_mode = false;
-            self.media_opened = false;
-            self.tab = ShellTab::Library;
+        if self.place == Place::Home && self.sync.is_some() {
+            self.close_player();
             return;
-        };
-        // The Jellyfin reporter's Stopped goes out on leave (Dart
-        // stops it on swap/leave/close): enqueue it from the
-        // sampled position before the side drops.
-        if let Some(jf) = &mut side.jellyfin {
-            let (aid, sid) = self
-                .session
-                .as_ref()
-                .map_or((None, None), |s| s.current_track_ids());
-            jf.stop_for_leave(PlayerSnapshot {
-                position: self.position,
-                paused: self.paused,
-                aid,
-                sid,
-            });
         }
-        for msg in side.coord.leave() {
-            side.link.send(&msg);
+        let had_side = self.teardown_current_session();
+        if had_side {
+            self.place = Place::None;
+            if self.has_own_server_home() {
+                self.go_home();
+            }
         }
-        for intent in side.conn.cancel() {
-            apply_conn_intent(&mut side, intent);
-        }
-        self.identity = Some(side.conn.identity().clone());
-        if let Some(params) = side.conn.params() {
-            let address = if params.host.contains(':') {
-                format!("[{}]:{}", params.host, params.port)
-            } else {
-                format!("{}:{}", params.host, params.port)
-            };
-            self.home_address = TextEdit::new(&address);
-            self.home_password = TextEdit::new(&params.secret);
-            self.home_name = TextEdit::new(&params.name);
-        }
-        self.pending_out.clear();
-        self.chat_count = 0;
-        self.chat_open = false;
-        self.chat_seen = 0;
-        self.selected_member = None;
-        self.person_everyone = true;
-        self.profile_card_open = false;
-        self.hover_card = None;
-        self.picture_view = None;
-        self.close_picture_picker();
-        self.swap_open = false;
-        self.scrub_pos = None;
-        self.space_cancel();
-        self.local_clip_mode = false;
-        self.media_opened = false;
-        self.details = None;
-        self.tab = ShellTab::Library;
-        self.join_open = false;
         refresh_status(self);
     }
 
@@ -2225,15 +2219,28 @@ impl State {
         self.try_offer(link, OfferSource::Link);
     }
 
-    /// Whether [link] points at our own would-be server: this port
-    /// has no embedded hosting yet, so the Dart `YourServer.isOwn`
-    /// loopback arm maps to loopback at the stored host port
-    /// (settings.host_port — where `Invite` would share). A
-    /// loopback link at any other port is someone else's local
-    /// server and is offered normally.
+    /// Whether [link] points at our own server (Dart `YourServer.isOwn`):
+    /// this machine at the loopback port, or one of the shared invite's
+    /// addresses at its shared port.
     fn is_own_link(&self, link: &InviteLink) -> bool {
-        let local = matches!(link.host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1");
-        local && self.settings.host_port.trim().parse::<u16>().ok() == Some(link.port)
+        let host = link.host.to_ascii_lowercase();
+        let local = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1");
+        if local && self.your_server.port == Some(link.port) {
+            return true;
+        }
+        let Some(shared) = &self.your_server.shared else {
+            return false;
+        };
+        if link.port != shared.port {
+            return false;
+        }
+        local
+            || host == shared.host.to_ascii_lowercase()
+            || self
+                .your_server
+                .reach
+                .as_ref()
+                .is_some_and(|r| r.choices().iter().any(|c| c.host.eq_ignore_ascii_case(&host)))
     }
 
     /// Offer [link] unless Dart's `JoinOffers._offer` suppresses it:
@@ -2560,6 +2567,16 @@ impl State {
         }
         let name = self.profile_name();
         let password = self.join_password.text.clone();
+        // Joining a friend leaves this app's own server for theirs (the
+        // server stays up): send our bye and reset the room surface,
+        // keeping the join popover up while it connects.
+        let had_side = self.sync.is_some();
+        if had_side {
+            let keep_join_open = self.join_open;
+            self.teardown_current_session();
+            self.join_open = keep_join_open;
+            self.place = Place::None;
+        }
         let recorded = if host.contains(':') {
             format!("[{host}]:{port}")
         } else {
@@ -2616,47 +2633,10 @@ impl State {
         self.settings.forget_recent(index);
     }
 
-    /// The strip's Invite: connected — copy this server's invite
-    /// link (name from its health when known, password when the
-    /// server has one) and toast on settle; not connected — open
-    /// the join popover (we have no embedded own server to invite
-    /// to; Dart's always-available Invite is the flagged deviation).
+    /// The strip's Invite (own server only): shares the server if it is
+    /// not yet and copies the invite link (Dart `inviteFriends`).
     pub(crate) fn invite_pressed(&mut self, tx: &mut Tx) {
-        let params = self.sync.as_ref().and_then(|side| side.conn.params().cloned());
-        let Some(params) = params else {
-            self.open_join_popover();
-            self.show_toast_at(
-                tx.clock(),
-                "Join a server first — Invite copies its link once you're in",
-            );
-            return;
-        };
-        let name = match self.recent_health.get(&health_key(&params.host, params.port)) {
-            Some(RecentHealth::Online { name, .. }) if !name.is_empty() => Some(name.clone()),
-            _ => None,
-        };
-        let link = InviteLink {
-            host: params.host.clone(),
-            port: params.port,
-            name,
-            password: (!params.secret.is_empty()).then(|| params.secret.clone()),
-        };
-        let uri = link.to_uri();
-        self.last_invite_uri = Some(uri.clone());
-        // Our own copy is never offered back (Dart `copied`).
-        self.note_clipboard_copied(&uri);
-        self.pasteboard.copy_text(
-            tx,
-            uri,
-            Box::new(|s: &mut State, res, tx| {
-                let text = if res.is_ok() {
-                    "Invite link copied"
-                } else {
-                    "Couldn't copy the invite link"
-                };
-                s.show_toast_at(tx.clock(), text);
-            }),
-        );
+        self.invite_friends(tx);
     }
 
     /// Health rounds while the popover or an offer card is up:
@@ -2664,8 +2644,10 @@ impl State {
     /// `healthPollEvery`). Returns true on any visible change.
     pub(crate) fn poll_health(&mut self, now: f64, tx: &mut Tx) -> bool {
         let mut changed = false;
-        // Arrival closes the popover (Dart `_CloseInFriends`).
+        // Arrival closes the popover (Dart `_CloseInFriends`) — only a
+        // friend's arrival, not our own-server connection staying online.
         if self.join_open
+            && self.place == Place::Friend
             && self
                 .sync
                 .as_ref()
@@ -3019,6 +3001,8 @@ impl State {
                 settings: &self.settings,
                 shader_open_problem: &mut self.shader_open_problem,
                 live: false,
+                #[cfg(test)]
+                no_player: self.no_player,
             };
             let mut sink = SessionSink::new(backend, &mut *side.opener, side.jellyfin.as_mut());
             sink.set_live_hint(side.coord.is_live());
@@ -5498,15 +5482,20 @@ impl State {
         }
     }
 
-    /// Put a local file up, relayed (the Open-file button and the
-    /// env hook share this): Dart `swapFile`'s plain error when the
-    /// file is not there.
+    /// Put a local file up (the Open-file button and the env hook
+    /// share this): Dart `swapFile`'s plain error when the file is
+    /// not there. On the own server the file becomes the server's
+    /// hosted file first (asynchronous control command), then a
+    /// hosted swap goes up; elsewhere the file is relayed by this
+    /// member.
     pub(crate) fn swap_file_path(&mut self, path: &std::path::Path) {
         let path_text = path.to_string_lossy().into_owned();
         let name = file_name_of(&path_text);
         match std::fs::metadata(path) {
             Ok(meta) if meta.is_file() => {
-                if let Some(side) = &mut self.sync {
+                if self.place == Place::Home {
+                    self.request_hosted_swap(&path_text);
+                } else if let Some(side) = &mut self.sync {
                     let msgs = side.coord.swap_file(&path_text, &name, meta.len() as i64);
                     self.send_msgs(msgs);
                     // Send-side art: the cached thumbnail bytes

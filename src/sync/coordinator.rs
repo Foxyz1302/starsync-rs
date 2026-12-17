@@ -2186,6 +2186,31 @@ impl Coordinator {
         self.swap_file_q(path, name, size, None)
     }
 
+    /// Put a file up on this app's own server (Dart `swapFile`'s
+    /// `hostFile` branch): the server's control channel already made it
+    /// the hosted file (`set_local_file`); the swap names it by the
+    /// server's name and size with no relay, so every viewer (this app
+    /// included) reads `/m/...` from the server.
+    pub fn swap_file_hosted(&mut self, name: &str, size: i64) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        self.supersede_serving();
+        self.pending_origin = None;
+        vec![ClientMsg::Swap(starsync_core::SwapIntent {
+            media: starsync_core::Media {
+                name: name.to_owned(),
+                size,
+                duration: 0.0,
+                url: None,
+                jellyfin: None,
+                relay: None,
+                ..starsync_core::Media::default()
+            },
+            queue_id: None,
+            restore: None,
+            extra: Default::default(),
+        })]
+    }
+
     fn swap_file_q(
         &mut self,
         path: &str,

@@ -13,7 +13,7 @@ use rune::{Color, El, TextStyle, Tx, col, el, row, text};
 use starsync_core::{Member, Presence};
 use starsync_core::protocol::clean_member_color;
 
-use crate::state::{ShellTab, State};
+use crate::state::{Place, ShellTab, State};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
 use crate::view::{argb, primary};
@@ -332,35 +332,74 @@ fn strip_tab(s: &State, t: &tok::Theme, dark: bool, tab: ShellTab, compact: bool
         )
 }
 
-/// The strip Invite button: copies the current server's invite
-/// (connected) or opens the join popover (alone) — see
-/// `State::invite_pressed`. Dart shows Invite on your own server;
-/// ours has none, so online it copies the joined server's link and
-/// sits beside Leave (flagged deviation).
-fn invite_button(_t: &tok::Theme, dark: bool, compact: bool) -> El {
-    // Dart `_InviteButton` (party_strip.dart:334-347): compact is
-    // text-only; otherwise a FilledButton.icon (group_add_outlined
-    // 18 + "Invite") — Lucide user-plus is the subset's closest.
+/// The strip Invite button (Dart `_InviteButton`, party_strip.dart:323-347):
+/// own server only; disabled while the server is not up or an invite is
+/// under way. Pressing it shares the server and copies the invite link.
+fn invite_button(t: &tok::Theme, dark: bool, compact: bool, enabled: bool) -> El {
+    // Dart `_InviteButton`: compact is text-only; otherwise a
+    // FilledButton.icon (group_add_outlined 18 + "Invite") — Lucide
+    // user-plus is the subset's closest.
+    let fg = if enabled { Color::WHITE } else { Color::WHITE.alpha(0.38) };
+    let fill = if enabled { primary(dark) } else { t.control_track };
     let label = if compact {
-        text("Invite".to_owned()).font(type_::LABEL).color(Color::WHITE)
+        text("Invite".to_owned()).font(type_::LABEL).color(fg)
     } else {
         row()
             .items_center()
             .gap(6.0)
-            .child(icon_text(glyphs::USER_PLUS, 18.0, Color::WHITE))
-            .child(text("Invite".to_owned()).font(type_::LABEL).color(Color::WHITE))
+            .child(icon_text(glyphs::USER_PLUS, 18.0, fg))
+            .child(text("Invite".to_owned()).font(type_::LABEL).color(fg))
     };
-    el().key("strip-invite")
+    let mut button = el().key("strip-invite")
         .role("button")
-        .label("Invite".to_owned())
+        .label("Copy an invite friends can join with (opens your server to them)".to_owned())
         .focusable(true)
         .px(14.0)
         .py(7.0)
         .radius(8.0)
-        .fill(primary(dark))
+        .fill(fill)
+        .child(label);
+    if enabled {
+        button = button
+            .cursor(rune::Cursor::Pointer)
+            .hover(ix::HOVER)
+            .on_press(|s: &mut State, tx: &mut Tx| s.invite_pressed(tx));
+    } else {
+        button = button.cursor(rune::Cursor::Default);
+    }
+    button
+}
+
+/// The "Sharing" chip while your server is open to friends and nobody
+/// came yet (Dart `_SharingChip`, party_strip.dart:351-384): click opens
+/// the members card (the invite, Stop sharing).
+fn sharing_chip(t: &tok::Theme, dark: bool, compact: bool, port: u16) -> El {
+    let mut label = row()
+        .gap(6.0)
+        .items_center()
+        .child(icon_text(glyphs::RADIO_TOWER, 16.0, primary(dark)))
+        .child(text("Sharing").font(TextStyle::new(14.0, 600.0)).color(t.text));
+    if !compact {
+        label = label.child(
+            text(format!("port {port}"))
+                .font(TextStyle::new(12.0, 400.0))
+                .color(t.text_secondary),
+        );
+    }
+    el().key("sharing-chip")
+        .role("button")
+        .label("Friends can join with your invite. Click for the invite or to stop sharing.".to_owned())
+        .focusable(true)
+        .px(10.0)
+        .py(6.0)
+        .radius(20.0)
+        .fill(t.card)
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
-        .on_press(|s: &mut State, tx: &mut Tx| s.invite_pressed(tx))
+        .on_press(|s: &mut State| {
+            s.members_open = true;
+            s.selected_member = None;
+        })
         .child(label)
 }
 
@@ -400,12 +439,19 @@ pub(crate) fn party_strip(
     trailing: f32,
 ) -> El {
     let prim = primary(dark);
-    // Social = a live session (online, or in the reconnect loop
-    // after having been online — the same set `in_session` uses).
     let online = s
         .sync
         .as_ref()
         .is_some_and(|side| side.conn.state().online() || side.conn.state().retrying());
+    // Dart `social`: a friend's server, or your own with others there;
+    // alone at home is a plain player (Join, Invite, Sharing chip).
+    let friend = s.place == Place::Friend;
+    let alone = s
+        .sync
+        .as_ref()
+        .is_none_or(|side| side.coord.is_alone());
+    let social = friend || (online && !alone);
+    let can_invite = s.your_server.port.is_some() && !s.your_server.busy;
     let members: Vec<Member> = s
         .sync
         .as_ref()
@@ -489,7 +535,7 @@ pub(crate) fn party_strip(
         .child(strip_tab(s, t, dark, ShellTab::Settings, compact))
         .child(el().grow(1.0).h_full().a11y_hidden());
 
-    if online {
+    if social {
         let others: Vec<&Member> = members
             .iter()
             .filter(|m| m.id != own_id || own_id.is_empty())
@@ -558,9 +604,13 @@ pub(crate) fn party_strip(
                 Some(side) => {
                     let host = side.conn.params().map(|p| p.host.clone()).unwrap_or_default();
                     let port = side.conn.params().map(|p| p.port).unwrap_or(0);
-                    let named = match s.health_for(&host, port) {
-                        crate::state::RecentHealth::Online { name, .. } if !name.is_empty() => name,
-                        _ => host,
+                    let named = if s.place == Place::Home {
+                        "Your server".to_owned()
+                    } else {
+                        match s.health_for(&host, port) {
+                            crate::state::RecentHealth::Online { name, .. } if !name.is_empty() => name,
+                            _ => host,
+                        }
                     };
                     let party = match side.coord.last_state() {
                         None => "connecting…".to_owned(),
@@ -638,11 +688,33 @@ pub(crate) fn party_strip(
         }
         strip = strip
             .child(chat)
-            .child(el().w(4.0).h_full().a11y_hidden())
-            .child(invite_button(t, dark, compact))
-            .child(el().w(4.0).h_full().a11y_hidden())
-            .child(strip_button("leave", "Leave", t, false, dark, State::leave_session));
+            .child(el().w(4.0).h_full().a11y_hidden());
+        if friend {
+            strip = strip.child(
+                el().key("strip-leave")
+                    .role("button")
+                    .label("Leave".to_owned())
+                    .focusable(true)
+                    .px(14.0)
+                    .py(7.0)
+                    .radius(8.0)
+                    .fill(t.control_track)
+                    .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
+                    .on_press(|s: &mut State| s.request_leave())
+                    .child(text("Leave".to_owned()).font(type_::LABEL).color(t.text)),
+            );
+        } else {
+            strip = strip.child(invite_button(t, dark, compact, can_invite));
+        }
     } else {
+        // Dart (party_strip.dart:198-213): sharing chip (alone at home
+        // while open to friends), Join, Invite.
+        if let Some(shared) = &s.your_server.shared {
+            strip = strip
+                .child(sharing_chip(t, dark, compact, shared.port))
+                .child(el().w(8.0).h_full().a11y_hidden());
+        }
         // Dart (party_strip.dart:203-211): compact "Join" text-only;
         // otherwise tonalIcon login_rounded 18 + "Join a friend".
         let join = if compact {
@@ -672,7 +744,7 @@ pub(crate) fn party_strip(
         strip = strip
             .child(join)
             .child(el().w(8.0).h_full().a11y_hidden())
-            .child(invite_button(t, dark, compact));
+            .child(invite_button(t, dark, compact, can_invite));
     }
     if trailing > 0.0 {
         strip = strip.child(el().w(trailing).h_full().a11y_hidden());
@@ -946,16 +1018,211 @@ fn member_tile(
         )
 }
 
+/// Your server in the members card (Dart `YourInvite`, your_invite.dart):
+/// not shared: the reach note + Invite; shared: Copy invite link at the
+/// picked address, Stop sharing, the lookup/looking or forwarding note,
+/// and "Other addresses" (Internet / Home network / VPN) folded under a
+/// toggle.
+fn your_invite(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let prim = primary(dark);
+    let muted = t.text_secondary;
+    let small = |text_value: String| -> El {
+        text(text_value)
+            .font(TextStyle::new(12.0, 400.0))
+            .color(muted)
+            .wrap()
+    };
+    let Some(invite) = s.your_server.shared.clone() else {
+        let small_note = || {
+            text("Only you can reach it. Invite opens it to friends; nothing you watch stops.".to_owned())
+                .font(TextStyle::new(12.0, 400.0))
+                .color(muted)
+                .wrap()
+        };
+        let busy = s.your_server.busy || s.your_server.port.is_none();
+        let fg = if busy { muted } else { prim };
+        let mut button = el().key("copy-invite")
+            .role("button")
+            .label("Invite".to_owned())
+            .focusable(true)
+            .px(8.0)
+            .py(6.0)
+            .radius(8.0)
+            .child(
+                row().gap(8.0).items_center()
+                    .child(icon_text(glyphs::USER_PLUS, 16.0, fg))
+                    .child(text("Invite".to_owned()).font(type_::LABEL).color(fg)),
+            );
+        if !busy {
+            button = button
+                .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
+                .on_press(|s: &mut State, tx: &mut Tx| s.invite_pressed(tx));
+        }
+        return col().key("your-invite")
+            .w_full()
+            .pl(12.0)
+            .pr(12.0)
+            .pb(12.0)
+            .items_start()
+            .child(el().w_full().pl(8.0).pr(8.0).pb(6.0).child(small_note()))
+            .child(button);
+    };
+    let choices = s.your_server.invite_choices(&invite);
+    let picked = s.your_server.invite_picked(&invite, &choices);
+    let looking = s.your_server.looking();
+    let note = s.your_server.invite_note(&invite, &choices);
+    let busy = s.your_server.busy || s.your_server.port.is_none();
+    let at = invite.at(picked.clone());
+    let copy = el().key("copy-invite")
+        .role("button")
+        .label(format!("Copy invite link at {}", at.address()))
+        .focusable(true)
+        .px(14.0)
+        .py(7.0)
+        .radius(8.0)
+        .fill(prim)
+        .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
+        .on_press(|s: &mut State, tx: &mut Tx| s.copy_own_invite(tx))
+        .child(
+            row().gap(8.0).items_center()
+                .child(icon_text(glyphs::LINK, 18.0, Color::WHITE))
+                .child(text("Copy invite link").font(type_::LABEL).color(Color::WHITE)),
+        );
+    let stop_fg = if busy { muted } else { prim };
+    let mut stop = el().key("stop-sharing")
+        .role("button")
+        .label("Sends everyone else out; you and Up next stay".to_owned())
+        .focusable(true)
+        .px(8.0)
+        .py(6.0)
+        .radius(8.0)
+        .child(text("Stop sharing").font(type_::LABEL).color(stop_fg));
+    if !busy {
+        stop = stop
+            .cursor(rune::Cursor::Pointer)
+            .hover(ix::HOVER)
+            .on_press(|s: &mut State| s.stop_own_sharing());
+    }
+    let mut column = col().key("your-invite")
+        .w_full()
+        .pl(12.0)
+        .pr(12.0)
+        .pb(12.0)
+        .items_start()
+        .child(
+            row().w_full().flex_wrap().gap(8.0).items_center()
+                .child(copy)
+                .child(stop),
+        );
+    if looking {
+        column = column.child(
+            row().key("invite-looking")
+                .pl(4.0)
+                .pr(4.0)
+                .pt(8.0)
+                .gap(8.0)
+                .items_center()
+                .child(icon_text(glyphs::LOADER, 12.0, muted))
+                .child(small("Looking up your internet address…".to_owned())),
+        );
+    } else if let Some(note) = note {
+        column = column.child(
+            el().pl(4.0).pr(4.0).pt(8.0).child(
+                text(note)
+                    .key("invite-note")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(muted)
+                    .wrap(),
+            ),
+        );
+    }
+    if choices.len() > 1 {
+        let open = s.your_server.invite_others_open;
+        let arrow = icon_text(glyphs::CHEVRON_DOWN, 16.0, muted);
+        let arrow = if open { arrow.rotate(3.14159) } else { arrow };
+        column = column.child(
+            el().key("invite-other-addresses")
+                .role("button")
+                .label("Other addresses".to_owned())
+                .focusable(true)
+                .mt(4.0)
+                .px(4.0)
+                .py(4.0)
+                .radius(8.0)
+                .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
+                .on_press(|s: &mut State| s.toggle_invite_others())
+                .child(
+                    row().gap(6.0).items_center()
+                        .child(arrow)
+                        .child(text("Other addresses").font(TextStyle::new(12.0, 400.0)).color(muted)),
+                ),
+        );
+        if open {
+            for choice in &choices {
+                let selected = choice.host == picked;
+                let host = choice.host.clone();
+                let row_address = invite.at(choice.host.clone()).address();
+                let radio = el().size(18.0, 18.0)
+                    .radius(9.0)
+                    .border(1.5, if selected { prim } else { muted })
+                    .center()
+                    .child(if selected {
+                        el().size(10.0, 10.0).radius(5.0).fill(prim).a11y_hidden()
+                    } else {
+                        el().size(10.0, 10.0).a11y_hidden()
+                    })
+                    .a11y_hidden();
+                column = column.child(
+                    row().key(format!("invite-address-{}", choice.host))
+                        .role("button")
+                        .label(format!("{} {}", choice.kind.label(), row_address))
+                        .focusable(true)
+                        .w_full()
+                        .px(4.0)
+                        .py(2.0)
+                        .gap(8.0)
+                        .items_center()
+                        .radius(8.0)
+                        .cursor(rune::Cursor::Pointer)
+                        .hover(ix::HOVER)
+                        .on_press(move |s: &mut State| s.select_invite_address(host.clone()))
+                        .child(radio)
+                        .child(
+                            el().w(96.0).child(
+                                text(choice.kind.label().to_owned())
+                                    .font(TextStyle::new(12.0, 400.0))
+                                    .color(muted),
+                            ),
+                        )
+                        .child(
+                            text(row_address)
+                                .grow(1.0)
+                                .truncate()
+                                .font(TextStyle::new(13.0, 400.0).family(rune::Family::Named("ui-monospace")))
+                                .color(t.text),
+                        ),
+                );
+            }
+        }
+    }
+    column
+}
+
 /// The members card (Dart `MembersCard`, party_strip.dart:468-578):
 /// server + version header, the delivery source line, one tile
 /// per member (host, watching, BRB, out, gone — you first among
-/// equals), then the invite line.
+/// equals), then the invite line (your server's own invite at home, a
+/// friend's link when in their server).
 pub(crate) fn members_card(s: &State, t: &tok::Theme, dark: bool) -> El {
     let prim = primary(dark);
     let muted = t.text_secondary;
     let Some(side) = &s.sync else {
         return el().key("members-card").a11y_hidden();
     };
+    let home = s.place == Place::Home;
     let state = side.coord.last_state();
     let own_id = side.coord.own_member_id().to_owned();
     let now_ms = crate::sync::now_ms();
@@ -969,11 +1236,15 @@ pub(crate) fn members_card(s: &State, t: &tok::Theme, dark: bool) -> El {
         .params()
         .map(|p| (p.host.clone(), p.port))
         .unwrap_or_default();
-    let (server_name, server_version) = match s.health_for(&host, port) {
-        crate::state::RecentHealth::Online { name, version, .. } => {
-            (if name.is_empty() { host.clone() } else { name }, version)
+    let (server_name, server_version) = if home {
+        ("Your server".to_owned(), crate::sync::APP_VERSION.to_owned())
+    } else {
+        match s.health_for(&host, port) {
+            crate::state::RecentHealth::Online { name, version, .. } => {
+                (if name.is_empty() { host.clone() } else { name }, version)
+            }
+            _ => (host.clone(), String::new()),
         }
-        _ => (host.clone(), String::new()),
     };
     let party_text = match state.as_ref() {
         None => String::new(),
@@ -996,13 +1267,13 @@ pub(crate) fn members_card(s: &State, t: &tok::Theme, dark: bool) -> El {
     if !party_text.is_empty() {
         header = header.child(text(party_text).font(TextStyle::new(13.0, 400.0)).color(t.text));
     }
-    let address = format!("{host}:{port}");
-    if !host.is_empty() || !server_version.is_empty() {
+    let address = if home { String::new() } else { format!("{host}:{port}") };
+    if !address.is_empty() || !server_version.is_empty() {
         let mut line = row().gap(2.0).items_center();
-        if !host.is_empty() {
-            line = line.child(text(address).font(TextStyle::new(12.0, 400.0)).color(muted));
+        if !address.is_empty() {
+            line = line.child(text(address.clone()).font(TextStyle::new(12.0, 400.0)).color(muted));
         }
-        if !host.is_empty() && !server_version.is_empty() {
+        if !address.is_empty() && !server_version.is_empty() {
             line = line.child(text(" · ").font(TextStyle::new(12.0, 400.0)).color(muted));
         }
         if !server_version.is_empty() {
@@ -1060,8 +1331,11 @@ pub(crate) fn members_card(s: &State, t: &tok::Theme, dark: bool) -> El {
     }
     card = card
         .child(el().h(4.0))
-        .child(el().key("members-divider").w_full().h(1.0).fill(t.separator.alpha(0.5)))
-        .child(
+        .child(el().key("members-divider").w_full().h(1.0).fill(t.separator.alpha(0.5)));
+    if home {
+        card = card.child(your_invite(s, t, dark));
+    } else if !host.is_empty() {
+        card = card.child(
             row().w_full().px(12.0).py(6.0).child(
                 el().key("copy-invite")
                     .role("button")
@@ -1072,7 +1346,7 @@ pub(crate) fn members_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .radius(8.0)
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
-                    .on_press(|s: &mut State, tx: &mut Tx| s.invite_pressed(tx))
+                    .on_press(|s: &mut State, tx: &mut Tx| s.copy_friend_invite(tx))
                     .child(
                         row().gap(8.0).items_center()
                             .child(icon_text(glyphs::COPY, 16.0, prim))
@@ -1080,5 +1354,6 @@ pub(crate) fn members_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                     ),
             ),
         );
+    }
     card
 }

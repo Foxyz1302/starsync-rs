@@ -25,6 +25,7 @@ mod state;
 mod sync;
 mod update;
 mod view;
+mod your_server;
 
 use mpv_session::{Session, SessionOptions};
 use rune::{AppSpec, Tx, Waker};
@@ -297,10 +298,22 @@ fn setup(s: &mut State, waker: Waker) {
     }
     if let Some(params) = plan.auto_join.clone() {
         eprintln!("starsync: auto-join {}:{}", params.host, params.port);
-        s.begin_connect_with(params, Box::new(WsLink::new(waker.clone())), waker);
+        s.begin_connect_with(params, Box::new(WsLink::new(waker.clone())), waker.clone());
     } else if let Some(offer) = plan.offer.clone() {
         eprintln!("starsync: invite offer for {}", offer.address());
         s.offer_invite(offer);
+    }
+    // Your server (Dart `AppGraph` + `Navigation.start`): the app always
+    // runs its own server; boot it early on loopback and connect home
+    // unless an explicit external auto-join is active or a local clip
+    // spike is playing. Headless tooling (--snap/--tree/--frames) stays
+    // server-free for deterministic seeds and tests.
+    let own_server_opt_out = std::env::var("STARSYNC_NO_OWN_SERVER")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if !headless && !own_server_opt_out {
+        s.your_server.autoconnect = plan.auto_join.is_none() && !s.local_clip_mode;
+        s.start_own_server(waker.clone());
     }
     // One clipboard invite check after the first frame (Dart reads
     // it once after runApp, and again on every focus gain) —
@@ -339,6 +352,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if s.poll_clipboard_offer_check(tx) {
+        changed = true;
+    }
+    // Own server: start notices, share/lookup clocks, hosted-file replies.
+    if s.poll_own_server(now, tx) {
         changed = true;
     }
     // Chat field takes focus when the panel opens (Dart
@@ -606,6 +623,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 settings: &s.settings,
                 shader_open_problem: &mut s.shader_open_problem,
                 live: false,
+                #[cfg(test)]
+                no_player: s.no_player,
             };
             let mut sink = SessionSink::new(backend, &mut **opener, jellyfin.as_mut());
             sink.queue_art = Some(&s.art_bytes);
@@ -709,6 +728,19 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
         let _ = status_dirty;
+    }
+    // Navigation arrival: a friend's server welcomed this client (seeded
+    // test sides included) -> place friend; or it stopped sharing -> home.
+    if s.place == state::Place::None
+        && s.sync.as_ref().is_some_and(|side| {
+            side.conn.state().online() || side.conn.state().retrying()
+        })
+    {
+        s.place = state::Place::Friend;
+        changed = true;
+    }
+    if s.handle_friend_closed(tx) {
+        changed = true;
     }
     // Connection-state changes land in the diagnostics ring.
     {
@@ -2079,6 +2111,11 @@ fn main() {
     // 48 MiB resident heads + 96 MiB purgeable past that, so a long
     // library never holds every poster's full decode.
     .image_gpu_budget(Some(rune::GpuBudget { resident: 48 * 1024 * 1024, volatile: 96 * 1024 * 1024 }))
+    .on_close(|s: &mut State, _tx: &mut Tx| {
+        // App close stops the embedded own server (Dart app_shutdown:
+        // leave + server stop; sockets closed, port freed).
+        s.shutdown_own_server();
+    })
     .run();
     // Drain the settings persist worker so a toggle made just
     // before quit still lands (writes are off-thread now).
@@ -2776,7 +2813,7 @@ mod tests {
             assert!(rt.find(key).is_some(), "{key} mounted alone");
         }
         assert!(rt.find("tab-schedule").is_some());
-        assert!(rt.find("leave").is_none(), "no Leave while alone");
+        assert!(rt.find("strip-leave").is_none(), "no Leave while alone");
         assert!(rt.find("body-library").is_some(), "library body mounted");
     }
 
@@ -3335,13 +3372,16 @@ mod tests {
         assert!(!s.offer_from_clipboard_text(uri));
         assert!(s.offer.is_none());
 
-        // Our own would-be server (loopback at the stored host
-        // port, ephemeral default 8080) is suppressed; another
+        // Our own server (its loopback port) is suppressed; another
         // loopback port is not.
         let mut s = State::default();
+        s.your_server.port = Some(8080);
         assert!(!s.offer_from_clipboard_text("starsync://127.0.0.1:8080"));
         assert!(!s.offer_from_clipboard_text("starsync://localhost:8080"));
         assert!(s.offer_from_clipboard_text("starsync://127.0.0.1:9000"));
+        // Not running/no port: a loopback address at 8080 is someone else.
+        let mut s = State::default();
+        assert!(s.offer_from_clipboard_text("starsync://127.0.0.1:8080"));
 
         // A clicked-link offer dismissed does NOT remember: the
         // same link may still arrive via the clipboard later.
@@ -3604,11 +3644,40 @@ mod tests {
     }
 
     #[test]
-    fn invite_button_copies_current_server_link_and_toasts() {
+    fn invite_button_is_hidden_in_a_friends_server() {
         let mut rt = online_runtime(&RecordingLink::default());
+        assert!(rt.find("strip-invite").is_none(), "Invite is own-server only");
+        assert!(rt.find("strip-leave").is_some(), "Leave on a friend's server");
+    }
+
+    #[test]
+    fn invite_button_alone_is_disabled_until_own_server_and_copies_shared_link() {
+        // No own server yet: Invite stays mounted but disabled.
+        let mut rt = runtime();
+        tap(&mut rt, "strip-invite");
+        assert!(!rt.state.join_open, "Invite never opens Join");
+        assert!(rt.state.last_invite_uri.is_none(), "disabled: nothing copied");
+
+        // Shared own server: Invite copies the invite link and toasts.
+        let mut rt = runtime();
+        rt.update(|s, _tx| {
+            s.place = state::Place::Home;
+            s.your_server.port = Some(18090);
+            s.your_server.secret = "pw".to_owned();
+            s.your_server.name = "Bob's server".to_owned();
+            s.your_server.shared = Some(crate::your_server::Invite {
+                host: "203.0.113.7".to_owned(),
+                port: 8080,
+                name: "Bob's server".to_owned(),
+                password: true,
+                version: sync::APP_VERSION.to_owned(),
+                fp: None,
+            });
+        });
+        rt.frame(0.0);
         tap(&mut rt, "strip-invite");
         let uri = rt.state.last_invite_uri.clone().expect("invite link built");
-        assert_eq!(uri, "starsync://127.0.0.1:18083/?pw=pw", "current server + its password");
+        assert_eq!(uri, "starsync://203.0.113.7:8080/?name=Bob%27s+server&pw=pw");
         frames(&mut rt, 2);
         let write = rt.take_copy_request().expect("copy queues a clipboard write");
         let payload = write.content().text().to_owned();
@@ -3621,14 +3690,6 @@ mod tests {
             Some("Invite link copied"),
             "toast after the copy settles"
         );
-    }
-
-    #[test]
-    fn invite_button_alone_opens_the_popover() {
-        let mut rt = runtime();
-        tap(&mut rt, "strip-invite");
-        assert!(rt.state.join_open, "no server: Invite opens Join (flagged deviation)");
-        assert!(rt.find("join-popover").is_some());
     }
 
     fn jf_item(id: &str, name: &str, item_type: &str) -> starsync_core::JellyfinItem {
@@ -7077,7 +7138,7 @@ mod tests {
             "chat-toggle",
             "controls-more",
             "fullscreen-toggle",
-            "leave",
+            "strip-leave",
             "player-status",
             "video-area",
         ] {
@@ -7741,7 +7802,7 @@ mod tests {
         let rt = online_runtime(&RecordingLink::default());
         let (r, _) = rt.presented("strip-chat").expect("chat button presented");
         assert!(r[2] <= 44.0, "icon-only chat box, not a text pill: w={}", r[2]);
-        assert!(rt.find("leave").is_some(), "Leave text pill stays (friend server)");
+        assert!(rt.find("strip-leave").is_some(), "Leave text pill stays (friend server)");
         // Non-compact alone branch at 1280: Join a friend + Invite icons.
         let env = Env { system_dark: true, scale: 1.0 };
         let mut rt = Runtime::new(State::default(), view::view, (1280.0, 720.0), env);
@@ -8301,14 +8362,17 @@ mod tests {
             rt.state.volume
         );
         rt.pointer_up(x + w * 0.2, y + h * 0.5);
-        tap(&mut rt, "leave");
+        tap(&mut rt, "strip-leave");
+        assert!(rt.state.leave_confirm_open, "Leave asks first on a friend's server");
+        assert!(rt.find("confirm-leave").is_some());
+        tap(&mut rt, "confirm-leave");
         frames(&mut rt, 4);
         assert!(rec.sent().contains(&ClientMsg::Bye), "bye sent: {:?}", rec.sent());
         assert!(rt.state.sync.is_none());
         assert!(rt.find("library-screen").is_some(), "back on the library body");
         assert!(rt.find("strip-join").is_some(), "alone branch: Join a friend returns");
         assert!(rt.find("party-strip").is_some(), "the strip is persistent (shell)");
-        assert!(rt.find("leave").is_none(), "leave goes away with the session");
+        assert!(rt.find("strip-leave").is_none(), "leave goes away with the session");
     }
 
     #[test]
