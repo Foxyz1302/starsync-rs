@@ -27,8 +27,8 @@
 //! app's source channel (`media::relay_source`).
 //! Jellyfin feeds start on demand for guests without a working account.
 //!
-//! Remainders (documented, next slices): relay recovery
-//! (`media.recover` beyond the source-gone note), server-restart
+//! VOD viewers use buffered relay recovery (media_pipeline.dart recover).
+//! Remainders (documented, next slices): server-restart
 //! media restore (`_beginRestore`), out-member unload
 //! (`_holdForOut`), AFK watching. Live-stream follow (`_applyLive`,
 //! `_tickLive`, `seekLive`) is ported below. Own-account Jellyfin resolve,
@@ -121,6 +121,10 @@ pub trait PlayerSink {
     fn jellyfin_access(&self) -> Option<bool> {
         None
     }
+    /// True only when an account resolve fell back to a member's relay.
+    fn jellyfin_member_relay(&self) -> bool {
+        false
+    }
     /// The blocked message for the current Jellyfin media once the
     /// sink settled it blocked (Dart `BlockedPlay.message`).
     fn jellyfin_blocked_message(&self) -> Option<String> {
@@ -180,6 +184,8 @@ pub trait PlayerSink {
     fn set_live_hint(&mut self, _live: bool) {}
 }
 
+mod recovery;
+
 /// Chat lines kept for the (next slice's) chat panel.
 pub const CHAT_CAP: usize = 200;
 /// Feed notice lines kept.
@@ -231,6 +237,9 @@ pub struct Coordinator {
     can_resolve_pages: bool,
     /// Media this coordinator actually opened in the sink.
     opened_media_id: Option<i64>,
+    /// The opened route stays fixed even if the next plan says to wait.
+    opened_member_relay: bool,
+    recovery: Option<recovery::Recovery>,
     /// Media id a pending note was set for.
     pending_media_id: Option<i64>,
     own_presence: Presence,
@@ -380,6 +389,8 @@ impl Coordinator {
             server_port: 0,
             can_resolve_pages: true,
             opened_media_id: None,
+            opened_member_relay: false,
+            recovery: None,
             pending_media_id: None,
             own_presence: Presence::In,
             was_play_allowed: false,
@@ -834,6 +845,11 @@ impl Coordinator {
         // growing-length watch and the stream-start cache over).
         let before = self.last_state.clone();
         self.note_live_resume(before.as_ref(), state, now_ms);
+        if state.media.is_none() || is_live_state(state)
+            || self.opened_media_id != Some(state.media_id)
+        {
+            self.recovery = None;
+        }
         if before.as_ref().is_some_and(|p| p.media_id != state.media_id) {
             self.growing = false;
             self.lengths.clear();
@@ -861,6 +877,7 @@ impl Coordinator {
         // that is not live yet (or a Jellyfin item with no route) only
         // sets the pending note until a later state opens it; no
         // media stops what plays.
+        let mut relay_down = false;
         match &state.media {
             Some(media) => {
                 // The backend opens a live media live (never
@@ -967,6 +984,7 @@ impl Coordinator {
                                 Some(MediaOrigin::Jellyfin { link, .. }) => link.clone(),
                                 _ => None,
                             };
+                            self.opened_member_relay = false;
                             sink.open_jellyfin(
                                 ref_,
                                 server_login.as_deref(),
@@ -1048,6 +1066,10 @@ impl Coordinator {
                 };
                 if let Some(url) = open_url {
                     if !is_opened {
+                        self.opened_member_relay = matches!(&plan,
+                            ViewerSource::Relayed { fetch: false, .. }
+                            | ViewerSource::Jellyfin { server_login: None, member_relay: Some(_), .. }
+                        );
                         sink.open(&url);
                         self.opened_media_id = Some(state.media_id);
                         self.diff.reset();
@@ -1058,7 +1080,9 @@ impl Coordinator {
                         // first-broadcast branch below sets transport.
                         // Live positions are stream time, not player
                         // time: the follow step below seeks instead.
-                        if !media.live {
+                        // A relay may already be down at open. Let the
+                        // first diff put its seek through recovery once.
+                        if !media.live && !self.opened_member_relay {
                             sink.seek(server_pos);
                         }
                     }
@@ -1067,7 +1091,11 @@ impl Coordinator {
                 // playing the buffered bytes, say so in the status;
                 // the note clears when the source is back.
                 if self.opened_media_id == Some(state.media_id) {
-                    if media.relay.as_ref().is_some_and(|r| r.source_gone) {
+                    let reads_relay = self.opened_member_relay || sink.jellyfin_member_relay();
+                    relay_down = reads_relay && media.relay.as_ref().is_some_and(|r| {
+                        !r.fetch && r.source != self.own_member_id && (r.source_gone || !r.live)
+                    });
+                    if relay_down {
                         self.pending_media_note = Some(SOURCE_GONE_NOTE.to_owned());
                         self.pending_media_id = Some(state.media_id);
                     } else if self.pending_media_note.as_deref() == Some(SOURCE_GONE_NOTE) {
@@ -1116,8 +1144,7 @@ impl Coordinator {
         }
 
         // The diff, with Dart _applyState's allowance/gate stripping
-        // (:850-876). Relay recovery and the out-member hold are the
-        // documented remainders.
+        // (:850-876). Recovery must respect the local scrub gate.
         let allowed = local_play_allowed(state, &self.own_member_id);
         let mut actions = self.diff.diff(state, sink.position(), server_now);
         if state.transport == "playing" && !allowed {
@@ -1132,8 +1159,21 @@ impl Coordinator {
         self.was_play_allowed = allowed;
 
         let own_echo = new_event && self.seek_gate.is_own_echo(state, &self.own_member_id);
-        if self.seek_gate.holds_player(now_ms) || own_echo {
+        let local_seek = self.seek_gate.holds_player(now_ms) || own_echo;
+        if local_seek {
             actions.retain(|a| !matches!(a, PlayerAction::Seek(_)));
+        }
+
+        if relay_down {
+            let recovery = self.recovery.get_or_insert_with(Default::default);
+            if local_seek {
+                recovery.user_sought();
+            }
+            recovery.filter(&mut actions, sink.position(), sink.buffered_secs());
+        } else if let Some(done) = self.recovery.take()
+            && !local_seek && state.transport != "finished"
+        {
+            done.restore(&mut actions, sink.position(), sink.buffered_secs(), server_pos);
         }
 
         if actions.iter().any(|a| matches!(a, PlayerAction::Seek(_))) {
@@ -1467,7 +1507,7 @@ impl Coordinator {
                 now_ms,
                 state.event_id,
                 gate_holds,
-                false,
+                self.recovery.is_some(),
                 own,
                 target,
             ) {
@@ -1487,7 +1527,10 @@ impl Coordinator {
                         .collect::<String>()
                 });
                 let duration = sink.duration();
-                let buffered = if holds {
+                let starved = self.recovery.as_ref().is_some_and(|r| {
+                    r.starved(sink.position(), server_position_at(&state, self.clock.server_now(now_ms)))
+                });
+                let buffered = if holds && !starved {
                     sink.buffered_secs().max(0.0)
                 } else {
                     0.0
@@ -1619,6 +1662,9 @@ impl Coordinator {
         self.pending_resume = None;
         self.seek_gate.request(position, now_ms);
         self.seek_retry.clear();
+        if let Some(recovery) = &mut self.recovery {
+            recovery.user_sought();
+        }
         sink.seek(position);
         Vec::new()
     }
@@ -3874,6 +3920,138 @@ mod tests {
             sink.opened[1],
             "http://127.0.0.1:18084/r/default/tok2/8/g.mkv"
         );
+    }
+
+    #[test]
+    fn relay_recovery_already_down_at_open_gets_one_attempt() {
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        c.on_server_msg(&interrupted(1, 70.0), t0(), &mut sink);
+        sink.position_v = 0.0;
+        c.on_server_msg(&interrupted(2, 70.0), t0() + 100, &mut sink);
+        assert_eq!(sink.seeks, [70.0]);
+    }
+
+    fn relay_viewer() -> (Coordinator, FakePlayer) {
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        c.on_server_msg(
+            &ServerMsg::State(relay_state(1, 7, relay("m2", true), "f.mkv")),
+            t0(),
+            &mut sink,
+        );
+        sink.seeks.clear();
+        sink.buffered_v = 8.0;
+        (c, sink)
+    }
+
+    fn interrupted(event: i64, target: f64) -> ServerMsg {
+        let mut source = relay("m2", true);
+        source.source_gone = true;
+        let mut st = relay_state(event, 7, source, "f.mkv");
+        st.position = target;
+        ServerMsg::State(st)
+    }
+
+    #[test]
+    fn relay_recovery_limits_misses_reports_starvation_and_resyncs_once() {
+        let (mut c, mut sink) = relay_viewer();
+        c.on_server_msg(&interrupted(2, 4.0), t0() + 1, &mut sink);
+        assert_eq!(sink.seeks, [4.0]);
+        assert_eq!(
+            report_of(&c.tick(t0() + 1000, &mut sink)).unwrap().buffered,
+            8.0
+        );
+        c.on_server_msg(&interrupted(3, 99.0), t0() + 1100, &mut sink);
+        assert_eq!(sink.seeks, [4.0, 99.0]);
+        // mpv could not reach 99 s. Its old buffer is still available.
+        sink.position_v = 4.0;
+        assert_eq!(
+            report_of(&c.tick(t0() + 3000, &mut sink)).unwrap().buffered,
+            0.0
+        );
+        assert_eq!(sink.seeks, [4.0, 99.0], "heartbeat must not retry");
+        for event in 4..10 {
+            c.on_server_msg(
+                &interrupted(event, 100.0 + event as f64),
+                t0() + 3100 + event,
+                &mut sink,
+            );
+        }
+        assert_eq!(sink.seeks, [4.0, 99.0]);
+        let mut back = relay_state(10, 7, relay("m2", true), "f.mkv");
+        back.position = 120.0;
+        for i in 0..3 {
+            c.on_server_msg(&ServerMsg::State(back.clone()), t0() + 4000 + i, &mut sink);
+        }
+        assert_eq!(sink.seeks, [4.0, 99.0, 120.0]);
+        assert_eq!(sink.opened.len(), 1);
+        assert_eq!(
+            report_of(&c.tick(t0() + 5000, &mut sink)).unwrap().buffered,
+            8.0
+        );
+    }
+
+    #[test]
+    fn relay_recovery_respects_local_drag_and_drops_on_media_change() {
+        let (mut c, mut sink) = relay_viewer();
+        c.on_server_msg(&interrupted(1, 0.0), t0() + 10, &mut sink);
+        c.user_seek(90.0, t0() + 12, &mut sink);
+        c.on_server_msg(
+            &ServerMsg::State(relay_state(2, 7, relay("m2", true), "f.mkv")),
+            t0() + 15,
+            &mut sink,
+        );
+        assert_eq!(sink.seeks, [90.0], "no snap back during a drag");
+        assert!(c.recovery.is_none());
+        c.on_server_msg(&interrupted(3, 0.0), t0() + 20, &mut sink);
+        assert!(c.recovery.is_some());
+        let mut other = state(4, "held", 0.0, 8);
+        other.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(other), t0() + 21, &mut sink);
+        assert!(c.recovery.is_none());
+        assert!(c.pending_media_note().is_none());
+    }
+
+    #[test]
+    fn relay_recovery_only_for_member_backed_vod() {
+        for kind in [
+            "server_fetch",
+            "self",
+            "live",
+            "account",
+            "server_login",
+            "member",
+            "offline",
+        ] {
+            let mut c = welcomed();
+            c.set_server_endpoint("127.0.0.1", 18084);
+            let mut sink = FakePlayer::default();
+            let mut source = relay(if kind == "self" { "m1" } else { "m2" }, true);
+            source.fetch = kind == "server_fetch";
+            let mut st = relay_state(1, 7, source, "f.mkv");
+            let media = st.media.as_mut().unwrap();
+            media.live = kind == "live";
+            if kind == "account" || kind == "server_login" {
+                media.jellyfin = jellyfin_state(1, 7, "srv1", "ep1").media.unwrap().jellyfin;
+                st.relay = kind == "server_login";
+                if kind == "account" {
+                    c.set_jellyfin_servers(vec!["srv1".into()]);
+                }
+            }
+            c.on_server_msg(&ServerMsg::State(st.clone()), t0(), &mut sink);
+            let relay = st.media.as_mut().unwrap().relay.as_mut().unwrap();
+            relay.live = kind != "offline";
+            relay.source_gone = kind != "offline";
+            c.on_server_msg(&ServerMsg::State(st), t0() + 1, &mut sink);
+            assert_eq!(
+                c.recovery.is_some(),
+                matches!(kind, "member" | "offline"),
+                "{kind}"
+            );
+        }
     }
 
     #[test]

@@ -283,6 +283,7 @@ enum JfPlan {
         ref_: JellyfinRef,
         account: AccountSnap,
         fallback: Option<String>,
+        via_member: bool,
     },
     Own {
         ref_: JellyfinRef,
@@ -290,6 +291,7 @@ enum JfPlan {
     },
     Relay {
         ref_: JellyfinRef,
+        via_member: bool,
     },
     Blocked {
         message: String,
@@ -469,6 +471,7 @@ impl JellyfinPlayback {
         origin_link: Option<&str>,
     ) -> JfStart {
         self.supersede(backend);
+        let via_member = origin_link.is_none() && server_login.is_none() && member_relay.is_some();
         let fallback = origin_link
             .or(server_login)
             .or(member_relay)
@@ -507,13 +510,14 @@ impl JellyfinPlayback {
                 ref_: ref_.clone(),
                 account,
                 fallback,
+                via_member,
             };
             return JfStart::ResolvingOwn;
         }
         if let Some(url) = fallback {
             return match backend.open(&url, &[]) {
                 Ok(()) => {
-                    self.plan = JfPlan::Relay { ref_: ref_.clone() };
+                    self.plan = JfPlan::Relay { ref_: ref_.clone(), via_member };
                     JfStart::RelayOpened
                 }
                 Err(e) => {
@@ -566,6 +570,7 @@ impl JellyfinPlayback {
                 ref_,
                 account: snap_account,
                 fallback,
+                via_member,
             } = std::mem::replace(&mut self.plan, JfPlan::None)
             else {
                 continue;
@@ -630,7 +635,8 @@ impl JellyfinPlayback {
                     match fallback {
                         Some(url) => match backend.open(&url, &[]) {
                             Ok(()) => {
-                                self.plan = JfPlan::Relay { ref_ };
+                                self.plan = JfPlan::Relay { ref_, via_member };
+                                outcome.opened_now = true;
                             }
                             Err(open_err) => {
                                 outcome.error = Some(open_err);
@@ -1018,6 +1024,12 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
 
     fn jellyfin_access(&self) -> Option<bool> {
         self.jellyfin.as_deref().and_then(|jf| jf.access())
+    }
+
+    fn jellyfin_member_relay(&self) -> bool {
+        self.jellyfin.as_deref().is_some_and(|jf| {
+            matches!(jf.plan, JfPlan::Relay { via_member: true, .. })
+        })
     }
 
     fn jellyfin_blocked_message(&self) -> Option<String> {
@@ -1791,6 +1803,8 @@ mod tests {
             sink.poll_pending();
             sink.jellyfin_access() == Some(false)
         });
+        assert!(sink.jellyfin_member_relay());
+        assert!(sink.take_just_opened(), "late relay fallback needs timeline sync");
         assert_eq!(sink.backend.opens, vec![("http://relay/ep".to_owned(), Vec::new())]);
         assert_eq!(sink.jellyfin_blocked_message(), None);
     }
