@@ -40,6 +40,11 @@ pub(crate) enum MenuKind {
         text: String,
         link: Option<String>,
     },
+    NowPlaying {
+        title: String,
+        link: Option<String>,
+        page: Option<String>,
+    },
 }
 
 #[derive(Clone)]
@@ -691,6 +696,79 @@ impl State {
             "open" => {
                 if let Some(link) = link {
                     self.open_url_external(link);
+                }
+            }
+            _ => {}
+        }
+    }
+
+
+    // -- Now-playing title menu -----------------------------------------
+
+    /// Right-click on the now-playing title (Dart `nowPlayingMenu`,
+    /// now_playing_title.dart:188-210): Copy title; with a link known
+    /// Copy link + Open in browser; with a Jellyfin page known Open in
+    /// Jellyfin.
+    pub(crate) fn open_now_playing_menu_at(&mut self, x: f32, y: f32) {
+        let Some(now) = self.now_playing() else { return };
+        let title = match &now.episode {
+            Some(ep) if !ep.is_empty() => format!("{} · {ep}", now.title),
+            _ => now.title,
+        };
+        let link = self
+            .current_link()
+            .filter(|l| l.starts_with("http://") || l.starts_with("https://"));
+        let ref_ = self
+            .sync
+            .as_ref()
+            .and_then(|side| side.coord.last_state())
+            .and_then(|st| st.media.as_ref())
+            .and_then(|m| m.jellyfin.clone());
+        let page = ref_.and_then(|r| {
+            if r.server_id.is_empty() || r.item_id.is_empty() {
+                return None;
+            }
+            let snap = self.account_snap(&r.server_id)?;
+            Some(jellyfin_web_url(&snap.base_url, &r.item_id, Some(&r.server_id)))
+        });
+        self.open_context_menu(x, y, MenuKind::NowPlaying { title, link, page });
+    }
+
+    pub(crate) fn run_now_playing_menu_action(
+        &mut self,
+        title: &str,
+        link: Option<&str>,
+        page: Option<&str>,
+        action: &str,
+        tx: &mut Tx,
+    ) {
+        self.context_menu = None;
+        match action {
+            "copy-title" => {
+                let text = title.to_owned();
+                self.pasteboard.copy_text(tx, text, Box::new(|s: &mut State, res, tx| {
+                    if res.is_ok() {
+                        s.show_toast_at(tx.clock(), "Title copied");
+                    }
+                }));
+            }
+            "copy-link" => {
+                if let Some(link) = link {
+                    self.pasteboard.copy_text(tx, link.to_owned(), Box::new(|s: &mut State, res, tx| {
+                        if res.is_ok() {
+                            s.show_toast_at(tx.clock(), "Link copied");
+                        }
+                    }));
+                }
+            }
+            "open" => {
+                if let Some(link) = link {
+                    self.open_url_external(link);
+                }
+            }
+            "jellyfin" => {
+                if let Some(page) = page {
+                    self.open_url_external(page);
                 }
             }
             _ => {}

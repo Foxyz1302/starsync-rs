@@ -723,6 +723,12 @@ pub(crate) struct State {
     /// `Tx::clock` of the last volume step that flashes the readout
     /// pill (Dart `VolumeFlash.hold` = 1 s, volume.dart:92).
     pub(crate) volume_flash_at: Option<f64>,
+    /// `Tx::clock` of the last debounced full-player key (Dart
+    /// `session_player.dart:392-394` `_lastKeyAt`, 350 ms gate).
+    pub(crate) last_player_key_at: Option<f64>,
+    /// Last seek target already sent during a seek-bar drag (Dart
+    /// `MinimalTimeline._lastSent`): skips duplicate sends on release.
+    pub(crate) scrub_last_seek: Option<f64>,
     pub(crate) fullscreen: bool,
     /// Last fullscreen value actually applied via `Tx` (polled).
     pub(crate) fullscreen_applied: bool,
@@ -1106,6 +1112,10 @@ pub(crate) struct State {
     pub(crate) leave_confirm_open: bool,
     /// The player's quick-chat box (Enter; Dart `_quickChatBox`).
     pub(crate) quick_chat_open: bool,
+    /// Quick-chat idle close (Dart `QuickChat.idleClose` 8 s): last
+    /// activity clock + the draft text seen then (typing resets it).
+    pub(crate) quick_chat_idle_at: f64,
+    pub(crate) quick_chat_draft_seen: String,
 }
 
 impl Default for State {
@@ -1197,6 +1207,8 @@ impl Default for State {
             last_pointer_pos: None,
             video_pointer_pos: None,
             volume_flash_at: None,
+            last_player_key_at: None,
+            scrub_last_seek: None,
             transport_visible: true,
             chapters: Vec::new(),
             tracks: Vec::new(),
@@ -1436,6 +1448,8 @@ impl Default for State {
             mini_snap_t: 0.0,
             leave_confirm_open: false,
             quick_chat_open: false,
+            quick_chat_idle_at: 0.0,
+            quick_chat_draft_seen: String::new(),
         }
     }
 }
@@ -1643,8 +1657,16 @@ impl State {
     pub(crate) fn select_tab(&mut self, tab: ShellTab) {
         self.tab = tab;
         if self.player_mode() == PlayerMode::Full {
-            self.player_mode_field = PlayerMode::Mini;
+            self.shrink_full_to_mini();
         }
+    }
+
+    /// Full -> Mini (Dart `SessionPlayer.didUpdateWidget`: leaving full
+    /// closes the quick chat and the player panel).
+    fn shrink_full_to_mini(&mut self) {
+        self.player_mode_field = PlayerMode::Mini;
+        self.player_panel_open = false;
+        self.quick_chat_open = false;
     }
 
     /// Expand the mini player to fill the body (Dart `_expand`).
@@ -1658,7 +1680,7 @@ impl State {
     /// its fullscreen exit — Esc exits fullscreen first).
     pub(crate) fn collapse_player(&mut self) {
         if self.player_mode() == PlayerMode::Full {
-            self.player_mode_field = PlayerMode::Mini;
+            self.shrink_full_to_mini();
         }
     }
 
@@ -3113,18 +3135,41 @@ impl State {
     /// Enter in the full player opens the quick-chat box (Dart
     /// `_quickChatBox`): not while sitting out, shared draft with
     /// the panel.
-    pub(crate) fn open_quick_chat(&mut self) {
+    pub(crate) fn open_quick_chat(&mut self, now: f64) {
         let out = self
             .sync
             .as_ref()
             .is_some_and(|side| side.coord.own_presence().is_out());
         if self.sync.is_some() && !out {
             self.quick_chat_open = true;
+            self.quick_chat_idle_at = now;
+            self.quick_chat_draft_seen = self.chat_draft.text.clone();
         }
     }
 
     pub(crate) fn close_quick_chat(&mut self) {
         self.quick_chat_open = false;
+    }
+
+    /// Dart `QuickChat`: closes after 8 s without typing (the draft
+    /// stays); any draft change re-arms the timer. Arms a wake at the
+    /// deadline so it lands with no frames.
+    pub(crate) fn poll_quick_chat_idle(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        if !self.quick_chat_open {
+            return false;
+        }
+        if self.chat_draft.text != self.quick_chat_draft_seen {
+            self.quick_chat_draft_seen = self.chat_draft.text.clone();
+            self.quick_chat_idle_at = now;
+        }
+        let left = self.quick_chat_idle_at + 8.0 - now;
+        if left <= 0.0 {
+            self.close_quick_chat();
+            true
+        } else {
+            tx.wake_after(std::time::Duration::from_secs_f64(left));
+            false
+        }
     }
 
     /// Enter in the box sends (and closes), Esc closes it.
@@ -5091,7 +5136,7 @@ impl State {
     /// overlay's wheel never steps. Returns whether the wheel was claimed.
     pub(crate) fn video_wheel(&mut self, ev: &rune::WheelEvent, now: f64) -> bool {
         if self.player_mode() != PlayerMode::Full
-            || self.any_overlay_open()
+            || self.player_menus_open()
             || self.quick_chat_open
             || self.shot.is_some()
         {

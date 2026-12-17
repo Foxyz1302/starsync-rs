@@ -253,6 +253,60 @@ pub(crate) fn context_menu_layer(s: &State, t: &tok::Theme, dark: bool, win_w: f
             }
             rows
         }
+        MenuKind::NowPlaying { title, link, page } => {
+            let title_owned = title.clone();
+            let link_owned = link.clone();
+            let page_owned = page.clone();
+            let mut rows = Vec::new();
+            rows.push(menu_row(
+                "now-menu-copy-title".to_owned(),
+                "Copy title".to_owned(),
+                None,
+                t,
+                {
+                    let title = title_owned.clone();
+                    let link = link_owned.clone();
+                    let page = page_owned.clone();
+                    move |s: &mut State, tx: &mut Tx| {
+                        s.run_now_playing_menu_action(&title, link.as_deref(), page.as_deref(), "copy-title", tx);
+                    }
+                },
+            ));
+            if link_owned.is_some() {
+                for (action, key, label) in [
+                    ("copy-link", "now-menu-copy-link", "Copy link"),
+                    ("open", "now-menu-open", "Open in browser"),
+                ] {
+                    let title = title_owned.clone();
+                    let link = link_owned.clone();
+                    let page = page_owned.clone();
+                    rows.push(menu_row(
+                        key.to_owned(),
+                        label.to_owned(),
+                        None,
+                        t,
+                        move |s: &mut State, tx: &mut Tx| {
+                            s.run_now_playing_menu_action(&title, link.as_deref(), page.as_deref(), action, tx);
+                        },
+                    ));
+                }
+            }
+            if page_owned.is_some() {
+                let title = title_owned.clone();
+                let link = link_owned.clone();
+                let page = page_owned.clone();
+                rows.push(menu_row(
+                    "now-menu-jellyfin".to_owned(),
+                    "Open in Jellyfin".to_owned(),
+                    None,
+                    t,
+                    move |s: &mut State, tx: &mut Tx| {
+                        s.run_now_playing_menu_action(&title, link.as_deref(), page.as_deref(), "jellyfin", tx);
+                    },
+                ));
+            }
+            rows
+        }
     };
     let height = rows.len() as f32 * ROW_HEIGHT + 8.0;
     let x = menu.x.min(win_w - MENU_WIDTH - 8.0).max(8.0);
@@ -266,6 +320,7 @@ pub(crate) fn context_menu_layer(s: &State, t: &tok::Theme, dark: bool, win_w: f
         MenuKind::Files { .. } => "files-menu",
         MenuKind::Queue { .. } => "queue-menu",
         MenuKind::Chat { .. } => "chat-menu",
+        MenuKind::NowPlaying { .. } => "now-playing-menu",
     };
     Some(
         el().key("context-menu-layer")
