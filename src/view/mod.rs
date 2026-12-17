@@ -152,6 +152,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // it sets its own (disabled controls stay arrow).
     cx.press_cursor(rune::Cursor::Pointer);
     let dark = cx.system_dark();
+    cx.help_look(rune::HelpLook::system(dark).fade(0.12, 0.08, 0.96));
     let t = theme(dark);
     let (win_w, win_h) = cx.window_size();
     let compact = win_w < STRIP_COMPACT_BELOW;
