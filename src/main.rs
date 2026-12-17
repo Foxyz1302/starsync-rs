@@ -8574,6 +8574,38 @@ mod tests {
         png
     }
 
+    /// Two-frame red/green 32x32 GIF (100 ms frames, loop forever).
+    fn animated_test_gif() -> Vec<u8> {
+        let mut enc = gif::Encoder::new(Vec::new(), 32, 32, &[]).unwrap();
+        enc.set_repeat(gif::Repeat::Infinite).unwrap();
+        for color in [[255u8, 0, 0], [0, 255, 0]] {
+            let mut rgba = Vec::with_capacity(32 * 32 * 4);
+            for _ in 0..(32 * 32) {
+                rgba.extend_from_slice(&[color[0], color[1], color[2], 255]);
+            }
+            let mut frame = gif::Frame::from_rgba_speed(32, 32, &mut rgba, 10);
+            frame.delay = 10;
+            frame.dispose = gif::DisposalMethod::Background;
+            enc.write_frame(&frame).unwrap();
+        }
+        enc.into_inner().unwrap()
+    }
+
+    fn image_quad_colors(rt: &Runtime<State>) -> Vec<[u8; 4]> {
+        rt.instances
+            .iter()
+            .filter(|i| i.params[1] == rune::render::KIND_IMAGE)
+            .map(|i| {
+                let page = &rt.images.pages[i.params[0] as usize];
+                let x = i.uv[0] as u32;
+                let y = i.uv[1] as u32;
+                let off = ((y * page.width + x) * 4) as usize;
+                let data = page.data();
+                [data[off], data[off + 1], data[off + 2], data[off + 3]]
+            })
+            .collect()
+    }
+
     #[test]
     fn profile_card_opens_edits_and_footer_links() {
         let mut state = State::default();
@@ -8836,6 +8868,106 @@ mod tests {
             s.on_profile_hex_focus(false);
         });
         assert_eq!(rt.state.party_hex.text, wire.trim_start_matches('#'));
+    }
+
+    #[test]
+    fn profile_card_animated_picture_picker_shrinks_on_worker_and_decodes_animated() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        tap(&mut rt, "strip-profile");
+        frames(&mut rt, 2);
+        tap(&mut rt, "profile-picture");
+        frames(&mut rt, 2);
+        let gif = animated_test_gif();
+        rt.update(|s, _tx| s.picker_load_bytes(gif.clone()));
+        frames(&mut rt, 2);
+        assert!(
+            matches!(rt.state.picker_animated, Some(state::avatar_image::PictureAnimation::Gif)),
+            "animated GIF detected for picker note"
+        );
+        assert!(rt.find("picture-animated-note").is_some(), "animated note shown");
+        assert!(rt.find("picture-use").is_some());
+        tap(&mut rt, "picture-use");
+        // Animated crop/encode runs on the worker; wait for poll to land it.
+        for _ in 0..400 {
+            rt.frame(1.0 / 60.0);
+            if !rt.state.picker_use_busy && !rt.state.picker_open {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!rt.state.picker_open, "worker result closed the picker");
+        assert!(!rt.state.settings.avatar_png_b64.is_empty(), "animated avatar stored");
+        let stored = state::settings::base64_decode(&rt.state.settings.avatar_png_b64).unwrap();
+        assert!(stored.starts_with(b"GIF8"), "stored animated GIF bytes");
+        let own = rt.state.own_avatar_image.as_ref().expect("own avatar image built");
+        own.wait().expect("animated avatar decodes");
+        assert!(own.is_animated(), "own avatar decodes animated");
+        assert!(own.frame_count() >= 2);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                starsync_core::ClientMsg::Profile(p) if p.avatar.as_deref() == Some(rt.state.settings.avatar_png_b64.as_str())
+            )),
+            "animated avatar pushed"
+        );
+    }
+
+    #[test]
+    fn member_animated_avatar_decodes_animated_and_plays_in_view() {
+        let gif = animated_test_gif();
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.update(|s, tx| {
+            s.avatar_inflight.insert(9, "h1".to_owned());
+            s.avatar_fake_results.push_back((9, Ok(gif.clone())));
+            s.poll_avatars(tx);
+        });
+        let img = rt.state.member_avatars.get("h1").expect("member avatar cached").clone();
+        assert_eq!(img.wait(), Ok([32, 32]));
+        assert!(img.is_animated(), "member avatar decode keeps animation");
+        assert!(img.frame_count() >= 2);
+
+        let mut state = State::default();
+        scene_online_room(&mut state);
+        let img = state
+            .image_cache
+            .as_ref()
+            .unwrap()
+            .load_scaled_with_limits(
+                gif.clone(),
+                96.0,
+                1.0,
+                rune::ImageLimits::new()
+                    .with_stream_animations_over(state::AVATAR_ANIMATED_STREAM_BYTES),
+            );
+        assert_eq!(img.wait(), Ok([32, 32]));
+        assert!(img.is_animated());
+        state.member_avatars.insert("h1".to_owned(), img);
+        if let Some(side) = &mut state.sync {
+            if let Some(mut st) = side.coord.last_state().cloned() {
+                st.event_id += 1;
+                st.members[1].avatar_hash = Some("h1".to_owned());
+                let mut sink = DemoSink::default();
+                side.coord
+                    .on_server_msg(&starsync_core::ServerMsg::State(st), sync::now_ms(), &mut sink);
+            }
+        }
+        let mut rt = profile_test_runtime(state);
+        rt.frame(0.0);
+        let before = image_quad_colors(&rt);
+        assert!(
+            before.iter().any(|c| c[0] > 200 && c[1] < 80),
+            "red frame 0 drawn in the strip: {before:?}"
+        );
+        let deadline = rt.wake_deadline().expect("animated image arms a frame wake");
+        assert!(deadline <= 0.11, "wake at the 100 ms frame boundary: {deadline}");
+        rt.frame(0.12);
+        let after = image_quad_colors(&rt);
+        assert!(
+            after.iter().any(|c| c[1] > 200 && c[0] < 80),
+            "green frame 1 drawn after 100 ms without a vsync pump: {after:?}"
+        );
     }
 
     #[test]

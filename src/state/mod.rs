@@ -120,6 +120,7 @@ fn short_error(message: &str) -> String {
 }
 
 pub(crate) mod art;
+pub(crate) mod avatar_image;
 pub(crate) mod avatars;
 pub(crate) mod diag;
 pub(crate) mod notify;
@@ -656,6 +657,12 @@ pub(crate) struct State {
     pub(crate) picker_pan: (f32, f32),
     pub(crate) picker_browsing: bool,
     pub(crate) picker_dropping: bool,
+    /// The picked picture is an animated GIF/WebP/APNG (crop applies
+    /// zoom/pan to every frame).
+    pub(crate) picker_animated: Option<avatar_image::PictureAnimation>,
+    pub(crate) picker_use_busy: bool,
+    picker_job_rx: Option<std::sync::mpsc::Receiver<(u64, f32, Result<Vec<u8>, String>)>>,
+    picker_job_gen: u64,
     /// Name field whose focus last changed (`profile-name` / `party-name`).
     pub(crate) profile_name_focus: Option<String>,
     /// Colour picker HSV state (kept while the picker is open; hue
@@ -1376,6 +1383,10 @@ impl Default for State {
             picker_pan: (0.0, 0.0),
             picker_browsing: false,
             picker_dropping: false,
+            picker_animated: None,
+            picker_use_busy: false,
+            picker_job_rx: None,
+            picker_job_gen: 0,
             profile_name_focus: None,
             color_hsv: None,
             color_hsv_wire: String::new(),
@@ -3664,6 +3675,8 @@ impl State {
     /// Open the crop picker (Dart `ProfilePicture._change`). The
     /// previous picker state is discarded.
     pub(crate) fn open_picture_picker(&mut self) {
+        self.picker_job_gen = self.picker_job_gen.wrapping_add(1);
+        self.picker_job_rx = None;
         self.picker_open = true;
         self.picker_raw = None;
         self.picker_dims = (0, 0);
@@ -3673,9 +3686,13 @@ impl State {
         self.picker_pan = (0.0, 0.0);
         self.picker_browsing = false;
         self.picker_dropping = false;
+        self.picker_animated = None;
+        self.picker_use_busy = false;
     }
 
     pub(crate) fn close_picture_picker(&mut self) {
+        self.picker_job_gen = self.picker_job_gen.wrapping_add(1);
+        self.picker_job_rx = None;
         self.picker_open = false;
         self.picker_raw = None;
         self.picker_dims = (0, 0);
@@ -3685,6 +3702,8 @@ impl State {
         self.picker_pan = (0.0, 0.0);
         self.picker_browsing = false;
         self.picker_dropping = false;
+        self.picker_animated = None;
+        self.picker_use_busy = false;
     }
 
     /// "Browse…": the system file chooser, only when clicked.
@@ -3744,6 +3763,10 @@ impl State {
     pub(crate) fn picker_load_bytes(&mut self, raw: Vec<u8>) {
         match settings::picture_preview_rgba(&raw) {
             Ok((w, h, pw, ph, rgba)) => {
+                self.picker_job_gen = self.picker_job_gen.wrapping_add(1);
+                self.picker_job_rx = None;
+                self.picker_use_busy = false;
+                self.picker_animated = avatar_image::animated_upload_kind(&raw);
                 self.picker_raw = Some(raw);
                 self.picker_dims = (w, h);
                 self.picker_preview = self
@@ -3812,25 +3835,96 @@ impl State {
         self.picker_pan = self.picker_clamp_pan(x, y);
     }
 
-    /// "Use this": render the 256 px crop and apply it as the profile
-    /// picture (Dart `_use` → `profile.setPicture`), then close.
+    /// "Use this": render the crop and apply it as the profile picture
+    /// (Dart `_use` → `profile.setPicture`), then close. Static images
+    /// render synchronously; animated GIF/WebP/APNG decode/crop/encode
+    /// on a worker thread so a large animation never freezes the UI.
     pub(crate) fn picker_use(&mut self, scale: f32) {
         let Some(raw) = self.picker_raw.clone() else {
             return;
         };
+        if self.picker_use_busy {
+            return;
+        }
+        if self.picker_animated.is_some() {
+            self.start_animated_picker_use(raw, scale);
+            return;
+        }
         match settings::crop_avatar_png(&raw, self.picker_zoom, self.picker_pan) {
             Ok(png) => {
-                self.set_profile_picture_png(&png, scale);
+                self.set_profile_picture_bytes(&png, scale);
                 self.close_picture_picker();
             }
             Err(message) => self.picker_error = Some(message),
         }
     }
 
-    /// Apply a cropped/processed PNG as the profile picture: wire
-    /// encoding, store, refresh, push (Dart `Profile.setPicture`).
-    pub(crate) fn set_profile_picture_png(&mut self, png: &[u8], scale: f32) {
-        match settings::avatar_wire_base64(png) {
+    fn start_animated_picker_use(&mut self, raw: Vec<u8>, scale: f32) {
+        self.picker_job_gen = self.picker_job_gen.wrapping_add(1);
+        let generation = self.picker_job_gen;
+        let (zoom, pan) = (self.picker_zoom, self.picker_pan);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        let spawned = std::thread::Builder::new()
+            .name("starsync-avatar".to_owned())
+            .spawn(move || {
+                let result = settings::crop_avatar_for_picker(&raw, zoom, pan);
+                let _ = tx.send((generation, scale, result));
+                if let Some(wake) = waker {
+                    wake();
+                }
+            })
+            .is_ok();
+        if spawned {
+            self.picker_use_busy = true;
+            self.picker_error = None;
+            self.picker_job_rx = Some(rx);
+        } else {
+            self.picker_error = Some("Couldn't make that picture".to_owned());
+        }
+    }
+
+    /// Land a finished background avatar crop/encode (called from poll).
+    pub(crate) fn poll_avatar_jobs(&mut self) -> bool {
+        let landed = match &self.picker_job_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(item) => Some(Ok(item)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => None,
+        };
+        match landed {
+            None => false,
+            Some(Err(())) => {
+                self.picker_job_rx = None;
+                self.picker_use_busy = false;
+                self.picker_error = Some("Couldn't make that picture".to_owned());
+                true
+            }
+            Some(Ok((generation, scale, result))) => {
+                self.picker_job_rx = None;
+                if generation != self.picker_job_gen {
+                    return false;
+                }
+                self.picker_use_busy = false;
+                match result {
+                    Ok(bytes) => {
+                        self.set_profile_picture_bytes(&bytes, scale);
+                        self.close_picture_picker();
+                    }
+                    Err(message) => self.picker_error = Some(message),
+                }
+                true
+            }
+        }
+    }
+
+    /// Apply a processed avatar (PNG or animated GIF/WebP) as the
+    /// profile picture: wire encoding, store, refresh, push (Dart
+    /// `Profile.setPicture`).
+    pub(crate) fn set_profile_picture_bytes(&mut self, bytes: &[u8], scale: f32) {
+        match settings::avatar_wire_base64(bytes) {
             Ok(b64) => {
                 self.party_avatar_error = None;
                 self.settings.set_avatar_b64(b64.clone());
@@ -6597,7 +6691,7 @@ impl State {
             Some(bytes) => self
                 .image_cache
                 .as_ref()
-                .map(|cache| cache.load_scaled(bytes, 128.0, scale)),
+                .map(|cache| load_avatar_image(cache, bytes, 128.0, scale)),
             None => None,
         };
     }
@@ -6625,7 +6719,7 @@ impl State {
     /// picture. Bounded cache (32, Dart `keep`); failures retry
     /// after 10 s. Returns true on a visible change.
     pub(crate) fn poll_avatars(&mut self, tx: &mut Tx) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_avatar_jobs();
         let scale = tx.scale();
         self.refresh_own_avatar_image(scale);
         let mut results: Vec<(u64, Result<Vec<u8>, String>)> = Vec::new();
@@ -6653,7 +6747,7 @@ impl State {
             match result {
                 Ok(bytes) => {
                     if let Some(cache) = &self.image_cache {
-                        let image = cache.load_scaled(bytes, 96.0, scale);
+                        let image = load_avatar_image(cache, bytes, 96.0, scale);
                         self.insert_member_avatar(hash.clone(), image, &live);
                         self.avatar_failed_at.remove(&hash);
                         changed = true;
@@ -6744,6 +6838,32 @@ impl State {
 pub(crate) fn config_address_valid(value: &str) -> bool {
     let value = value.trim();
     value.is_empty() || crate::update::valid_address(value)
+}
+
+/// Animated avatars above this decoded-frame budget stream through
+/// Rune's animation worker (two decoded frames + encoded bytes) instead
+/// of pinning every frame in memory; small ones stay eager.
+pub(crate) const AVATAR_ANIMATED_STREAM_BYTES: u64 = 1024 * 1024;
+
+/// Decode an avatar picture: animated GIF/WebP/APNG stay animated via
+/// Rune's scaled streaming path; static images keep the plain crisp
+/// first-frame decode.
+pub(crate) fn load_avatar_image(
+    cache: &rune::ImageCache,
+    bytes: Vec<u8>,
+    size_pt: f32,
+    scale: f32,
+) -> rune::Image {
+    if avatar_image::picture_animation_kind(&bytes).is_some() {
+        cache.load_scaled_with_limits(
+            bytes,
+            size_pt,
+            scale,
+            rune::ImageLimits::new().with_stream_animations_over(AVATAR_ANIMATED_STREAM_BYTES),
+        )
+    } else {
+        cache.load_scaled(bytes, size_pt, scale)
+    }
 }
 
 /// FNV-1a stamp of the stored avatar base64 (change detection for
