@@ -7405,6 +7405,379 @@ mod tests {
         let _ = encode_browse_stack(&s2.browse_stack);
     }
 
+    fn heavy_library_rows() -> state::LibraryFake {
+        use starsync_core::UserData;
+        let ticks = |mins: i64| mins * 60 * 10_000_000;
+        let mut fake = fake_library();
+        let mut resume = Vec::new();
+        for i in 0..24 {
+            let mut item = jf_item(&format!("c{i}"), &format!("Continue {i}"), "Movie");
+            item.run_time_ticks = Some(ticks(90));
+            item.user_data = UserData {
+                playback_position_ticks: ticks(30),
+                ..UserData::default()
+            };
+            resume.push(item);
+        }
+        fake.home.resume = resume;
+        fake.home.next_up.clear();
+        fake.home.recently_played.clear();
+        let mut latest = Vec::new();
+        for i in 0..24 {
+            let mut item = jf_item(&format!("m{i}"), &format!("Film {i}"), "Movie");
+            item.run_time_ticks = Some(ticks(100));
+            latest.push(item);
+        }
+        fake.home.latest = vec![("view1".to_owned(), "Shows".to_owned(), latest)];
+        fake
+    }
+
+    fn assert_row_cards_cover(
+        rt: &Runtime<State>,
+        row_key: &str,
+        prefix: &str,
+        count: usize,
+        card_w: f32,
+    ) {
+        let row = key_rect(rt, row_key);
+        let cell = rt.state.scroll_values(row_key);
+        let gap = state::library::CARD_GAP;
+        let pitch = card_w + gap;
+        let first = (cell[0] / pitch).floor() as usize;
+        let last = (((cell[0] + row[2]) / pitch).ceil() as usize).min(count);
+        assert!(
+            first < last,
+            "{row_key}: visible range {first}..{last} at x={}",
+            cell[0]
+        );
+        let mut spans = Vec::new();
+        for i in first..last {
+            let key = format!("jf-card-{prefix}{i}");
+            let rect = element_rect(rt, &key)
+                .unwrap_or_else(|| panic!("{row_key}: visible card {i} not mounted at x={}", cell[0]));
+            spans.push((rect[0], rect[0] + rect[2]));
+        }
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let first_x = spans[0].0;
+        let last_r = spans.last().unwrap().1;
+        assert!(
+            first_x <= row[0] + 1.0,
+            "{row_key}: first visible card starts inside row: card {first_x}, row left {}",
+            row[0]
+        );
+        if last < count {
+            assert!(
+                last_r >= row[0] + row[2] - gap - 1.0,
+                "{row_key}: mounted cards reach right edge: card right {last_r}, row right {}",
+                row[0] + row[2]
+            );
+        }
+        for w in spans.windows(2) {
+            let between = w[1].0 - w[0].1;
+            assert!(
+                (between - gap).abs() <= 0.6,
+                "{row_key}: blank gap {between} between mounted cards (expected {gap})"
+            );
+        }
+    }
+
+    fn drag_card(rt: &mut Runtime<State>, card_key: &str, total_dx: f32, steps: u32) {
+        let r = key_rect(rt, card_key);
+        let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_down(cx, cy);
+        for step in 1..=steps {
+            rt.pointer_move(cx + total_dx * step as f32 / steps as f32, cy);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(cx + total_dx, cy);
+    }
+
+    #[test]
+    fn home_rows_remount_visible_cards_during_fast_scroll() {
+        let mut rt = library_runtime(heavy_library_rows());
+        frames(&mut rt, 4);
+        for (row_key, prefix, card_w, count) in [
+            ("row-continue-cards", "c", 260.0f32, 24usize),
+            ("row-latest-view1-cards", "m", 150.0, 24),
+        ] {
+            frames(&mut rt, 4);
+            assert_row_cards_cover(&rt, row_key, prefix, count, card_w);
+            assert!(
+                rt.find(&format!("jf-card-{prefix}23")).is_none(),
+                "{row_key}: offscreen tail stays unmounted at x=0"
+            );
+            let (max_before, _) = rt.scroll_max_f64(row_key).expect("row scroll max");
+            assert!(max_before > 500.0, "{row_key} overflows: {max_before}");
+            // Jump far: the moving content observer must remount the new range.
+            let mid = (max_before * 0.45) as f32;
+            rt.update(|_, tx| tx.scroll_to_x(row_key, mid));
+            frames(&mut rt, 4);
+            let at_mid = rt.scroll_offset_f64(row_key).expect("offset").0;
+            assert!(
+                (at_mid - f64::from(mid)).abs() < 2.0,
+                "{row_key} jump landed: {at_mid} vs {mid}"
+            );
+            assert_row_cards_cover(&rt, row_key, prefix, count, card_w);
+            // Horizontal wheel notches scroll natively and keep the viewport mounted.
+            let row_rect = key_rect(&rt, row_key);
+            let before = at_mid;
+            rt.set_wheel_glide(false);
+            for _ in 0..3 {
+                rt.wheel_event(
+                    rune::WheelEvent::new(-120.0, 0.0)
+                        .at(row_rect[0] + 100.0, row_rect[1] + 24.0)
+                        .notch(true),
+                );
+                frames(&mut rt, 4);
+                assert_row_cards_cover(&rt, row_key, prefix, count, card_w);
+            }
+            let after = rt.scroll_offset_f64(row_key).expect("offset").0;
+            assert!(
+                after > before + 30.0,
+                "{row_key} horizontal wheel scrolled: {before} -> {after}"
+            );
+            let (max_after, _) = rt.scroll_max_f64(row_key).expect("row scroll max");
+            assert!(
+                (max_after - max_before).abs() < 0.5,
+                "{row_key} extent unchanged by mounting: {max_before} -> {max_after}"
+            );
+        }
+    }
+
+    #[test]
+    fn home_row_drag_fling_stop_bounds_and_clicks() {
+        let row_key = "row-latest-view1-cards";
+        // Plain click still opens the card.
+        let mut rt = library_runtime(heavy_library_rows());
+        frames(&mut rt, 4);
+        tap(&mut rt, "jf-card-m0");
+        frames(&mut rt, 20);
+        assert!(rt.state.details.is_some(), "plain card click opens details");
+
+        // Dragging a card scrolls the row and does not press it.
+        let mut rt = library_runtime(heavy_library_rows());
+        frames(&mut rt, 4);
+        drag_card(&mut rt, "jf-card-m0", -120.0, 4);
+        frames(&mut rt, 3);
+        assert!(rt.state.details.is_none(), "drag must not press the card");
+        assert!(
+            rt.scroll_offset_f64(row_key).expect("offset").0 > 50.0,
+            "drag scrolled the row"
+        );
+
+        // Dragging the gap/background of the row scrolls it too.
+        let mut rt = library_runtime(heavy_library_rows());
+        frames(&mut rt, 4);
+        let row = key_rect(&rt, row_key);
+        let gx = row[0] + 150.0 + state::library::CARD_GAP * 0.5;
+        let gy = row[1] + 30.0;
+        rt.pointer_down(gx, gy);
+        for step in 1..=4 {
+            rt.pointer_move(gx - step as f32 * 30.0, gy);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(gx - 120.0, gy);
+        frames(&mut rt, 3);
+        assert!(
+            rt.scroll_offset_f64(row_key).expect("offset").0 > 50.0,
+            "drag from row gap scrolled"
+        );
+        assert!(rt.state.details.is_none(), "gap drag did not press a card");
+
+        // A pointer that stops before release does not fling.
+        let mut rt = library_runtime(heavy_library_rows());
+        frames(&mut rt, 4);
+        let r = key_rect(&rt, "jf-card-m1");
+        let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_down(cx, cy);
+        for step in 1..=6 {
+            rt.pointer_move(cx - step as f32 * 24.0, cy);
+            rt.frame(1.0 / 60.0);
+        }
+        frames(&mut rt, 15);
+        rt.pointer_up(cx - 144.0, cy);
+        rt.frame(1.0 / 60.0);
+        let released = rt.scroll_offset_f64(row_key).expect("offset").0;
+        frames(&mut rt, 12);
+        let settled = rt.scroll_offset_f64(row_key).expect("offset").0;
+        assert!(
+            (settled - released).abs() < 0.6,
+            "stopped release does not coast: {released} -> {settled}"
+        );
+
+        // Quick release flings, decelerates and keeps cards mounted every frame.
+        let mut rt = library_runtime(heavy_library_rows());
+        frames(&mut rt, 4);
+        let r = key_rect(&rt, "jf-card-m2");
+        let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_down(cx, cy);
+        for step in 1..=8 {
+            rt.pointer_move(cx - step as f32 * 30.0, cy);
+            rt.frame(1.0 / 60.0);
+            assert_row_cards_cover(&rt, row_key, "m", 24, 150.0);
+        }
+        rt.pointer_up(cx - 240.0, cy);
+        rt.frame(1.0 / 60.0);
+        let release = rt.scroll_offset_f64(row_key).expect("offset").0;
+        assert!(release > 150.0, "drag moved one-to-one: {release}");
+        let mut prev = release;
+        let mut deltas = Vec::new();
+        for _ in 0..24 {
+            rt.frame(1.0 / 60.0);
+            let x = rt.scroll_offset_f64(row_key).expect("offset").0;
+            deltas.push(x - prev);
+            assert!(x >= prev - 0.01, "coast monotonic: {prev} -> {x}");
+            assert_row_cards_cover(&rt, row_key, "m", 24, 150.0);
+            prev = x;
+        }
+        assert!(
+            prev > release + 20.0,
+            "momentum coasted: release {release} -> {prev}"
+        );
+        let early: f64 = deltas[..3].iter().sum();
+        let late: f64 = deltas[deltas.len() - 3..].iter().sum();
+        assert!(
+            early > 0.0 && late < early * 0.5,
+            "coast decelerates: early {early}, late {late}"
+        );
+
+        // A fling toward the end stops at the row bound.
+        let mut rt = library_runtime(heavy_library_rows());
+        frames(&mut rt, 4);
+        let (max, _) = rt.scroll_max_f64(row_key).expect("row scroll max");
+        rt.update(|_, tx| tx.scroll_to_x(row_key, (max - 25.0) as f32));
+        frames(&mut rt, 4);
+        drag_card(&mut rt, "jf-card-m23", -160.0, 6);
+        frames(&mut rt, 30);
+        let landed = rt.scroll_offset_f64(row_key).expect("offset").0;
+        assert!(
+            (landed - max).abs() < 0.6,
+            "fling stops at row bound: {landed} vs {max}"
+        );
+        frames(&mut rt, 10);
+        let still = rt.scroll_offset_f64(row_key).expect("offset").0;
+        assert!((still - landed).abs() < 0.6, "settled at bound: {landed} -> {still}");
+    }
+
+    #[test]
+    fn home_row_fling_handed_to_runes_native_momentum() {
+        let row_key = "row-latest-view1-cards";
+        // A fling runs on Rune's scroll physics and settles by itself.
+        let mut rt = library_runtime(heavy_library_rows());
+        frames(&mut rt, 4);
+        drag_card(&mut rt, "jf-card-m1", -240.0, 8);
+        rt.frame(1.0 / 60.0);
+        let release = rt.scroll_offset_f64(row_key).expect("offset").0;
+        let mut rest = release;
+        let mut still = 0;
+        for _ in 0..600 {
+            rt.frame(1.0 / 60.0);
+            let x = rt.scroll_offset_f64(row_key).expect("offset").0;
+            if (x - rest).abs() < 0.2 {
+                still += 1;
+                if still >= 10 {
+                    rest = x;
+                    break;
+                }
+            } else {
+                still = 0;
+            }
+            rest = x;
+        }
+        assert!(
+            rest > release + 20.0,
+            "release coasted: {release} -> {rest}"
+        );
+        frames(&mut rt, 30);
+        let settled = rt.scroll_offset_f64(row_key).expect("offset").0;
+        assert!(
+            (settled - rest).abs() < 0.5,
+            "fling settled: {rest} -> {settled}"
+        );
+        assert!(rt.find(row_key).is_some(), "row still mounted");
+
+        // A wheel takes over from the coast (fling stops, no further coast).
+        let mut rt = library_runtime(heavy_library_rows());
+        frames(&mut rt, 4);
+        drag_card(&mut rt, "jf-card-m1", -240.0, 8);
+        rt.frame(1.0 / 60.0);
+        let rr = key_rect(&rt, row_key);
+        let before_wheel = rt.scroll_offset_f64(row_key).expect("offset").0;
+        rt.wheel_event(
+            rune::WheelEvent::new(60.0, 0.0)
+                .at(rr[0] + 100.0, rr[1] + 24.0)
+                .notch(true),
+        );
+        frames(&mut rt, 60);
+        let after_wheel = rt.scroll_offset_f64(row_key).expect("offset").0;
+        assert!(
+            after_wheel <= before_wheel + 1.0,
+            "opposite wheel took over (fling did not keep coasting right): {before_wheel} -> {after_wheel}"
+        );
+        frames(&mut rt, 20);
+        let rest = rt.scroll_offset_f64(row_key).expect("offset").0;
+        assert!(
+            (rest - after_wheel).abs() < 0.5,
+            "wheel-settled row at rest: {after_wheel} -> {rest}"
+        );
+
+        // Leaving the tab unmounts the viewport; coming back has no stale coast.
+        let mut rt = library_runtime(heavy_library_rows());
+        frames(&mut rt, 4);
+        drag_card(&mut rt, "jf-card-m1", -240.0, 8);
+        rt.frame(1.0 / 60.0);
+        tap(&mut rt, "tab-schedule");
+        assert!(rt.find(row_key).is_none(), "tab switch unmounted row");
+        tap(&mut rt, "tab-library");
+        frames(&mut rt, 2);
+        let offset = rt.scroll_offset_f64(row_key).expect("remounted offset").0;
+        frames(&mut rt, 20);
+        let later = rt.scroll_offset_f64(row_key).expect("remounted offset").0;
+        assert!(
+            (later - offset).abs() < 0.6,
+            "no stale fling after remount: {offset} -> {later}"
+        );
+
+        // Source change unmounts the Jellyfin rows too.
+        let mut rt = library_runtime(heavy_library_rows());
+        frames(&mut rt, 4);
+        drag_card(&mut rt, "jf-card-m1", -240.0, 8);
+        rt.frame(1.0 / 60.0);
+        tap(&mut rt, "source-link");
+        assert!(rt.find(row_key).is_none(), "source switch unmounted row");
+    }
+
+    #[test]
+    fn files_chips_drag_scrolls_with_runes_fling() {
+        let mut state = State::default();
+        scene_files_demo(&mut state);
+        state.settings.folders = (0..12)
+            .map(|i| format!("/demo/folder-{i:02}-with-a-long-name"))
+            .collect();
+        let mut rt = seeded_library_runtime(state, 520.0, 720.0);
+        frames(&mut rt, 4);
+        let (max, _) = rt.scroll_max_f64("files-chips").expect("chips scroll");
+        assert!(max > 40.0, "files chips overflow: {max}");
+        let before_place = rt.state.files_place.clone();
+        let r = key_rect(&rt, "chip-library");
+        let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_down(cx, cy);
+        for step in 1..=5 {
+            rt.pointer_move(cx - step as f32 * 24.0, cy);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(cx - 120.0, cy);
+        frames(&mut rt, 3);
+        assert!(
+            rt.scroll_offset_f64("files-chips").expect("offset").0 > 20.0,
+            "dragging a chip scrolled the chips row"
+        );
+        assert_eq!(
+            rt.state.files_place, before_place,
+            "drag released the chip without pressing it"
+        );
+    }
+
     #[test]
     fn horizontal_row_mouse_drag_and_hover_arrows_scroll() {
         let mut fake = fake_library();

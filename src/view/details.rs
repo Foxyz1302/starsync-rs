@@ -445,7 +445,8 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         }
         section = section.child(header);
         if d.seasons.len() > 1 {
-            let mut chips = row().key("details-seasons").gap(6.0);
+            let mut chips = row().key("details-seasons").gap(6.0)
+                .on_scroll_offset(crate::view::library::scroll_writer(s, "details-seasons"));
             for season in &d.seasons {
                 let selected = d.season_id.as_deref() == Some(season.id.as_str());
                 let sid = season.id.clone();

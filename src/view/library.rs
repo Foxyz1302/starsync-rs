@@ -8,10 +8,11 @@
 //! (`cards.dart:12-27`), details panel 400 (see details.rs).
 
 use rune::tok::{self, type_};
-use rune::{Color, Drag, El, Phase, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row, text, text_input};
+use rune::{Color, Drag, El, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row, text, text_input};
 use starsync_core::JellyfinItem;
 
 use crate::state::library as lib_vis;
+use crate::state::row_drag::RowDragOwner;
 use crate::state::{LibrarySource, State};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
@@ -45,26 +46,36 @@ pub(crate) fn with_row_drag_public(el: El, key: &str) -> El {
 
 fn with_row_drag(el: El, key: &str) -> El {
     let drag_key = key.to_owned();
-    el.on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
-        // The handler changes no view-read state (the offset rides the
-        // live scroll cell); scroll requests survive live_only, so a
-        // drag no longer commits the view on every move frame.
-        tx.live_only();
-        match drag.phase {
-            Phase::Down => {
-                drag.data = s.scroll_values(&drag_key)[0];
-            }
-            Phase::Move => {
-                let target = (drag.data - drag.dx).max(0.0);
-                tx.scroll_to_x(&drag_key, target);
-            }
-            Phase::Up => {}
-        }
-    })
+    el.claims_drag_axis(true)
+        .drag_threshold(4.0)
+        .on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
+            tx.live_only();
+            s.row_drag_step(&drag_key, RowDragOwner::Content, drag, tx);
+        })
 }
 
-fn drag_scroll_row(row_el: El, _key: &str) -> El {
-    row_el.scroll_x()
+fn drag_scroll_row(row_el: El, key: &str) -> El {
+    let drag_key = key.to_owned();
+    row_el
+        .scroll_x()
+        .overscroll_behavior_x(rune::OverscrollBehavior::None)
+        .claims_drag_axis(true)
+        .drag_threshold(4.0)
+        .on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
+            tx.live_only();
+            s.row_drag_step(&drag_key, RowDragOwner::Viewport, drag, tx);
+        })
+}
+
+/// The scroll offset updates outside State; a moving child rect schedules
+/// a view rebuild whenever the mounted card range needs to change.
+fn observe_row_content(el: El, key: &str) -> El {
+    let observe_key = key.to_owned();
+    el.on_layout_tx(move |s: &mut State, _rect, tx: &mut Tx| {
+        if !s.row_drag_range_changed(&observe_key) {
+            tx.live_only();
+        }
+    })
 }
 
 /// Wrap a horizontal row viewport with hover-tracked page arrows
@@ -567,22 +578,29 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
     if !continue_items.is_empty() {
         let total = lib_vis::row_block_total_h(true);
         if lib_vis::block_intersects(y, total, page[1], page[3]) {
-            let (start, end) = lib_vis::visible_card_range(continue_items.len(), 260.0, s.scroll_values("row-continue-cards"));
-            let mut cards = row().key("row-continue-cards").gap(12.0)
-                .on_scroll_offset(scroll_writer(s, "row-continue-cards"));
+            let row_key = "row-continue-cards";
+            let (start, end) = lib_vis::visible_card_range(continue_items.len(), 260.0, s.scroll_values(row_key));
+            s.row_drag_note_rendered(row_key, continue_items.len(), 260.0, start, end);
+            let mut cards = row().key(row_key).gap(12.0)
+                .on_scroll_offset(scroll_writer(s, row_key));
             if start > 0 {
                 cards = cards.child(el().w(start as f32 * 272.0 - lib_vis::CARD_GAP).h(1.0).a11y_hidden());
             }
-            for item in &continue_items[start..end] {
-                cards = cards.child(with_row_drag(
+            for (offset, item) in continue_items[start..end].iter().enumerate() {
+                let card = with_row_drag(
                     card_el(s, t, dark, item, item, None, true, &server_id),
-                    "row-continue-cards",
-                ));
+                    row_key,
+                );
+                cards = cards.child(if offset == 0 {
+                    observe_row_content(card, row_key)
+                } else {
+                    card
+                });
             }
             if end < continue_items.len() {
                 cards = cards.child(el().w((continue_items.len() - end) as f32 * 272.0 - lib_vis::CARD_GAP).h(1.0).a11y_hidden());
             }
-            let scroll = drag_scroll_row(cards.w_full().min_w(0.0), "row-continue-cards");
+            let scroll = drag_scroll_row(cards.w_full().min_w(0.0), row_key);
             let row_el = paged_horizontal_row(
                 s, t, "row-continue-cards".to_owned(), scroll,
                 lib_vis::card_block_h(true), continue_items.len(), 260.0,
@@ -610,16 +628,22 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
             let card_w = if thumb { 260.0 } else { 150.0 };
             let pitch = card_w + lib_vis::CARD_GAP;
             let (start, end) = lib_vis::visible_card_range(cards_list.len(), card_w, s.scroll_values(&row_key));
+            s.row_drag_note_rendered(&row_key, cards_list.len(), card_w, start, end);
             let mut cards = row().key(row_key.clone()).gap(12.0)
                 .on_scroll_offset(scroll_writer(s, &row_key));
             if start > 0 {
                 cards = cards.child(el().w(start as f32 * pitch - lib_vis::CARD_GAP).h(1.0).a11y_hidden());
             }
-            for card in &cards_list[start..end] {
-                cards = cards.child(with_row_drag(
+            for (offset, card) in cards_list[start..end].iter().enumerate() {
+                let el = with_row_drag(
                     card_el(s, t, dark, &card.item, &card.display, Some(card.subtitle.clone()), thumb, &server_id),
                     &row_key,
-                ));
+                );
+                cards = cards.child(if offset == 0 {
+                    observe_row_content(el, &row_key)
+                } else {
+                    el
+                });
             }
             if end < cards_list.len() {
                 cards = cards.child(el().w((cards_list.len() - end) as f32 * pitch - lib_vis::CARD_GAP).h(1.0).a11y_hidden());
@@ -2699,7 +2723,7 @@ fn files_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .on_press(|s: &mut State, tx: &mut Tx| files_browse_press(s, tx))
                 .child(text("Browse…").font(type_::LABEL).color(t.text)),
         );
-    drag_scroll_row(chips.min_w(0.0), "files-chips")
+    drag_scroll_row(chips.min_w(0.0).on_scroll_offset(scroll_writer(s, "files-chips")), "files-chips")
 }
 
 fn files_empty(t: &tok::Theme, glyph: &str, title: &str, detail: &str, action: Option<El>) -> El {

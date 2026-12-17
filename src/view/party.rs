@@ -310,7 +310,10 @@ fn strip_tab(s: &State, t: &tok::Theme, dark: bool, tab: ShellTab, compact: bool
         .h_full()
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
-        .on_press(move |s: &mut State| s.select_tab(tab));
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.row_drag_stop_all(tx);
+            s.select_tab(tab);
+        });
     if tab == ShellTab::Settings {
         // Dart party_strip.dart:138 ($appName displayVersion(), 600 ms).
         tab_el = tab_el

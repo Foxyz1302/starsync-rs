@@ -14,7 +14,7 @@ use crate::state::library as lib_vis;
 use crate::state::{LibrarySource, State};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
-use crate::view::library::{jellyfin_server_info, scroll_writer, with_row_drag_public};
+use crate::view::library::{drag_scroll_row_public, jellyfin_server_info, scroll_writer, with_row_drag_public};
 use crate::view::primary;
 
 pub(crate) const LIBRARY_BAR_BLUR_SIGMA: f32 = 16.0;
@@ -82,7 +82,10 @@ fn segment(
     seg_el
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
-        .on_press(move |s: &mut State| s.library_source = source)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.row_drag_stop_all(tx);
+            s.library_source = source;
+        })
         .child(inner)
 }
 
@@ -135,7 +138,6 @@ fn library_header_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
         .h(lib_vis::LIBRARY_BAR_ROW_H)
         .gap(8.0)
         .items_center()
-        .scroll_x()
         .on_scroll_offset(scroll_writer(s, "header-chips"));
     for view in views {
         let glyph = match view.collection_type.as_deref() {
@@ -161,7 +163,8 @@ fn library_header_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .fill(if selected { prim.alpha(0.25) } else { t.control_track })
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
-                .on_press(move |s: &mut State| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.row_drag_stop_all(tx);
                     if selected {
                         s.browse_pop_to(0);
                     } else {
@@ -176,7 +179,7 @@ fn library_header_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
             "library-header-chips",
         ));
     }
-    chips
+    drag_scroll_row_public(chips, "header-chips")
 }
 
 /// Source segment + (Jellyfin) library chips. In the single-row wide
