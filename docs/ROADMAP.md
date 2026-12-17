@@ -22,14 +22,41 @@ being re-told.
 - Connection/coordinator: tungstenite transport, Connection state
   machine, identity store, /health gate, coordinator ↔ player-sink,
   auto-join via env/invite argv. Live join vs Dart server verified.
+- Session UI + library-first shell: persistent party strip/tabs,
+  Join popover with live recents, Library/Link/Files tabs, details
+  panel, chat, Space gesture, seek/volume bars.
+- Media: yt-dlp resolution (core port + subprocess), relay viewer
+  (`/r` `/j` `/m`), relay source (file/link serving, ureq HTTPS),
+  Jellyfin client+accounts+progress, local library (scan/thumbs/
+  grouping/next-episode, local-only play).
+- Queue/Up Next full + Minimal player (canvas timeline, NEXT chip,
+  queue panel, Skip OP/ED, chapters/tracks APIs), live streams
+  (LiveFollow/LiveWindow ports, Go live), settings six pages +
+  profile/accounts/Quick Connect, 8b polish (screenshots, AFK,
+  toasts/notifier, diagnostics upload, person popover, mini-player).
+- Linux packaging: single-instance lock+socket forwarding, clipboard
+  invite offers, desktop entry/hicolor icons, tarball script
+  (`scripts/package-linux.sh`).
+- Windowed-findings fixes (9b): fold clip, per-surface scrolling
+  from Dart sources, card elision + image virtualization,
+  test-audio gate, main-thread IO offload, centering fixes,
+  sharp-video render sizing, dmabuf churn/logging hygiene,
+  faithful synth port.
+- Windows support: platform paths, mpv-session shared-texture
+  export backend, loopback-TCP single-instance IPC, HKCU scheme
+  registration, package script (stage-only verified; full .exe
+  build/run is an owner gate). Windows target type-check clean.
 
 ## In flight
 
-- Session UI (`feat/session-ui`): `state/`+`view/` restructure, home/
-  connect screen, party strip, seek bar, chat panel, Space key
-  hookup, minimal change-video URL swap.
+- None. Queue exhausted except Android (item 11, gated on upstream
+  blank-render issue #8604 + owner go-ahead) and the owner gates
+  below.
 
 ## Queue (in order)
+
+Items 1–10 complete and merged. Item 11 (Android) remains gated —
+see its text. Everything else below is historical record.
 
 1. **Media sources — links:** yt-dlp subprocess resolution (port
    `link_probe`/`yt_dlp` behavior: stream URLs, EDL video+audio,
