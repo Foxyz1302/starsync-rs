@@ -741,8 +741,22 @@ impl DiagUploader {
         serde_json::Value::Object(map)
     }
 
-    /// The ticker: sends when the interval has passed (or `force`
-    /// — a fresh mark or the leave flush makes it due at once).
+    /// Whether a flush is due: the interval has passed, or `force`
+    /// (a fresh mark or the leave flush makes it due at once).
+    pub fn flush_due(&self, now_ms: i64, force: bool) -> bool {
+        if force {
+            return true;
+        }
+        match self.last_attempt_ms {
+            Some(last) => now_ms - last >= starsync_core::constants::DIAG_INTERVAL_SECS * 1000,
+            None => true,
+        }
+    }
+
+    /// The ticker: sends when the interval has passed (or `force`).
+    /// Synchronous seam (tests + the stub-server test); production
+    /// polling uses `take_batch`/`settle_batch` on the worker thread
+    /// path instead (see `DiagWorker`).
     pub fn tick(
         &mut self,
         now_ms: i64,
@@ -750,20 +764,100 @@ impl DiagUploader {
         target: Option<&DiagTarget>,
         poster: &mut dyn FnMut(&str, &[u8]) -> bool,
     ) -> bool {
-        if !force {
-            if let Some(last) = self.last_attempt_ms {
-                if now_ms - last < starsync_core::constants::DIAG_INTERVAL_SECS * 1000 {
-                    return false;
-                }
-            }
+        if !self.flush_due(now_ms, force) {
+            return false;
         }
         self.flush(now_ms, target, poster)
     }
 
-    /// Send what waits (Dart `flush`): true when the server took
-    /// all of it (or there was nothing to send). `poster` returns
-    /// whether the server accepted the batch (204/200/413; 429 and
-    /// errors keep the batch for the next attempt).
+    /// Take the next batch to send (Dart `flush`'s first step):
+    /// lines/marks/dropped leave the queue into the returned
+    /// [`PendingBatch`]; `settle_batch` puts them back on refusal.
+    /// `None` when nothing waits (with sharing off: already told
+    /// this token off and no marks). Stamps the attempt time.
+    pub fn take_batch(&mut self, now_ms: i64, target: &DiagTarget) -> Option<PendingBatch> {
+        self.last_attempt_ms = Some(now_ms);
+        let url = target.post_url();
+        if !self.share {
+            if self.told_off.as_deref() == Some(target.token.as_str()) && self.marks.is_empty() {
+                return None;
+            }
+            let marks: Vec<DiagMark> = std::mem::take(&mut self.marks);
+            let batch = self.batch_json(target, &[], 0, &marks, false);
+            return Some(PendingBatch {
+                url,
+                body: gzip_batch(&batch),
+                lines: Vec::new(),
+                dropped: 0,
+                marks,
+                share_off: true,
+                token: target.token.clone(),
+            });
+        }
+        if self.lines.is_empty() && self.marks.is_empty() && self.dropped == 0 {
+            return None;
+        }
+        let mut taken: Vec<DiagLine> = Vec::new();
+        let mut bytes = 0usize;
+        while let Some(first) = self.lines.front() {
+            if !taken.is_empty() && bytes + first.size() > starsync_core::constants::DIAG_BATCH_BYTES as usize {
+                break;
+            }
+            let line = self.lines.pop_front().expect("front checked");
+            bytes += line.size();
+            taken.push(line);
+        }
+        self.size = self.size.saturating_sub(bytes);
+        let dropped = self.dropped;
+        self.dropped = 0;
+        let marks: Vec<DiagMark> = std::mem::take(&mut self.marks);
+        let batch = self.batch_json(target, &taken, dropped, &marks, true);
+        Some(PendingBatch {
+            url,
+            body: gzip_batch(&batch),
+            lines: taken,
+            dropped,
+            marks,
+            share_off: false,
+            token: target.token.clone(),
+        })
+    }
+
+    /// Land a taken batch's outcome: accepted (204/200/413 poster
+    /// contract) drops it — with sharing off, records the tell-off;
+    /// refused puts lines/marks/dropped back at the front in order
+    /// (the buffer cap applies again), like Dart's kept batch.
+    /// Returns whether the batch was accepted.
+    pub fn settle_batch(&mut self, pending: PendingBatch, ok: bool) -> bool {
+        if pending.share_off {
+            if ok {
+                self.told_off = Some(pending.token.clone());
+            } else {
+                let mut restored = pending.marks;
+                restored.extend(self.marks.drain(..));
+                self.marks = restored;
+            }
+            return ok;
+        }
+        if ok {
+            return true;
+        }
+        for line in pending.lines.into_iter().rev() {
+            self.size += line.size();
+            self.lines.push_front(line);
+        }
+        self.dropped += pending.dropped;
+        let mut restored = pending.marks;
+        restored.extend(self.marks.drain(..));
+        self.marks = restored;
+        self.trim();
+        false
+    }
+
+    /// Send what waits (Dart `flush`), synchronously through
+    /// `poster`: a few batches at most; the rest goes next time.
+    /// True when the server took all of it (or there was nothing
+    /// to send).
     pub fn flush(
         &mut self,
         now_ms: i64,
@@ -771,62 +865,157 @@ impl DiagUploader {
         poster: &mut dyn FnMut(&str, &[u8]) -> bool,
     ) -> bool {
         let Some(target) = target else { return false };
-        self.last_attempt_ms = Some(now_ms);
-        let url = target.post_url();
-        let offset = target.offset_ms;
-        if !self.share {
-            if self.told_off.as_deref() == Some(target.token.as_str()) && self.marks.is_empty() {
-                return true;
-            }
-            let marks: Vec<DiagMark> = std::mem::take(&mut self.marks);
-            let batch = self.batch_json(target, &[], 0, &marks, false);
-            let ok = poster(&url, &gzip_batch(&batch));
-            if ok {
-                self.told_off = Some(target.token.clone());
-            } else {
-                let mut restored: Vec<DiagMark> =
-                    marks.iter().map(|m| DiagMark { t_ms: m.t_ms, note: m.note.clone() }).collect();
-                restored.extend(self.marks.drain(..));
-                self.marks = restored;
-                let _ = offset;
-            }
-            return ok;
-        }
         // A few batches at most per flush; the rest goes next time.
         for _ in 0..8 {
-            if self.lines.is_empty() && self.marks.is_empty() && self.dropped == 0 {
+            let Some(pending) = self.take_batch(now_ms, target) else {
                 break;
-            }
-            let mut taken: Vec<DiagLine> = Vec::new();
-            let mut bytes = 0usize;
-            while let Some(first) = self.lines.front() {
-                if !taken.is_empty() && bytes + first.size() > starsync_core::constants::DIAG_BATCH_BYTES as usize {
-                    break;
-                }
-                let line = self.lines.pop_front().expect("front checked");
-                bytes += line.size();
-                taken.push(line);
-            }
-            self.size = self.size.saturating_sub(bytes);
-            let dropped = self.dropped;
-            self.dropped = 0;
-            let marks: Vec<DiagMark> = std::mem::take(&mut self.marks);
-            let batch = self.batch_json(target, &taken, dropped, &marks, true);
-            if !poster(&url, &gzip_batch(&batch)) {
-                // Back in front, in order; the cap applies again.
-                for line in taken.into_iter().rev() {
-                    self.size += line.size();
-                    self.lines.push_front(line);
-                }
-                self.dropped += dropped;
-                let mut restored = marks;
-                restored.extend(self.marks.drain(..));
-                self.marks = restored;
-                self.trim();
+            };
+            let ok = poster(&pending.url, &pending.body);
+            if !self.settle_batch(pending, ok) {
                 return false;
             }
         }
         self.lines.is_empty()
+    }
+}
+
+/// One batch in flight to the diag worker thread: the wire bytes
+/// plus everything `settle_batch` needs to restore it on refusal.
+#[derive(Debug)]
+pub struct PendingBatch {
+    pub url: String,
+    pub body: Vec<u8>,
+    lines: Vec<DiagLine>,
+    dropped: i64,
+    marks: Vec<DiagMark>,
+    share_off: bool,
+    token: String,
+}
+
+// -- diag worker thread ---------------------------------------------------
+
+/// Jobs for the diag worker thread: batch POSTs (blocking ureq,
+/// bounded timeouts) and log-file appends. One FIFO thread keeps
+/// both off the UI thread (they were the measured `poll` blocks:
+/// the 304 ms POST and per-line file opens in `diag_line`).
+pub enum DiagJob {
+    Post { url: String, body: Vec<u8> },
+    LogLine(String),
+}
+
+struct DiagInner {
+    tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<DiagJob>>>,
+    rx: std::sync::Mutex<std::sync::mpsc::Receiver<bool>>,
+    /// Test fake: jobs recorded instead of sent; results are fed
+    /// back by the test through `fake_result`.
+    fake_jobs: Option<std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>>,
+    fake_tx: Option<std::sync::mpsc::Sender<bool>>,
+}
+
+/// The diagnostics worker: cloneable handle, one thread. `start`
+/// spawns it (production, from `setup`); `fake` records jobs for
+/// tests and never touches the network or disk.
+#[derive(Clone)]
+pub struct DiagWorker {
+    inner: std::sync::Arc<DiagInner>,
+}
+
+impl DiagWorker {
+    pub fn start(waker: rune::Waker, log_path: Option<std::path::PathBuf>) -> Self {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<DiagJob>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<bool>();
+        let spawned = std::thread::Builder::new()
+            .name("starsync-diag".to_owned())
+            .spawn(move || {
+                let mut file = match &log_path {
+                    Some(path) => DiagFile::open(path.clone()),
+                    None => DiagFile::none(),
+                };
+                while let Ok(job) = job_rx.recv() {
+                    match job {
+                        DiagJob::Post { url, body } => {
+                            let ok = post_diag(&url, &body);
+                            if res_tx.send(ok).is_err() {
+                                return;
+                            }
+                            waker();
+                        }
+                        DiagJob::LogLine(line) => file.write_line(&line),
+                    }
+                }
+            })
+            .is_ok();
+        Self {
+            inner: std::sync::Arc::new(DiagInner {
+                tx: std::sync::Mutex::new(spawned.then_some(job_tx)),
+                rx: std::sync::Mutex::new(res_rx),
+                fake_jobs: None,
+                fake_tx: None,
+            }),
+        }
+    }
+
+    /// Test double: `enqueue` records (url, body) and performs no
+    /// IO; the test feeds outcomes with `fake_result`.
+    pub fn fake() -> Self {
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<bool>();
+        Self {
+            inner: std::sync::Arc::new(DiagInner {
+                tx: std::sync::Mutex::new(None),
+                rx: std::sync::Mutex::new(res_rx),
+                fake_jobs: Some(std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))),
+                fake_tx: Some(res_tx),
+            }),
+        }
+    }
+
+    /// Queue one batch POST (channel send only — never blocks on
+    /// the network).
+    pub fn enqueue(&self, url: String, body: Vec<u8>) {
+        if let Some(fake) = &self.inner.fake_jobs {
+            fake.lock().unwrap_or_else(|e| e.into_inner()).push((url, body));
+            return;
+        }
+        let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = &*guard {
+            let _ = tx.send(DiagJob::Post { url, body });
+        }
+    }
+
+    /// Queue one redacted log line for the file writer.
+    pub fn log_line(&self, line: String) {
+        if self.inner.fake_jobs.is_some() {
+            return;
+        }
+        let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = &*guard {
+            let _ = tx.send(DiagJob::LogLine(line));
+        }
+    }
+
+    /// Results landed since the last drain (one per POST, in order).
+    pub fn drain_results(&self) -> Vec<bool> {
+        let guard = self.inner.rx.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        while let Ok(ok) = guard.try_recv() {
+            out.push(ok);
+        }
+        out
+    }
+
+    /// Test seam: the recorded jobs `(url, body)` in order.
+    pub fn fake_jobs(&self) -> Vec<(String, Vec<u8>)> {
+        match &self.inner.fake_jobs {
+            Some(fake) => fake.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Test seam: feed one POST outcome back.
+    pub fn fake_result(&self, ok: bool) {
+        if let Some(tx) = &self.inner.fake_tx {
+            let _ = tx.send(ok);
+        }
     }
 }
 
@@ -1001,6 +1190,38 @@ mod tests {
         assert!(up.flush(1000, Some(&target()), &mut poster));
         assert!(dropped_seen > 0, "overflow counted: {dropped_seen}");
         assert_eq!(dropped_seen + total_lines as i64, 10, "every line sent or counted");
+    }
+
+    #[test]
+    fn take_and_settle_restores_batch_on_refusal() {
+        // The async worker path: take performs no IO, settle(false)
+        // puts the exact batch back, settle(true) drops it.
+        let mut up = DiagUploader::new("v".to_owned());
+        up.add_line(line(1, "kept"));
+        up.mark_problem("bad", 2);
+        let pending = up.take_batch(1000, &target()).expect("batch waits");
+        assert_eq!(up.pending(), 0, "taken lines leave the queue");
+        assert!(up.take_batch(1001, &target()).is_none(), "queue empty while in flight");
+        assert!(!up.settle_batch(pending, false));
+        assert_eq!(up.pending(), 1, "refusal restores the line");
+        let pending = up.take_batch(2000, &target()).expect("retry takes it again");
+        assert!(up.settle_batch(pending, true));
+        assert_eq!(up.pending(), 0);
+        assert!(up.flush_due(2000 + 9_999, false) == false, "interval not passed");
+        assert!(up.flush_due(2000 + 10_000, false), "interval passed");
+        assert!(up.flush_due(2001, true), "force (a mark) is due at once");
+    }
+
+    #[test]
+    fn fake_worker_records_without_posting() {
+        // The UI-thread contract: enqueue is a channel send; the
+        // fake records the job and performs no network IO.
+        let worker = DiagWorker::fake();
+        worker.enqueue("http://127.0.0.1:9/l/default/tok".to_owned(), vec![1, 2, 3]);
+        assert_eq!(worker.fake_jobs().len(), 1);
+        assert!(worker.drain_results().is_empty(), "nothing lands until fed back");
+        worker.fake_result(true);
+        assert_eq!(worker.drain_results(), [true]);
     }
 
     #[test]

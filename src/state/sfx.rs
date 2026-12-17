@@ -146,14 +146,20 @@ impl State {
     /// silently (no fake success); the cue is short and the next
     /// one retries fresh.
     pub(crate) fn play_sfx(&mut self, kind: &str) {
-        if !self.audio_flag {
-            return;
-        }
         let volume = self.settings.sound_volume;
         if volume <= 0.0 {
             return;
         }
         if kind != "nudge" && !self.settings.sound_on(kind) {
+            return;
+        }
+        // Tests never open the device (see `sfx_test_intents`).
+        #[cfg(test)]
+        {
+            self.sfx_test_intents.push(kind.to_owned());
+            return;
+        }
+        if !self.audio_flag {
             return;
         }
         let preset = self
@@ -176,7 +182,16 @@ impl State {
     /// is off (Dart's play button previews it; volume 0 disables
     /// the button itself, and that gate is the view's).
     pub(crate) fn preview_sfx(&mut self, kind: &str) {
-        if !self.audio_flag || self.settings.sound_volume <= 0.0 {
+        if self.settings.sound_volume <= 0.0 {
+            return;
+        }
+        // Tests never open the device (see `sfx_test_intents`).
+        #[cfg(test)]
+        {
+            self.sfx_test_intents.push(kind.to_owned());
+            return;
+        }
+        if !self.audio_flag {
             return;
         }
         let volume = self.settings.sound_volume;
@@ -220,6 +235,23 @@ mod tests {
         assert_eq!(synth_pcm("bogus", "cosmic", 0).len(), synth_pcm("bogus", "cosmic", 0).len());
         // The ready ladder climbs with the index.
         assert_ne!(synth_pcm("ready", "cosmic", 0), synth_pcm("ready", "cosmic", 5));
+    }
+
+    #[test]
+    fn tests_never_open_an_audio_device() {
+        // The hard gate: even with the flag forced on and volume up,
+        // play/preview record intent only — no player is created.
+        let mut s = State::default();
+        assert!(!s.audio_flag, "default state is silent until windowed setup");
+        s.audio_flag = true;
+        s.play_sfx("join");
+        s.preview_sfx("nudge");
+        assert_eq!(s.sfx_test_intents, ["join", "nudge"]);
+        assert!(s.sfx_player.is_none(), "no device open under cfg(test)");
+        // Gates still apply before intent is recorded.
+        s.settings.set_sound_volume(0.0);
+        s.play_sfx("join");
+        assert_eq!(s.sfx_test_intents.len(), 2, "volume 0 records nothing");
     }
 
     #[test]

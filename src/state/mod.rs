@@ -329,8 +329,13 @@ pub(crate) struct State {
     /// Waker from `setup`, kept for dialling a `WsLink` from a handler.
     pub(crate) waker: Option<Waker>,
     /// Whether sessions opened from here may open audio (headless
-    /// tooling forces silent; set in `setup`).
+    /// tooling forces silent; set in `setup`). Defaults false:
+    /// only the windowed `setup()` turns it on, so a bare
+    /// `State::default()` (tests) can never open a device.
     pub(crate) audio_flag: bool,
+    /// Test seam: sfx kinds play/preview would have played, recorded
+    /// under `cfg(test)` instead of opening the audio device.
+    pub(crate) sfx_test_intents: Vec<String>,
     /// The identity handed to the next `Connection` (taken on connect,
     /// returned on leave so `seq` keeps rising across connects).
     pub(crate) identity: Option<IdentityStore>,
@@ -677,6 +682,12 @@ pub(crate) struct State {
     /// yt-dlp as found at startup (Web links panel).
     pub(crate) ytdlp_path: Option<String>,
     pub(crate) ytdlp_version: Option<String>,
+    /// A yt-dlp probe running on its thread (`--version` subprocess
+    /// must not block a press handler); lands via `poll_ytdlp_probe`.
+    pub(crate) ytdlp_probe_rx: Option<std::sync::mpsc::Receiver<(Option<String>, Option<String>)>>,
+    /// The Web links "Update now" press toasts the probe's result
+    /// when it lands.
+    pub(crate) ytdlp_probe_toast_pending: bool,
     /// The cookies summary line ("N cookies for …" / browser / none).
     pub(crate) cookies_summary: String,
     /// The browser-cookies dialog's browser pick (inline expander).
@@ -693,6 +704,13 @@ pub(crate) struct State {
     pub(crate) diag_uploader: diag::DiagUploader,
     /// A mark (or leave) makes the next upload due at once.
     pub(crate) diag_force_flush: bool,
+    /// The diag worker thread (batch POSTs + log-file appends off
+    /// the UI thread); `None` until `setup` starts it (tests use
+    /// the fake, or none — uploads then simply wait).
+    pub(crate) diag_worker: Option<diag::DiagWorker>,
+    /// The batch currently in flight on the worker, awaiting its
+    /// result to settle (restore-on-refusal) in `poll`.
+    pub(crate) diag_inflight: Option<diag::PendingBatch>,
     /// The Mark-a-problem note field.
     pub(crate) diag_note: TextEdit,
     /// The About licenses block is expanded.
@@ -771,7 +789,8 @@ impl Default for State {
             sync: None,
             chat_count: 0,
             waker: None,
-            audio_flag: true,
+            audio_flag: false,
+            sfx_test_intents: Vec::new(),
             identity: None,
             inject_link: None,
             inject_opener: None,
@@ -948,6 +967,8 @@ impl Default for State {
             signout_confirm: None,
             ytdlp_path: None,
             ytdlp_version: None,
+            ytdlp_probe_rx: None,
+            ytdlp_probe_toast_pending: false,
             cookies_summary: String::new(),
             cookies_browser_open: false,
             cookies_browser_pick: String::new(),
@@ -959,6 +980,8 @@ impl Default for State {
                 crate::sync::APP_VERSION
             )),
             diag_force_flush: false,
+            diag_worker: None,
+            diag_inflight: None,
             diag_note: TextEdit::new(""),
             about_licenses_open: false,
             last_conn_diag_label: String::new(),
@@ -983,6 +1006,33 @@ impl Default for State {
             leave_confirm_open: false,
             quick_chat_open: false,
         }
+    }
+}
+
+/// Resolve the system yt-dlp and read its `--version` first line
+/// (`(path, version)`; both `None` when absent). Runs on the probe
+/// thread — the subprocess blocks until it exits.
+fn probe_ytdlp() -> (Option<String>, Option<String>) {
+    let exe = std::env::var("STARSYNC_YTDLP")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| which::which("yt-dlp").ok());
+    match exe {
+        Some(exe) => {
+            let path = exe.to_string_lossy().into_owned();
+            let version = std::process::Command::new(&exe)
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .map(|text| text.trim().lines().next().unwrap_or("").trim().to_owned())
+                .filter(|v| !v.is_empty());
+            (Some(path), version)
+        }
+        None => (None, None),
     }
 }
 
@@ -3475,27 +3525,53 @@ impl State {
     /// build runs the system binary; there is no self-download
     /// (Dart downloads and updates its own — flagged deviation).
     pub(crate) fn refresh_ytdlp_probe(&mut self) {
-        let exe = std::env::var("STARSYNC_YTDLP")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(|| which::which("yt-dlp").ok());
-        match exe {
-            Some(exe) => {
-                self.ytdlp_path = Some(exe.to_string_lossy().into_owned());
-                self.ytdlp_version = std::process::Command::new(&exe)
-                    .arg("--version")
-                    .stdin(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .output()
-                    .ok()
-                    .and_then(|out| String::from_utf8(out.stdout).ok())
-                    .map(|text| text.trim().lines().next().unwrap_or("").trim().to_owned())
-                    .filter(|v| !v.is_empty());
+        // The `--version` subprocess runs on its own thread (it was
+        // a blocking `output()` inside the Update-now press); the
+        // result lands in `poll_ytdlp_probe`. A failed spawn falls
+        // back to the synchronous probe.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        let spawned = std::thread::Builder::new()
+            .name("starsync-ytdlp-probe".to_owned())
+            .spawn(move || {
+                let result = probe_ytdlp();
+                let _ = tx.send(result);
+                if let Some(wake) = waker {
+                    wake();
+                }
+            })
+            .is_ok();
+        if spawned {
+            self.ytdlp_probe_rx = Some(rx);
+        } else {
+            let (path, version) = probe_ytdlp();
+            self.ytdlp_path = path;
+            self.ytdlp_version = version;
+        }
+    }
+
+    /// Land a finished yt-dlp probe (called from `poll`).
+    pub(crate) fn poll_ytdlp_probe(&mut self, now: f64) -> bool {
+        let Some(rx) = &self.ytdlp_probe_rx else { return false };
+        let landed = rx.try_recv();
+        match landed {
+            Ok((path, version)) => {
+                self.ytdlp_probe_rx = None;
+                self.ytdlp_path = path;
+                self.ytdlp_version = version;
+                if std::mem::take(&mut self.ytdlp_probe_toast_pending) {
+                    let text = match &self.ytdlp_version {
+                        Some(v) => format!("yt-dlp {v}"),
+                        None => crate::media::ytdlp::NOT_FOUND_TEXT.to_owned(),
+                    };
+                    self.show_toast_at(now, text);
+                }
+                true
             }
-            None => {
-                self.ytdlp_path = None;
-                self.ytdlp_version = None;
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ytdlp_probe_rx = None;
+                true
             }
         }
     }
@@ -3542,7 +3618,13 @@ impl State {
     fn diag_line(&mut self, line: &str, upload: bool) -> String {
         let secrets = self.diag_secrets();
         let clean = self.diag_ring.push(line, &secrets);
-        self.diag_file.write_line(&clean);
+        // The file append runs on the diag worker (the per-line
+        // open/write here was synchronous UI-thread IO); without a
+        // worker (tests) the in-memory file handle is used directly.
+        match &self.diag_worker {
+            Some(worker) => worker.log_line(clean.clone()),
+            None => self.diag_file.write_line(&clean),
+        }
         if upload && self.settings.share_diagnostics {
             self.diag_uploader.add_line(diag::DiagLine {
                 t_ms: crate::sync::now_ms(),
@@ -3587,30 +3669,67 @@ impl State {
         })
     }
 
-    /// Per-poll upload tick (10 s cadence, or forced by a mark).
-    /// Blocking HTTP on the poll thread with bounded timeouts —
-    /// Dart uploads async; flagged.
-    pub(crate) fn poll_diag_upload(
-        &mut self,
-        now_ms: i64,
-        poster: &mut dyn FnMut(&str, &[u8]) -> bool,
-    ) -> bool {
+    /// Per-poll upload tick (10 s cadence, or forced by a mark):
+    /// settles the in-flight batch from the worker's results, then
+    /// queues the next batch on the diag worker thread — no HTTP
+    /// on this thread ever (it was the measured 304 ms `poll`
+    /// block). Without a worker nothing sends (tests/default).
+    pub(crate) fn poll_diag_upload(&mut self, now_ms: i64) -> bool {
         self.diag_uploader.set_share(self.settings.share_diagnostics);
-        let force = std::mem::take(&mut self.diag_force_flush);
-        let target = self.diag_target(now_ms);
-        self.diag_uploader.tick(now_ms, force, target.as_ref(), poster)
+        let mut changed = false;
+        if let Some(worker) = &self.diag_worker {
+            for ok in worker.drain_results() {
+                if let Some(pending) = self.diag_inflight.take() {
+                    self.diag_uploader.settle_batch(pending, ok);
+                    changed = true;
+                }
+            }
+        }
+        if self.diag_inflight.is_some() {
+            return changed;
+        }
+        let Some(worker) = self.diag_worker.clone() else {
+            return changed;
+        };
+        if !self.diag_uploader.flush_due(now_ms, self.diag_force_flush) {
+            return changed;
+        }
+        let Some(target) = self.diag_target(now_ms) else {
+            return changed;
+        };
+        if let Some(batch) = self.diag_uploader.take_batch(now_ms, &target) {
+            self.diag_force_flush = false;
+            worker.enqueue(batch.url.clone(), batch.body.clone());
+            self.diag_inflight = Some(batch);
+            changed = true;
+        }
+        changed
     }
 
-    /// Best-effort final flush on leave (Dart `DiagUploader.stop`).
+    /// Best-effort final flush on leave (Dart `DiagUploader.stop`):
+    /// queue one batch on the worker now (the target/token are
+    /// captured before the sync side drops) and return at once —
+    /// the `bye` that follows must not wait on HTTP (it was the
+    /// 61 ms leave block). The result settles in a later poll if
+    /// the app is still running; on refusal the lines simply wait
+    /// for the next connection's tick, as before.
     pub(crate) fn flush_diag_now(&mut self) {
-        if self.sync.is_none() {
+        if self.sync.is_none() || self.diag_inflight.is_some() {
             return;
         }
+        let Some(worker) = self.diag_worker.clone() else {
+            return;
+        };
         let now_ms = crate::sync::now_ms();
         self.diag_uploader.set_share(self.settings.share_diagnostics);
-        let target = self.diag_target(now_ms);
-        self.diag_uploader
-            .flush(now_ms, target.as_ref(), &mut |url, body| diag::post_diag(url, body));
+        let Some(target) = self.diag_target(now_ms) else {
+            return;
+        };
+        if let Some(batch) = self.diag_uploader.take_batch(now_ms, &target) {
+            self.diag_force_flush = false;
+            worker.enqueue(batch.url.clone(), batch.body.clone());
+            self.diag_inflight = Some(batch);
+        }
     }
 
     /// The Copy-diagnostics text (Dart `diagnosticsText`, app_log.dart):

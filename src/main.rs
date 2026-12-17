@@ -157,12 +157,20 @@ fn setup(s: &mut State, waker: Waker) {
     s.pasteboard.set_waker(waker.clone());
     s.health_prober = state::HealthProber::start(waker.clone());
     s.image_cache = Some(rune::ImageCache::new(waker.clone()));
+    // The only place audio turns on: windowed runs without the
+    // headless/no-audio gates (`State::default` stays false, and
+    // `cfg(test)` builds never open a device — sfx.rs).
     s.audio_flag = audio;
     s.settings = state::ConnectSettings::load_default();
     if let Some(dir) = s.settings.dir() {
         s.diag_file =
             state::diag::DiagFile::open(dir.join("logs").join("starsync.log"));
     }
+    // Diag worker: batch POSTs + log-file appends off the UI thread.
+    s.diag_worker = Some(state::diag::DiagWorker::start(
+        waker.clone(),
+        s.diag_file.path().map(|p| p.to_path_buf()),
+    ));
     // Settings take effect at start: the video volume begins at the
     // stored one, Space holds use the stored timings, the hwdec /
     // config drafts start from the stored texts, and the env profile
@@ -303,6 +311,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.poll_avatars(tx) {
         changed = true;
     }
+    if s.poll_ytdlp_probe(now) {
+        changed = true;
+    }
     if s.poll_profile_pushes_at(state::wall_secs()) {
         changed = true;
     }
@@ -318,8 +329,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.poll_afk(now, tx) {
         changed = true;
     }
-    // Session-log upload tick (10 s; marks force it sooner).
-    if s.poll_diag_upload(sync::now_ms(), &mut |url, body| state::diag::post_diag(url, body)) {
+    // Session-log upload tick (10 s; marks force it sooner): the
+    // POSTs run on the diag worker thread, never here.
+    if s.poll_diag_upload(sync::now_ms()) {
         changed = true;
     }
     if s.update_transport_visibility(now) {
@@ -1342,6 +1354,9 @@ fn main() {
         s.on_focus_clock(focused, tx.clock());
     })
     .run();
+    // Drain the settings persist worker so a toggle made just
+    // before quit still lands (writes are off-thread now).
+    state::settings::flush_persist_worker();
 }
 
 #[cfg(test)]

@@ -1000,12 +1000,16 @@ impl ConnectSettings {
     }
 
     fn persist(&self) {
+        // Serialize here (in-memory), write on the persist worker:
+        // the fsync in the write was the measured 13 ms block on the
+        // recents-tap / Join handler. One FIFO thread preserves
+        // write order; `flush_persist_worker` drains it at exit.
         let Some(path) = &self.path else { return };
-        let Some(parent) = path.parent() else { return };
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
-        let tmp = parent.join(format!("settings.txt.tmp-{}", std::process::id()));
+        let body = self.persist_body();
+        persist_sender().send(PersistJob { path: path.clone(), body, ack: None }).ok();
+    }
+
+    fn persist_body(&self) -> String {
         let mut body = format!(
             "name={}\naddress={}\npassword={}\n",
             escape(&self.name),
@@ -1108,22 +1112,78 @@ impl ConnectSettings {
         for (key, raw) in &self.extra {
             body.push_str(&format!("{key}={raw}\n"));
         }
-        let written = (|| -> std::io::Result<()> {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&tmp)?;
-            file.write_all(body.as_bytes())?;
-            file.sync_all()?;
-            std::fs::rename(&tmp, path)
-        })();
-        if written.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        body
+    }
+}
+
+/// One queued settings write for the persist worker.
+struct PersistJob {
+    path: PathBuf,
+    body: String,
+    ack: Option<std::sync::mpsc::Sender<()>>,
+}
+
+static PERSIST_SENDER: std::sync::OnceLock<std::sync::mpsc::Sender<PersistJob>> =
+    std::sync::OnceLock::new();
+static PERSIST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn persist_sender() -> std::sync::mpsc::Sender<PersistJob> {
+    PERSIST_SENDER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<PersistJob>();
+            let _ = std::thread::Builder::new()
+                .name("starsync-settings".to_owned())
+                .spawn(move || {
+                    for job in rx {
+                        write_settings_file(&job.path, &job.body);
+                        if let Some(ack) = job.ack {
+                            let _ = ack.send(());
+                        }
+                    }
+                });
+            tx
+        })
+        .clone()
+}
+
+/// Drain every queued write (FIFO barrier): called at exit so the
+/// last toggle before quit is not lost, and by tests before they
+/// reload the file.
+pub fn flush_persist_worker() {
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+    let path = std::env::temp_dir().join("starsync-persist-barrier");
+    if persist_sender().send(PersistJob { path, body: String::new(), ack: Some(ack_tx) }).is_ok() {
+        let _ = ack_rx.recv();
+    }
+}
+
+/// The atomic write itself (temp file + fsync + rename, unix 0600),
+/// now always on the persist worker thread.
+fn write_settings_file(path: &Path, body: &str) {
+    if body.is_empty() {
+        return; // flush barrier job
+    }
+    let Some(parent) = path.parent() else { return };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let seq = PERSIST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!("settings.txt.tmp-{}-{seq}", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+        let mut file = options.open(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -1345,7 +1405,8 @@ mod tests {
         assert_eq!(s.seen_invites.len(), SEEN_INVITES_CAP);
         assert!(!s.seen_invite("fp1"), "oldest evicted past the cap");
         assert!(s.seen_invite("cap39"));
-        // Round-trip through the file.
+        // Round-trip through the file (persist is on the worker now).
+        flush_persist_worker();
         let reloaded = ConnectSettings::load(path);
         assert_eq!(reloaded.seen_invites, s.seen_invites);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1370,6 +1431,7 @@ mod tests {
         s.record(&front.name, &front.address, &front.password);
         assert_eq!(s.recents.len(), RECENTS_CAP, "dedup keeps the cap");
 
+        flush_persist_worker();
         let reloaded = ConnectSettings::load(path.clone());
         assert_eq!(reloaded.name, s.name);
         assert_eq!(reloaded.address, s.address);
@@ -1408,13 +1470,16 @@ mod tests {
             s.add_recent_file(&format!("/lib/f{i}.mkv"));
         }
         assert_eq!(s.recent_files.len(), RECENT_FILES_CAP);
+        flush_persist_worker();
         let mut reloaded = ConnectSettings::load(path.clone());
         assert_eq!(reloaded.folders, s.folders);
         assert_eq!(reloaded.recent_files, s.recent_files);
         reloaded.remove_recent_file("/lib/f39.mkv");
+        flush_persist_worker();
         let mut again = ConnectSettings::load(path.clone());
         assert!(!again.recent_files.contains(&"/lib/f39.mkv".to_owned()));
         again.remove_folder_path("/lib/Anime");
+        flush_persist_worker();
         assert!(ConnectSettings::load(path).folders.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1500,6 +1565,7 @@ mod tests {
         s.set_host_port("9090");
         s.set_host_secret("s3cret");
 
+        flush_persist_worker();
         let r = ConnectSettings::load(path.clone());
         assert_eq!(r.player_volume, 137.5);
         assert_eq!(r.sub_scale, 1.25);
@@ -1564,6 +1630,7 @@ mod tests {
         assert_eq!(s.recents.len(), 1);
         // Saving (any setter) keeps the unknown keys verbatim.
         s.set_progress_line(false);
+        flush_persist_worker();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("futureKey=hello%25world\n"), "unknown key verbatim:\n{text}");
         assert!(text.contains("anotherFuture=x\ty\n"), "raw tab preserved:\n{text}");
@@ -1573,6 +1640,9 @@ mod tests {
         assert_eq!(again.extra.len(), 2);
 
         // sharp-video=0 migrates to capped (the old Rust default).
+        // (Drain the worker first so no queued write overwrites the
+        // hand-written files below.)
+        flush_persist_worker();
         std::fs::write(&path, "sharp-video=0\n").unwrap();
         assert!(!ConnectSettings::load(path.clone()).screen_res_video);
         // No sharp key at all: Dart's default (on).
