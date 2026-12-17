@@ -124,6 +124,9 @@ fn split_url(text: &str) -> Option<SplitUrl> {
         return None;
     }
     let host = host_raw.to_ascii_lowercase();
+    // Dart Uri.hasPort excludes the default port, even when typed explicitly.
+    let default_port = if scheme == "http" { 80 } else { 443 };
+    let port = port.filter(|&p| p != default_port);
     let (path, fragment) = match tail.split_once('#') {
         Some((before, frag)) => (before, frag.to_owned()),
         None => (tail, String::new()),
@@ -386,6 +389,23 @@ mod tests {
         // Rejects junk (jellyfin_links_test.dart:26-29).
         assert_eq!(normalize_server_url(""), None);
         assert_eq!(normalize_server_url("ftp://x.com"), None);
+    }
+
+    #[test]
+    fn jellyfin_bases_omit_only_the_scheme_default_port() {
+        for (address, base) in [
+            ("HTTP://EXAMPLE.COM:80", "http://example.com"),
+            ("https://example.com:443/jf/", "https://example.com/jf"),
+            ("https://example.com:80", "https://example.com:80"),
+            ("http://example.com:443", "http://example.com:443"),
+            ("http://[::1]:8096", "http://[::1]:8096"),
+        ] {
+            assert_eq!(normalize_server_url(address).as_deref(), Some(base));
+        }
+        for path in [format!("web/#/details?id={ID}"), format!("Items/{ID}/Download")] {
+            let link = parse_jellyfin_link(&format!("https://example.com:443/jf/{path}")).unwrap();
+            assert_eq!(link.base_url, "https://example.com/jf");
+        }
     }
 
     #[test]

@@ -2694,6 +2694,7 @@ name = "starsync-core"
 version = "0.1.0"
 dependencies = [
  "fancy-regex",
+ "percent-encoding",
  "serde",
  "serde_json",
  "sha2",
