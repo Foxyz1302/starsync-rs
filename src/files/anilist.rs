@@ -429,3 +429,23 @@ fn cached_artwork_is_available_without_network() {
     assert_eq!(artwork(url, dir.path()).unwrap(), png);
     assert!(artwork("file:///demo", dir.path()).is_none());
 }
+
+/// Opt-in production transport check. Only a fixed public title goes
+/// over the network. Neither the file library nor its cache is opened.
+#[cfg(test)]
+#[test]
+#[ignore = "contacts AniList and its public image CDN"]
+fn live_anilist_lookup_and_artwork() {
+    use starsync_core::library::{LocalFile, read_local_file};
+    let file = read_local_file(&LocalFile::new("/demo/Cowboy Bebop - 03.mkv", 1, 0), &[]);
+    let target = Target::for_file(&file).unwrap();
+    assert_eq!(target.query(), "Cowboy Bebop");
+    let (entries, best) = rank(&target, search(ENDPOINT, &target.query()).unwrap());
+    let entry = &entries[best.expect("unique TV match")];
+    assert_eq!(entry.id, 1);
+    let dir = tempfile::tempdir().unwrap();
+    for url in [entry.cover.as_deref(), entry.banner.as_deref()] {
+        let bytes = artwork(url.expect("artwork URL"), dir.path()).expect("CDN response");
+        image::load_from_memory(&bytes).expect("decodable image");
+    }
+}

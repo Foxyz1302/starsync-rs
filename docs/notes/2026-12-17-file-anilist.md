@@ -23,3 +23,8 @@ library_view.dart and show_matcher.dart and poland4000's matcher.
 Search is explicit. Folder-specific overrides, automatic sequel
 traversal and AnimeFlow numbering are separate work. Provider tests
 use loopback HTTP and cached synthetic artwork.
+
+For an optional production check, run
+`bash scripts/cargo.sh test --locked -p starsync -- live_anilist_lookup_and_artwork --ignored`.
+It queries a fixed public series and decodes the cover and banner in
+a temporary directory. No user library or account is involved.
