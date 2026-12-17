@@ -528,6 +528,13 @@ impl Connection {
         self.caps.jellyfin = on;
     }
 
+    /// Whether this install resolves page links (its yt-dlp is
+    /// there; Dart recomputes `caps.resolve` at every connect,
+    /// session_coordinator.dart:486-502). Read at the next dial.
+    pub fn set_resolve_capability(&mut self, on: bool) {
+        self.caps.resolve = on;
+    }
+
     /// The picture/colour `hello.user` carries from the next dial
     /// on (the app's stored profile; Dart sends both in every hello).
     pub fn set_hello_profile(&mut self, avatar_b64: &str, color_wire: Option<String>) {
@@ -970,6 +977,21 @@ mod tests {
                 resolve: true,
                 jellyfin: false
             }
+        );
+        // Caps refresh from the app's stores before a dial: linked
+        // Jellyfin account on, no yt-dlp here off (Dart caps build).
+        let mut c2 = conn();
+        c2.set_jellyfin_capability(true);
+        c2.set_resolve_capability(false);
+        let hello = hello_of(&c2.begin(2_000));
+        assert_eq!(
+            hello.caps,
+            Caps {
+                source: true,
+                resolve: false,
+                jellyfin: true
+            },
+            "caps reflect capability setters at dial time"
         );
         assert_eq!(hello.app, "0.1.0-rune");
         assert_eq!(hello.platform, "linux");

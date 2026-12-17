@@ -346,6 +346,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     s.observe_member_names();
+    if s.name_prompt_open && !s.name_prompt_focused {
+        s.name_prompt_focused = true;
+        tx.focus("name-card-name", false);
+        changed = true;
+    }
     if s.poll_profile_pushes_at(state::wall_secs()) {
         changed = true;
     }
@@ -777,6 +782,10 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.any_overlay_open() {
             s.close_player_overlays();
+            return true;
+        }
+        if s.name_prompt_open {
+            s.name_prompt_cancel();
             return true;
         }
         if s.members_open {
@@ -2914,6 +2923,7 @@ mod tests {
         let mut state = State::default();
         let link = InviteLink::parse("starsync://example.org:9000/?name=Bob%27s+server&pw=hunter2")
             .expect("link parses");
+        state.settings.name = "Rune".to_owned();
         state.offer_invite(link);
         state.inject_link = Some(Box::new(rec.clone()));
         let env = Env {
@@ -3124,6 +3134,75 @@ mod tests {
         assert!(rt.find("join-retry").is_some(), "retry offered in the card");
         assert!(rt.state.join_open, "popover stays up on refusal");
         assert_eq!(rt.state.settings.recents.first().map(|r| r.address.as_str()), Some("127.0.0.1:18083"));
+    }
+
+    #[test]
+    fn first_join_without_name_prompts_then_dials_with_it() {
+        // No stored name, no env name: Join stops at the prompt.
+        let rec = RecordingLink::default();
+        let mut state = State::default();
+        state.env_name = None;
+        state.settings.name = String::new();
+        state.home_name = rune::TextEdit::new("");
+        state.join_address = rune::TextEdit::new("127.0.0.1");
+        state.join_port = rune::TextEdit::new("18083");
+        state.join_password = rune::TextEdit::new("pw");
+        state.inject_link = Some(Box::new(rec.clone()));
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(state, view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        tap(&mut rt, "strip-join");
+        frames(&mut rt, 30);
+        tap(&mut rt, "join-submit");
+        frames(&mut rt, 3);
+        assert!(rt.find("name-card").is_some(), "name prompt mounted");
+        assert!(rt.find("name-card-name").is_some(), "name field mounted");
+        assert!(rec.connects().is_empty(), "dial blocked until a name is given");
+        // Empty name: OK does nothing (Dart disables it).
+        rt.update(|s, _tx| {
+            s.name_prompt_text = rune::TextEdit::new("");
+        });
+        tap(&mut rt, "name-card-ok");
+        frames(&mut rt, 3);
+        assert!(rt.find("name-card").is_some(), "empty OK keeps the prompt");
+        assert!(rec.connects().is_empty(), "still not dialled");
+        // Enter a name: OK saves it and the join dials with it.
+        rt.update(|s, _tx| {
+            s.name_prompt_text = rune::TextEdit::new("Ada");
+        });
+        tap(&mut rt, "name-card-ok");
+        frames(&mut rt, 4);
+        assert!(rt.find("name-card").is_none(), "prompt closes on OK");
+        assert_eq!(rt.state.settings.name, "Ada", "name persisted to the profile");
+        let connects = rec.connects();
+        assert_eq!(connects.len(), 1, "dial went ahead after OK");
+        match &connects[0].2 {
+            starsync_core::ClientMsg::Hello(hello) => {
+                assert_eq!(hello.user.name, "Ada", "hello carries the prompted name");
+            }
+            other => panic!("expected hello, got {other:?}"),
+        }
+
+        // STARSYNC_NAME wins: with an env name there is no prompt.
+        let rec2 = RecordingLink::default();
+        let mut state2 = State::default();
+        state2.env_name = Some("EnvName".to_owned());
+        state2.settings.name = String::new();
+        state2.home_name = rune::TextEdit::new("");
+        state2.join_address = rune::TextEdit::new("127.0.0.1");
+        state2.join_port = rune::TextEdit::new("18084");
+        state2.join_password = rune::TextEdit::new("");
+        state2.inject_link = Some(Box::new(rec2.clone()));
+        let mut rt2 = Runtime::new(state2, view::view, (1280.0, 720.0), Env { system_dark: true, scale: 2.0 });
+        rt2.poll = Some(poll);
+        rt2.frame(0.0);
+        tap(&mut rt2, "strip-join");
+        frames(&mut rt2, 30);
+        tap(&mut rt2, "join-submit");
+        frames(&mut rt2, 3);
+        assert!(rt2.find("name-card").is_none(), "env name skips the prompt");
+        assert_eq!(rec2.connects().len(), 1, "env-named join dials straight away");
     }
 
     #[test]

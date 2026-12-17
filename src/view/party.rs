@@ -810,6 +810,132 @@ fn version_text(key: String, label: Option<&str>, version: &str) -> El {
         .color(if differs { argb(0xFFFFC107) } else { Color::WHITE.alpha(0.55) })
 }
 
+/// The first-join name prompt (Dart `NameCard`,
+/// profile_card.dart:84-222): your picture (else the typed name's
+/// initial) beside "Wait, what do we call you?" and the name
+/// field, the colour swatches, the explainer, Cancel/OK. OK saves
+/// the name to the profile and the waiting join goes on.
+pub(crate) fn name_card(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let prim = primary(dark);
+    let tint = color_from_wire(&s.settings.profile_color).unwrap_or(prim);
+    let typed = s.name_prompt_text.text.trim().to_owned();
+    let first = if typed.is_empty() {
+        "?".to_owned()
+    } else {
+        typed.chars().next().map(|c| c.to_string()).unwrap_or_else(|| "?".to_owned())
+    };
+    let img = s.own_avatar();
+    let avatar_el = avatar_el(
+        "name-card-avatar".to_owned(),
+        if typed.is_empty() { "?" } else { &typed },
+        tint,
+        img,
+        Presence::In,
+        false,
+        false,
+        false,
+        s.settings.avatar_circle,
+        64.0,
+        false,
+        false,
+        false,
+    );
+    let _ = &first;
+    let mut swatches = row().key("name-card-colors").gap(8.0).items_center();
+    for wire in starsync_core::settings_schema::PROFILE_COLORS {
+        let selected = s.settings.profile_color == wire;
+        let owned = wire.to_owned();
+        swatches = swatches.child(
+            el().key(format!("name-card-color-{wire}"))
+                .role("button")
+                .label(owned.clone())
+                .a11y_selected(selected)
+                .focusable(true)
+                .size(22.0, 22.0)
+                .radius(if s.settings.avatar_circle { 11.0 } else { 6.0 })
+                .border(2.0, if selected { t.text } else { Color::TRANSPARENT })
+                .fill(color_from_wire(wire).unwrap_or(t.control_track))
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut State| {
+                    s.on_party_color_picked(&owned);
+                }),
+        );
+    }
+    let ok_empty = typed.is_empty();
+    col().key("name-card")
+        .w(360.0)
+        .radius(14.0)
+        .clip_rounded(14.0)
+        .fill(tint.alpha(0.16))
+        .border(1.0, tint.alpha(0.5))
+        .role("dialog")
+        .modal(true, |s: &mut State| s.name_prompt_cancel())
+        .child(
+            col().w_full().px(14.0).pt(14.0).pb(12.0).gap(12.0)
+                .child(
+                    row().w_full().gap(14.0).items_center()
+                        .child(avatar_el)
+                        .child(
+                            col().grow(1.0).min_w(0.0).gap(4.0)
+                                .child(text("Wait, what do we call you?").key("name-card-title").font(TextStyle::new(14.0, 600.0)).color(t.text))
+                                .child(
+                                    rune::text_input(&s.name_prompt_text, TextStyle::new(16.0, 400.0))
+                                        .key("name-card-name")
+                                        .label("Your name".to_owned())
+                                        .placeholder("Your name".to_owned(), t.text_secondary)
+                                        .color(t.text)
+                                        .h(36.0)
+                                        .px(10.0)
+                                        .w_full()
+                                        .radius(8.0)
+                                        .fill(t.control_track)
+                                        .single_line()
+                                        .on_edit(|s: &mut State| &mut s.name_prompt_text)
+                                        .on_submit(|s: &mut State, _tx: &mut Tx| s.name_prompt_ok()),
+                                ),
+                        ),
+                )
+                .child(swatches),
+        )
+        .child(
+            col().px(14.0).pb(2.0).child(
+                text("Others see your name, picture and colour. You can change them later from your avatar.")
+                    .w_full()
+                    .wrap()
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(t.text_secondary),
+            ),
+        )
+        .child(
+            row().w_full().justify_end().gap(8.0).px(12.0).pt(12.0).pb(12.0)
+                .child(
+                    el().key("name-card-cancel")
+                        .role("button")
+                        .label("Cancel".to_owned())
+                        .focusable(true)
+                        .px(12.0)
+                        .py(7.0)
+                        .radius(8.0)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut State| s.name_prompt_cancel())
+                        .child(text("Cancel").font(type_::LABEL).color(t.text)),
+                )
+                .child(
+                    el().key("name-card-ok")
+                        .role("button")
+                        .label("OK".to_owned())
+                        .focusable(true)
+                        .px(16.0)
+                        .py(7.0)
+                        .radius(8.0)
+                        .fill(if ok_empty { t.control_track } else { prim })
+                        .cursor(if ok_empty { rune::Cursor::Default } else { rune::Cursor::Pointer })
+                        .on_press(|s: &mut State| s.name_prompt_ok())
+                        .child(text("OK").font(type_::LABEL).color(if ok_empty { t.text_secondary } else { Color::WHITE })),
+                ),
+        )
+}
+
 /// The members card's source line (Dart `SourceLine`,
 /// delivery_line.dart:33-84): where the media comes from, the
 /// counts/rates, and the headroom bar (speed against the video's

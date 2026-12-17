@@ -455,6 +455,11 @@ pub(crate) struct State {
     pub(crate) selected_member: Option<String>,
     /// The members card open (strip server label).
     pub(crate) members_open: bool,
+    /// First-join name prompt open (Dart `askYourName`): a dial with
+    /// no stored name waits here; OK saves + dials, Cancel drops it.
+    pub(crate) name_prompt_open: bool,
+    pub(crate) name_prompt_text: TextEdit,
+    pub(crate) name_prompt_focused: bool,
     /// Members' names by id, kept after they leave (Dart
     /// `MemberNames` for the delivery source line).
     pub(crate) member_names: std::collections::HashMap<String, String>,
@@ -976,6 +981,9 @@ impl Default for State {
             link_other_ways: false,
             selected_member: None,
             members_open: false,
+            name_prompt_open: false,
+            name_prompt_text: TextEdit::new(""),
+            name_prompt_focused: false,
             member_names: std::collections::HashMap::new(),
             member_names_event: -1,
             scrub_pos: None,
@@ -1734,6 +1742,7 @@ impl State {
         self.notice_started.clear();
         self.notice_member_errors.clear();
         self.sync = Some(side);
+        self.refresh_resolve_capability();
         self.offer = None;
         refresh_status(self);
     }
@@ -2015,23 +2024,73 @@ impl State {
 
     // -- join popover --------------------------------------------------
 
-    /// The display name for a dial. Precedence (pinned by tests):
-    /// `STARSYNC_NAME` (env, when set) > the stored profile name >
-    /// the typed home name > "Rune" (Dart's default; the join card
-    /// itself has no name field — D17).
-    pub(crate) fn profile_name(&self) -> String {
+    /// The name a dial would carry, if one is already known.
+    /// Precedence (pinned by tests): `STARSYNC_NAME` (env, when set)
+    /// > the stored profile name > the typed home name.
+    pub(crate) fn stored_name(&self) -> Option<String> {
         if let Some(env) = self.env_name.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-            return env.chars().take(32).collect();
+            return Some(env.chars().take(32).collect());
         }
         let name = self.settings.name.trim();
         if !name.is_empty() {
-            return name.to_owned();
+            return Some(name.to_owned());
         }
         let name = self.home_name.text.trim();
         if !name.is_empty() {
-            return name.to_owned();
+            return Some(name.to_owned());
         }
-        "Rune".to_owned()
+        None
+    }
+
+    /// The display name for a dial: [`Self::stored_name`], else
+    /// "Rune" (Dart's default; the join card itself has no name
+    /// field — D17). A first join with no stored name is asked
+    /// first (`connect_from_join`'s prompt gate), so the fallback
+    /// only serves non-dial displays.
+    pub(crate) fn profile_name(&self) -> String {
+        self.stored_name().unwrap_or_else(|| "Rune".to_owned())
+    }
+
+    /// The name to offer someone who has none yet (Dart
+    /// `suggestedName`, identity.dart:106-112): the computer's user
+    /// name (USER, else USERNAME), first letter capitalised, capped
+    /// at 32; empty for root/blank.
+    pub(crate) fn suggested_name() -> String {
+        let raw = std::env::var("USER")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("USERNAME").ok())
+            .unwrap_or_default();
+        let raw = raw.trim();
+        if raw.is_empty() || raw == "root" {
+            return String::new();
+        }
+        let capped: String = raw.chars().take(32).collect();
+        let mut chars = capped.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        }
+    }
+
+    /// Name prompt OK: save the name and continue the waiting join
+    /// (`connect_from_join` re-runs its gate and dials).
+    pub(crate) fn name_prompt_ok(&mut self) {
+        let name = self.name_prompt_text.text.trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        self.settings.set_profile_name(&name);
+        self.name_prompt_open = false;
+        self.name_prompt_focused = false;
+        self.connect_from_join();
+    }
+
+    /// Name prompt Cancel/Esc/scrim: drop the waiting join (the
+    /// join popover stays, as Dart's card does).
+    pub(crate) fn name_prompt_cancel(&mut self) {
+        self.name_prompt_open = false;
+        self.name_prompt_focused = false;
     }
 
     /// The colour `hello.user` carries: `STARSYNC_COLOR` when set
@@ -2129,6 +2188,14 @@ impl State {
             return;
         };
         self.join_error = None;
+        // First join with no name: ask first (Dart `_haveName`);
+        // OK saves the name and re-enters here to dial.
+        if self.stored_name().is_none() {
+            self.name_prompt_text = TextEdit::new(&Self::suggested_name());
+            self.name_prompt_open = true;
+            self.name_prompt_focused = false;
+            return;
+        }
         let name = self.profile_name();
         let password = self.join_password.text.clone();
         let recorded = if host.contains(':') {
@@ -3908,6 +3975,7 @@ impl State {
                         self.ytdlp_version = Some(version.clone());
                         self.ytdlp_path = Some(path.to_string_lossy().into_owned());
                         self.invalidate_ytdlp_binaries();
+                        self.refresh_resolve_capability();
                         self.diag(&format!("yt-dlp {version} ready"));
                         if std::mem::take(&mut self.ytdlp_update_toast_pending) {
                             self.show_toast_at(now, format!("yt-dlp {version}"));
@@ -3954,6 +4022,17 @@ impl State {
         }
         for m in &state.members {
             self.member_names.insert(m.id.clone(), m.name.clone());
+        }
+    }
+
+    /// Refresh caps.resolve + the coordinator's page-resolving
+    /// predicate from binary presence (Dart `_checkResolve` at
+    /// each connect; ours also on a download landing).
+    pub(crate) fn refresh_resolve_capability(&mut self) {
+        let on = crate::media::ytdlp::locate_binary().is_some();
+        if let Some(side) = &mut self.sync {
+            side.conn.set_resolve_capability(on);
+            side.coord.set_can_resolve_pages(on);
         }
     }
 

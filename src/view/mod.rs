@@ -409,6 +409,28 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         );
     }
+    // First-join name prompt (Dart `askYourName`): a centred,
+    // dimmed card over everything; OK saves + dials.
+    if s.name_prompt_open {
+        root = root.child(
+            el().key("name-prompt-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .child(
+                    el().key("name-prompt-scrim")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .fill(rune::Color::BLACK.alpha(0.26))
+                        .on_press(|s: &mut State| s.name_prompt_cancel()),
+                )
+                .child(
+                    row().w_full().h_full().justify_center().items_center().padding(16.0)
+                        .child(party::name_card(s, &t, dark)),
+                ),
+        );
+    }
     // Members card (Dart `showMembersCard`, popover at
     // Alignment(0.7,-0.84)): top-right layer under the strip with a
     // click-away scrim; the card itself is modal (Esc closes).

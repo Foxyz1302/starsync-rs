@@ -481,6 +481,12 @@ impl Coordinator {
         self.server_port = port;
     }
 
+    /// Whether this install's yt-dlp resolves page links (feeds
+    /// the viewer plan's Unresolvable branch; Dart `_canResolve`).
+    pub fn set_can_resolve_pages(&mut self, on: bool) {
+        self.can_resolve_pages = on;
+    }
+
     pub fn own_presence(&self) -> Presence {
         self.own_presence
     }
