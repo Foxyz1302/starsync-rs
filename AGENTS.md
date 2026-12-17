@@ -276,6 +276,13 @@ around workarounds.
   images go through `state::library::load_image_scaled` (1.5× the
   URL width step as the longest side) so posters decode at their box
   width and landscape art at the fetched step, never upscaled.
+- Mouse drag-to-scroll on horizontal rows/board is glue only: record
+  the start offset on `Down`, `scroll_to_instant/x` on `Move`, and
+  `tx.fling(key, [drag.velocity()[0], 0.0])` on `Up`. Rune owns all
+  momentum/decay/stop-on-pause physics; never hand-roll velocity
+  sampling or tick loops. Viewports still lack a declarative primary
+  mouse-drag pan (upstream issue anomalyco/rune#9334); drop the drag
+  glue when that option lands.
 - Windows export handles: mpv-engine owns the pool buffers' shared
   NT handles and Rune closes what it owns — never hand Rune the
   borrowed handle (double-close). Duplicate once per pool buffer

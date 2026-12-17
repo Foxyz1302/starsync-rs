@@ -466,7 +466,6 @@ fn header(s: &State, t: &tok::Theme, dark: bool) -> El {
             .fill(Color::TRANSPARENT)
             .cursor(rune::Cursor::Pointer)
             .on_press(|s: &mut State, tx: &mut Tx| {
-                s.schedule.drag.cancel_momentum();
                 let x = s.schedule_today_x();
                 tx.scroll_to_x("schedule-board", x);
             })
@@ -1272,26 +1271,6 @@ fn board_view(s: &State, t: &tok::Theme, dark: bool) -> El {
         .on_drag(|s: &mut State, drag: &mut rune::Drag, tx: &mut Tx| {
             tx.live_only();
             s.schedule_drag_step(DragOwner::Viewport, drag, tx);
-        })
-        .on_wheel(|s: &mut State, ev: rune::WheelEvent, tx: &mut Tx| {
-            // Incoming wheel cancels an active drag coast and takes over
-            // from the displayed offset (runebooru view/grid handoff).
-            if ev.touch || (ev.dx == 0.0 && ev.dy == 0.0) {
-                return false;
-            }
-            if !s.schedule.drag.momentum_active() {
-                return false;
-            }
-            s.schedule.drag.cancel_momentum();
-            if !ev.notch || ev.dx == 0.0 {
-                return false;
-            }
-            let cell = s.scroll_cell("schedule-board");
-            let vals = *cell.lock().unwrap_or_else(|e| e.into_inner());
-            let max = s.schedule_max_offset(vals[2]);
-            let target = (vals[0] - ev.dx).clamp(0.0, max);
-            tx.scroll_to("schedule-board", target, 0.0);
-            true
         });
     if wrap {
         board = board.on_layout_tx(board_layout);

@@ -524,7 +524,7 @@ impl State {
     pub(crate) fn schedule_toggle_wrap(&mut self, tx: &mut rune::Tx) {
         let _ = self.schedule_prefs_load();
         self.schedule.wrap = !self.schedule.wrap;
-        self.schedule.drag.cancel_momentum();
+        tx.stop_scroll("schedule-board");
         if let Some(path) = self.schedule.prefs_path.clone() {
             prefs::save(
                 &path,
@@ -736,21 +736,6 @@ impl State {
         }
     }
 
-    fn schedule_tick_momentum(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
-        let cell = self.scroll_cell("schedule-board");
-        let mut vals = *cell.lock().unwrap_or_else(|e| e.into_inner());
-        let max = self.schedule_max_offset(vals[2]);
-        let Some(next) = self.schedule.drag.tick(now, vals[0], max) else {
-            return false;
-        };
-        tx.scroll_to_instant("schedule-board", next, 0.0);
-        vals[0] = next.clamp(0.0, max);
-        *cell.lock().unwrap_or_else(|e| e.into_inner()) = vals;
-        tx.wake_after(Duration::from_millis(16));
-        tx.live_only();
-        true
-    }
-
     fn schedule_show_snapshot(
         &mut self,
         snap: Snapshot,
@@ -793,7 +778,7 @@ impl State {
                 if vals[2] > 0.0 {
                     let max = board_max_offset(vals[2]);
                     let x = (vals[0] - shift as f32 * COLUMN_PITCH).clamp(0.0, max);
-                    self.schedule.drag.cancel_momentum();
+                    tx.stop_scroll("schedule-board");
                     tx.scroll_to_instant("schedule-board", x, 0.0);
                     vals[0] = x;
                     *cell.lock().unwrap_or_else(|e| e.into_inner()) = vals;
@@ -821,7 +806,7 @@ impl State {
         }
         if vals[2] > 0.0 {
             let x = self.schedule_today_x();
-            self.schedule.drag.cancel_momentum();
+            tx.stop_scroll("schedule-board");
             tx.scroll_to_instant("schedule-board", x, 0.0);
             tx.wake_after(Duration::from_millis(16));
             self.schedule.pending_jump = false;
@@ -942,10 +927,6 @@ impl State {
             return changed;
         }
         if self.schedule_prefs_load() {
-            changed = true;
-        }
-        self.schedule.drag.set_now(now);
-        if self.schedule_tick_momentum(now, tx) {
             changed = true;
         }
         let today = Local::now().date_naive();

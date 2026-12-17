@@ -2824,7 +2824,6 @@ fn schedule_drag_tracks_one_to_one_then_coasts_and_wheel_takes_over() {
         coast_x > release_x + 20.0,
         "momentum coasted: release {release_x} -> {coast_x}"
     );
-    assert!(rt.state.schedule.drag.momentum_active());
     let before_wheel = coast_x;
     rt.wheel_event(
         rune::WheelEvent::new(-120.0, 0.0)
@@ -2832,10 +2831,6 @@ fn schedule_drag_tracks_one_to_one_then_coasts_and_wheel_takes_over() {
             .notch(true),
     );
     rt.frame(1.0 / 60.0);
-    assert!(
-        !rt.state.schedule.drag.momentum_active(),
-        "wheel cancelled coast"
-    );
     let (after_one, _) = rt.scroll_offset_f64("schedule-board").unwrap();
     assert!(
         after_one >= before_wheel - 1.0 && after_one <= before_wheel + 120.0 + 1.0,
@@ -2892,7 +2887,6 @@ fn schedule_drag_fling_paused_before_release_does_not_coast() {
         (after - moved_x).abs() < 1.0,
         "paused release must not coast: {moved_x} -> {after}"
     );
-    assert!(!rt.state.schedule.drag.momentum_active());
 }
 
 #[test]
