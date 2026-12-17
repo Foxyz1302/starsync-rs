@@ -43,7 +43,7 @@ pub use presence::{Presence, PresencePolicy, PresenceReason, Purpose};
 pub use space_gesture::{HoldKind, HoldView, SpaceAction, SpaceGesture, SpaceTiming};
 pub use state_diff::{PlayerAction, StateDiff};
 pub use sync_rules::{Correction, DriftAction, DriftTracker};
-pub use time::{parse_iso8601_utc_ms, parse_iso8601_utc_us};
+pub use time::{format_iso8601_utc_ms, parse_iso8601_utc_ms, parse_iso8601_utc_us};
 pub use user_seek::{SeekRetry, SettledSeek, UserSeekGate};
 pub use watch_session::{WatchOutcome, WatchSession, WatchVerdict};
 pub use media_marks::{

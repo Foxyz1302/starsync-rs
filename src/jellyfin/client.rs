@@ -925,7 +925,10 @@ pub struct HomeData {
     pub views: Vec<JellyfinItem>,
     pub resume: Vec<JellyfinItem>,
     pub next_up: Vec<JellyfinItem>,
-    /// (view id, view name, items) for the first video views.
+    /// Finished episodes/movies, most recently played first
+    /// (ordering input for the Continue merge; fetch failure → []).
+    pub recently_played: Vec<JellyfinItem>,
+    /// (view id, view name, items) per video view, in view order.
     pub latest: Vec<(String, String, Vec<JellyfinItem>)>,
 }
 
@@ -971,6 +974,11 @@ pub enum BrowseEvent {
     Adjacent {
         generation: u64,
         result: Result<AdjacentData, JellyfinError>,
+    },
+    /// One browse-library page (`client.items`, library_page.dart).
+    Library {
+        generation: u64,
+        result: Result<ItemPage, JellyfinError>,
     },
 }
 
@@ -1044,6 +1052,11 @@ enum Job {
         generation: u64,
         account: AccountSnap,
         item_id: String,
+    },
+    BrowseLibrary {
+        generation: u64,
+        account: AccountSnap,
+        query: ItemQuery,
     },
     BrowseImage {
         generation: u64,
@@ -1342,6 +1355,11 @@ impl JellyfinService {
         });
     }
 
+    /// One browse-library page (library_page.dart's paged `items`).
+    pub fn start_browse_library(&self, generation: u64, account: AccountSnap, query: ItemQuery) {
+        let _ = self.send(Job::BrowseLibrary { generation, account, query });
+    }
+
     pub fn start_image(&self, generation: u64, url: &str) {
         let _ = self.send(Job::BrowseImage {
             generation,
@@ -1393,12 +1411,16 @@ fn run_home(account: &AccountSnap) -> Result<HomeData, JellyfinError> {
     let views: Vec<JellyfinItem> = client.user_views()?.into_iter().filter(is_video_library).collect();
     let resume = client.resume(40, None)?;
     let next_up = client.next_up(40, None, None, true)?;
+    // Only for ordering: a failure leaves the row as it is
+    // (home_page.dart:114-116).
+    let recently_played = client.recently_played(150).unwrap_or_default();
     let mut latest = Vec::new();
-    for view in views.iter().take(3) {
+    // Every video view gets a Latest row (home_page.dart:58 — no cap).
+    for view in views.iter() {
         let items = client.latest(&view.id, 100, false).unwrap_or_default();
         latest.push((view.id.clone(), view.name.clone(), items));
     }
-    Ok(HomeData { views, resume, next_up, latest })
+    Ok(HomeData { views, resume, next_up, recently_played, latest })
 }
 
 fn run_details(account: &AccountSnap, item_id: &str) -> Result<DetailsData, JellyfinError> {
@@ -1648,6 +1670,15 @@ fn run_job(job: Job, out: &JobOut) {
         } => {
             let result = run_adjacent(&account, &item_id);
             let _ = out.browse_tx.send(BrowseEvent::Adjacent { generation, result });
+        }
+        Job::BrowseLibrary {
+            generation,
+            account,
+            query,
+        } => {
+            let client = browse_client(&account);
+            let result = client.items(&query);
+            let _ = out.browse_tx.send(BrowseEvent::Library { generation, result });
         }
         Job::BrowseImage { generation, url } => {
             let result = fetch_image(&url);

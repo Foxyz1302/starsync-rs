@@ -679,9 +679,19 @@ mod tests {
     /// pattern) when ffmpeg or the sw backend is unavailable.
     #[test]
     fn live_accessors_on_generated_hls() {
+        // Flake history: under machine load (parallel test threads +
+        // another build) the fixed 8 s readiness deadline expired
+        // before mpv finished opening the generated playlist — the
+        // ffmpeg generation above the deadline was never the slow
+        // part, the engine open was. Two bounds instead of a blind
+        // raise: the deadlines scale by the measured pace of this
+        // process's own ffmpeg generation (unloaded ≈ factor 1, so
+        // the original 8 s/4 s), and a readiness miss retries the
+        // open exactly once. Formula asserts never retry.
         let dir = std::env::temp_dir().join(format!("mpv-session-live-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let playlist = dir.join("stream.m3u8");
+        let gen_start = Instant::now();
         let status = std::process::Command::new("ffmpeg")
             .args([
                 "-y",
@@ -702,58 +712,85 @@ mod tests {
             eprintln!("skipping: ffmpeg unavailable or HLS generation failed");
             return;
         }
-        let waker: Waker = Arc::new(|| {});
-        let mut session = match Session::open_sw(
-            playlist.to_string_lossy().into_owned(),
-            Vec::new(),
-            (64, 64),
-            waker,
-            SessionOptions::silent().with_live(true),
-        ) {
-            Ok(session) => session,
-            Err(e) => {
-                eprintln!("skipping: sw backend unavailable: {e}");
-                return;
+        let pace = gen_start.elapsed().as_secs_f64().clamp(1.0, 4.0);
+        let ready_secs = Duration::from_secs_f64(8.0 * pace);
+        let reopen_secs = Duration::from_secs_f64(4.0 * pace);
+
+        // One open+ready+assert pass. `Err` = readiness miss (the
+        // retryable kind); a missing sw backend is a skip, not a miss.
+        enum Attempt {
+            Ready,
+            Miss(String),
+            Skip,
+        }
+        let attempt = |playlist: &std::path::Path| -> Attempt {
+            let waker: Waker = Arc::new(|| {});
+            let mut session = match Session::open_sw(
+                playlist.to_string_lossy().into_owned(),
+                Vec::new(),
+                (64, 64),
+                waker,
+                SessionOptions::silent().with_live(true),
+            ) {
+                Ok(session) => session,
+                Err(e) => {
+                    eprintln!("skipping: sw backend unavailable: {e}");
+                    return Attempt::Skip;
+                }
+            };
+            // Poll until the media is in and the live reads settle.
+            let deadline = Instant::now() + ready_secs;
+            let mut start = None;
+            while Instant::now() < deadline {
+                session.poll();
+                start = session.stream_start();
+                if start.is_some() && session.position().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
-        };
-        // Poll until the media is in and the live reads settle.
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let mut start = None;
-        while Instant::now() < deadline {
-            session.poll();
-            start = session.stream_start();
-            if start.is_some() && session.position().is_some() {
-                break;
+            let start = match start {
+                Some(start) if start > 7000.0 && session.position().is_some() => start,
+                other => {
+                    return Attempt::Miss(format!(
+                        "demuxer-start-time must read back near the 7200 offset, got {other:?} position={:?} (error: {:?})",
+                        session.position(),
+                        session.take_error()
+                    ));
+                }
+            };
+            // Stream-time reads are the pure formulas over the raw ones.
+            let pos = session.position().expect("position");
+            assert_eq!(session.stream_position(), Some(stream_position(pos, start)));
+            if let Some(dur) = session.duration() {
+                assert_eq!(session.stream_edge(), Some(stream_edge(dur, start)));
+                assert!(session.stream_edge().unwrap() >= session.stream_position().unwrap());
             }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let start = match start {
-            Some(start) if start > 7000.0 => start,
-            other => panic!(
-                "demuxer-start-time must read back near the 7200 offset, got {other:?} (error: {:?})",
-                session.take_error()
-            ),
+            // Cache ranges read back quantized (250 ms steps), when mpv
+            // names any this early.
+            for &(s, e) in &session.cached_ranges().ranges {
+                assert!(e > s, "range {s}..{e}");
+                assert_eq!((s * 4.0).fract(), 0.0, "start {s} on a 250 ms step");
+                assert_eq!((e * 4.0).fract(), 0.0, "end {e} on a 250 ms step");
+            }
+            // The live reopen reloads the same source in-session.
+            assert!(session.reopen_live(1), "reopen_live on a loaded playlist");
+            let deadline = Instant::now() + reopen_secs;
+            while Instant::now() < deadline && session.stream_start().is_none() {
+                session.poll();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Attempt::Ready
         };
-        // Stream-time reads are the pure formulas over the raw ones.
-        let pos = session.position().expect("position");
-        assert_eq!(session.stream_position(), Some(stream_position(pos, start)));
-        if let Some(dur) = session.duration() {
-            assert_eq!(session.stream_edge(), Some(stream_edge(dur, start)));
-            assert!(session.stream_edge().unwrap() >= session.stream_position().unwrap());
-        }
-        // Cache ranges read back quantized (250 ms steps), when mpv
-        // names any this early.
-        for &(s, e) in &session.cached_ranges().ranges {
-            assert!(e > s, "range {s}..{e}");
-            assert_eq!((s * 4.0).fract(), 0.0, "start {s} on a 250 ms step");
-            assert_eq!((e * 4.0).fract(), 0.0, "end {e} on a 250 ms step");
-        }
-        // The live reopen reloads the same source in-session.
-        assert!(session.reopen_live(1), "reopen_live on a loaded playlist");
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline && session.stream_start().is_none() {
-            session.poll();
-            std::thread::sleep(Duration::from_millis(50));
+
+        match attempt(&playlist) {
+            Attempt::Ready | Attempt::Skip => {}
+            Attempt::Miss(first) => match attempt(&playlist) {
+                Attempt::Ready | Attempt::Skip => {}
+                Attempt::Miss(second) => {
+                    panic!("live accessors never became ready (pace {pace:.2}): first: {first}; second: {second}")
+                }
+            },
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

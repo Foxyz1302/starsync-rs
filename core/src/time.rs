@@ -167,6 +167,29 @@ pub fn parse_iso8601_utc_ms(text: &str) -> Option<i64> {
     parse_iso8601_utc_us(text).map(|us| us.div_euclid(1_000))
 }
 
+/// Formats epoch milliseconds as a UTC ISO-8601 stamp
+/// (`YYYY-MM-DDTHH:MM:SS.mmmZ`, Dart's `toIso8601String` shape for a
+/// UTC DateTime). The inverse of [`parse_iso8601_utc_ms`] at ms
+/// precision (civil-from-days, Hinnant's algorithm).
+pub fn format_iso8601_utc_ms(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    let rem = ms.rem_euclid(86_400_000);
+    let (hour, rem) = (rem.div_euclid(3_600_000), rem.rem_euclid(3_600_000));
+    let (minute, rem) = (rem.div_euclid(60_000), rem.rem_euclid(60_000));
+    let (second, millis) = (rem.div_euclid(1_000), rem.rem_euclid(1_000));
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
 /// Reads exactly `count` ASCII digits at `*pos`.
 fn parse_digits(bytes: &[u8], pos: &mut usize, count: usize) -> Option<i64> {
     if *pos + count > bytes.len() {
@@ -242,6 +265,17 @@ mod tests {
     //            tzinfo=utc) - epoch) -> 1797449444933985 µs
     //   dart:   DateTime.tryParse(...).microsecondsSinceEpoch
     //           == 1797449444933985
+    #[test]
+    fn format_round_trips_parse() {
+        // Dart toIso8601String shape at ms precision.
+        assert_eq!(format_iso8601_utc_ms(1_797_449_444_933), "2026-12-16T19:30:44.933Z");
+        assert_eq!(format_iso8601_utc_ms(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(format_iso8601_utc_ms(-1), "1969-12-31T23:59:59.999Z");
+        for ms in [0, 1, 86_399_999, 86_400_000, 1_797_449_444_933, -86_400_001, 4_102_444_800_000] {
+            assert_eq!(parse_iso8601_utc_ms(&format_iso8601_utc_ms(ms)), Some(ms), "{ms}");
+        }
+    }
+
     #[test]
     fn wire_fixture_timestamp_from_state_json() {
         // fixtures/wire/state.json (and welcome.json): the captured

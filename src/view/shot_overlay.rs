@@ -12,6 +12,7 @@ use rune::tok::type_;
 
 use crate::state::State;
 use crate::state::screenshots::{RectF, picture_rect};
+use crate::view::argb;
 use crate::view::icons::{glyphs, icon_text};
 
 fn key_cap(label: &str) -> El {
@@ -99,7 +100,7 @@ pub(crate) fn shot_overlay(s: &State, vw: f32, vh: f32) -> Option<El> {
     match (sel, crop) {
         (Some(sel), Some(crop)) => {
             let crop = crop;
-            let dim = Color::srgba(0x8C000000);
+            let dim = argb(0x8C000000);
             let parts: [(f32, f32, f32, f32); 4] = [
                 (0.0, 0.0, vw, sel.y.max(0.0)),
                 (0.0, sel.bottom(), vw, (vh - sel.bottom()).max(0.0)),
@@ -128,7 +129,7 @@ pub(crate) fn shot_overlay(s: &State, vw: f32, vh: f32) -> Option<El> {
                         .px(7.0)
                         .py(3.0)
                         .radius(6.0)
-                        .fill(Color::srgba(0xCC000000))
+                        .fill(argb(0xCC000000))
                         .a11y_hidden()
                         .child(
                             text(format!("{} × {}", crop.width, crop.height))
@@ -144,7 +145,7 @@ pub(crate) fn shot_overlay(s: &State, vw: f32, vh: f32) -> Option<El> {
                     .absolute(0.0, 0.0)
                     .w_full()
                     .h_full()
-                    .fill(Color::srgba(0x33000000))
+                    .fill(argb(0x33000000))
                     .a11y_hidden(),
             );
         }
@@ -163,7 +164,7 @@ pub(crate) fn shot_overlay(s: &State, vw: f32, vh: f32) -> Option<El> {
         .px(6.0)
         .py(4.0)
         .radius(999.0)
-        .fill(Color::srgba(0x80000000))
+        .fill(argb(0x80000000))
         .border(0.5, Color::WHITE.alpha(0.12))
         .child(
             row().items_center().gap(10.0)

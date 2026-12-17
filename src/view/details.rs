@@ -10,7 +10,7 @@ use rune::{Color, El, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row, text}
 use starsync_core::jellyfin::ItemKind;
 use starsync_core::library::LocalKind;
 
-use crate::state::library::{DetailsState, format_runtime_secs, time_left};
+use crate::state::library::{DetailsState, format_runtime_secs, progress_of, time_left};
 use crate::state::State;
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::primary;
@@ -74,14 +74,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         _ => verb.to_owned(),
     };
 
-    let mut content = col()
-        .key("details-scroll")
-        .w_full()
-        .min_h(0.0)
-        .grow(1.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .child(
-            col().w_full().padding(16.0).gap(12.0)
+    let mut head = col().w_full().padding(16.0).gap(12.0)
                 .child(text(d.item.name.clone()).key("details-title").font(TextStyle::new(20.0, 600.0)).color(t.text))
                 .child(text(meta).key("details-meta").font(type_::LABEL).color(t.text_secondary))
                 .child(
@@ -145,8 +138,72 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                                         .child(text(if subject_played { "Mark unwatched" } else { "Mark watched" }).font(type_::LABEL).color(t.text)),
                                 ),
                         ),
+                );
+    // Remove from Continue (item_actions.dart:100-105 — in Dart an
+    // icon button beside these, and in the ⋮ menu; here a labelled
+    // button under the row, the panel's established menu stand-in).
+    if s.details_in_continue() {
+        head = head.child(
+            el().key("details-remove-continue")
+                .role("button")
+                .label("Remove from Continue".to_owned())
+                .focusable(true)
+                .px(12.0)
+                .py(9.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State| s.remove_from_continue_details())
+                .child(
+                    row().gap(7.0).items_center()
+                        .child(icon_text(glyphs::CIRCLE_MINUS, 15.0, t.text))
+                        .child(text("Remove from Continue").font(type_::LABEL).color(t.text)),
                 ),
         );
+    }
+    // The series' playable episode ("S1E3 · Title", details_panel.dart:346-354).
+    if is_series {
+        if let Some(target_item) = &target {
+            let label = [target_item.episode_label().unwrap_or_default(), target_item.name.clone()]
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if !label.is_empty() {
+                head = head.child(
+                    text(label).key("details-playable-title")
+                        .w_full().wrap().max_lines(2)
+                        .font(TextStyle::new(14.0, 600.0))
+                        .color(t.text),
+                );
+            }
+        }
+    }
+    // Resume progress ("160 wide, 3 high + time left", details_panel.dart:355-362).
+    if let Some(target_item) = &target {
+        if let Some(left) = time_left(target_item) {
+            let progress = progress_of(target_item);
+            head = head.child(
+                row().key("details-resume").gap(8.0).items_center()
+                    .child(
+                        el().w(160.0).h(3.0).radius(1.5).fill(t.control_track).a11y_hidden()
+                            .child(
+                                el().w((160.0 * progress as f32).max(0.0)).h(3.0).radius(1.5)
+                                    .fill(prim)
+                                    .a11y_hidden(),
+                            ),
+                    )
+                    .child(text(left).key("details-time-left").font(type_::LABEL).color(t.text_secondary)),
+            );
+        }
+    }
+    let mut content = col()
+        .key("details-scroll")
+        .w_full()
+        .min_h(0.0)
+        .grow(1.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(head);
 
     if d.loading {
         content = content.child(

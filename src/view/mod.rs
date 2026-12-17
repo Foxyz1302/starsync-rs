@@ -58,6 +58,44 @@ pub(crate) fn primary(dark: bool) -> rune::Color {
     rune::tok::accent(1, dark)
 }
 
+/// A Flutter-style ARGB colour (`0xAARRGGBB` — Dart `Color(0x…)`,
+/// Material constants like `Colors.amber`) as a Rune colour: the
+/// bytes rotate into `Color::srgba`'s `0xRRGGBBAA` order. Sites
+/// written directly in RRGGBBAA (alpha last — the Minimal glass
+/// colours in session.rs/queue_panel.rs) stay `Color::srgba`.
+pub(crate) fn argb(v: u32) -> rune::Color {
+    rune::Color::srgba(((v & 0x00FF_FFFF) << 8) | (v >> 24))
+}
+
+#[cfg(test)]
+mod argb_tests {
+    use super::argb;
+
+    fn decoded(byte: u8) -> f32 {
+        rune::color::srgb_decode(f32::from(byte) / 255.0)
+    }
+
+    #[test]
+    fn argb_rotates_alpha_first_literals() {
+        // Material amber, opaque.
+        let c = argb(0xFFFFC107);
+        assert!((c.a - 1.0).abs() < 1e-6, "alpha: {}", c.a);
+        assert!((c.r - decoded(0xFF)).abs() < 1e-6);
+        assert!((c.g - decoded(0xC1)).abs() < 1e-6);
+        assert!((c.b - decoded(0x07)).abs() < 1e-6);
+        // Black at 80%.
+        let c = argb(0xCC000000);
+        assert!((c.a - 0.8).abs() < 1e-6, "alpha: {}", c.a);
+        assert!(c.r.abs() < 1e-6 && c.g.abs() < 1e-6 && c.b.abs() < 1e-6);
+        // White at 12% (0x1F/0xFF).
+        let c = argb(0x1FFFFFFF);
+        assert!((c.a - 31.0 / 255.0).abs() < 1e-6, "alpha: {}", c.a);
+        assert!((c.r - 1.0).abs() < 1e-6 && (c.g - 1.0).abs() < 1e-6 && (c.b - 1.0).abs() < 1e-6);
+        // And the helper agrees with the hand-rotated srgba form.
+        assert_eq!(argb(0xCC0E0E12), rune::Color::srgba(0x0E0E12CC));
+    }
+}
+
 /// Strip compact breakpoint (party_strip.dart:41 `stripCompactBelow`).
 pub(crate) const STRIP_COMPACT_BELOW: f32 = 1100.0;
 
@@ -117,7 +155,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // The mini's snap area (Dart `_playerLayer(area)`): the tab body
     // minus the chat dock only while chat is actually open. The
     // details dock does not reserve — the mini overlays it.
-    let body_w = (win_w - if s.chat_open && s.sync.is_some() { 300.0 } else { 0.0 }).max(1.0);
+    let body_w = (win_w - if s.chat_open && s.sync.is_some() { chat::CHAT_PANEL_WIDTH } else { 0.0 }).max(1.0);
     let body_h = (win_h - 60.0).max(1.0);
     // Fade-through approximation: 360 ms fade + 0.985 scale, keyed by
     // what the body shows (motion.dart:20-54; two-phase dead-time not
@@ -174,7 +212,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     if s.chat_open && s.sync.is_some() {
-        body_row = body_row.child(chat::chat_panel(s, &t));
+        body_row = body_row.child(chat::chat_panel(s, &t, dark));
     }
     // The floating mini player (Dart's `_playerLayer`): absolute over
     // the whole body row — outside the tab body's fade-through

@@ -154,6 +154,9 @@ pub struct AccountsStore {
     device_id: String,
     default_server_id: Option<String>,
     accounts: Vec<JellyfinAccount>,
+    /// Continue-row dismissals per server: continueKey → dismissed-at
+    /// epoch ms (accounts.dart `dismissed:` values, newest 200 kept).
+    dismissed: std::collections::HashMap<String, std::collections::HashMap<String, i64>>,
 }
 
 impl std::fmt::Debug for AccountsStore {
@@ -182,6 +185,7 @@ impl AccountsStore {
             device_id: String::new(),
             default_server_id: None,
             accounts: Vec::new(),
+            dismissed: std::collections::HashMap::new(),
         }
     }
 
@@ -205,6 +209,22 @@ impl AccountsStore {
                         if let Some(account) = JellyfinAccount::from_json_value(entry) {
                             if store.accounts.iter().all(|a| a.server_id != account.server_id) {
                                 store.accounts.push(account);
+                            }
+                        }
+                    }
+                }
+                // Dismissals (accounts.dart continueDismissed reads):
+                // string keys with integer ms values only; anything
+                // else is skipped, a bad shape reads as empty.
+                if let Some(Value::Object(by_server)) = map.get("dismissed") {
+                    for (server_id, entries) in by_server {
+                        if let Value::Object(entries) = entries {
+                            let map_for_server: std::collections::HashMap<String, i64> = entries
+                                .iter()
+                                .filter_map(|(k, v)| v.as_i64().map(|ms| (k.clone(), ms)))
+                                .collect();
+                            if !map_for_server.is_empty() {
+                                store.dismissed.insert(server_id.clone(), map_for_server);
                             }
                         }
                     }
@@ -348,6 +368,27 @@ impl AccountsStore {
         }
     }
 
+    /// Continue-row entries removed by hand on [server_id]
+    /// (key → when, epoch ms) — accounts.dart `continueDismissed`.
+    pub fn continue_dismissed(&self, server_id: &str) -> std::collections::HashMap<String, i64> {
+        self.dismissed.get(server_id).cloned().unwrap_or_default()
+    }
+
+    /// Keeps [key] out of the Continue row on [server_id] until it is
+    /// played after [at_ms]. The newest 200 are kept
+    /// (accounts.dart `dismissContinue`).
+    pub fn dismiss_continue(&mut self, server_id: &str, key: &str, at_ms: i64) {
+        let entries = self.dismissed.entry(server_id.to_owned()).or_default();
+        entries.insert(key.to_owned(), at_ms);
+        if entries.len() > 200 {
+            let mut all: Vec<(String, i64)> = entries.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            all.sort_by(|a, b| b.1.cmp(&a.1));
+            all.truncate(200);
+            *entries = all.into_iter().collect();
+        }
+        self.persist();
+    }
+
     /// Forget an account locally (sign-out's storage half).
     pub fn remove(&mut self, server_id: &str) {
         self.accounts.retain(|a| a.server_id != server_id);
@@ -373,6 +414,17 @@ impl AccountsStore {
             "accounts".into(),
             Value::Array(self.accounts.iter().map(JellyfinAccount::to_json_value).collect()),
         );
+        if !self.dismissed.is_empty() {
+            let mut by_server = JsonMap::new();
+            for (server_id, entries) in &self.dismissed {
+                let mut obj = JsonMap::new();
+                for (key, ms) in entries {
+                    obj.insert(key.clone(), Value::Number((*ms).into()));
+                }
+                by_server.insert(server_id.clone(), Value::Object(obj));
+            }
+            map.insert("dismissed".into(), Value::Object(by_server));
+        }
         let body = serde_json::to_string(&Value::Object(map)).unwrap_or_default();
         write_atomic_0600(path, &body);
     }
@@ -565,6 +617,44 @@ mod tests {
         store.mark_expired("srv1");
         assert!(!store.own_jellyfin("srv1"));
         assert_eq!(store.linked_server_ids(), vec!["srv2"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dismissed_continue_round_trips_and_keeps_newest_200() {
+        // accounts.dart:497-524: per-server key -> ms, newest 200.
+        let dir = std::env::temp_dir().join(format!("starsync-jf-dismissed-{}", std::process::id()));
+        let path = dir.join("jellyfin-accounts.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = AccountsStore::load(path.clone());
+        store.dismiss_continue("srv1", "show-a", 1_000);
+        store.dismiss_continue("srv1", "show-b", 2_000);
+        store.dismiss_continue("srv2", "show-c", 3_000);
+        let got = store.continue_dismissed("srv1");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got["show-a"], 1_000);
+        assert!(store.continue_dismissed("nope").is_empty());
+
+        let reloaded = AccountsStore::load(path.clone());
+        assert_eq!(reloaded.continue_dismissed("srv1")["show-b"], 2_000);
+        assert_eq!(reloaded.continue_dismissed("srv2")["show-c"], 3_000);
+
+        // Cap: newest 200 per server survive.
+        let mut capped = AccountsStore::ephemeral();
+        for n in 0..205 {
+            capped.dismiss_continue("srv", &format!("k{n}"), n);
+        }
+        let kept = capped.continue_dismissed("srv");
+        assert_eq!(kept.len(), 200);
+        assert!(!kept.contains_key("k0") && !kept.contains_key("k4"), "oldest dropped");
+        assert_eq!(kept["k204"], 204);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "dismissed rides the 0600 accounts file");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

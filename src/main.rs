@@ -734,6 +734,15 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.close_chat();
             return true;
         }
+        // Library browser back (browser.dart `_onKey`): Esc goes back
+        // a page when nothing above claimed it.
+        if s.tab == state::ShellTab::Library
+            && s.library_source == state::LibrarySource::Jellyfin
+            && s.player_mode() != state::PlayerMode::Full
+            && s.browse_back()
+        {
+            return true;
+        }
         if s.fullscreen {
             s.exit_fullscreen();
             return true;
@@ -749,6 +758,19 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             }
             state::PlayerMode::None => false,
         };
+    }
+    // Library browser back keys (browser.dart:180-184): Backspace,
+    // Alt+Left, browser Back. Text fields returned above already.
+    if matches!(key.key, rune::Key::Backspace | rune::Key::BrowserBack)
+        || (key.mods.alt && matches!(key.key, rune::Key::Left))
+    {
+        if s.tab == state::ShellTab::Library
+            && s.library_source == state::LibrarySource::Jellyfin
+            && s.player_mode() != state::PlayerMode::Full
+            && s.browse_back()
+        {
+            return true;
+        }
     }
     if !s.in_session() {
         return false;
@@ -878,6 +900,96 @@ fn scene_library_demo(s: &mut State) {
 fn scene_details_demo(s: &mut State) {
     scene_library_demo(s);
     s.open_details("demo-server", "ep1");
+}
+
+/// Demo seed for `--scene library-browse`: the library demo with the
+/// Shows browse page open (fake pool, newest-first as Show all).
+fn scene_library_browse(s: &mut State) {
+    scene_library_demo(s);
+    if let Some(fake) = &s.library_fake {
+        if let Some(view) = fake.home.views.first().cloned() {
+            s.open_top_library(view, Some("added"));
+        }
+    }
+}
+
+/// Demo seed for `--scene chat-activity`: a welcomed demo room with
+/// the chat panel open and Activity on — joins, a chat line, BRB and
+/// a pause interleaved in the merged log (demo data, layout only).
+fn scene_chat_activity(s: &mut State) {
+    use starsync_core::{ChatNotice, FeedMessage, Member, ServerMsg, StateBroadcast, WelcomeMessage};
+    let waker: rune::Waker = std::sync::Arc::new(|| {});
+    let mut side = SyncSide {
+        link: Box::new(sync::link::FakeLink::new()),
+        conn: Connection::with_seed(
+            ConnectParams {
+                host: "127.0.0.1".to_owned(),
+                port: 18083,
+                secret: "pw".to_owned(),
+                name: "Rune".to_owned(),
+            },
+            IdentityStore::ephemeral(),
+            3,
+        ),
+        coord: sync::coordinator::Coordinator::new(),
+        waker: waker.clone(),
+        audio: false,
+        opener: Box::new(crate::media::YtDlpResolver::new(waker.clone())),
+        jellyfin: None,
+    };
+    side.conn.begin(0);
+    let welcome = ServerMsg::Welcome(WelcomeMessage {
+        token: "tok".to_owned(),
+        member_id: "m1".to_owned(),
+        instance: "boot".to_owned(),
+        ..WelcomeMessage::default()
+    });
+    side.conn.on_event(&sync::link::LinkEvent::Frame(welcome.clone()), 10);
+    let mut sink = DemoSink::default();
+    side.coord.on_server_msg(&welcome, 10, &mut sink);
+    let member = |id: &str, name: &str, host: bool| Member {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        presence: "in".to_owned(),
+        host,
+        ..Member::default()
+    };
+    let state = StateBroadcast {
+        event_id: 1,
+        transport: "paused".to_owned(),
+        members: vec![member("m1", "Me", true), member("m2", "Bob", false), member("m3", "Ann", false)],
+        ..StateBroadcast::default()
+    };
+    side.coord.on_server_msg(&ServerMsg::State(state), 10, &mut sink);
+    let base = 1_797_449_400_000i64; // 2026-12-16T19:30:00Z-ish
+    let feed = |seq: i64, actor: &str, actor_id: &str, action: &str, target: Option<&str>, at: i64| {
+        ServerMsg::Feed(FeedMessage {
+            seq,
+            actor: actor.to_owned(),
+            actor_id: Some(actor_id.to_owned()),
+            action: action.to_owned(),
+            target: target.map(str::to_owned),
+            at: starsync_core::format_iso8601_utc_ms(at),
+            ..FeedMessage::default()
+        })
+    };
+    side.coord.on_server_msg(&feed(1, "Ann", "m3", "join", None, base), base, &mut sink);
+    side.coord.on_server_msg(
+        &ServerMsg::Chat(ChatNotice {
+            text: "ready when you are".to_owned(),
+            from: "Bob".to_owned(),
+            from_id: "m2".to_owned(),
+            ..ChatNotice::default()
+        }),
+        base + 60_000,
+        &mut sink,
+    );
+    side.coord.on_server_msg(&feed(2, "Bob", "m2", "brb", None, base + 120_000), base + 120_000, &mut sink);
+    side.coord.on_server_msg(&feed(3, "Ann", "m3", "queue-add", Some("Ep 07"), base + 180_000), base + 180_000, &mut sink);
+    side.coord.on_server_msg(&feed(4, "server", "server", "resume", None, base + 240_000), base + 240_000, &mut sink);
+    s.sync = Some(side);
+    s.chat_open = true;
+    s.show_activity = true;
 }
 
 /// Demo seed for headless `--scene files-demo` snaps ONLY: a
@@ -1423,6 +1535,8 @@ fn main() {
             ("shot-overlay", scene_shot_overlay),
             ("mini-player", scene_mini_player),
             ("person-popover", scene_person_popover),
+            ("chat-activity", scene_chat_activity),
+            ("library-browse", scene_library_browse),
         ],
         ..AppSpec::new("Starsync", (1280.0, 720.0), State::default, view::view)
     })
@@ -1969,6 +2083,65 @@ mod tests {
     }
 
     #[test]
+    fn chat_panel_merges_activity_behind_the_toggle_at_340() {
+        use starsync_core::{ChatNotice, FeedMessage, ServerMsg};
+        let mut rt = online_runtime(&RecordingLink::default());
+        // Empty state first (Dart: "No messages yet" with activity off).
+        tap(&mut rt, "strip-chat");
+        assert!(rt.find("chat-empty").is_some(), "empty state mounted");
+        let rect = element_rect(&rt, "chat-panel").expect("panel rect");
+        assert!((rect[2] - 340.0).abs() < 1.0, "panel is ChatPanel.width 340: {rect:?}");
+
+        // Feed + chat + feed, merged in arrival order.
+        let mut sink = sync::coordinator::FakePlayer::default();
+        let coord = &mut rt.state.sync.as_mut().unwrap().coord;
+        let feed = |seq: i64, action: &str| {
+            ServerMsg::Feed(FeedMessage {
+                seq,
+                actor: "Bob".to_owned(),
+                actor_id: Some("m2".to_owned()),
+                action: action.to_owned(),
+                ..FeedMessage::default()
+            })
+        };
+        coord.on_server_msg(&feed(1, "join"), 1_700_000_000_000, &mut sink);
+        coord.on_server_msg(
+            &ServerMsg::Chat(ChatNotice {
+                text: "hello room".to_owned(),
+                from: "Bob".to_owned(),
+                from_id: "m2".to_owned(),
+                ..ChatNotice::default()
+            }),
+            1_700_000_060_000,
+            &mut sink,
+        );
+        coord.on_server_msg(&feed(3, "pause"), 1_700_000_120_000, &mut sink);
+        frames(&mut rt, 6);
+        // The injection bypassed the link, so poll saw no change and
+        // the Runtime kept the old tree; close+reopen forces a rebuild
+        // (in the app these frames arrive through the link's drain).
+        tap(&mut rt, "strip-chat");
+        tap(&mut rt, "strip-chat");
+
+        // Activity off (default): only the chat row shows, as line 0.
+        assert!(!rt.state.show_activity, "activity defaults off");
+        assert_eq!(rt.state.sync.as_ref().unwrap().coord.feed_log().len(), 3, "merged log holds all three");
+        assert!(rt.find("chat-panel").is_some(), "panel still open");
+        let feed_keys: Vec<String> = rt.elements().iter().filter_map(|e| e.key.clone()).filter(|k| k.contains("feed") || k.contains("chat")).collect();
+        assert!(rt.find("feed-text-0").is_some(), "chat row mounted; keys: {feed_keys:?}");
+        assert!(rt.find("feed-avatar-0").is_some(), "chat avatar mounted");
+        assert!(rt.find("feed-icon-0").is_none(), "no activity rows while off");
+
+        // Toggle on: join/chat/pause interleave in arrival order.
+        tap(&mut rt, "chat-activity");
+        assert!(rt.state.show_activity);
+        assert!(rt.find("feed-icon-0").is_some(), "join activity row first");
+        assert!(rt.find("feed-avatar-1").is_some(), "chat row second");
+        assert!(rt.find("feed-icon-2").is_some(), "pause activity row third");
+        assert!(rt.find("chat-empty").is_none());
+    }
+
+    #[test]
     fn window_corners_square_when_maximized() {
         // runebooru pattern (tests.rs window_corners_fold_per_corner):
         // shell root radii [0;4] maximized/fullscreen/tiled vs the
@@ -2423,6 +2596,7 @@ mod tests {
             views: vec![view],
             resume: vec![ep.clone()],
             next_up: vec![],
+            recently_played: vec![ep.clone()],
             latest: vec![("view1".to_owned(), "Shows".to_owned(), vec![ep.clone(), movie])],
         };
         fake.details = crate::jellyfin::DetailsData {
@@ -2452,6 +2626,72 @@ mod tests {
         assert_eq!(state::library::card_title(&items[0], true), "Star Show");
         assert_eq!(state::library::card_subtitle(&items[0], false), "S2E9 · 12 min left");
         assert_eq!(state::library::format_runtime_secs(24.0 * 60.0), "24 min");
+    }
+
+    #[test]
+    fn library_chip_opens_browse_and_show_all_sorts_added() {
+        let mut fake = fake_library();
+        fake.browse = vec![jf_item("bm1", "Browse Show", "Series")];
+        let mut rt = library_runtime(fake);
+        // LibraryStrip chip (home_page.dart LibraryStrip).
+        assert!(rt.find("library-view1").is_some(), "strip chip mounted");
+        tap(&mut rt, "library-view1");
+        let page = rt.state.browse_page().expect("chip opened the library");
+        assert_eq!(page.folder.id, "view1");
+        assert_eq!(page.sort, state::library::LibrarySort::Name);
+        assert!(rt.find("library-count").is_some(), "count in the toolbar");
+        assert!(rt.find("jf-card-bm1").is_some(), "browse grid card mounted");
+        // Esc goes back (browser.dart key handling).
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.browse_page().is_none(), "Esc popped to Home");
+        // Show all opens the same library newest-first.
+        tap(&mut rt, "show-all-view1");
+        let page = rt.state.browse_page().expect("Show all opened the library");
+        assert_eq!(page.sort, state::library::LibrarySort::Added);
+        assert!(page.descending);
+    }
+
+    #[test]
+    fn details_show_playable_title_resume_line_and_remove() {
+        let mut rt = library_runtime(fake_library());
+        // Series details (via the episode card, as the docked-panel
+        // test opens it): playable title ("S2E9 · The Ninth") and the
+        // resume line under the buttons (details_panel.dart:346-362).
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 60);
+        assert!(rt.find("jf-details").is_some(), "panel mounted");
+        assert!(rt.find("details-playable-title").is_some(), "playable title mounted");
+        assert!(rt.find("details-resume").is_some(), "resume bar mounted");
+        assert!(rt.find("details-time-left").is_some(), "time-left mounted");
+        let target = rt.state.details_target().expect("playable episode");
+        assert_eq!(state::library::time_left(&target).as_deref(), Some("12 min left"));
+        // In Continue (its episode is the resume point): the remove
+        // button is offered and clears that resume point.
+        assert!(rt.state.details_in_continue());
+        assert!(rt.find("details-remove-continue").is_some(), "remove button mounted");
+        tap(&mut rt, "details-remove-continue");
+        assert_eq!(rt.state.jf_cleared_resume, vec!["ep9".to_owned()]);
+        assert!(rt.find("details-resume").is_none(), "resume line gone after clearing");
+    }
+
+    #[test]
+    fn hide_rereleases_toggle_filters_latest_row() {
+        let mut fake = fake_library();
+        // Added 2026, premiered 2020: a re-release (home_rows.dart).
+        let mut old = jf_item("old1", "Old Film", "Movie");
+        old.premiere_date_ms = Some(1_577_836_800_000);
+        old.date_created_ms = Some(1_767_225_600_000);
+        fake.home.latest[0].2.push(old);
+        let mut rt = library_runtime(fake);
+        assert!(rt.find("jf-card-movie1").is_some(), "normal latest card shown");
+        assert!(rt.find("jf-card-old1").is_none(), "re-release hidden by default");
+        tap(&mut rt, "hide-rereleases-view1");
+        assert!(rt.find("jf-card-old1").is_some(), "toggle off shows re-releases");
+        tap(&mut rt, "hide-rereleases-view1");
+        assert!(rt.find("jf-card-old1").is_none(), "toggle on hides them again");
     }
 
     fn element_rect(rt: &Runtime<State>, key: &str) -> Option<[f32; 4]> {
@@ -4607,8 +4847,9 @@ mod tests {
     /// Mini placement matrix vs Dart `_playerLayer`/`_cornerPos`
     /// (app_shell.dart): the mini snaps in the body-minus-chat area
     /// (margin 16) and overlays a docked details panel; only an
-    /// actually-open chat reserves its 300. A stored drag position
-    /// never freezes it against an old body width.
+    /// actually-open chat reserves its width (340 =
+    /// `ChatPanel.width`, the CHAT_PANEL_WIDTH constant). A stored
+    /// drag position never freezes it against an old body width.
     #[test]
     fn mini_positions_by_chat_and_details_matrix() {
         let right_edge = |rt: &Runtime<State>| {
@@ -4630,13 +4871,15 @@ mod tests {
         assert!(rt.find("details-dock").is_some(), "details docked at 1280");
         let edge = right_edge(&rt);
         assert!((edge - (1280.0 - 16.0)).abs() <= 2.0, "details docked: mini still at window corner, edge={edge}");
-        // Chat actually open: reserve 300.
+        // Chat actually open: reserve the panel width (340, the one
+        // CHAT_PANEL_WIDTH constant — Dart ChatPanel.width).
         rt.update(|s, _tx| s.toggle_chat());
         frames(&mut rt, 40);
         assert!(rt.find("chat-panel").is_some(), "chat panel open");
         let edge = right_edge(&rt);
+        let reserve = view::chat::CHAT_PANEL_WIDTH;
         assert!(
-            (edge - (1280.0 - 300.0 - 16.0)).abs() <= 2.0,
+            (edge - (1280.0 - reserve - 16.0)).abs() <= 2.0,
             "chat open: mini avoids the chat dock, edge={edge}"
         );
         // Chat closed again: back to the window corner.

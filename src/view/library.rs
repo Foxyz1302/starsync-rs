@@ -105,14 +105,14 @@ pub(crate) fn library_view(s: &State, dark: bool, win_w: f32) -> El {
         );
 
     root = match s.library_source {
-        LibrarySource::Jellyfin => root.child(jellyfin_body(s, &t, dark)),
+        LibrarySource::Jellyfin => root.child(jellyfin_body(s, &t, dark, win_w)),
         LibrarySource::Link => root.child(link_body(s, &t, dark)),
         LibrarySource::Files => root.child(files_body(s, &t, dark, win_w)),
     };
     root
 }
 
-fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool) -> El {
+fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
     let account_id = s.library_account_id();
     let has_account = account_id.is_some() || s.library_fake.is_some();
     let (server_label, expired) = match (&s.jellyfin_accounts, &account_id) {
@@ -201,6 +201,10 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool) -> El {
         return body;
     }
 
+    if s.browse_page().is_some() {
+        return body.child(browse_page_view(s, t, dark, win_w));
+    }
+
     if !has_account {
         body = body.child(
             col().key("library-empty")
@@ -270,6 +274,50 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool) -> El {
     let page = s.scroll_values("");
     let mut y = 0.0f32;
 
+    // LibraryStrip (home_page.dart:78-101): one ActionChip per video
+    // library above the rows; a click opens that library's browse
+    // page (Dart openTop — the chips navigate, they do not filter
+    // the rows; the Library header's ChoiceChips pop back to Home on
+    // a second click, which the strip's ActionChips do not).
+    if home.views.is_empty() {
+        rows = rows.child(
+            text("No video libraries on this server for your user.")
+                .key("library-no-libraries")
+                .font(type_::BODY)
+                .color(t.text_secondary),
+        );
+        y += 40.0;
+    } else {
+        let mut strip = row().key("library-strip").w_full().gap(8.0).flex_wrap();
+        for view in &home.views {
+            let glyph = match view.collection_type.as_deref() {
+                Some("movies") => glyphs::FILM,
+                Some("tvshows") => glyphs::TV,
+                Some("boxsets") => glyphs::LIBRARY,
+                Some("homevideos") => glyphs::VIDEO,
+                _ => glyphs::FOLDER,
+            };
+            let folder = view.clone();
+            strip = strip.child(
+                el().key(format!("library-{}", view.id))
+                    .role("button")
+                    .label(view.name.clone())
+                    .focusable(true)
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .fill(t.control_track)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut State| s.open_top_library(folder.clone(), None))
+                    .child(row().gap(6.0).items_center()
+                        .child(icon_text(glyph, 16.0, t.text_secondary))
+                        .child(text(view.name.clone()).font(type_::LABEL).color(t.text))),
+            );
+        }
+        rows = rows.child(strip).child(el().h(20.0).a11y_hidden());
+        y += 52.0;
+    }
+
     let continue_items = s.continue_items();
     if !continue_items.is_empty() {
         let total = lib_vis::row_block_total_h(true);
@@ -296,8 +344,8 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool) -> El {
         y += total;
     }
 
-    for (view_id, view_name, items) in home.latest.iter().take(3) {
-        let cards_list = crate::state::library::latest_cards(items);
+    for (view_id, view_name, items) in home.latest.iter() {
+        let cards_list = crate::state::library::latest_cards(items, s.settings.hide_re_releases);
         if cards_list.is_empty() {
             continue;
         }
@@ -319,8 +367,52 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool) -> El {
             if end < cards_list.len() {
                 cards = cards.child(el().w((cards_list.len() - end) as f32 * pitch - lib_vis::CARD_GAP).h(1.0).a11y_hidden());
             }
-            rows = rows
+            // Headline + trailing (home_page.dart:179-202): "Show all"
+            // opens the library newest-first; the ⋮ menu's checked
+            // "Hide re-releases in Latest" item is a toggle button
+            // here (pin popup_menu is a no-op on Linux — the same
+            // setting, its on-state shown by fill + check).
+            let hide = s.settings.hide_re_releases;
+            let view_item = home.views.iter().find(|v| &v.id == view_id).cloned();
+            let mut head = row().key(format!("row-latest-{view_id}-head")).w_full().items_center()
                 .child(headline(t, &format!("Latest in {view_name}"), &format!("row-latest-{view_id}-title")))
+                .child(el().grow(1.0).a11y_hidden());
+            if let Some(view_item) = view_item {
+                head = head.child(
+                    el().key(format!("show-all-{view_id}"))
+                        .role("button")
+                        .label("Show all".to_owned())
+                        .focusable(true)
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(8.0)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(move |s: &mut State| s.push_library(view_item.clone(), Some("added")))
+                        .child(text("Show all").font(type_::LABEL).color(primary(dark))),
+                );
+            }
+            head = head.child(
+                el().key(format!("hide-rereleases-{view_id}"))
+                    .role("button")
+                    .label("Hide re-releases in Latest".to_owned())
+                    .focusable(true)
+                    .a11y_selected(hide)
+                    .px(8.0)
+                    .py(4.0)
+                    .gap(5.0)
+                    .radius(8.0)
+                    .fill(if hide { primary(dark).alpha(0.22) } else { Color::TRANSPARENT })
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(|s: &mut State| {
+                        let on = !s.settings.hide_re_releases;
+                        s.settings.set_hide_re_releases(on);
+                    })
+                    .child(row().gap(5.0).items_center()
+                        .child(icon_text(glyphs::CHECK, 13.0, if hide { primary(dark) } else { t.text_secondary }))
+                        .child(text("Hide re-releases").font(TextStyle::new(11.0, 400.0)).color(if hide { primary(dark) } else { t.text_secondary }))),
+            );
+            rows = rows
+                .child(head)
                 .child(cards.w_full().min_w(0.0).scroll_x())
                 .child(el().h(16.0).a11y_hidden());
         } else {
@@ -338,6 +430,262 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool) -> El {
     // Bounded viewport (grow + min_h(0) chain — see settings.rs),
     // tracked for fetch/mount virtualization.
     body.child(rows.grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).on_scroll_offset(scroll_writer(s, "")))
+}
+
+/// Back button + breadcrumbs (browser.dart `_header`): the stack's
+/// labels from Home to the open page; a crumb pops back to it.
+fn browse_crumbs(s: &State, t: &tok::Theme) -> El {
+    let prim_ok = t.text_secondary;
+    let mut crumbs = row().key("library-crumbs").w_full().gap(2.0).items_center();
+    for (i, route) in s.browse_stack.iter().enumerate() {
+        let last = i + 1 == s.browse_stack.len();
+        if i > 0 {
+            crumbs = crumbs.child(icon_text(glyphs::CHEVRON_RIGHT, 14.0, prim_ok));
+        }
+        let label = route.label();
+        if last {
+            crumbs = crumbs.child(
+                text(label).key(format!("crumb-{i}"))
+                    .font(TextStyle::new(13.0, 600.0))
+                    .color(t.text),
+            );
+        } else {
+            crumbs = crumbs.child(
+                el().key(format!("crumb-{i}"))
+                    .role("button")
+                    .label(label.clone())
+                    .focusable(true)
+                    .px(4.0)
+                    .py(2.0)
+                    .radius(6.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut State| s.browse_pop_to(i))
+                    .child(text(label).font(TextStyle::new(13.0, 400.0)).color(prim_ok)),
+            );
+        }
+    }
+    row().key("library-back-row").w_full().gap(4.0).items_center().pb(8.0)
+        .child(
+            el().key("library-back")
+                .role("button")
+                .label("Back (Esc)".to_owned())
+                .focusable(true)
+                .px(7.0)
+                .py(5.0)
+                .radius(8.0)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State| {
+                    s.browse_back();
+                })
+                .child(icon_text(glyphs::ARROW_LEFT, 18.0, t.text)),
+        )
+        .child(crumbs)
+}
+
+/// One library page (library_page.dart): title + count, the sort
+/// button (press cycles — Dart's sort MenuAnchor has no pin popup on
+/// Linux, the server-cycle precedent), the direction/shuffle icon
+/// button, Unwatched/Favorites filter chips, then the card grid
+/// (100-item pages; skeleton cells for the unloaded tail; rows
+/// virtualized like the home rows).
+fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
+    use crate::state::library::{BrowseRoute, LibrarySort, card_block_h};
+    let prim = primary(dark);
+    let page = match s.browse_page() {
+        Some(p) => p.clone(),
+        None => return el().key("library-browse-empty").a11y_hidden(),
+    };
+    let _ = BrowseRoute::Home;
+    let thumb = page.folder.collection_type.as_deref() == Some("homevideos");
+    let server_id = s.home_server.clone().unwrap_or_else(|| s.library_account_id().unwrap_or_default());
+
+    let mut toolbar = row().key("library-toolbar").w_full().gap(8.0).items_center().flex_wrap()
+        .child(text(page.folder.name.clone()).key("library-title").font(TextStyle::new(20.0, 600.0)).color(t.text));
+    if let Some(total) = page.total {
+        toolbar = toolbar.child(
+            text(format!("{total} {}", if total == 1 { "item" } else { "items" }))
+                .key("library-count")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    toolbar = toolbar
+        .child(
+            el().key("library-sort")
+                .role("button")
+                .label(format!("Sort: {}", page.sort.label()))
+                .focusable(true)
+                .px(10.0)
+                .py(6.0)
+                .gap(6.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State| s.cycle_browse_sort())
+                .child(row().gap(6.0).items_center()
+                    .child(icon_text(glyphs::SORT, 15.0, t.text))
+                    .child(text(page.sort.label().to_owned()).font(type_::LABEL).color(t.text))),
+        );
+    let (dir_glyph, dir_label) = if page.sort == LibrarySort::Random {
+        (glyphs::SHUFFLE, "Shuffle again")
+    } else if page.descending {
+        (glyphs::ARROW_DOWN, "Descending")
+    } else {
+        (glyphs::ARROW_UP, "Ascending")
+    };
+    toolbar = toolbar
+        .child(
+            el().key("library-direction")
+                .role("button")
+                .label(dir_label.to_owned())
+                .focusable(true)
+                .px(8.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State| s.toggle_browse_direction())
+                .child(icon_text(dir_glyph, 16.0, t.text)),
+        )
+        .child(filter_chip(t, dark, "filter-unplayed", "Unwatched", page.unplayed, |s: &mut State| {
+            let on = !s.browse_page().map(|p| p.unplayed).unwrap_or(false);
+            s.set_browse_unplayed(on);
+        }))
+        .child(filter_chip(t, dark, "filter-favorites", "Favorites", page.favorites, |s: &mut State| {
+            let on = !s.browse_page().map(|p| p.favorites).unwrap_or(false);
+            s.set_browse_favorites(on);
+        }));
+
+    let mut body = col().key("library-browse").w_full().min_h(0.0).grow(1.0).px(20.0)
+        .child(browse_crumbs(s, t))
+        .child(toolbar)
+        .child(el().h(12.0).a11y_hidden());
+
+    if page.error.is_some() && page.items.is_empty() {
+        let error = page.error.clone().unwrap_or_default();
+        body = body.child(
+            row().key("browse-error").w_full().gap(8.0).items_center()
+                .child(icon_text(glyphs::CLOUD_OFF, 16.0, Color { r: 0.9, g: 0.4, b: 0.4, a: 1.0 }))
+                .child(text(error).key("browse-error-text").grow(1.0).min_w(0.0).truncate().font(type_::LABEL).color(t.text_secondary))
+                .child(
+                    el().key("browse-retry")
+                        .role("button")
+                        .label("Retry".to_owned())
+                        .focusable(true)
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(8.0)
+                        .fill(t.control_track)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut State| s.retry_browse_page())
+                        .child(text("Retry").font(type_::LABEL).color(prim)),
+                ),
+        );
+        return body;
+    }
+    if page.total == Some(0) {
+        return body.child(
+            col().key("browse-empty").w_full().grow(1.0).center()
+                .child(text("Nothing here").font(type_::BODY).color(t.text_secondary)),
+        );
+    }
+    if page.items.is_empty() && page.loading {
+        return body.child(
+            col().key("browse-loading").w_full().grow(1.0).center()
+                .child(text("Loading…").font(type_::BODY).color(t.text_secondary)),
+        );
+    }
+
+    // Card grid: columns fit the width like Dart's CardGridDelegate
+    // (fitColumns over the shape's min width); cards keep the fixed
+    // poster/thumb sizes of the home rows (the search grid's interim
+    // pattern). Rows virtualize on the tracked scroll cell; cells
+    // past the loaded edge are skeletons spanning the total count.
+    let dock = if s.details.is_some() && win_w >= 1000.0 { 400.0 } else { 0.0 };
+    let content_w = (win_w - 40.0 - dock).max(180.0);
+    let (card_w, card_h) = if thumb { (260.0f32, 146.0f32) } else { (150.0, 225.0) };
+    let cols = (((content_w + 12.0) / (card_w + 12.0)).floor() as i64).max(1) as usize;
+    let pitch = card_block_h(thumb) + 12.0;
+    let total = page.total.unwrap_or(page.items.len() as i64).max(0) as usize;
+    let shown_rows = total.div_ceil(cols.max(1));
+    let loaded_rows = page.items.len().div_ceil(cols.max(1));
+    let cell_key = format!("browse:{}", page.folder.id);
+    let cell = s.scroll_values(&cell_key);
+    let mut grid = col().key("browse-grid").w_full().gap(12.0);
+    let mut y = 0.0f32;
+    for r in 0..shown_rows.max(loaded_rows) {
+        if crate::state::library::block_intersects(y, pitch, cell[1], cell[3]) {
+            let mut line = row().key(format!("browse-row-{r}")).w_full().gap(12.0);
+            for c in 0..cols {
+                let idx = r * cols + c;
+                if idx < page.items.len() {
+                    let item = &page.items[idx];
+                    line = line.child(card_el(s, t, dark, item, item, None, thumb, &server_id));
+                } else if idx < total {
+                    line = line.child(
+                        col().key(format!("browse-skeleton-{}", idx)).w(card_w)
+                            .child(
+                                el().w(card_w).h(card_h).radius(8.0)
+                                    .fill(t.control_track.alpha(0.6))
+                                    .a11y_hidden(),
+                            )
+                            .child(el().h(crate::state::library::CARD_TEXT_H).a11y_hidden()),
+                    );
+                }
+            }
+            grid = grid.child(line);
+        } else {
+            grid = grid.child(el().key(format!("browse-row-spacer-{r}")).h(pitch).a11y_hidden());
+        }
+        y += pitch;
+    }
+    body = body.child(grid.grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).on_scroll_offset(scroll_writer(s, &cell_key)));
+    if let Some(error) = &page.error {
+        body = body.child(
+            row().key("browse-error-tail").w_full().gap(8.0).items_center().pt(8.0)
+                .child(icon_text(glyphs::CLOUD_OFF, 16.0, Color { r: 0.9, g: 0.4, b: 0.4, a: 1.0 }))
+                .child(text(error.clone()).grow(1.0).min_w(0.0).truncate().font(type_::LABEL).color(t.text_secondary))
+                .child(
+                    el().key("browse-retry-tail")
+                        .role("button")
+                        .label("Retry".to_owned())
+                        .focusable(true)
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(8.0)
+                        .fill(t.control_track)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut State| s.retry_browse_page())
+                        .child(text("Retry").font(type_::LABEL).color(prim)),
+                ),
+        );
+    }
+    body.child(el().h(24.0).a11y_hidden())
+}
+
+/// A toolbar FilterChip (Dart: label 12px, no checkmark; the files
+/// chips' fill marks the selected state).
+fn filter_chip(
+    t: &tok::Theme,
+    dark: bool,
+    key: &str,
+    label: &str,
+    selected: bool,
+    on_press: fn(&mut State),
+) -> El {
+    let prim = primary(dark);
+    el().key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .a11y_selected(selected)
+        .px(10.0)
+        .py(5.0)
+        .radius(16.0)
+        .fill(if selected { prim.alpha(0.25) } else { t.control_track })
+        .cursor(rune::Cursor::Pointer)
+        .on_press(on_press)
+        .child(text(label.to_owned()).font(TextStyle::new(12.0, 400.0)).color(if selected { prim } else { t.text_secondary }))
 }
 
 fn search_results(s: &State, t: &tok::Theme, dark: bool) -> El {
@@ -423,7 +771,7 @@ fn card_el(
     }
     let title = crate::state::library::card_title(display, thumb);
     let sub = subtitle.unwrap_or_else(|| crate::state::library::card_subtitle(item, false));
-    let item_id = item.id.clone();
+    let item_full = item.clone();
     let server = server_id.to_owned();
     col().key(format!("jf-card-{}", item.id))
         .role("button")
@@ -432,7 +780,9 @@ fn card_el(
         .a11y_selected(selected)
         .w(w)
         .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut State| s.open_details(&server, &item_id))
+        // Dart `activate`: selectable items select (details panel);
+        // seasons open their series; libraries/folders open.
+        .on_press(move |s: &mut State| s.activate_card_item(&server, &item_full))
         .child(poster)
         .child(
             // Dart MediaCard: both lines maxLines 1 + ellipsis

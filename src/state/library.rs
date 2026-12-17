@@ -52,11 +52,15 @@ pub(crate) struct LibraryFake {
     pub search: Vec<JellyfinItem>,
     pub details: DetailsData,
     pub episodes: Vec<JellyfinItem>,
+    /// Browse-page pool: the fake server's items for the folder
+    /// being browsed (shape/sort/filter/paging applied locally by
+    /// [`fake_browse_page`], mirroring the server's `items`).
+    pub browse: Vec<JellyfinItem>,
 }
 
 impl Default for HomeData {
     fn default() -> Self {
-        Self { views: Vec::new(), resume: Vec::new(), next_up: Vec::new(), latest: Vec::new() }
+        Self { views: Vec::new(), resume: Vec::new(), next_up: Vec::new(), recently_played: Vec::new(), latest: Vec::new() }
     }
 }
 
@@ -178,13 +182,16 @@ fn continue_key(item: &JellyfinItem) -> String {
 
 const CONTINUE_MAX_AGE_MS: i64 = 60 * 24 * 3600 * 1000;
 
-/// The Continue row merge (home_rows.dart mergeContinue, minus the
-/// dismissed map): one card per series, most recently played first;
-/// series untouched >60 days drop out unless nothing else is left.
+/// The Continue row merge (home_rows.dart mergeContinue): one card
+/// per series, most recently played first; series untouched >60 days
+/// drop out unless nothing else is left; a [dismissed] series
+/// (continueKey -> dismissed-at epoch ms) stays out until played
+/// again after that moment.
 pub(crate) fn merge_continue(
     resume: &[JellyfinItem],
     next_up: &[JellyfinItem],
     recently_played: &[JellyfinItem],
+    dismissed: &HashMap<String, i64>,
     now_ms: i64,
 ) -> Vec<JellyfinItem> {
     let later = |a: Option<i64>, b: Option<i64>| -> Option<i64> {
@@ -243,7 +250,15 @@ pub(crate) fn merge_continue(
             (None, Some(n)) => n.clone(),
             (None, None) => continue,
         };
-        cards.push((item, later(resumed_at, done), i));
+        let at = later(resumed_at, done);
+        // Dismissed: hidden until played again after the dismissal
+        // (home_rows.dart:72-73 — at == hiddenAt still hides).
+        if let Some(hidden_at) = dismissed.get(k) {
+            if at.is_none_or(|a| a <= *hidden_at) {
+                continue;
+            }
+        }
+        cards.push((item, at, i));
     }
     cards.sort_by(|a, b| match (a.1, b.1) {
         (None, None) => a.2.cmp(&b.2),
@@ -295,12 +310,13 @@ pub(crate) struct LatestCard {
 }
 
 /// "Latest in X" cards: episodes group one-per-series (home_rows.dart
-/// latestCards, re-releases hidden).
-pub(crate) fn latest_cards(items: &[JellyfinItem]) -> Vec<LatestCard> {
+/// latestCards); with [hide_re_releases] re-releases are left out first
+/// (the Settings toggle, home_page.dart:169-170).
+pub(crate) fn latest_cards(items: &[JellyfinItem], hide_re_releases: bool) -> Vec<LatestCard> {
     let mut groups: HashMap<String, Vec<JellyfinItem>> = HashMap::new();
     let mut out: Vec<String> = Vec::new(); // series id = group, "" prefix item index marker
     let mut singles: HashMap<usize, JellyfinItem> = HashMap::new();
-    for (idx, item) in items.iter().filter(|i| !is_re_release(i)).enumerate() {
+    for (idx, item) in items.iter().filter(|i| !hide_re_releases || !is_re_release(i)).enumerate() {
         if item.kind() == ItemKind::Episode {
             if let Some(sid) = &item.series_id {
                 let g = groups.entry(sid.clone()).or_default();
@@ -344,6 +360,235 @@ pub(crate) fn latest_cards(items: &[JellyfinItem]) -> Vec<LatestCard> {
         }
     }
     cards
+}
+
+// ---------------------------------------------------------------------
+// Browse pages (Dart library_page.dart + browse_scope.dart routes)
+
+/// The browse page's sort (library_page.dart `LibrarySort`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LibrarySort {
+    Name,
+    Added,
+    Premiere,
+    Rating,
+    Random,
+}
+
+impl LibrarySort {
+    pub(crate) const ALL: [LibrarySort; 5] =
+        [LibrarySort::Name, LibrarySort::Added, LibrarySort::Premiere, LibrarySort::Rating, LibrarySort::Random];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            LibrarySort::Name => "Name",
+            LibrarySort::Added => "Date added",
+            LibrarySort::Premiere => "Release date",
+            LibrarySort::Rating => "Rating",
+            LibrarySort::Random => "Random",
+        }
+    }
+
+    pub(crate) fn api_name(self) -> &'static str {
+        match self {
+            LibrarySort::Name => starsync_core::jellyfin::sort_by::SORT_NAME,
+            LibrarySort::Added => starsync_core::jellyfin::sort_by::DATE_CREATED,
+            LibrarySort::Premiere => starsync_core::jellyfin::sort_by::PREMIERE_DATE,
+            LibrarySort::Rating => starsync_core::jellyfin::sort_by::COMMUNITY_RATING,
+            LibrarySort::Random => starsync_core::jellyfin::sort_by::RANDOM,
+        }
+    }
+
+    /// Natural direction: newest / best first (library_page.dart:12-16).
+    pub(crate) fn natural_descending(self) -> bool {
+        !matches!(self, LibrarySort::Name | LibrarySort::Random)
+    }
+
+    /// Dart route names (`'added'` from Show all; null = by name).
+    pub(crate) fn from_route_name(name: Option<&str>) -> LibrarySort {
+        match name {
+            Some("added") => LibrarySort::Added,
+            Some("premiere") => LibrarySort::Premiere,
+            Some("rating") => LibrarySort::Rating,
+            Some("random") => LibrarySort::Random,
+            _ => LibrarySort::Name,
+        }
+    }
+}
+
+/// Item types and recursion for a library (library_page.dart
+/// `libraryShape`): movie/show/boxset libraries list flat; anything
+/// else is browsed folder by folder.
+pub(crate) fn library_shape(folder: &JellyfinItem) -> (Vec<String>, bool) {
+    match folder.collection_type.as_deref() {
+        Some("movies") => (vec![starsync_core::jellyfin::item_type::MOVIE.to_owned()], true),
+        Some("tvshows") => (vec![starsync_core::jellyfin::item_type::SERIES.to_owned()], true),
+        Some("boxsets") => (vec![starsync_core::jellyfin::item_type::BOX_SET.to_owned()], true),
+        _ => (Vec::new(), false),
+    }
+}
+
+/// One library page's load state (library_page.dart's state fields).
+#[derive(Debug, Clone)]
+pub(crate) struct BrowsePageState {
+    pub folder: JellyfinItem,
+    pub sort: LibrarySort,
+    pub descending: bool,
+    pub unplayed: bool,
+    pub favorites: bool,
+    pub items: Vec<JellyfinItem>,
+    pub total: Option<i64>,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Generation of the in-flight (or last) page request.
+    pub generation: u64,
+}
+
+impl BrowsePageState {
+    pub(crate) fn new(folder: JellyfinItem, sort: LibrarySort) -> Self {
+        Self {
+            folder,
+            sort,
+            descending: sort.natural_descending(),
+            unplayed: false,
+            favorites: false,
+            items: Vec::new(),
+            total: None,
+            loading: false,
+            error: None,
+            generation: 0,
+        }
+    }
+
+    /// Dart route key (`lib:<id>[:<sortName>]`, browse_scope.dart:39).
+    fn key(&self) -> String {
+        match self.sort {
+            LibrarySort::Name => format!("lib:{}", self.folder.id),
+            s => {
+                let name = match s {
+                    LibrarySort::Added => "added",
+                    LibrarySort::Premiere => "premiere",
+                    LibrarySort::Rating => "rating",
+                    LibrarySort::Random => "random",
+                    LibrarySort::Name => unreachable!(),
+                };
+                format!("lib:{}:{name}", self.folder.id)
+            }
+        }
+    }
+}
+
+/// One level of the library browser's back stack (browse_scope.dart).
+#[derive(Debug, Clone)]
+pub(crate) enum BrowseRoute {
+    Home,
+    Library(BrowsePageState),
+}
+
+impl BrowseRoute {
+    pub(crate) fn key(&self) -> String {
+        match self {
+            BrowseRoute::Home => "home".to_owned(),
+            BrowseRoute::Library(page) => page.key(),
+        }
+    }
+
+    pub(crate) fn label(&self) -> String {
+        match self {
+            BrowseRoute::Home => "Home".to_owned(),
+            BrowseRoute::Library(page) => page.folder.name.clone(),
+        }
+    }
+}
+
+pub(crate) const LIBRARY_PAGE_SIZE: i64 = 100;
+
+/// The server query for one browse page (library_page.dart `_query`).
+pub(crate) fn browse_query(page: &BrowsePageState, start_index: i64) -> starsync_core::ItemQuery {
+    let (types, recursive) = library_shape(&page.folder);
+    let mut sort_by: Vec<String> = Vec::new();
+    // Folders first when browsing a folder tree by name.
+    if !recursive && page.sort == LibrarySort::Name {
+        sort_by.push("IsFolder".to_owned());
+    }
+    sort_by.push(page.sort.api_name().to_owned());
+    if page.sort != LibrarySort::Name {
+        sort_by.push(starsync_core::jellyfin::sort_by::SORT_NAME.to_owned());
+    }
+    let mut filters = Vec::new();
+    if page.unplayed {
+        filters.push(starsync_core::jellyfin::filter::IS_UNPLAYED.to_owned());
+    }
+    if page.favorites {
+        filters.push(starsync_core::jellyfin::filter::IS_FAVORITE.to_owned());
+    }
+    starsync_core::ItemQuery {
+        parent_id: Some(page.folder.id.clone()),
+        include_item_types: types,
+        recursive,
+        sort_by,
+        descending: page.descending,
+        filters,
+        start_index,
+        limit: Some(LIBRARY_PAGE_SIZE),
+        ..starsync_core::ItemQuery::default()
+    }
+}
+
+/// The fake server's answer for a browse page (tests + `--snap`):
+/// shape filter, Unwatched/Favorites, the sort, then the page slice.
+/// Folder-tree parentage is the real server's job (items carry no
+/// parent id here), so the folder shape returns the pool as-is
+/// (folders-first by name); `IsUnplayed` on a series means
+/// "not fully played" server-side — the fake reads the item's own
+/// played flag. Both are fake-only simplifications.
+pub(crate) fn fake_browse_page(
+    pool: &[JellyfinItem],
+    page: &BrowsePageState,
+    start_index: i64,
+    limit: i64,
+) -> starsync_core::ItemPage {
+    let (types, _recursive) = library_shape(&page.folder);
+    let mut items: Vec<JellyfinItem> = pool
+        .iter()
+        .filter(|i| types.is_empty() || types.iter().any(|t| t == &i.item_type))
+        .filter(|i| !page.unplayed || !i.user_data.played)
+        .filter(|i| !page.favorites || i.user_data.is_favorite)
+        .cloned()
+        .collect();
+    let folders_first = types.is_empty() && page.sort == LibrarySort::Name;
+    let name_key = |i: &JellyfinItem| i.name.to_lowercase();
+    match page.sort {
+        LibrarySort::Name => items.sort_by(|a, b| {
+            let fa = folders_first && a.is_folder;
+            let fb = folders_first && b.is_folder;
+            fb.cmp(&fa).then_with(|| name_key(a).cmp(&name_key(b)))
+        }),
+        LibrarySort::Added => items.sort_by_key(|i| i.date_created_ms.unwrap_or(i64::MIN)),
+        LibrarySort::Premiere => items.sort_by_key(|i| i.premiere_date_ms.unwrap_or(i64::MIN)),
+        LibrarySort::Rating => {
+            items.sort_by(|a, b| a.community_rating.unwrap_or(-1.0).partial_cmp(&b.community_rating.unwrap_or(-1.0)).unwrap_or(std::cmp::Ordering::Equal))
+        }
+        LibrarySort::Random => {
+            // Stable per item (hash of id) so paging slices one order.
+            let h = |i: &JellyfinItem| {
+                let mut x: u64 = 0xcbf2_9ce4_8422_2325;
+                for b in i.id.bytes() {
+                    x ^= b as u64;
+                    x = x.wrapping_mul(0x100_0000_01b3);
+                }
+                x
+            };
+            items.sort_by_key(h);
+        }
+    }
+    if page.descending && page.sort != LibrarySort::Random {
+        items.reverse();
+    }
+    let total = items.len() as i64;
+    let start = (start_index.max(0) as usize).min(items.len());
+    let end = (start + (limit.max(0) as usize)).min(items.len());
+    starsync_core::ItemPage { items: items[start..end].to_vec(), total_record_count: total, start_index }
 }
 
 /// Queue one card's poster URL if unseen/uncached/not in flight.
@@ -489,6 +734,10 @@ impl State {
         self.home_error = None;
         self.search_results.clear();
         self.library_search_term = None;
+        // The open pages belong to the server left behind (Dart
+        // switchServer restores the new server's stack; browse
+        // locations are not persisted by this port yet).
+        self.browse_stack = vec![BrowseRoute::Home];
     }
 
     pub(crate) fn refresh_library(&mut self) {
@@ -496,6 +745,241 @@ impl State {
         self.home_server = None;
         self.home_error = None;
         self.home_loading = false;
+    }
+
+    // -- browse stack (browse_scope.dart) ------------------------------
+
+    /// The library page on top of the stack, if any.
+    pub(crate) fn browse_page(&self) -> Option<&BrowsePageState> {
+        match self.browse_stack.last() {
+            Some(BrowseRoute::Library(page)) => Some(page),
+            _ => None,
+        }
+    }
+
+    fn browse_page_mut(&mut self) -> Option<&mut BrowsePageState> {
+        match self.browse_stack.last_mut() {
+            Some(BrowseRoute::Library(page)) => Some(page),
+            _ => None,
+        }
+    }
+
+    /// Home, then [route] (browse_scope.dart `openTop`: library chips).
+    pub(crate) fn open_top_library(&mut self, folder: JellyfinItem, sort_name: Option<&str>) {
+        let sort = LibrarySort::from_route_name(sort_name);
+        self.browse_stack = vec![BrowseRoute::Home, BrowseRoute::Library(BrowsePageState::new(folder, sort))];
+    }
+
+    /// Push a library page unless it is already on top (`open`).
+    pub(crate) fn push_library(&mut self, folder: JellyfinItem, sort_name: Option<&str>) {
+        let sort = LibrarySort::from_route_name(sort_name);
+        let page = BrowsePageState::new(folder, sort);
+        if self.browse_stack.last().is_some_and(|r| r.key() == page.key()) {
+            return;
+        }
+        self.browse_stack.push(BrowseRoute::Library(page));
+    }
+
+    pub(crate) fn browse_back(&mut self) -> bool {
+        if self.browse_stack.len() <= 1 {
+            return false;
+        }
+        self.browse_stack.pop();
+        true
+    }
+
+    pub(crate) fn browse_pop_to(&mut self, index: usize) {
+        if index < self.browse_stack.len() {
+            self.browse_stack.truncate(index + 1);
+        }
+    }
+
+    /// Click/Enter on a card (browse_scope.dart `activate`): playable
+    /// items and series select (details panel); a season opens its
+    /// series' page — the details panel on the series here, its
+    /// seasons/episodes being the series page's body; libraries and
+    /// folders open as browse pages.
+    pub(crate) fn activate_card_item(&mut self, server_id: &str, item: &JellyfinItem) {
+        if is_selectable(item) {
+            self.open_details(server_id, &item.id);
+            return;
+        }
+        if item.kind() == ItemKind::Season {
+            match &item.series_id {
+                Some(sid) => self.open_details(server_id, sid),
+                None => self.open_details(server_id, &item.id),
+            }
+            return;
+        }
+        if item.is_folder || matches!(item.kind(), ItemKind::Folder | ItemKind::CollectionFolder) {
+            self.push_library(item.clone(), None);
+            return;
+        }
+        self.open_details(server_id, &item.id);
+    }
+
+    /// Restart the top page's paging from page 0 (sort/filter change).
+    fn browse_reload(&mut self) {
+        if let Some(page) = self.browse_page_mut() {
+            page.items.clear();
+            page.total = None;
+            page.error = None;
+            page.loading = false;
+        }
+        self.load_browse_page();
+    }
+
+    pub(crate) fn set_browse_sort(&mut self, sort: LibrarySort) {
+        if let Some(page) = self.browse_page_mut() {
+            page.sort = sort;
+            page.descending = sort.natural_descending();
+        } else {
+            return;
+        }
+        self.browse_reload();
+    }
+
+    /// The sort menu's stand-in (Dart's MenuAnchor popup has no pin
+    /// equivalent on Linux — `popup_menu` is a no-op here): press
+    /// cycles Name → Date added → Release date → Rating → Random.
+    pub(crate) fn cycle_browse_sort(&mut self) {
+        let next = match self.browse_page().map(|p| p.sort) {
+            Some(s) => {
+                let idx = LibrarySort::ALL.iter().position(|x| *x == s).unwrap_or(0);
+                LibrarySort::ALL[(idx + 1) % LibrarySort::ALL.len()]
+            }
+            None => return,
+        };
+        self.set_browse_sort(next);
+    }
+
+    /// Direction toggle; Random reshuffles (reloads) instead
+    /// (library_page.dart:212-228).
+    pub(crate) fn toggle_browse_direction(&mut self) {
+        if let Some(page) = self.browse_page_mut() {
+            if page.sort != LibrarySort::Random {
+                page.descending = !page.descending;
+            }
+        } else {
+            return;
+        }
+        self.browse_reload();
+    }
+
+    pub(crate) fn set_browse_unplayed(&mut self, on: bool) {
+        if let Some(page) = self.browse_page_mut() {
+            page.unplayed = on;
+        } else {
+            return;
+        }
+        self.browse_reload();
+    }
+
+    pub(crate) fn set_browse_favorites(&mut self, on: bool) {
+        if let Some(page) = self.browse_page_mut() {
+            page.favorites = on;
+        } else {
+            return;
+        }
+        self.browse_reload();
+    }
+
+    /// Load the next page of the top browse page (fake or worker).
+    fn load_browse_page(&mut self) {
+        let Some(page) = self.browse_page() else { return };
+        if page.loading {
+            return;
+        }
+        let start = page.items.len() as i64;
+        let folder = page.folder.clone();
+        let config = page.clone();
+        self.jf_browse_gen += 1;
+        let generation = self.jf_browse_gen;
+        if let Some(page) = self.browse_page_mut() {
+            page.loading = true;
+            page.error = None;
+            page.generation = generation;
+        }
+        if let Some(fake) = &self.library_fake {
+            let result = fake_browse_page(&fake.browse, &config, start, LIBRARY_PAGE_SIZE);
+            self.apply_browse_page(generation, Ok(result));
+            return;
+        }
+        let server_id = self
+            .home_server
+            .clone()
+            .or_else(|| self.library_account_id())
+            .unwrap_or_default();
+        let _ = folder;
+        if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(&server_id)) {
+            service.start_browse_library(generation, snap, browse_query(&config, start));
+        } else if let Some(page) = self.browse_page_mut() {
+            page.loading = false;
+        }
+    }
+
+    /// Append one landed page to the top browse page (generation
+    /// guard; Dart `_loadMore`'s total rule: an empty page before the
+    /// advertised end means the library shrank).
+    fn apply_browse_page(&mut self, generation: u64, result: Result<starsync_core::ItemPage, String>) {
+        let Some(page) = self.browse_page_mut() else { return };
+        if page.generation != generation {
+            return;
+        }
+        page.loading = false;
+        match result {
+            Ok(result) => {
+                let empty = result.items.is_empty();
+                page.items.extend(result.items);
+                page.total = Some(if empty { page.items.len() as i64 } else { result.total_record_count });
+            }
+            Err(e) => {
+                page.error = Some(e);
+            }
+        }
+    }
+
+    /// The error row's Retry (Dart LoadError): load the page again.
+    pub(crate) fn retry_browse_page(&mut self) {
+        if let Some(page) = self.browse_page_mut() {
+            page.error = None;
+            page.loading = false;
+        }
+        self.load_browse_page();
+    }
+
+    /// Per-poll browse work: first page on open, next page when the
+    /// tracked scroll viewport nears the loaded edge (Dart builds a
+    /// cell at `items.length - 40` to trigger the fetch).
+    pub(crate) fn poll_browse_page(&mut self) -> bool {
+        let Some(page) = self.browse_page() else { return false };
+        if page.loading || page.error.is_some() {
+            return false;
+        }
+        if page.items.is_empty() && page.total.is_none() {
+            self.load_browse_page();
+            return true;
+        }
+        let total = page.total.unwrap_or(0);
+        if total > 0 && page.items.len() as i64 >= total {
+            return false;
+        }
+        let thumb = page.folder.collection_type.as_deref() == Some("homevideos");
+        let cell = self.scroll_values(&format!("browse:{}", page.folder.id));
+        if cell[3] <= 0.0 {
+            return false;
+        }
+        let min_w = if thumb { 260.0 } else { 150.0 };
+        let cols = (((cell[2] + CARD_GAP) / (min_w + CARD_GAP)).floor() as i64).max(1) as usize;
+        let rows = page.items.len().div_ceil(cols.max(1));
+        let pitch = card_block_h(thumb) + CARD_GAP;
+        let content_h = rows as f32 * pitch;
+        let bottom = cell[1] + cell[3];
+        if bottom >= content_h - 2.0 * pitch {
+            self.load_browse_page();
+            return true;
+        }
+        false
     }
 
     pub(crate) fn submit_library_search(&mut self) {
@@ -597,6 +1081,11 @@ impl State {
             }
         }
         pool.extend(self.search_results.iter());
+        for route in &self.browse_stack {
+            if let BrowseRoute::Library(page) = route {
+                pool.extend(page.items.iter());
+            }
+        }
         pool.into_iter().find(|i| i.id == item_id).cloned()
     }
 
@@ -791,6 +1280,11 @@ impl State {
             }
         }
         self.search_results.iter_mut().for_each(&mut set);
+        for route in &mut self.browse_stack {
+            if let BrowseRoute::Library(page) = route {
+                page.items.iter_mut().for_each(&mut set);
+            }
+        }
         if let Some(d) = &mut self.details {
             set(&mut d.item);
             d.seasons.iter_mut().for_each(&mut set);
@@ -867,6 +1361,7 @@ impl State {
             && self.player_mode() != crate::state::PlayerMode::Full;
         if browsing {
             changed |= self.ensure_home();
+            changed |= self.poll_browse_page();
         }
         if let Some(service) = self.jellyfin_service.clone() {
             for event in service.poll_browse() {
@@ -989,6 +1484,11 @@ impl State {
                 }
                 true
             }
+            BrowseEvent::Library { generation, result } => {
+                let mapped = result.map_err(|e| short_error(&e.message));
+                self.apply_browse_page(generation, mapped);
+                true
+            }
             BrowseEvent::Adjacent { generation, result } => {
                 self.apply_adjacent_event(generation, result)
             }
@@ -1079,8 +1579,8 @@ impl State {
                 }
                 y += total;
             }
-            for (view_id, _, items) in home.latest.iter().take(3) {
-                let cards_list = latest_cards(items);
+            for (view_id, _, items) in home.latest.iter() {
+                let cards_list = latest_cards(items, self.settings.hide_re_releases);
                 if cards_list.is_empty() {
                     continue;
                 }
@@ -1106,6 +1606,25 @@ impl State {
             }
             for e in d.episodes.iter().take(12) {
                 consider_url(&snap, e, true, &mut seen, &self.images, &self.image_inflight, &mut wanted);
+            }
+        }
+        // Browse-page posters: rows intersecting the browse viewport
+        // (+overscan), like the home rows above.
+        if let Some(page) = self.browse_page() {
+            let thumb = page.folder.collection_type.as_deref() == Some("homevideos");
+            let cell = self.scroll_values(&format!("browse:{}", page.folder.id));
+            let min_w = if thumb { 260.0 } else { 150.0 };
+            let cols = if cell[2] > 0.0 {
+                (((cell[2] + CARD_GAP) / (min_w + CARD_GAP)).floor() as i64).max(1) as usize
+            } else {
+                4
+            };
+            let pitch = card_block_h(thumb) + CARD_GAP;
+            for (i, item) in page.items.iter().enumerate() {
+                let row_y = (i / cols.max(1)) as f32 * pitch;
+                if block_intersects(row_y, pitch, cell[1], cell[3]) {
+                    consider_url(&snap, item, thumb, &mut seen, &self.images, &self.image_inflight, &mut wanted);
+                }
             }
         }
         let mut changed = false;
@@ -1138,11 +1657,106 @@ impl State {
         Some(client.image_url(&ref_, Some(480), None, 90))
     }
 
-    /// Continue row items (merged) for the current home data.
+    /// Continue row items (merged) for the current home data,
+    /// with the server's dismissed map applied (home_page.dart:118-124).
     pub(crate) fn continue_items(&self) -> Vec<JellyfinItem> {
         let Some(home) = &self.home else { return Vec::new() };
         let now_ms = crate::sync::now_ms();
-        merge_continue(&home.resume, &home.next_up, &[], now_ms)
+        let dismissed = match (&self.jellyfin_accounts, &self.home_server) {
+            (Some(store), Some(server)) => lock_store(store).continue_dismissed(server),
+            _ => HashMap::new(),
+        };
+        merge_continue(&home.resume, &home.next_up, &home.recently_played, &dismissed, now_ms)
+    }
+
+    /// The details subject's Continue key (its show's, else its own).
+    fn details_subject_key(&self, item: &JellyfinItem) -> String {
+        continue_key(item)
+    }
+
+    /// Whether the details subject is in the Continue row or has a
+    /// resume point (item_actions.dart `inContinue`): the Remove
+    /// from Continue button's visibility rule.
+    pub(crate) fn details_in_continue(&self) -> bool {
+        let Some(d) = &self.details else { return false };
+        let subject = if d.item.kind() == ItemKind::Series {
+            d.item.clone()
+        } else if d.item.kind() == ItemKind::Episode {
+            self.details_target().unwrap_or_else(|| d.item.clone())
+        } else {
+            d.item.clone()
+        };
+        if is_playable(&subject) && subject.user_data.is_resumable() {
+            return true;
+        }
+        let key = self.details_subject_key(&subject);
+        self.continue_items().iter().any(|i| continue_key(i) == key)
+    }
+
+    /// Remove from Continue (browse_scope.dart `removeFromContinue`):
+    /// dismiss the subject's series on this server (persisted), clear
+    /// the resume position of its resumable items — its own, or the
+    /// resume list's for that series — off-thread, and clear them
+    /// locally so the row updates at once. The clear-resume call is
+    /// recorded in `jf_cleared_resume` (the test seam) and enqueued
+    /// through the report path (`ReportKind::ClearResume` →
+    /// `client.clear_resume_position`).
+    pub(crate) fn remove_from_continue_details(&mut self) {
+        let Some(d) = &self.details else { return };
+        let subject = if d.item.kind() == ItemKind::Series {
+            d.item.clone()
+        } else if d.item.kind() == ItemKind::Episode {
+            self.details_target().unwrap_or_else(|| d.item.clone())
+        } else {
+            d.item.clone()
+        };
+        let server_id = d.server_id.clone();
+        let key = continue_key(&subject);
+        let now_ms = crate::sync::now_ms();
+        if let Some(store) = &self.jellyfin_accounts {
+            lock_store(store).dismiss_continue(&server_id, &key, now_ms);
+        }
+        let mut resumable: Vec<String> = Vec::new();
+        if subject.user_data.is_resumable() {
+            resumable.push(subject.id.clone());
+        } else if let Some(home) = &self.home {
+            for r in &home.resume {
+                if continue_key(r) == key && r.user_data.is_resumable() {
+                    resumable.push(r.id.clone());
+                }
+            }
+        }
+        for id in &resumable {
+            self.jf_cleared_resume.push(id.clone());
+            if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(&server_id)) {
+                let report = starsync_core::PlaybackReport {
+                    item_id: id.clone(),
+                    ..Default::default()
+                };
+                service.enqueue_report(snap, crate::jellyfin::progress::ReportKind::ClearResume, report);
+            }
+        }
+        // Locally at once: the resume points are gone (Dart reloads
+        // the lists; the dismissed map hides the series either way).
+        let mut clear = |item: &mut JellyfinItem| {
+            if resumable.contains(&item.id) {
+                item.user_data.playback_position_ticks = 0;
+            }
+        };
+        if let Some(home) = &mut self.home {
+            home.resume.iter_mut().for_each(&mut clear);
+            home.next_up.iter_mut().for_each(&mut clear);
+            for (_, _, items) in &mut home.latest {
+                items.iter_mut().for_each(&mut clear);
+            }
+        }
+        if let Some(d) = &mut self.details {
+            clear(&mut d.item);
+            if let Some(n) = &mut d.next {
+                clear(n);
+            }
+            d.episodes.iter_mut().for_each(&mut clear);
+        }
     }
 }
 
@@ -1240,13 +1854,15 @@ pub(crate) fn demo_fake_library() -> LibraryFake {
             views: vec![view, movies_view],
             resume: vec![ep.clone()],
             next_up: vec![],
+            recently_played: vec![ep.clone()],
             latest: vec![
                 ("view1".to_owned(), "Shows".to_owned(), vec![ep.clone(), series.clone()]),
                 ("view2".to_owned(), "Movies".to_owned(), vec![movie]),
             ],
         },
-        details: DetailsData { item: series, seasons: vec![season], next: Some(ep.clone()) },
+        details: DetailsData { item: series.clone(), seasons: vec![season], next: Some(ep.clone()) },
         episodes: vec![ep, ep2],
+        browse: vec![series, item("series2", "Moon Harbor", "Series"), item("series3", "Paper Kings", "Series")],
         ..LibraryFake::default()
     }
 }
@@ -1299,5 +1915,275 @@ mod virtualization_tests {
         *cell.lock().unwrap() = [10.0, 20.0, 300.0, 400.0];
         assert_eq!(s.scroll_values("row-continue-cards"), [10.0, 20.0, 300.0, 400.0]);
         assert_eq!(s.scroll_values(""), [0.0; 4], "page cell untouched");
+    }
+}
+
+#[cfg(test)]
+mod browse_tests {
+    use super::*;
+
+    fn item(id: &str, name: &str, ty: &str) -> JellyfinItem {
+        let mut it = JellyfinItem::default();
+        it.id = id.to_owned();
+        it.name = name.to_owned();
+        it.item_type = ty.to_owned();
+        it
+    }
+
+    fn folder(id: &str, name: &str, collection: &str) -> JellyfinItem {
+        let mut it = item(id, name, "CollectionFolder");
+        it.collection_type = Some(collection.to_owned());
+        it.is_folder = true;
+        it
+    }
+
+    #[test]
+    fn library_shape_and_query_match_dart() {
+        // library_page.dart libraryShape + _query.
+        let movies = folder("v1", "Movies", "movies");
+        let (types, rec) = library_shape(&movies);
+        assert_eq!(types, vec!["Movie"]);
+        assert!(rec);
+        let tv = folder("v2", "Shows", "tvshows");
+        assert_eq!(library_shape(&tv), (vec!["Series".to_owned()], true));
+        let boxsets = folder("v3", "Boxes", "boxsets");
+        assert_eq!(library_shape(&boxsets), (vec!["BoxSet".to_owned()], true));
+        let home = folder("v4", "Home", "homevideos");
+        assert_eq!(library_shape(&home), (Vec::<String>::new(), false));
+
+        // Folder tree by name: IsFolder first, then SortName.
+        let mut page = BrowsePageState::new(home.clone(), LibrarySort::Name);
+        let q = browse_query(&page, 0);
+        assert_eq!(q.parent_id.as_deref(), Some("v4"));
+        assert_eq!(q.sort_by, vec!["IsFolder", "SortName"]);
+        assert!(!q.recursive && !q.descending);
+        assert_eq!((q.start_index, q.limit), (0, Some(100)));
+
+        // Recursive library, newest first + secondary name sort,
+        // filters, paging offset.
+        page.folder = movies.clone();
+        page.sort = LibrarySort::Added;
+        page.descending = true;
+        page.unplayed = true;
+        page.favorites = true;
+        let q = browse_query(&page, 100);
+        assert_eq!(q.sort_by, vec!["DateCreated", "SortName"]);
+        assert_eq!(q.filters, vec!["IsUnplayed", "IsFavorite"]);
+        assert!(q.recursive && q.descending);
+        assert_eq!(q.start_index, 100);
+    }
+
+    #[test]
+    fn fake_browse_pages_sort_filter_and_slice() {
+        let movies = folder("v1", "Movies", "movies");
+        let mut older = item("m2", "Beta", "Movie");
+        older.date_created_ms = Some(100);
+        let mut newer = item("m1", "Alpha", "Movie");
+        newer.date_created_ms = Some(200);
+        newer.user_data.is_favorite = true;
+        let mut watched = item("m3", "Gamma", "Movie");
+        watched.date_created_ms = Some(300);
+        watched.user_data.played = true;
+        let series = item("s1", "Show", "Series");
+        let pool = vec![older, newer, watched, series];
+
+        // Name asc (shape keeps Movies only).
+        let page = BrowsePageState::new(movies.clone(), LibrarySort::Name);
+        let got = fake_browse_page(&pool, &page, 0, 100);
+        assert_eq!(got.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["m1", "m2", "m3"]);
+        assert_eq!(got.total_record_count, 3);
+
+        // Date added desc (natural) flips to newest first.
+        let mut page = BrowsePageState::new(movies.clone(), LibrarySort::Added);
+        page.descending = true;
+        let got = fake_browse_page(&pool, &page, 0, 100);
+        assert_eq!(got.items[0].id, "m3");
+
+        // Unwatched + Favorites filters, then a 1-item page slice.
+        page.unplayed = true;
+        page.favorites = true;
+        let got = fake_browse_page(&pool, &page, 0, 100);
+        assert_eq!(got.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["m1"]);
+        page.favorites = false;
+        let got = fake_browse_page(&pool, &page, 1, 1);
+        assert_eq!(got.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["m2"]);
+        assert_eq!(got.start_index, 1);
+        assert_eq!(got.total_record_count, 2, "total counts the filtered set");
+
+        // Random is stable across pages (same order every slice).
+        let page = BrowsePageState::new(movies.clone(), LibrarySort::Random);
+        let a = fake_browse_page(&pool, &page, 0, 2);
+        let b = fake_browse_page(&pool, &page, 2, 2);
+        let c = fake_browse_page(&pool, &page, 0, 100);
+        let joined: Vec<_> = a.items.iter().chain(b.items.iter()).map(|i| i.id.clone()).collect();
+        assert_eq!(joined, c.items.iter().map(|i| i.id.clone()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn browse_stack_open_back_and_fake_paging() {
+        let movies = folder("v1", "Movies", "movies");
+        let mut pool: Vec<JellyfinItem> = Vec::new();
+        for n in 0..150 {
+            pool.push(item(&format!("m{n}"), &format!("Film {n:03}"), "Movie"));
+        }
+        let mut s = State::default();
+        s.library_fake = Some(Arc::new(LibraryFake { browse: pool, ..LibraryFake::default() }));
+        s.open_top_library(movies.clone(), Some("added"));
+        let page = s.browse_page().expect("library page on top");
+        assert_eq!(page.sort, LibrarySort::Added);
+        assert!(page.descending, "added opens newest-first (Show all)");
+
+        // First poll loads page 0 (100 items, total from the page).
+        assert!(s.poll_browse_page());
+        let page = s.browse_page().unwrap();
+        assert_eq!(page.items.len(), 100);
+        assert_eq!(page.total, Some(150));
+
+        // Near-bottom viewport loads page 1.
+        let cell = s.scroll_cell("browse:v1");
+        *cell.lock().unwrap() = [0.0, 100_000.0, 800.0, 600.0];
+        assert!(s.poll_browse_page());
+        assert_eq!(s.browse_page().unwrap().items.len(), 150);
+
+        // At the end: no more loads.
+        assert!(!s.poll_browse_page());
+
+        // Back pops to Home; a second back refuses.
+        assert!(s.browse_back());
+        assert!(s.browse_page().is_none());
+        assert!(!s.browse_back());
+
+        // Push dedupes the same route; pop_to truncates.
+        s.push_library(movies.clone(), None);
+        s.push_library(movies.clone(), None);
+        assert_eq!(s.browse_stack.len(), 2, "same library not pushed twice");
+        s.push_library(folder("v9", "Nested", "homevideos"), None);
+        assert_eq!(s.browse_stack.len(), 3);
+        s.browse_pop_to(0);
+        assert_eq!(s.browse_stack.len(), 1);
+        assert_eq!(s.browse_stack[0].label(), "Home");
+    }
+
+    #[test]
+    fn sort_cycle_and_direction_reload_from_page_zero() {
+        let mut s = State::default();
+        s.library_fake = Some(Arc::new(LibraryFake {
+            browse: vec![item("m1", "B", "Movie"), item("m2", "A", "Movie")],
+            ..LibraryFake::default()
+        }));
+        s.open_top_library(folder("v1", "Movies", "movies"), None);
+        assert!(s.poll_browse_page());
+        assert_eq!(s.browse_page().unwrap().items[0].name, "A", "by name");
+        s.cycle_browse_sort();
+        let page = s.browse_page().unwrap();
+        assert_eq!(page.sort, LibrarySort::Added);
+        assert_eq!(page.items.len(), 2, "reloaded");
+        s.toggle_browse_direction();
+        assert!(!s.browse_page().unwrap().descending);
+        // Random: direction toggle reshuffles (reloads) instead.
+        s.set_browse_sort(LibrarySort::Random);
+        assert!(!s.browse_page().unwrap().descending);
+        s.toggle_browse_direction();
+        assert!(!s.browse_page().unwrap().descending, "random has no direction");
+        assert_eq!(s.browse_page().unwrap().items.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod continue_tests {
+    use super::*;
+    use starsync_core::UserData as CoreUserData;
+
+    fn ep(id: &str, series: &str, last_played_ms: i64) -> JellyfinItem {
+        let mut it = JellyfinItem::default();
+        it.id = id.to_owned();
+        it.name = format!("Ep {id}");
+        it.item_type = "Episode".to_owned();
+        it.series_id = Some(series.to_owned());
+        it.user_data = CoreUserData { last_played_date_ms: Some(last_played_ms), ..CoreUserData::default() };
+        it
+    }
+
+    const NOW: i64 = 10_000_000_000;
+
+    #[test]
+    fn recently_played_picks_next_up_and_orders() {
+        // home_rows.dart: the resume point was the last thing played
+        // in the series → its card; a later finish → the next-up card.
+        let resume = ep("e1", "show1", 100);
+        let next = ep("e2", "show1", 0);
+        let finished = ep("e1", "show1", 200);
+        let out = merge_continue(&[resume.clone()], &[next.clone()], &[finished], &HashMap::new(), NOW);
+        assert_eq!(out[0].id, "e2", "finished after the resume point → next up");
+
+        let out = merge_continue(&[resume], &[next], &[], &HashMap::new(), NOW);
+        assert_eq!(out[0].id, "e1", "no later finish → the resume item");
+    }
+
+    #[test]
+    fn dismissed_hides_until_played_after() {
+        let resume = ep("e1", "show1", 100);
+        let mut dismissed = HashMap::new();
+        dismissed.insert("show1".to_owned(), 150);
+        let out = merge_continue(&[resume.clone()], &[], &[], &dismissed, NOW);
+        assert!(out.is_empty(), "played before the dismissal → hidden");
+        // at == dismissed still hides (Dart !isAfter).
+        dismissed.insert("show1".to_owned(), 100);
+        assert!(merge_continue(&[resume.clone()], &[], &[], &dismissed, NOW).is_empty());
+        // Played again after → shown.
+        dismissed.insert("show1".to_owned(), 50);
+        let out = merge_continue(&[resume], &[], &[], &dismissed, NOW);
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn stale_series_drop_out_unless_nothing_fresh() {
+        let old = ep("e1", "show1", 0);
+        let fresh = ep("e2", "show2", NOW - 1000);
+        let mut old_fresh = fresh.clone();
+        old_fresh.user_data.last_played_date_ms = Some(0);
+        // Both stale: the row keeps them (nothing fresher exists).
+        let out = merge_continue(&[old.clone(), old_fresh], &[], &[], &HashMap::new(), NOW);
+        assert_eq!(out.len(), 2);
+        // One fresh: only it survives.
+        let out = merge_continue(&[old, fresh], &[], &[], &HashMap::new(), NOW);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "e2");
+    }
+
+    #[test]
+    fn remove_from_continue_dismisses_and_clears_resume() {
+        use starsync_core::UserData as UD;
+        let mut resume_ep = ep("e1", "show1", 100);
+        resume_ep.user_data = UD { playback_position_ticks: 42, last_played_date_ms: Some(100), ..UD::default() };
+        let mut series = JellyfinItem::default();
+        series.id = "show1".to_owned();
+        series.name = "Show 1".to_owned();
+        series.item_type = "Series".to_owned();
+        let mut fake = LibraryFake::default();
+        fake.home = HomeData {
+            views: vec![],
+            resume: vec![resume_ep.clone()],
+            next_up: vec![],
+            recently_played: vec![],
+            latest: vec![],
+        };
+        fake.details = DetailsData { item: series, seasons: vec![], next: Some(resume_ep) };
+        let mut s = State::default();
+        s.jellyfin_accounts = Some(Arc::new(std::sync::Mutex::new(crate::jellyfin::AccountsStore::ephemeral())));
+        s.library_fake = Some(Arc::new(fake));
+        s.home_server = Some("srv1".to_owned());
+        s.open_details("srv1", "show1");
+        s.home = s.library_fake.as_ref().map(|f| f.home.clone());
+        assert!(s.details_in_continue(), "the show is in Continue");
+        assert_eq!(s.continue_items().len(), 1);
+
+        s.remove_from_continue_details();
+        assert_eq!(s.jf_cleared_resume, vec!["e1".to_owned()], "resume cleared via the report path");
+        let store = s.jellyfin_accounts.as_ref().unwrap().lock().unwrap();
+        assert_eq!(store.continue_dismissed("srv1")["show1"] > 0, true, "dismissal persisted");
+        drop(store);
+        assert!(s.continue_items().is_empty(), "row no longer shows the show");
+        assert!(!s.details.as_ref().unwrap().next.as_ref().unwrap().user_data.is_resumable());
     }
 }

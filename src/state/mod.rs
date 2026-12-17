@@ -410,6 +410,10 @@ pub(crate) struct State {
     /// `Tx::clock` stamp of the current Space press (hold timing).
     pub(crate) space_down_clock: Option<f64>,
     pub(crate) chat_open: bool,
+    /// The chat panel's Activity toggle (chat_panel.dart
+    /// `showActivity`, default off): activity lines stay hidden
+    /// until toggled on. Kept for the app's run, not persisted.
+    pub(crate) show_activity: bool,
     pub(crate) chat_seen: usize,
     pub(crate) chat_draft: TextEdit,
     pub(crate) swap_open: bool,
@@ -607,6 +611,11 @@ pub(crate) struct State {
     pub(crate) jf_search_gen: u64,
     pub(crate) jf_details_gen: u64,
     pub(crate) jf_episodes_gen: u64,
+    pub(crate) jf_browse_gen: u64,
+    /// The Jellyfin browser's back stack (browse_scope.dart):
+    /// `[Home, Library…]` — the top route is what the Library tab
+    /// shows. Pages below the top keep their loaded state.
+    pub(crate) browse_stack: Vec<library::BrowseRoute>,
     pub(crate) jf_image_gen: u64,
     /// Poster bytes cache by image URL (bounded, FIFO-evicting).
     pub(crate) images: library::ImageMap,
@@ -625,6 +634,9 @@ pub(crate) struct State {
     pub(crate) library_fake: Option<Arc<LibraryFake>>,
     /// Marks landed (item id, played) — diagnostic/test record.
     pub(crate) jf_marks: Vec<(String, bool)>,
+    /// Resume positions cleared by Remove from Continue (item ids,
+    /// in order) — diagnostic/test record.
+    pub(crate) jf_cleared_resume: Vec<String>,
     /// Link tab field + note (plain words when it cannot open).
     pub(crate) link_text: TextEdit,
     pub(crate) link_note: Option<String>,
@@ -898,6 +910,7 @@ impl Default for State {
             space: SpaceGesture::new(),
             space_down_clock: None,
             chat_open: false,
+            show_activity: false,
             chat_seen: 0,
             chat_draft: TextEdit::new(""),
             swap_open: false,
@@ -999,6 +1012,8 @@ impl Default for State {
             jf_search_gen: 0,
             jf_details_gen: 0,
             jf_episodes_gen: 0,
+            jf_browse_gen: 0,
+            browse_stack: vec![library::BrowseRoute::Home],
             jf_image_gen: 0,
             images: std::collections::HashMap::new(),
             image_order: std::collections::VecDeque::new(),
@@ -1007,6 +1022,7 @@ impl Default for State {
             library_scroll: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             library_fake: None,
             jf_marks: Vec::new(),
+            jf_cleared_resume: Vec::new(),
             link_text: TextEdit::new(""),
             link_note: None,
             media_opened: false,

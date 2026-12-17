@@ -49,9 +49,9 @@ use starsync_core::media_plan::{
 use starsync_core::state_diff::{local_play_allowed, server_position_at};
 use starsync_core::user_seek::flush_position;
 use starsync_core::{
-    ChatMessage, ChatNotice, ClockSync, ContinueIntent, PlayerAction, Presence, PresenceIntent,
-    PresenceReason, ReportMessage, SeekIntent, SeekRetry, ServerMsg, SpaceAction, StateBroadcast,
-    StateDiff, UserSeekGate,
+    ChatMessage, ChatNotice, ClockSync, ContinueIntent, FeedMessage, PlayerAction, Presence,
+    PresenceIntent, PresenceReason, ReportMessage, SeekIntent, SeekRetry, ServerMsg, SpaceAction,
+    StateBroadcast, StateDiff, UserSeekGate,
 };
 
 use super::link::LinkEvent;
@@ -184,6 +184,9 @@ pub trait PlayerSink {
 pub const CHAT_CAP: usize = 200;
 /// Feed notice lines kept.
 pub const NOTICE_CAP: usize = 200;
+/// Activity-log lines kept: the last 100 (Dart `Notifier.feedLog`,
+/// notifier.dart:512-531 — the merged chat+activity feed).
+pub const FEED_CAP: usize = 100;
 
 /// The pending-media note for media with no openable source at all
 /// (no URL, ref or relay, and no hosted file to name): the residual
@@ -234,6 +237,13 @@ pub struct Coordinator {
     last_event_id: i64,
     chat_lines: Vec<ChatNotice>,
     notices: Vec<String>,
+    /// The merged activity log (Dart `feedLog`): feed lines plus
+    /// chat lines synthesized from chat frames, oldest first, last
+    /// [`FEED_CAP`] kept.
+    feed_log: Vec<FeedMessage>,
+    /// The server boot instance of the last welcome (Dart's
+    /// `sameServer` check for replaying `welcome.feed`).
+    server_instance: String,
     /// Structured notice events queued by feed/chat/nudge/err
     /// frames, drained by the app each poll into the notifier
     /// policy (`State::handle_notice`): the toast/sound/attention
@@ -375,6 +385,8 @@ impl Coordinator {
             chat_lines: Vec::new(),
             notice_events: Vec::new(),
             notices: Vec::new(),
+            feed_log: Vec::new(),
+            server_instance: String::new(),
             pending_media_note: None,
             feed_after: 0,
             last_ping_at: None,
@@ -479,6 +491,31 @@ impl Coordinator {
 
     pub fn notices(&self) -> &[String] {
         &self.notices
+    }
+
+    /// The merged activity log (chat + feed, oldest first) the chat
+    /// panel renders behind its Activity toggle.
+    pub fn feed_log(&self) -> &[FeedMessage] {
+        &self.feed_log
+    }
+
+    /// Append one line to the activity log, keeping the last
+    /// [`FEED_CAP`] (Dart `Notifier.notify`'s log append).
+    fn push_feed_line(&mut self, line: FeedMessage) {
+        self.feed_log.push(line);
+        if self.feed_log.len() > FEED_CAP {
+            let excess = self.feed_log.len() - FEED_CAP;
+            self.feed_log.drain(..excess);
+        }
+    }
+
+    /// Append a server feed line. The textless `chat` dup is dropped
+    /// (sync_client.dart `_addFeed`): the chat frame's synthesized
+    /// line carries the text, one send one row.
+    fn push_server_feed(&mut self, feed: &FeedMessage) {
+        if feed.action != "chat" {
+            self.push_feed_line(feed.clone());
+        }
     }
 
     pub fn pending_media_note(&self) -> Option<&str> {
@@ -591,11 +628,22 @@ impl Coordinator {
                         extra: Default::default(),
                     }));
                 }
+                // Replay (sync_client.dart:152-170): only a welcome
+                // from the same server instance replays its feed into
+                // the log, marked replayed (logged, not toasted).
+                let same_server =
+                    !self.server_instance.is_empty() && welcome.instance == self.server_instance;
                 for feed in &welcome.feed {
                     if feed.seq > self.feed_after {
                         self.feed_after = feed.seq;
                     }
+                    if same_server {
+                        let mut line = feed.clone();
+                        line.replayed = true;
+                        self.push_server_feed(&line);
+                    }
                 }
+                self.server_instance = welcome.instance.clone();
                 if let Some(state) = &welcome.state {
                     out.extend(self.on_state(state, now_ms, sink));
                 }
@@ -646,6 +694,9 @@ impl Coordinator {
                 } else {
                     String::new()
                 };
+                // The activity log (everything is logged; the chat
+                // dup is dropped by push_server_feed).
+                self.push_server_feed(feed);
                 self.notice_events
                     .push(crate::state::notify::NoticeEvent::Feed {
                         feed: feed.clone(),
@@ -677,6 +728,17 @@ impl Coordinator {
             ServerMsg::Chat(chat) => {
                 self.notice_events
                     .push(crate::state::notify::NoticeEvent::Chat(chat.clone()));
+                // Synthesize the feed line Dart synthesizes from the
+                // chat frame (sync_client.dart:248-256): actor/fromId,
+                // action chat, reason = text, at = now.
+                self.push_feed_line(FeedMessage {
+                    actor: chat.from.clone(),
+                    actor_id: (!chat.from_id.is_empty()).then(|| chat.from_id.clone()),
+                    action: "chat".to_owned(),
+                    reason: chat.text.clone(),
+                    at: starsync_core::format_iso8601_utc_ms(now_ms),
+                    ..FeedMessage::default()
+                });
                 self.chat_lines.push(chat.clone());
                 if self.chat_lines.len() > CHAT_CAP {
                     let excess = self.chat_lines.len() - CHAT_CAP;
@@ -3018,6 +3080,98 @@ mod tests {
             other => panic!("expected chat, got {other:?}"),
         }
         assert!(c.send_chat("   ").is_empty(), "blank chat dropped");
+    }
+
+    #[test]
+    fn feed_log_merges_feed_and_chat_in_arrival_order() {
+        // Dart: one feedLog — feed lines plus chat lines synthesized
+        // from chat frames (sync_client.dart:248-256), in order.
+        let mut c = Coordinator::new();
+        let mut sink = FakePlayer::default();
+        let feed = |seq: i64, action: &str| {
+            starsync_core::ServerMsg::Feed(starsync_core::FeedMessage {
+                seq,
+                actor: "Bob".to_owned(),
+                actor_id: Some("m2".to_owned()),
+                action: action.to_owned(),
+                ..starsync_core::FeedMessage::default()
+            })
+        };
+        c.on_server_msg(&feed(1, "join"), t0(), &mut sink);
+        // The textless chat dup the server also sends: dropped.
+        c.on_server_msg(&feed(2, "chat"), t0(), &mut sink);
+        c.on_server_msg(
+            &starsync_core::ServerMsg::Chat(ChatNotice {
+                text: "hello room".to_owned(),
+                from: "Bob".to_owned(),
+                from_id: "m2".to_owned(),
+                ..ChatNotice::default()
+            }),
+            t0(),
+            &mut sink,
+        );
+        c.on_server_msg(&feed(3, "pause"), t0(), &mut sink);
+        let actions: Vec<&str> = c.feed_log().iter().map(|f| f.action.as_str()).collect();
+        assert_eq!(actions, vec!["join", "chat", "pause"], "one merged log, dup dropped");
+        let chat = &c.feed_log()[1];
+        assert_eq!(chat.actor, "Bob");
+        assert_eq!(chat.actor_id.as_deref(), Some("m2"));
+        assert_eq!(chat.reason, "hello room");
+        assert_eq!(starsync_core::parse_iso8601_utc_ms(&chat.at), Some(t0()), "synth stamped at arrival");
+    }
+
+    #[test]
+    fn welcome_replay_logs_only_from_the_same_instance() {
+        // sync_client.dart:152-170: welcome.feed replays into the log
+        // (marked replayed) only when the instance matches the
+        // previous welcome's — a first join logs nothing.
+        let mut c = Coordinator::new();
+        let mut sink = FakePlayer::default();
+        let welcome = |instance: &str, seq: i64| {
+            starsync_core::ServerMsg::Welcome(starsync_core::WelcomeMessage {
+                token: "tok".to_owned(),
+                member_id: "m1".to_owned(),
+                instance: instance.to_owned(),
+                feed: vec![starsync_core::FeedMessage {
+                    seq,
+                    actor: "Bob".to_owned(),
+                    action: "join".to_owned(),
+                    ..starsync_core::FeedMessage::default()
+                }],
+                ..starsync_core::WelcomeMessage::default()
+            })
+        };
+        c.on_server_msg(&welcome("boot1", 1), t0(), &mut sink);
+        assert!(c.feed_log().is_empty(), "first join: no replay");
+        assert_eq!(c.feed_after(), 1);
+        c.on_server_msg(&welcome("boot1", 2), t0(), &mut sink);
+        assert_eq!(c.feed_log().len(), 1, "same instance: replayed line logged");
+        assert!(c.feed_log()[0].replayed);
+        c.on_server_msg(&welcome("boot2", 3), t0(), &mut sink);
+        assert_eq!(c.feed_log().len(), 1, "new instance: its replay is not ours");
+        c.on_server_msg(&welcome("boot2", 4), t0(), &mut sink);
+        assert_eq!(c.feed_log().len(), 2);
+    }
+
+    #[test]
+    fn feed_log_keeps_the_last_100_lines() {
+        let mut c = Coordinator::new();
+        let mut sink = FakePlayer::default();
+        for seq in 1..=105 {
+            c.on_server_msg(
+                &starsync_core::ServerMsg::Feed(starsync_core::FeedMessage {
+                    seq,
+                    actor: "Bob".to_owned(),
+                    action: "seek".to_owned(),
+                    ..starsync_core::FeedMessage::default()
+                }),
+                t0(),
+                &mut sink,
+            );
+        }
+        assert_eq!(c.feed_log().len(), FEED_CAP);
+        assert_eq!(c.feed_log()[0].seq, 6, "oldest dropped");
+        assert_eq!(c.feed_log()[99].seq, 105);
     }
 
     #[test]
