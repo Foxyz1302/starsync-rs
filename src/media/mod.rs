@@ -5,6 +5,7 @@
 
 pub mod cookies;
 pub mod relay_source;
+pub mod pieces;
 pub mod source;
 pub mod ytdlp;
 pub mod ytdlp_download;
@@ -43,7 +44,7 @@ pub struct ProbedTrack {
     pub headers: Vec<(String, String)>,
     pub chunk_size: Option<u64>,
     pub size: Option<u64>,
-    pub is_pieces: bool,
+    pub pieces: Option<Result<std::sync::Arc<starsync_core::relay_pieces::UpstreamPieces>, String>>,
 }
 
 /// What a link probe learned (Dart `LinkProbe` + the swap check's

@@ -28,8 +28,8 @@
 //!
 //! Nothing here runs on the UI thread: `start`/`stop` are channel
 //! sends, state comes back as [`SourceEvent`]s for the status line.
-//! Pieces tracks (`pull` with `piece`) are parsed but not served
-//! (deferred); a piece pull on a byte track is ignored, as Dart's
+//! Piece and byte pulls share the same window. A mismatched pull is
+//! ignored, as Dart's
 //! `_onText` ignores one (relay.dart:473-475).
 
 use std::collections::{HashMap, VecDeque};
@@ -79,11 +79,17 @@ pub fn relay_backoff_ms(attempt: i64) -> i64 {
     (500i64 << shift).min(8000)
 }
 
+#[derive(Clone)]
+pub enum TrackSource {
+    Bytes(Arc<dyn ByteSource>),
+    Pieces(Arc<super::pieces::PieceReader>),
+}
+
 /// One track to serve: its kind (`""` for a single file held alone,
 /// `video`/`audio` in a tracks media) and where its bytes live.
 pub struct ServeTrack {
     pub kind: String,
-    pub source: Arc<dyn ByteSource>,
+    pub source: TrackSource,
 }
 
 /// Everything one serving run needs (the app builds it at claim
@@ -105,12 +111,14 @@ impl ServeSpec {
     fn info(&self) -> Result<SourceInfo, String> {
         let mut tracks = Vec::with_capacity(self.tracks.len());
         for track in &self.tracks {
-            let size = track
-                .source
-                .len()
-                .filter(|n| *n > 0)
-                .ok_or_else(|| "cannot read it here (its size is unknown)".to_owned())?;
-            tracks.push(SourceTrackInfo::new(&track.kind, size));
+            tracks.push(match &track.source {
+                TrackSource::Bytes(source) => SourceTrackInfo::new(&track.kind,
+                    source.len().filter(|n| *n > 0)
+                        .ok_or_else(|| "cannot read it here (its size is unknown)".to_owned())?),
+                TrackSource::Pieces(source) => SourceTrackInfo {
+                    kind: track.kind.clone(), size: 0, pieces: Some(source.pieces.list.clone()),
+                },
+            });
         }
         Ok(SourceInfo::tracks(tracks, &self.name, self.duration))
     }
@@ -460,10 +468,8 @@ fn source_thread(
                     reconnect_at = None;
                     match spec.info() {
                         Ok(info) => {
-                            let where_ = spec.channel_url();
                             match info.to_json_text() {
                                 Ok(info_text) => {
-                                    eprintln!("starsync: relay source for {} ({where_})", spec.name);
                                     active = Some(Active {
                                         spec,
                                         info_text,
@@ -596,7 +602,7 @@ fn source_thread(
                             let act = active.as_mut().expect("checked above");
                             if act.attempt > 0 {
                                 eprintln!(
-                                    "starsync: relay channel up again ({url}, after {} retries)",
+                                    "starsync: relay channel up again (after {} retries)",
                                     act.attempt
                                 );
                             }
@@ -608,7 +614,7 @@ fn source_thread(
                             emit(&event_tx, &waker, SourceEvent::Serving);
                         }
                         Err(e) => {
-                            eprintln!("starsync: relay channel info failed ({url}): {e}");
+                            eprintln!("starsync: relay channel info failed: {e}");
                             schedule_reconnect(active.as_mut(), &mut reconnect_at);
                         }
                     }
@@ -616,7 +622,7 @@ fn source_thread(
                 Err(detail) => {
                     let attempt = active.as_ref().expect("checked above").attempt;
                     if attempt < 3 {
-                        eprintln!("starsync: relay channel cannot reach {url}: {detail}");
+                        eprintln!("starsync: relay channel connection failed: {detail}");
                     }
                     schedule_reconnect(active.as_mut(), &mut reconnect_at);
                 }
@@ -810,14 +816,14 @@ fn handle_text(
             piece,
             ..
         } => {
-            if piece.is_some() {
-                return; // pieces serving deferred (bytes tracks only)
-            }
             let Some(serve_track) = act.spec.tracks.get(track) else {
                 return;
             };
             let mut end = end;
-            if let Some(len) = serve_track.source.len() {
+            if piece.is_some() != matches!(serve_track.source, TrackSource::Pieces(_)) {
+                return;
+            }
+            if let TrackSource::Bytes(source) = &serve_track.source && let Some(len) = source.len() {
                 if len == 0 || start >= len {
                     let _ = out_tx.send(Out::Text(
                         source_frame_text(&SourceFrame::Fail {
@@ -835,13 +841,13 @@ fn handle_text(
             }
             let pull = Arc::new(PullState::new());
             pulls.insert(id, Arc::clone(&pull));
-            let source = Arc::clone(&serve_track.source);
+            let source = serve_track.source.clone();
             let worker_window = Arc::clone(window);
             let worker_out = out_tx.clone();
             let bytes_sent = Arc::clone(&act.bytes_sent);
             let spawned = std::thread::Builder::new()
                 .name("starsync-relay-pull".to_owned())
-                .spawn(move || serve_pull(source, pull, id, start, end, worker_out, worker_window, bytes_sent));
+                .spawn(move || serve_pull(source, pull, id, start, end, piece, worker_out, worker_window, bytes_sent));
             if spawned.is_err() {
                 let _ = out_tx.send(Out::Text(
                     source_frame_text(&SourceFrame::Fail {
@@ -873,46 +879,59 @@ fn handle_text(
 /// then `end` (or `fail` with the reason) unless cancelled.
 #[allow(clippy::too_many_arguments)]
 fn serve_pull(
-    source: Arc<dyn ByteSource>,
+    source: TrackSource,
     pull: Arc<PullState>,
     id: u32,
     start: u64,
     end: u64,
+    piece: Option<i64>,
     out_tx: mpsc::Sender<Out>,
     window: Arc<RelayWindow>,
     bytes_sent: Arc<AtomicU64>,
 ) {
-    let result = source.read_range(start, end);
-    match result {
-        Ok(bytes) => {
-            let frame_bytes = RELAY_FRAME_BYTES as usize;
-            for chunk in bytes.chunks(frame_bytes) {
-                if pull.cancelled.load(Ordering::Acquire) {
-                    break;
+    use std::io::{Cursor, Read};
+    let result = (|| -> Result<(), String> {
+        let (mut reader, mut remaining): (Box<dyn Read>, Option<u64>) = match source {
+            TrackSource::Bytes(src) => (Box::new(Cursor::new(src.read_range(start, end)?)), None),
+            TrackSource::Pieces(src) => src.open(piece.ok_or("missing piece")? as usize)?,
+        };
+        let mut buffer = vec![0; RELAY_FRAME_BYTES as usize];
+        while !pull.cancelled.load(Ordering::Acquire) && remaining != Some(0) {
+            let limit = remaining.unwrap_or(u64::MAX).min(buffer.len() as u64) as usize;
+            let n = reader
+                .read(&mut buffer[..limit])
+                .map_err(|_| "media read failed")?;
+            if n == 0 {
+                if remaining.is_some() {
+                    return Err("incomplete piece range".into());
                 }
-                if !window.room(&pull.cancelled) {
-                    break;
-                }
-                // Check and send back to back (relay.dart:525-535):
-                // a cancel landing during the wait sends no frame.
-                if pull.cancelled.load(Ordering::Acquire) {
-                    break;
-                }
-                let frame = encode_binary_frame(id, chunk);
-                if out_tx
-                    .send(Out::Binary {
-                        id,
-                        bytes: frame,
-                    })
-                    .is_err()
-                {
-                    pull.cancelled.store(true, Ordering::Release);
-                    break;
-                }
-                pull.sent.fetch_add(chunk.len() as u64, Ordering::AcqRel);
-                bytes_sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                window.sent(chunk.len() as u64);
+                break;
             }
+            if let Some(left) = remaining.as_mut() {
+                *left -= n as u64;
+            }
+            let chunk = &buffer[..n];
+
+            if !window.room(&pull.cancelled) {
+                break;
+            }
+            if pull.cancelled.load(Ordering::Acquire) {
+                break;
+            }
+
+            let frame = encode_binary_frame(id, chunk);
+            if out_tx.send(Out::Binary { id, bytes: frame }).is_err() {
+                pull.cancelled.store(true, Ordering::Release);
+                break;
+            }
+            pull.sent.fetch_add(chunk.len() as u64, Ordering::AcqRel);
+            bytes_sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            window.sent(chunk.len() as u64);
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
             if !pull.cancelled.load(Ordering::Acquire) {
                 let _ = out_tx.send(Out::Text(
                     source_frame_text(&SourceFrame::End { id }).unwrap_or_default(),
@@ -1017,7 +1036,7 @@ mod tests {
             duration: 0.0,
             tracks: vec![ServeTrack {
                 kind: String::new(),
-                source: Arc::new(super::super::source::LocalFileSource::new(path)),
+                source: TrackSource::Bytes(Arc::new(super::super::source::LocalFileSource::new(path))),
             }],
         }
     }
@@ -1185,7 +1204,7 @@ mod tests {
         spec.tracks[0].kind = "video".to_owned();
         spec.tracks.push(ServeTrack {
             kind: "audio".to_owned(),
-            source: Arc::new(super::super::source::LocalFileSource::new(&apath)),
+            source: TrackSource::Bytes(Arc::new(super::super::source::LocalFileSource::new(&apath))),
         });
         handle.start(spec);
         wait_serving(&mut handle);
@@ -1436,5 +1455,131 @@ mod tests {
         assert!(stop_detail(4001).contains("not the source"));
         assert!(stop_detail(4002).contains("another media"));
         assert!(stop_detail(4003).contains("replaced"));
+    }
+
+    #[test]
+    fn hls_and_dash_source_serve_indexed_pulls_without_disclosing_locations() {
+        use crate::media::pieces::{PieceReader, probe};
+        use std::io::{BufRead, BufReader, Write};
+        let cdn = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", cdn.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            for (path, range, body) in [
+                (
+                    "/video.m3u8",
+                    false,
+                    "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-MAP:URI=\"init\"\n#EXTINF:2.5,\n#EXT-X-BYTERANGE:4@3\nvideo?private=1\n#EXT-X-ENDLIST\n",
+                ),
+                ("/init", false, "INIT"),
+                ("/video?private=1", true, "HLS!"),
+                ("/video?private=1", true, "abcHLS!extra"),
+                ("/audio.m4s", false, "DASH"),
+            ] {
+                let (mut stream, _) = cdn.accept().unwrap();
+                let lines: Vec<_> = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|l| !l.is_empty())
+                    .collect();
+                assert!(lines[0].starts_with(&format!("GET {path} ")));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.eq_ignore_ascii_case("Cookie: private=1"))
+                );
+                assert_eq!(
+                    lines
+                        .iter()
+                        .any(|l| l.eq_ignore_ascii_case("Range: bytes=3-6")),
+                    range
+                );
+                let status = if range && body.len() == 4 {
+                    "206 Partial Content\r\nContent-Range: bytes 3-6/20"
+                } else {
+                    "200 OK"
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let track = |kind: &str, value: serde_json::Value| {
+            let mut format = starsync_core::yt_dlp::YtDlpFormat::of(value.as_object().unwrap());
+            format.headers.push(("Cookie".into(), "private=1".into()));
+            let pieces = probe(&format).unwrap();
+            ServeTrack {
+                kind: kind.into(),
+                source: TrackSource::Pieces(Arc::new(PieceReader::new(
+                    pieces,
+                    format.url,
+                    format.headers,
+                ))),
+            }
+        };
+        let video = track(
+            "video",
+            json!({"protocol":"m3u8_native","url":format!("{base}/video.m3u8")}),
+        );
+        let audio = track(
+            "audio",
+            json!({"protocol":"http_dash_segments","url":format!("{base}/dir/index.mpd?x=/"),
+                "fragments":[{"path":"init"},{"path":"../audio.m4s","duration":2.5}]}),
+        );
+        let relay = fake_relay();
+        let mut handle = RelaySourceHandle::new(waker());
+        handle.start(ServeSpec {
+            host: "127.0.0.1".into(),
+            port: relay.port,
+            token: "test".into(),
+            name: "Clip".into(),
+            duration: 2.5,
+            tracks: vec![video, audio],
+        });
+        wait_serving(&mut handle);
+        let mut ws = next_conn(&relay);
+        let info = read_text(&mut ws, "piece metadata");
+        assert!(!info.contains(&base) && !info.contains("private"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&info).unwrap()["tracks"],
+            json!([
+                {"kind":"video","as":"pieces","seq":7,"pieces":[{"init":true},{"d":2.5,"map":0}]},
+                {"kind":"audio","as":"pieces","pieces":[{"init":true},{"d":2.5,"map":0}]}
+            ])
+        );
+        for (id, track, piece, expected) in [(1, 0, 0, "INIT"), (2, 0, 1, "HLS!"), (5, 0, 1, "HLS!"), (3, 1, 1, "DASH")] {
+            send_text(
+                &mut ws,
+                json!({"t":"pull","id":id,"track":track,"piece":piece}).to_string(),
+            );
+            let mut got = Vec::new();
+            loop {
+                let (frame_id, bytes, text) = read_frame(&mut ws, "piece").unwrap();
+                if !text.is_empty() {
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                        json!({"t":"end","id":id})
+                    );
+                    break;
+                }
+                assert_eq!(frame_id, id);
+                got.extend(bytes);
+            }
+            assert_eq!(got, expected.as_bytes());
+            send_text(
+                &mut ws,
+                json!({"t":"ack","id":id,"n":got.len()}).to_string(),
+            );
+        }
+        send_text(&mut ws, r#"{"t":"pull","id":4,"track":0,"piece":99}"#);
+        let fail = read_text(&mut ws, "out of range");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&fail).unwrap()["t"],
+            "fail"
+        );
+        worker.join().unwrap();
+        handle.stop();
     }
 }

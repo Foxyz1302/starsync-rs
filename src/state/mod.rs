@@ -115,6 +115,7 @@ pub(crate) mod files;
 pub(crate) mod handoff;
 pub(crate) mod health;
 pub(crate) mod player;
+pub(crate) mod preload;
 pub(crate) mod queue;
 pub(crate) mod library;
 pub(crate) mod settings;
@@ -336,6 +337,7 @@ pub(crate) const FOLD_DURATION_SECS: f64 = 0.32;
 
 pub(crate) struct State {
     pub(crate) session: Option<Session>,
+    pub(crate) page_request: crate::sync::session_sink::PageRequest,
     pub(crate) paused: bool,
     pub(crate) volume: f64,
     pub(crate) muted: bool,
@@ -403,6 +405,7 @@ pub(crate) struct State {
     pub(crate) instance_guard: Option<crate::platform::InstanceGuard>,
     /// Outbound frames queued by handlers, flushed by `poll`.
     pub(crate) pending_out: Vec<ClientMsg>,
+    pub(crate) preload: preload::QueuePreload,
     /// A clip opened with no sync side (the spike's local-file mode)
     /// shows the session screen instead of home.
     pub(crate) local_clip_mode: bool,
@@ -928,6 +931,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             session: None,
+            page_request: Default::default(),
             paused: false,
             volume: 100.0,
             muted: false,
@@ -965,6 +969,7 @@ impl Default for State {
             clip_checks_enabled: true,
             instance_guard: None,
             pending_out: Vec::new(),
+            preload: Default::default(),
             local_clip_mode: false,
             space: SpaceGesture::new(),
             space_down_clock: None,
@@ -1349,10 +1354,11 @@ fn serve_spec(
     token: &str,
 ) -> ServeSpec {
     use starsync_core::MediaOrigin;
+    use crate::media::{relay_source::TrackSource, pieces::PieceReader};
     let tracks = match origin {
         MediaOrigin::File { path } => vec![ServeTrack {
             kind: String::new(),
-            source: std::sync::Arc::new(LocalFileSource::new(path)),
+            source: TrackSource::Bytes(std::sync::Arc::new(LocalFileSource::new(path))),
         }],
         MediaOrigin::Link { tracks, .. } => tracks
             .iter()
@@ -1361,11 +1367,14 @@ fn serve_spec(
                 // known_size is swap metadata only; the source
                 // re-probes the authoritative length for its info
                 // (Dart HttpRelayBytes.size), exactly as at swap.
-                source: std::sync::Arc::new(HttpRangeSource::with_chunk(
-                    t.url.clone(),
-                    t.headers.clone(),
-                    t.chunk_size,
-                )),
+                source: match &t.pieces {
+                    Some(pieces) => TrackSource::Pieces(Arc::new(PieceReader::new(
+                        pieces.clone(), t.url.clone(), t.headers.clone(),
+                    ))),
+                    None => TrackSource::Bytes(Arc::new(HttpRangeSource::with_chunk(
+                        t.url.clone(), t.headers.clone(), t.chunk_size,
+                    ))),
+                },
             })
             .collect(),
         // A pasted-link Jellyfin swap serves its link's bytes
@@ -1375,7 +1384,7 @@ fn serve_spec(
         MediaOrigin::Jellyfin { link, .. } => match link {
             Some(url) => vec![ServeTrack {
                 kind: String::new(),
-                source: std::sync::Arc::new(HttpRangeSource::new(url.clone(), Vec::new())),
+                source: TrackSource::Bytes(std::sync::Arc::new(HttpRangeSource::new(url.clone(), Vec::new()))),
             }],
             None => Vec::new(),
         },
@@ -1802,9 +1811,11 @@ impl State {
     /// Leave the session: `bye` goes out now, the socket drops, the
     /// home fields come back prefilled with where we were.
     pub(crate) fn leave_session(&mut self) {
+        self.page_request = Default::default();
         // Session-log upload: what waits goes now (best effort).
         self.flush_diag_now();
         self.stop_source();
+        self.preload = Default::default();
         if self.local_play.is_some() {
             self.checkpoint_local();
             self.local_play = None;
@@ -2657,6 +2668,7 @@ impl State {
             );
             let backend = RealBackend {
                 session: &mut slot,
+                preload: &mut self.preload,
                 target,
                 waker: side.waker.clone(),
                 audio: side.audio,
@@ -4389,8 +4401,7 @@ impl State {
 
     /// Land finished through-me probes (called from `poll`): a
     /// probed link goes up relayed (or direct when live, refused
-    /// when nothing relayable or only pieces came back — pieces
-    /// serving is deferred). Failures ride the status note and no
+    /// when nothing relayable came back). Failures ride the status note and no
     /// swap goes up (Dart returns the error text instead,
     /// session_coordinator.dart:1709-1711).
     pub(crate) fn poll_link_probes(&mut self) {
@@ -4439,11 +4450,6 @@ impl State {
                                      read. Choose 'Everyone fetches it' instead."
                                         .to_owned(),
                                 ));
-                            } else if link.tracks.iter().any(|t| t.is_pieces) {
-                                landed.push(Landed::Note(
-                                    "cannot pass this on: segmented streams cannot be relayed yet"
-                                        .to_owned(),
-                                ));
                             } else {
                                 let name = if !link.title.is_empty() {
                                     link.title.clone()
@@ -4464,11 +4470,8 @@ impl State {
                                  read. Choose 'Everyone fetches it' instead."
                                     .to_owned(),
                             ));
-                        } else if link.tracks.iter().any(|t| t.is_pieces) {
-                            landed.push(Landed::Note(
-                                "cannot pass this on: segmented streams cannot be relayed yet"
-                                    .to_owned(),
-                            ));
+                        } else if let Some(problem) = link.tracks.iter().find_map(|t| t.pieces.as_ref()?.as_ref().err()) {
+                            landed.push(Landed::Note(format!("cannot pass this on: {problem}")));
                         } else {
                             let name = if !link.title.is_empty() {
                                 link.title.clone()
@@ -4489,6 +4492,7 @@ impl State {
                                     headers: t.headers.clone(),
                                     chunk_size: t.chunk_size,
                                     known_size: t.size,
+                                    pieces: t.pieces.as_ref().and_then(|p| p.as_ref().ok()).cloned(),
                                 })
                                 .collect();
                             landed.push(Landed::Send(

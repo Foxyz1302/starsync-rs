@@ -338,7 +338,12 @@ impl ConnectSettings {
                 if key.is_empty() {
                     continue;
                 }
-                let value = unescape(raw_value.trim());
+                // A password-free recent ends with a required empty field.
+                let value = if key == "recent" {
+                    unescape(raw_value)
+                } else {
+                    unescape(raw_value.trim())
+                };
                 match key {
                     "name" => settings.name = value,
                     "address" => settings.address = value,

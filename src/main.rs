@@ -15,6 +15,7 @@
 use std::time::Duration;
 
 mod files;
+mod flutter_profile;
 mod jellyfin;
 mod media;
 mod platform;
@@ -261,7 +262,7 @@ fn setup(s: &mut State, waker: Waker) {
         eprintln!(
             "starsync: audio={audio} (headless_tooling={headless}, STARSYNC_NO_AUDIO={no_audio_env})"
         );
-        let options = SessionOptions { audio, live: false };
+        let options = SessionOptions { audio, ..Default::default() };
         match Session::open_exported(source, Vec::new(), target, waker.clone(), options) {
             Ok(mut session) => {
                 session.set_render_cap(!s.settings.screen_res_video);
@@ -558,6 +559,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             coord.set_auto_advance(s.settings.auto_advance);
             let backend = RealBackend {
                 session: &mut session_slot,
+                preload: &mut s.preload,
                 target,
                 waker: waker.clone(),
                 audio: *audio,
@@ -568,6 +570,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 glsl_shaders: state::glsl_shaders_value(&s.settings),
             };
             let mut sink = SessionSink::new(backend, &mut **opener, jellyfin.as_mut());
+            sink.page = std::mem::take(&mut s.page_request);
             // The dialled endpoint feeds the viewer plan (/m/, /j/,
             // /r/ URLs) and the sink's own-server page exclusion; the
             // token half arrives with each welcome in the coordinator.
@@ -587,7 +590,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let tick_msgs = coord.tick(now, &mut sink);
             out_msgs.extend(tick_msgs);
             let opened = sink.take_opened();
+            s.page_request = std::mem::take(&mut sink.page);
             drop(sink);
+            if opened || session_slot.is_none() {
+                s.pending_track_pick = None;
+            }
             if let Some(pb) = jellyfin.as_mut() {
                 if let Some(pick) = pb.take_pending_tracks() {
                     s.pending_track_pick = Some(pick);
@@ -621,6 +628,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
         s.session = session_slot;
+        s.poll_preload(target);
         s.sync_chat_seen();
         // Relay-source side: the env put-up fires once online; the
         // coordinator's serve/stop actions drive the source
@@ -1743,6 +1751,13 @@ fn scene_offer(s: &mut State) {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--import-flutter-profile")) {
+        if let Err(error) = flutter_profile::run(std::env::args_os().skip(2)) {
+            eprintln!("Profile import failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Single instance first (Dart `InstanceLock.claim` at the top of
     // its main): a second start hands its invite (or a bare focus
     // request) to the running app over the socket and ends here,
@@ -3673,7 +3688,7 @@ mod tests {
                 headers: vec![],
                 chunk_size: None,
                 size: Some(10),
-                is_pieces: false,
+                pieces: None,
             }],
         };
         rt.state.preview_opener = Some(Box::new(
@@ -3774,7 +3789,7 @@ mod tests {
                     headers: vec![],
                     chunk_size: None,
                     size: Some(10),
-                    is_pieces: false,
+                    pieces: None,
                 }],
             },
         ));
@@ -6314,7 +6329,7 @@ mod tests {
             Vec::new(),
             (640, 360),
             waker,
-            mpv_session::SessionOptions { audio: false, live: false },
+            mpv_session::SessionOptions::silent(),
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -7512,7 +7527,7 @@ mod tests {
                     headers: vec![],
                     chunk_size: None,
                     size: Some(10),
-                    is_pieces: false,
+                    pieces: None,
                 }],
             },
         ));
@@ -7582,7 +7597,7 @@ mod tests {
                     headers: vec![],
                     chunk_size: None,
                     size: None,
-                    is_pieces: false,
+                    pieces: None,
                 }],
             },
         ));
@@ -7643,7 +7658,7 @@ mod tests {
                         headers: vec![],
                         chunk_size: None,
                         size: Some(42),
-                        is_pieces: false,
+                        pieces: None,
                     }],
                 },
             ));
@@ -7708,7 +7723,7 @@ mod tests {
                     headers: vec![],
                     chunk_size: None,
                     size: Some(42),
-                    is_pieces: false,
+                    pieces: None,
                 }],
             },
         ));
