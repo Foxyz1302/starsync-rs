@@ -10,7 +10,10 @@
 //!   with `Dmabuf::on_read` -> `ExportedFrame::presented()`, so a pool
 //!   slot is released only after Rune's GPU read completes. No CPU
 //!   pixel copies on the display path. `surface()` returns the
-//!   `NativeSurface` to paint with `el().native_surface(..)`.
+//!   `NativeSurface` to paint with `el().native_surface(..)`. On
+//!   Windows the same module shape carries shared D3D11 textures
+//!   (`NativeSurface::push_shared`, `SharedTexture::on_release` ->
+//!   `presented()`); see `export_windows.rs`.
 //! - **Software (fallback):** a render worker thread copies RGBA frames
 //!   out of libmpv into a Rune `Pixels` mailbox. `pixels()` returns the
 //!   handle to paint with `el().pixels_fit(..)`. Kept for platforms /
@@ -51,8 +54,17 @@
 //!   EDL, headers and all — one resolve path, no second resolver
 //!   hiding inside the player (the Flutter app pins this too).
 
-#![forbid(unsafe_code)]
+// `deny`, not `forbid`: the Windows export backend must duplicate
+// mpv-engine's raw shared NT handle via std's
+// `BorrowedHandle::borrow_raw` (the one unsafe construction in the
+// crate, allowed only inside that module). Everything else stays
+// unsafe-free.
+#![deny(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+mod export_session;
+#[cfg(target_os = "windows")]
+#[path = "export_windows.rs"]
 mod export_session;
 mod meta;
 mod size;
