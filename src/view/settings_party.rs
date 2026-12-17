@@ -1066,6 +1066,15 @@ fn about_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .stderr(std::process::Stdio::null())
                         .spawn();
                 }
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new("explorer")
+                        .arg("https://github.com/Foxyz1302/starsync")
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
                 let _ = prim;
             })),
     );

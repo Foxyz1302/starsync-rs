@@ -1334,6 +1334,11 @@ fn main() {
         platform::Claim::HandedOff => return,
         platform::Claim::Primary(guard) => platform::stash(guard),
     }
+    // Windows: claim the `starsync://` handler for this install
+    // (Dart `registerWindowsScheme()` at startup; release builds
+    // only, on a detached thread, primary process only).
+    #[cfg(windows)]
+    platform::scheme::spawn_register_url_scheme();
     // Flutter's default window is 1280×720 (audit D2); the 60 px
     // own-frame titlebar is the party strip band, with Rune drawing
     // the caption buttons over it (runebooru app.rs pattern).

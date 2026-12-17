@@ -1,24 +1,29 @@
-//! Linux desktop integration: single instance + invite forwarding.
+//! Desktop integration: single instance + invite forwarding.
 //!
 //! Port of Dart `platform/single_instance.dart` (`InstanceLock`) with
 //! the slice's simpler wire shape: an exclusive `File::try_lock` on
-//! `<data dir>/starsync.lock` (data dir = the identity file's folder,
-//! `sync::IdentityStore::default_path` parent) and one line per
-//! handoff on a Unix socket at `$XDG_RUNTIME_DIR/starsync.sock`
-//! (data-dir fallback): the `starsync://…` URL, or an empty line for
-//! "just come to the front". Intentional divergences from Dart,
+//! `<data dir>/starsync.lock` and one line per handoff — the
+//! `starsync://…` URL, or an empty line for "just come to the
+//! front". Linux transport: a Unix socket at
+//! `$XDG_RUNTIME_DIR/starsync.sock` (data-dir fallback). Windows
+//! transport (this slice): loopback TCP on an ephemeral port,
+//! published alongside the lock at `<data dir>/starsync.port`
+//! (one decimal port per line of text) — std has no named pipes on
+//! this toolchain (probed: `std::os::windows::net` has no
+//! NamedPipe* types), and the port file inherits the lock's
+//! ownership rules: only the lock holder writes it, a dead
+//! primary's stale port is refused like a stale socket, and the
+//! next primary overwrites it. Intentional divergences from Dart,
 //! recorded in the slice report: no random token or JSON envelope
-//! (the runtime dir is per-user), no activation token (the primary
-//! raises via `Tx::focus_window("main")` instead of
+//! (the endpoint locations are per-user), no activation token (the
+//! primary raises via `Tx::focus_window("main")` instead of
 //! `AppHandle::activate(token)`), bounded 2 s forward retry instead
 //! of Dart's 5 s/20 s closing waits, no closing state.
 //!
-//! Unix sockets are the IPC transport on Linux; Windows uses a
-//! loopback-TCP variant (ephemeral port in a port file beside the
-//! lock, same one-line protocol) — see the cfg(windows) arms below.
 //! All per-user paths come from [`paths`], the one resolver.
 
 pub mod paths;
+pub mod scheme;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -59,21 +64,36 @@ pub fn forward_line_from_args<I: IntoIterator<Item = String>>(args: I) -> String
     String::new()
 }
 
-/// Owns the instance lock (and, on Unix, the handoff listener) for
-/// the life of the primary process. The OS releases the lock when
-/// the file closes, crash included — exactly Dart's guarantee.
+/// The IPC listener type: Unix socket on Unix, loopback TCP on
+/// Windows. Both accept nonblocking and yield `(stream, _)`; the
+/// poll loop is written once over these aliases.
+#[cfg(target_family = "unix")]
+type IpcListener = std::os::unix::net::UnixListener;
+#[cfg(target_family = "unix")]
+type IpcStream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+type IpcListener = std::net::TcpListener;
+#[cfg(windows)]
+type IpcStream = std::net::TcpStream;
+
+/// Owns the instance lock (and, on Unix/Windows, the handoff
+/// listener) for the life of the primary process. The OS releases
+/// the lock when the file closes, crash included — exactly Dart's
+/// guarantee.
 pub struct InstanceGuard {
     _lock: Option<std::fs::File>,
+    /// The IPC endpoint path: the Unix socket path, or on Windows
+    /// the port file beside the lock.
     socket_path: PathBuf,
-    #[cfg(target_family = "unix")]
-    listener: Option<std::os::unix::net::UnixListener>,
-    #[cfg(target_family = "unix")]
+    #[cfg(any(target_family = "unix", windows))]
+    listener: Option<IpcListener>,
+    #[cfg(any(target_family = "unix", windows))]
     conns: Vec<Conn>,
 }
 
-#[cfg(target_family = "unix")]
+#[cfg(any(target_family = "unix", windows))]
 struct Conn {
-    stream: std::os::unix::net::UnixStream,
+    stream: IpcStream,
     buf: Vec<u8>,
 }
 
@@ -146,13 +166,94 @@ fn forward_once(path: &Path, line: &str) -> bool {
     ok
 }
 
-#[cfg(not(target_family = "unix"))]
+/// Format the Windows port file content: the decimal loopback
+/// port and a newline.
+fn format_port_file(port: u16) -> String {
+    format!("{port}\n")
+}
+
+/// Parse a Windows port file: strictly decimal digits (after
+/// trimming), port >= 1024. Anything else (garbage, huge, a
+/// stranger's file) is no port.
+fn parse_port_file(text: &str) -> Option<u16> {
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u16>().ok().filter(|port| *port >= 1024)
+}
+
+/// Read the port file capped (it is a few bytes by construction;
+/// never unbounded).
+#[cfg(windows)]
+fn read_port_file(path: &Path) -> Option<u16> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    std::io::Read::take(file, 64).read_to_string(&mut text).ok()?;
+    parse_port_file(&text)
+}
+
+/// Bind the Windows handoff listener on an ephemeral loopback port
+/// and publish it in the port file at [path]. Callers hold the
+/// lock, so any port file already there is a dead primary's —
+/// overwritten like the stale Unix socket. `None` (logged) on any
+/// failure: the app runs anyway, like Dart.
+#[cfg(windows)]
+fn bind_listener(path: &Path) -> Option<std::net::TcpListener> {
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            eprintln!("starsync: single-instance: cannot create {}", parent.display());
+            return None;
+        }
+    }
+    let listener = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("starsync: single-instance: cannot bind loopback IPC: {error}");
+            return None;
+        }
+    };
+    let _ = listener.set_nonblocking(true);
+    let port = listener.local_addr().ok()?.port();
+    if let Err(error) = std::fs::write(path, format_port_file(port)) {
+        eprintln!(
+            "starsync: single-instance: cannot write port file {}: {error}",
+            path.display()
+        );
+        return None;
+    }
+    Some(listener)
+}
+
+/// One Windows forward attempt: read the primary's port file,
+/// connect, write the line, done.
+#[cfg(windows)]
+fn forward_once(path: &Path, line: &str) -> bool {
+    use std::io::Write as _;
+    let Some(port) = read_port_file(path) else {
+        return false;
+    };
+    let mut stream = match std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)) {
+        Ok(stream) => stream,
+        Err(_) => return false,
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let ok = stream.write_all(line.as_bytes()).is_ok()
+        && stream.write_all(b"\n").is_ok()
+        && stream.flush().is_ok();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    ok
+}
+
+#[cfg(not(any(target_family = "unix", windows)))]
 fn forward_once(_path: &Path, _line: &str) -> bool {
     false
 }
 
 /// Claim the single instance for paths under [data_dir], handing
 /// [forward_line] to a live primary when one holds the lock.
+/// [socket] is the IPC endpoint: the Unix socket path on Unix, the
+/// port file path on Windows.
 pub fn claim_at(data_dir: &Path, socket: &Path, forward_line: &str) -> Claim {
     if let Some(lock) = try_acquire_lock(data_dir) {
         eprintln!("starsync: single-instance: primary (pid {})", std::process::id());
@@ -184,6 +285,19 @@ pub fn claim_at(data_dir: &Path, socket: &Path, forward_line: &str) -> Claim {
     Claim::HandedOff
 }
 
+/// The IPC endpoint path under [data_dir]: the Unix socket path
+/// on Unix, the port file on Windows.
+fn ipc_endpoint(data_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        paths::port_path(data_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        socket_path(data_dir)
+    }
+}
+
 /// Claim with the real paths (`STARSYNC_NO_SINGLE_INSTANCE=1` opts
 /// out entirely — the headless-tooling escape hatch).
 pub fn claim_default(forward_line: &str) -> Claim {
@@ -192,10 +306,10 @@ pub fn claim_default(forward_line: &str) -> Claim {
         .unwrap_or(false)
     {
         let dir = data_dir();
-        return Claim::Primary(InstanceGuard::bare(socket_path(&dir)));
+        return Claim::Primary(InstanceGuard::bare(ipc_endpoint(&dir)));
     }
     let dir = data_dir();
-    let socket = socket_path(&dir);
+    let socket = ipc_endpoint(&dir);
     claim_at(&dir, &socket, forward_line)
 }
 
@@ -243,14 +357,14 @@ fn extract_lines(buf: &mut Vec<u8>, eof: bool) -> Vec<String> {
 
 impl InstanceGuard {
     fn new(lock: Option<std::fs::File>, socket_path: PathBuf) -> Self {
-        #[cfg(target_family = "unix")]
+        #[cfg(any(target_family = "unix", windows))]
         let listener = bind_listener(&socket_path);
         Self {
             _lock: lock,
             socket_path,
-            #[cfg(target_family = "unix")]
+            #[cfg(any(target_family = "unix", windows))]
             listener,
-            #[cfg(target_family = "unix")]
+            #[cfg(any(target_family = "unix", windows))]
             conns: Vec::new(),
         }
     }
@@ -260,20 +374,20 @@ impl InstanceGuard {
         Self {
             _lock: None,
             socket_path,
-            #[cfg(target_family = "unix")]
+            #[cfg(any(target_family = "unix", windows))]
             listener: None,
-            #[cfg(target_family = "unix")]
+            #[cfg(any(target_family = "unix", windows))]
             conns: Vec::new(),
         }
     }
 
     /// Whether handoffs can arrive (a listener is bound).
     pub fn listening(&self) -> bool {
-        #[cfg(target_family = "unix")]
+        #[cfg(any(target_family = "unix", windows))]
         {
             self.listener.is_some()
         }
-        #[cfg(not(target_family = "unix"))]
+        #[cfg(not(any(target_family = "unix", windows)))]
         {
             false
         }
@@ -283,11 +397,11 @@ impl InstanceGuard {
     /// on the frame cadence; a live forwarder writes and closes, so
     /// its line lands here within one poll tick.
     pub fn poll_lines(&mut self) -> Vec<String> {
-        #[cfg(not(target_family = "unix"))]
+        #[cfg(not(any(target_family = "unix", windows)))]
         {
             Vec::new()
         }
-        #[cfg(target_family = "unix")]
+        #[cfg(any(target_family = "unix", windows))]
         {
             let mut lines = Vec::new();
             if let Some(listener) = &self.listener {
@@ -342,9 +456,12 @@ impl InstanceGuard {
 
 impl Drop for InstanceGuard {
     fn drop(&mut self) {
-        // Our socket file only: a successor's bind replaced it, and
-        // removing that path would unlink the live primary's socket.
-        #[cfg(target_family = "unix")]
+        // Our endpoint file only (socket / port file): a successor's
+        // bind replaced it, and removing that path would unlink the
+        // live primary's endpoint. The lock file is still held here
+        // (it drops after this body), so no successor can have
+        // claimed the endpoint yet.
+        #[cfg(any(target_family = "unix", windows))]
         if self.listener.is_some() {
             let _ = std::fs::remove_file(&self.socket_path);
         }
@@ -475,6 +592,83 @@ mod tests {
         );
         assert_eq!(forward_line_from_args(vec!["/some/file.mkv".to_owned()]), "");
         assert_eq!(forward_line_from_args(Vec::<String>::new()), "");
+    }
+
+    #[test]
+    fn port_file_roundtrip_and_strict_parse() {
+        assert_eq!(format_port_file(49152), "49152\n");
+        assert_eq!(parse_port_file("49152\n"), Some(49152));
+        assert_eq!(parse_port_file(" 8080 "), Some(8080));
+        assert_eq!(parse_port_file(""), None);
+        assert_eq!(parse_port_file("80\n"), None, "well-known ports are not ephemeral IPC");
+        assert_eq!(parse_port_file("99999\n"), None, "overflow");
+        assert_eq!(parse_port_file("49x52\n"), None, "digits only");
+        assert_eq!(parse_port_file("49152\n49153\n"), None, "exactly one port");
+        assert_eq!(parse_port_file("-1\n"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_forward_delivery_reaches_primary_line_intact() {
+        let dir = temp_data("winfwd");
+        let port_file = dir.join("starsync.port");
+        let Claim::Primary(mut guard) = claim_at(&dir, &port_file, "") else {
+            panic!("expected primary");
+        };
+        assert!(guard.listening(), "loopback listener bound + port file written");
+        let written = std::fs::read_to_string(&port_file).expect("port file");
+        assert!(parse_port_file(&written).is_some(), "port file parses: {written:?}");
+        let url = "starsync://127.0.0.1:18099/?name=Probe&pw=s3cret";
+        assert!(forward_once(&port_file, url), "forward connect+write");
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            got.extend(guard.poll_lines());
+            if !got.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(got, vec![url.to_owned()]);
+        drop(guard);
+        assert!(!port_file.exists(), "port file removed on drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_stale_port_file_is_taken_over() {
+        let dir = temp_data("winstale");
+        let port_file = dir.join("starsync.port");
+        // A currently-free port (bound once, then released): the
+        // dead primary's stale advertisement.
+        let stale_port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("bind probe")
+            .local_addr()
+            .expect("probe addr")
+            .port();
+        std::fs::write(&port_file, format_port_file(stale_port)).expect("stale port file");
+        assert!(!forward_once(&port_file, "x"), "dead port refuses");
+        let Claim::Primary(mut guard) = claim_at(&dir, &port_file, "") else {
+            panic!("expected takeover primary");
+        };
+        assert!(guard.listening(), "rebound on a fresh ephemeral port");
+        assert_ne!(
+            parse_port_file(&std::fs::read_to_string(&port_file).unwrap()),
+            Some(stale_port),
+            "port file overwritten with our port"
+        );
+        assert!(forward_once(&port_file, "starsync://h:1"));
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            got.extend(guard.poll_lines());
+            if !got.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(got, vec!["starsync://h:1".to_owned()]);
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

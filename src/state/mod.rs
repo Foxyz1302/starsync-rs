@@ -3847,8 +3847,9 @@ impl State {
         );
     }
 
-    /// Open the logs/data folder (Linux `xdg-open` the data dir;
-    /// elsewhere the path is copied with Dart's fallback words).
+    /// Open the logs/data folder (Linux `xdg-open` / Windows
+    /// `explorer` the data dir; elsewhere the path is copied with
+    /// Dart's fallback words).
     pub(crate) fn open_logs_folder(&mut self, tx: &mut Tx) {
         let Some(dir) = self.settings.dir().map(|d| d.to_path_buf()) else {
             return;
@@ -3856,6 +3857,19 @@ impl State {
         #[cfg(target_os = "linux")]
         {
             if std::process::Command::new("xdg-open")
+                .arg(&dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+            {
+                return;
+            }
+        }
+        #[cfg(windows)]
+        {
+            if std::process::Command::new("explorer")
                 .arg(&dir)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())

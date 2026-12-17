@@ -457,7 +457,11 @@ fn hostname() -> String {
     }
     match std::env::var("HOSTNAME") {
         Ok(name) if !name.trim().is_empty() => name.trim().to_owned(),
-        _ => "Desktop".to_owned(),
+        _ => match std::env::var("COMPUTERNAME") {
+            // Windows sets COMPUTERNAME; /proc above never exists there.
+            Ok(name) if !name.trim().is_empty() => name.trim().to_owned(),
+            _ => "Desktop".to_owned(),
+        },
     }
 }
 
