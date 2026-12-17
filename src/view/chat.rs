@@ -20,8 +20,11 @@ use crate::view::primary;
 /// area read it from here too.
 pub(crate) const CHAT_PANEL_WIDTH: f32 = 340.0;
 
-fn mat(hex: u32) -> Color {
-    Color::srgba(hex)
+/// A Material colour written Flutter-style (`0xAARRGGBB`, as in
+/// chat_panel.dart's `Colors.green` etc.) as a Rune colour —
+/// `Color::srgba` takes `0xRRGGBBAA`, so the bytes rotate.
+fn mat(argb: u32) -> Color {
+    Color::srgba(((argb & 0x00FF_FFFF) << 8) | (argb >> 24))
 }
 
 /// Icon, colour and wording of a member's feed action
