@@ -274,6 +274,50 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
     let page = s.scroll_values("");
     let mut y = 0.0f32;
 
+    // LibraryStrip (home_page.dart:78-101): one ActionChip per video
+    // library above the rows; a click opens that library's browse
+    // page (Dart openTop — the chips navigate, they do not filter
+    // the rows; the Library header's ChoiceChips pop back to Home on
+    // a second click, which the strip's ActionChips do not).
+    if home.views.is_empty() {
+        rows = rows.child(
+            text("No video libraries on this server for your user.")
+                .key("library-no-libraries")
+                .font(type_::BODY)
+                .color(t.text_secondary),
+        );
+        y += 40.0;
+    } else {
+        let mut strip = row().key("library-strip").w_full().gap(8.0).flex_wrap();
+        for view in &home.views {
+            let glyph = match view.collection_type.as_deref() {
+                Some("movies") => glyphs::FILM,
+                Some("tvshows") => glyphs::TV,
+                Some("boxsets") => glyphs::LIBRARY,
+                Some("homevideos") => glyphs::VIDEO,
+                _ => glyphs::FOLDER,
+            };
+            let folder = view.clone();
+            strip = strip.child(
+                el().key(format!("library-{}", view.id))
+                    .role("button")
+                    .label(view.name.clone())
+                    .focusable(true)
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .fill(t.control_track)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut State| s.open_top_library(folder.clone(), None))
+                    .child(row().gap(6.0).items_center()
+                        .child(icon_text(glyph, 16.0, t.text_secondary))
+                        .child(text(view.name.clone()).font(type_::LABEL).color(t.text))),
+            );
+        }
+        rows = rows.child(strip).child(el().h(20.0).a11y_hidden());
+        y += 52.0;
+    }
+
     let continue_items = s.continue_items();
     if !continue_items.is_empty() {
         let total = lib_vis::row_block_total_h(true);
@@ -300,8 +344,8 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
         y += total;
     }
 
-    for (view_id, view_name, items) in home.latest.iter().take(3) {
-        let cards_list = crate::state::library::latest_cards(items);
+    for (view_id, view_name, items) in home.latest.iter() {
+        let cards_list = crate::state::library::latest_cards(items, s.settings.hide_re_releases);
         if cards_list.is_empty() {
             continue;
         }
@@ -323,8 +367,52 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
             if end < cards_list.len() {
                 cards = cards.child(el().w((cards_list.len() - end) as f32 * pitch - lib_vis::CARD_GAP).h(1.0).a11y_hidden());
             }
-            rows = rows
+            // Headline + trailing (home_page.dart:179-202): "Show all"
+            // opens the library newest-first; the ⋮ menu's checked
+            // "Hide re-releases in Latest" item is a toggle button
+            // here (pin popup_menu is a no-op on Linux — the same
+            // setting, its on-state shown by fill + check).
+            let hide = s.settings.hide_re_releases;
+            let view_item = home.views.iter().find(|v| &v.id == view_id).cloned();
+            let mut head = row().key(format!("row-latest-{view_id}-head")).w_full().items_center()
                 .child(headline(t, &format!("Latest in {view_name}"), &format!("row-latest-{view_id}-title")))
+                .child(el().grow(1.0).a11y_hidden());
+            if let Some(view_item) = view_item {
+                head = head.child(
+                    el().key(format!("show-all-{view_id}"))
+                        .role("button")
+                        .label("Show all".to_owned())
+                        .focusable(true)
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(8.0)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(move |s: &mut State| s.push_library(view_item.clone(), Some("added")))
+                        .child(text("Show all").font(type_::LABEL).color(primary(dark))),
+                );
+            }
+            head = head.child(
+                el().key(format!("hide-rereleases-{view_id}"))
+                    .role("button")
+                    .label("Hide re-releases in Latest".to_owned())
+                    .focusable(true)
+                    .a11y_selected(hide)
+                    .px(8.0)
+                    .py(4.0)
+                    .gap(5.0)
+                    .radius(8.0)
+                    .fill(if hide { primary(dark).alpha(0.22) } else { Color::TRANSPARENT })
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(|s: &mut State| {
+                        let on = !s.settings.hide_re_releases;
+                        s.settings.set_hide_re_releases(on);
+                    })
+                    .child(row().gap(5.0).items_center()
+                        .child(icon_text(glyphs::CHECK, 13.0, if hide { primary(dark) } else { t.text_secondary }))
+                        .child(text("Hide re-releases").font(TextStyle::new(11.0, 400.0)).color(if hide { primary(dark) } else { t.text_secondary }))),
+            );
+            rows = rows
+                .child(head)
                 .child(cards.w_full().min_w(0.0).scroll_x())
                 .child(el().h(16.0).a11y_hidden());
         } else {

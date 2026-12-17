@@ -1409,7 +1409,8 @@ fn run_home(account: &AccountSnap) -> Result<HomeData, JellyfinError> {
     let resume = client.resume(40, None)?;
     let next_up = client.next_up(40, None, None, true)?;
     let mut latest = Vec::new();
-    for view in views.iter().take(3) {
+    // Every video view gets a Latest row (home_page.dart:58 — no cap).
+    for view in views.iter() {
         let items = client.latest(&view.id, 100, false).unwrap_or_default();
         latest.push((view.id.clone(), view.name.clone(), items));
     }

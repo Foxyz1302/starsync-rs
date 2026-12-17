@@ -2462,6 +2462,49 @@ mod tests {
         assert_eq!(state::library::format_runtime_secs(24.0 * 60.0), "24 min");
     }
 
+    #[test]
+    fn library_chip_opens_browse_and_show_all_sorts_added() {
+        let mut fake = fake_library();
+        fake.browse = vec![jf_item("bm1", "Browse Show", "Series")];
+        let mut rt = library_runtime(fake);
+        // LibraryStrip chip (home_page.dart LibraryStrip).
+        assert!(rt.find("library-view1").is_some(), "strip chip mounted");
+        tap(&mut rt, "library-view1");
+        let page = rt.state.browse_page().expect("chip opened the library");
+        assert_eq!(page.folder.id, "view1");
+        assert_eq!(page.sort, state::library::LibrarySort::Name);
+        assert!(rt.find("library-count").is_some(), "count in the toolbar");
+        assert!(rt.find("jf-card-bm1").is_some(), "browse grid card mounted");
+        // Esc goes back (browser.dart key handling).
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.browse_page().is_none(), "Esc popped to Home");
+        // Show all opens the same library newest-first.
+        tap(&mut rt, "show-all-view1");
+        let page = rt.state.browse_page().expect("Show all opened the library");
+        assert_eq!(page.sort, state::library::LibrarySort::Added);
+        assert!(page.descending);
+    }
+
+    #[test]
+    fn hide_rereleases_toggle_filters_latest_row() {
+        let mut fake = fake_library();
+        // Added 2026, premiered 2020: a re-release (home_rows.dart).
+        let mut old = jf_item("old1", "Old Film", "Movie");
+        old.premiere_date_ms = Some(1_577_836_800_000);
+        old.date_created_ms = Some(1_767_225_600_000);
+        fake.home.latest[0].2.push(old);
+        let mut rt = library_runtime(fake);
+        assert!(rt.find("jf-card-movie1").is_some(), "normal latest card shown");
+        assert!(rt.find("jf-card-old1").is_none(), "re-release hidden by default");
+        tap(&mut rt, "hide-rereleases-view1");
+        assert!(rt.find("jf-card-old1").is_some(), "toggle off shows re-releases");
+        tap(&mut rt, "hide-rereleases-view1");
+        assert!(rt.find("jf-card-old1").is_none(), "toggle on hides them again");
+    }
+
     fn element_rect(rt: &Runtime<State>, key: &str) -> Option<[f32; 4]> {
         rt.elements().iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.rect)
     }

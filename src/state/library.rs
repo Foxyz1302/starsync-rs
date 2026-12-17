@@ -299,12 +299,13 @@ pub(crate) struct LatestCard {
 }
 
 /// "Latest in X" cards: episodes group one-per-series (home_rows.dart
-/// latestCards, re-releases hidden).
-pub(crate) fn latest_cards(items: &[JellyfinItem]) -> Vec<LatestCard> {
+/// latestCards); with [hide_re_releases] re-releases are left out first
+/// (the Settings toggle, home_page.dart:169-170).
+pub(crate) fn latest_cards(items: &[JellyfinItem], hide_re_releases: bool) -> Vec<LatestCard> {
     let mut groups: HashMap<String, Vec<JellyfinItem>> = HashMap::new();
     let mut out: Vec<String> = Vec::new(); // series id = group, "" prefix item index marker
     let mut singles: HashMap<usize, JellyfinItem> = HashMap::new();
-    for (idx, item) in items.iter().filter(|i| !is_re_release(i)).enumerate() {
+    for (idx, item) in items.iter().filter(|i| !hide_re_releases || !is_re_release(i)).enumerate() {
         if item.kind() == ItemKind::Episode {
             if let Some(sid) = &item.series_id {
                 let g = groups.entry(sid.clone()).or_default();
@@ -1567,8 +1568,8 @@ impl State {
                 }
                 y += total;
             }
-            for (view_id, _, items) in home.latest.iter().take(3) {
-                let cards_list = latest_cards(items);
+            for (view_id, _, items) in home.latest.iter() {
+                let cards_list = latest_cards(items, self.settings.hide_re_releases);
                 if cards_list.is_empty() {
                     continue;
                 }
