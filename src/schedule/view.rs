@@ -5,12 +5,15 @@
 //! vertically; cards carry poster/time/watch marks, status line and one
 //! full-width action.
 
-use super::*;
+use super::{
+    drag::DragOwner,
+    store::{kept_schedule_is_old, kept_when},
+    *,
+};
 use crate::state::State;
 use crate::view::{
     argb,
     icons::{glyphs, icon_text},
-    library::with_row_drag_public,
     primary,
     theme,
 };
@@ -25,6 +28,15 @@ pub(crate) const NORMAL_POSTER_W: f32 = 84.0;
 pub(crate) const COMPACT_POSTER_W: f32 = 34.0;
 const WAITING_HINT: &str = "Aired in Japan; downloads automatically when a release appears";
 const NO_FLOW_HINT: &str = "Link the Jellyfin server AnimeFlow runs on to use requests";
+
+fn schedule_drag(el: El, owner: DragOwner) -> El {
+    el.on_drag(move |s: &mut State, drag: &mut rune::Drag, tx: &mut Tx| {
+        // The drag state is polled, not drawn: live-only keeps drag moves
+        // from committing the whole view every frame.
+        tx.live_only();
+        s.schedule_drag_step(owner, drag, tx);
+    })
+}
 
 fn green_accent() -> Color {
     argb(0xFF69F0AE)
@@ -102,22 +114,15 @@ struct Badge {
     hint: Option<String>,
 }
 
-fn effective_kind(e: &Entry, now: chrono::DateTime<Local>) -> StatusKind {
-    if let Some(kind) = e.kind {
-        return kind;
-    }
-    if e.play.is_some() {
-        StatusKind::InLibrary
-    } else if e.time > now {
-        StatusKind::Upcoming
-    } else {
-        StatusKind::Aired
-    }
+fn effective_kind(e: &Entry, _now: chrono::DateTime<Local>) -> StatusKind {
+    e.kind
 }
 
 fn waiting(e: &Entry, now: chrono::DateTime<Local>, kind: StatusKind) -> bool {
     kind == StatusKind::Missing
-        || (kind == StatusKind::Upcoming && e.tracked && e.time <= now)
+        || (kind == StatusKind::Upcoming
+            && e.tracked
+            && e.airing.time.with_timezone(&Local) <= now)
 }
 
 fn status_badge(e: &Entry, now: chrono::DateTime<Local>) -> Badge {
@@ -126,7 +131,7 @@ fn status_badge(e: &Entry, now: chrono::DateTime<Local>) -> Badge {
         if let Some(reason) = e.reason.as_deref() {
             let searched = e
                 .last_searched
-                .map(|t| format!(" · searched {}", ago_text(t, now)))
+                .map(|t| format!(" · searched {}", ago_text(t.with_timezone(&Local), now)))
                 .unwrap_or_default();
             return Badge {
                 label: "release rejected".into(),
@@ -137,7 +142,7 @@ fn status_badge(e: &Entry, now: chrono::DateTime<Local>) -> Badge {
         }
         let (label, hint) = match e.last_searched {
             Some(t) => (
-                format!("waiting · searched {}", ago_text(t, now)),
+                format!("waiting · searched {}", ago_text(t.with_timezone(&Local), now)),
                 WAITING_HINT.to_owned(),
             ),
             None => ("waiting for release".into(), WAITING_HINT.to_owned()),
@@ -166,7 +171,7 @@ fn status_badge(e: &Entry, now: chrono::DateTime<Local>) -> Badge {
             hint: None,
         },
         StatusKind::Upcoming => Badge {
-            label: countdown_text(e.time, now),
+            label: countdown_text(e.airing.time.with_timezone(&Local), now),
             color: amber(),
             glyph: glyphs::CLOCK,
             hint: None,
@@ -376,11 +381,11 @@ fn outlined_label(
 }
 
 fn header(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let now = Local::now();
     let b = &s.schedule;
     let snapshot = b.snapshot.as_ref();
     let me = snapshot.and_then(|s| s.me.as_ref());
-    let configured =
-        snapshot.is_some_and(|s| s.configured) || b.flow.is_some() || b.configured;
+    let configured = b.configured;
     let mut wrap = row()
         .key("schedule-header")
         .w_full()
@@ -445,6 +450,7 @@ fn header(s: &State, t: &tok::Theme, dark: bool) -> El {
             .cursor(rune::Cursor::Pointer)
             .on_press(|s: &mut State, tx: &mut Tx| {
                 let x = s.schedule_today_x();
+                s.schedule.drag.cancel_momentum();
                 tx.scroll_to_x("schedule-board", x);
             })
             .child(
@@ -506,7 +512,7 @@ fn header(s: &State, t: &tok::Theme, dark: bool) -> El {
         );
         if !enabled {
             let hint = snapshot
-                .and_then(|s| s.notice.clone())
+                .and_then(|s| s.anime_flow_error.clone())
                 .unwrap_or_else(|| NO_FLOW_HINT.to_owned());
             btn = btn.help(hint);
         }
@@ -514,7 +520,44 @@ fn header(s: &State, t: &tok::Theme, dark: bool) -> El {
     }
 
     if let Some(snap) = snapshot {
-        if let Some(at) = snap.stale_since {
+        if let Some(at) = b.kept_at {
+            let kept_old = kept_schedule_is_old(at, now);
+            let color = if b.kept_failed {
+                orange_accent()
+            } else if kept_old {
+                amber()
+            } else {
+                t.text_secondary
+            };
+            let label = if b.kept_failed {
+                format!("Couldn't update · schedule from {}", kept_when(at, now))
+            } else if kept_old {
+                format!("Schedule from {} · updating…", kept_when(at, now))
+            } else {
+                "Updating…".to_owned()
+            };
+            let mut inner = row().gap(6.0).items_center();
+            if b.load.is_some() {
+                inner = inner.child(
+                    icon_text(glyphs::LOADER, 10.0, color)
+                        .looping(LoopSpec::rotation(1.0)),
+                );
+            }
+            inner = inner.child(
+                text(label)
+                    .font(TextStyle::new(11.0, 600.0))
+                    .color(color),
+            );
+            wrap = wrap.child(
+                el().key("schedule-kept")
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(8.0)
+                    .fill(color.alpha(0.14))
+                    .child(inner),
+            );
+        }
+        if let Some(at) = snap.ani_list_stale_since {
             wrap = wrap.child(pill(
                 Some("schedule-stale"),
                 &format!(
@@ -529,37 +572,12 @@ fn header(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .into_iter()
                 .filter(|sc| me.can(sc))
                 .collect();
-            let label = if scopes.is_empty() {
-                format!("AnimeFlow · {}", me.name)
-            } else {
-                format!("AnimeFlow · {} · {}", me.name, scopes.join(", "))
-            };
+            let label = format!("AnimeFlow · {} · {}", me.name, scopes.join(", "));
             wrap = wrap.child(pill(Some("schedule-animeflow"), &label, green_accent_400()));
-        } else if let Some(notice) = &snap.notice {
-            if snap.stale_since.is_none() {
-                let flow_failed = snap.configured && !snap.flow;
-                wrap = wrap.child(pill(
-                    Some(if flow_failed {
-                        "schedule-animeflow"
-                    } else {
-                        "schedule-notice"
-                    }),
-                    notice,
-                    if flow_failed {
-                        orange_accent()
-                    } else {
-                        amber()
-                    },
-                ));
-            }
-        }
-        if let Some(err) = &b.error {
-            if snap.notice.as_deref() != Some(err.as_str()) && snap.notice.is_none() {
-                wrap = wrap.child(pill(Some("schedule-notice"), err, orange_accent()));
-            }
+        } else if let Some(err) = &snap.anime_flow_error {
+            wrap = wrap.child(pill(Some("schedule-animeflow"), err, orange_accent()));
         }
     }
-
     row()
         .key("schedule-header-band")
         .w_full()
@@ -576,8 +594,12 @@ fn poster(s: &State, dark: bool, e: &Entry, compact: bool, now: chrono::DateTime
     } else {
         (84.0, 120.0, 8.0)
     };
-    let played = e.watched;
+    let (played, watch_progress) = e
+        .watch
+        .map(|w| (w.played, w.progress))
+        .unwrap_or((false, 0.0));
     let tint = e
+        .airing
         .color
         .as_deref()
         .and_then(parse_hex)
@@ -603,7 +625,7 @@ fn poster(s: &State, dark: bool, e: &Entry, compact: bool, now: chrono::DateTime
         tint_el = tint_el.opacity(0.6);
     }
     p = p.child(tint_el);
-    if let Some(img) = e.cover.as_deref().and_then(|u| s.poster(u)) {
+    if let Some(img) = e.airing.cover.as_deref().and_then(|u| s.poster(u)) {
         let mut im = el()
             .absolute(0.0, 0.0)
             .w_full()
@@ -622,7 +644,7 @@ fn poster(s: &State, dark: bool, e: &Entry, compact: bool, now: chrono::DateTime
                 .radius(5.0)
                 .fill(argb(0xB3000000))
                 .child(
-                    text(clock_text(e.time))
+                    text(clock_text(e.airing.time.with_timezone(&Local)))
                         .font(TextStyle::new(12.0, 700.0))
                         .color(Color::WHITE),
                 ),
@@ -632,7 +654,7 @@ fn poster(s: &State, dark: bool, e: &Entry, compact: bool, now: chrono::DateTime
         let size = if compact { 16.0 } else { 22.0 };
         let at = if compact { 2.0 } else { 4.0 };
         p = p.child(
-            el().key(format!("watched-{}-{}", e.id, e.episode))
+            el().key(format!("watched-{}-{}", e.airing.anilist_id, e.airing.episode))
                 .absolute(w - size - at, at)
                 .size(size, size)
                 .radius(size / 2.0)
@@ -645,16 +667,16 @@ fn poster(s: &State, dark: bool, e: &Entry, compact: bool, now: chrono::DateTime
                     Color::WHITE,
                 )),
         );
-    } else if e.watch_progress > 0.0 {
+    } else if watch_progress > 0.0 {
         let bar = if compact { 2.0 } else { 3.0 };
-        let ratio = e.watch_progress.clamp(0.0, 1.0) as f32;
+        let ratio = watch_progress.clamp(0.0, 1.0) as f32;
         p = p.child(
-            el().key(format!("watch-progress-{}-{}", e.id, e.episode))
+            el().key(format!("watch-progress-{}-{}", e.airing.anilist_id, e.airing.episode))
                 .absolute(0.0, h - bar)
                 .w_full()
                 .h(bar)
                 .fill(argb(0x8A000000))
-                .help(format!("{}% watched", (e.watch_progress * 100.0).round()))
+                .help(format!("{}% watched", (watch_progress * 100.0).round()))
                 .child(
                     el().w((w * ratio).max(0.0))
                         .h_full()
@@ -662,7 +684,7 @@ fn poster(s: &State, dark: bool, e: &Entry, compact: bool, now: chrono::DateTime
                 ),
         );
     }
-    if e.kind == Some(StatusKind::Downloading) {
+    if e.kind == StatusKind::Downloading {
         let bar = if compact { 2.0 } else { 3.0 };
         let ratio = e.progress.unwrap_or(0.4).clamp(0.0, 1.0) as f32;
         p = p.child(
@@ -765,7 +787,7 @@ fn card(
     now: chrono::DateTime<Local>,
 ) -> El {
     let b = &s.schedule;
-    let id = format!("{}-{}", e.id, e.episode);
+    let id = format!("{}-{}", e.airing.anilist_id, e.airing.episode);
     let card_key = format!("card-{id}");
     let action_key = format!("action-{id}");
     let (action, hint) = s.schedule_action_for(e);
@@ -786,7 +808,7 @@ fn card(
     let badge = status_badge(e, now);
 
     if b.compact {
-        let mut root = with_row_drag_public(
+        let mut root = schedule_drag(
             row()
                 .key(card_key)
                 .w_full()
@@ -796,7 +818,7 @@ fn card(
                 .padding(6.0)
                 .gap(8.0)
                 .items_center(),
-            "schedule-board",
+            DragOwner::Card,
         );
         if tap {
             root = root.cursor(rune::Cursor::Pointer).on_press(move |s: &mut State, tx: &mut Tx| {
@@ -816,14 +838,18 @@ fn card(
                     .min_w(0.0)
                     .gap(1.0)
                     .child(
-                        text(e.title.clone())
+                        text(e.airing.title.clone())
                             .w_full()
                             .truncate()
                             .font(TextStyle::new(13.0, 600.0))
                             .color(t.text),
                     )
                     .child(
-                        text(format!("{} · E{}", clock_text(e.time), e.episode))
+                        text(format!(
+                            "{} · E{}",
+                            clock_text(e.airing.time.with_timezone(&Local)),
+                            e.airing.episode
+                        ))
                             .font(TextStyle::new(11.0, 400.0))
                             .color(t.text_secondary),
                     ),
@@ -879,7 +905,7 @@ fn card(
         return root;
     }
 
-    let mut root = with_row_drag_public(
+    let mut root = schedule_drag(
         col()
             .key(card_key)
             .w_full()
@@ -888,7 +914,7 @@ fn card(
             .clip_rounded(12.0)
             .padding(8.0)
             .gap(8.0),
-        "schedule-board",
+        DragOwner::Card,
     );
     if tap {
         root = root.cursor(rune::Cursor::Pointer).on_press(move |s: &mut State, tx: &mut Tx| {
@@ -925,7 +951,7 @@ fn card(
             .h(120.0)
             .gap(2.0)
             .child(
-                text(e.title.clone())
+                text(e.airing.title.clone())
                     .w_full()
                     .wrap()
                     .max_lines(3)
@@ -933,7 +959,7 @@ fn card(
                     .color(t.text),
             )
             .child(
-                text(format!("Episode {}", e.episode))
+                text(format!("Episode {}", e.airing.episode))
                     .w_full()
                     .truncate()
                     .font(TextStyle::new(12.0, 400.0))
@@ -983,7 +1009,9 @@ fn day_column(
             snap.entries
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.time.date_naive() == day && b.visible(e))
+                .filter(|(_, e)| {
+                    e.airing.time.with_timezone(&Local).date_naive() == day && b.visible(e)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1059,7 +1087,7 @@ fn day_column(
         }
         body = body.child(list);
     }
-    with_row_drag_public(column.child(body), "schedule-board")
+    schedule_drag(column.child(body), DragOwner::Column)
 }
 
 fn scroll_writer(s: &State) -> impl Fn(rune::ScrollPos) + 'static {
@@ -1073,8 +1101,9 @@ fn scroll_writer(s: &State) -> impl Fn(rune::ScrollPos) + 'static {
 fn error_panel(s: &State, _t: &tok::Theme, dark: bool) -> El {
     let err = s
         .schedule
-        .error
-        .clone()
+        .snapshot
+        .as_ref()
+        .and_then(|snap| snap.ani_list_error.clone())
         .unwrap_or_else(|| "Could not load AniList. Try refreshing.".into());
     let prim = primary(dark);
     let error_color = argb(0xFFF2B8B5);
@@ -1119,10 +1148,13 @@ fn error_panel(s: &State, _t: &tok::Theme, dark: bool) -> El {
 
 fn board_view(s: &State, t: &tok::Theme, dark: bool) -> El {
     let b = &s.schedule;
+    if let Some(snap) = &b.snapshot
+        && snap.ani_list_error.is_some()
+        && snap.entries.is_empty()
+    {
+        return error_panel(s, t, dark);
+    }
     if b.snapshot.is_none() {
-        if b.error.is_some() {
-            return error_panel(s, t, dark);
-        }
         return el()
             .key("schedule-loading")
             .w_full()
@@ -1148,6 +1180,30 @@ fn board_view(s: &State, t: &tok::Theme, dark: bool) -> El {
         .pb(16.0)
         .scroll_x()
         .on_scroll_offset(scroll_writer(s))
+        .on_drag(|s: &mut State, drag: &mut rune::Drag, tx: &mut Tx| {
+            tx.live_only();
+            s.schedule_drag_step(DragOwner::Viewport, drag, tx);
+        })
+        .on_wheel(|s: &mut State, ev: rune::WheelEvent, tx: &mut Tx| {
+            // Incoming wheel cancels an active drag coast and takes over
+            // from the displayed offset (runebooru view/grid handoff).
+            if ev.touch || (ev.dx == 0.0 && ev.dy == 0.0) {
+                return false;
+            }
+            if !s.schedule.drag.momentum_active() {
+                return false;
+            }
+            s.schedule.drag.cancel_momentum();
+            if !ev.notch || ev.dx == 0.0 {
+                return false;
+            }
+            let cell = s.scroll_cell("schedule-board");
+            let vals = *cell.lock().unwrap_or_else(|e| e.into_inner());
+            let max = board_max_offset(vals[2]);
+            let target = (vals[0] - ev.dx).clamp(0.0, max);
+            tx.scroll_to("schedule-board", target, 0.0);
+            true
+        })
         .child(
             row()
                 .key("schedule-columns")
@@ -1649,4 +1705,119 @@ pub fn board(s: &State, dark: bool) -> El {
         root = root.child(overlay);
     }
     root
+}
+
+/// Settings → Library & accounts → AnimeFlow card (Dart `AnimeFlowCard`):
+/// only shown once a server offered an address, with the current
+/// connection status and "Check again". Callers add it to the Library
+/// page with `.child(crate::schedule::view::animeflow_settings_card(s, t, dark))`;
+/// when no address is configured it renders hidden and takes no space.
+pub(crate) fn animeflow_settings_card(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let address = s.settings.anime_flow_address.trim().to_owned();
+    if address.is_empty() {
+        return crate::view::settings::panel("animeflow-card", "AnimeFlow", t, el()).hidden(true);
+    }
+    let fc = &s.schedule.flow_card;
+    let checking = fc.loading || fc.result.is_none();
+    let (status, color) = if checking {
+        ("checking…".to_owned(), t.text_secondary)
+    } else {
+        match fc.result.as_ref() {
+            Some(Err(e)) => (e.detail.clone(), argb(0xFFF2B8B5)),
+            Some(Ok(me)) => {
+                let mut scopes = Vec::new();
+                if me.can("view") {
+                    scopes.push("can view");
+                }
+                if me.can("request") {
+                    scopes.push("request");
+                }
+                if me.can("manage") {
+                    scopes.push("approve");
+                }
+                let who = if me.name.is_empty() {
+                    me.user_id.as_str()
+                } else {
+                    me.name.as_str()
+                };
+                let mut label = format!("connected as {who}");
+                if !scopes.is_empty() {
+                    label.push_str(" · ");
+                    label.push_str(&scopes.join(", "));
+                }
+                (label, green_accent_400())
+            }
+            None => ("checking…".to_owned(), t.text_secondary),
+        }
+    };
+    let host = url::Url::parse(&address)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| address.clone());
+    let prim = primary(dark);
+    let mut check = el()
+        .key("animeflow-check")
+        .role("button")
+        .label("Check again".to_owned())
+        .focusable(!checking)
+        .px(12.0)
+        .py(7.0)
+        .radius(8.0)
+        .fill(Color::TRANSPARENT);
+    if checking {
+        check = check.disabled(true);
+    } else {
+        check = check
+            .cursor(rune::Cursor::Pointer)
+            .hover(crate::view::interaction::HOVER)
+            .on_press(|s: &mut State, _tx: &mut Tx| s.schedule_flow_card_recheck());
+    }
+    check = check.child(
+        text("Check again".to_owned())
+            .font(TextStyle::new(13.0, 500.0))
+            .color(if checking {
+                t.text_secondary.alpha(0.6)
+            } else {
+                prim
+            }),
+    );
+    let line = row()
+        .w_full()
+        .gap(12.0)
+        .items_center()
+        .child(icon_text(glyphs::CLOUD_DOWNLOAD, 24.0, t.text_secondary))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(host)
+                        .font(TextStyle::new(15.0, 500.0))
+                        .color(t.text),
+                )
+                .child(
+                    text(status)
+                        .key("animeflow-status")
+                        .font(TextStyle::new(13.0, 400.0))
+                        .color(color)
+                        .wrap(),
+                ),
+        )
+        .child(check);
+    let body = col()
+        .w_full()
+        .gap(6.0)
+        .child(line)
+        .child(
+            text(
+                "Powers the Schedule tab: what is downloaded, downloading or missing, and requests. Offered by the last server you joined that has it; signs in with your Jellyfin account on the same domain."
+                    .to_owned(),
+            )
+            .font(TextStyle::new(12.0, 400.0))
+            .color(t.text_secondary)
+            .wrap(),
+        );
+    crate::view::settings::panel("animeflow-card", "AnimeFlow", t, body)
 }
