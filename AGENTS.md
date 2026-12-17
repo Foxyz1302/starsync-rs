@@ -71,7 +71,11 @@ and performant (no per-frame commits for paint-only state; zero-copy
 media paths where possible; bounded reads). We also have an
 alternate Rust port (poland4000, below) that is more complete in
 places: pull from it via PRs or cherry-picked best-of-both work,
-always checked against Dart as final arbiter.
+always checked against Dart as final arbiter. Before starting a
+slice or launching agents, check the friend's open PRs
+(`gh pr list -R Foxyz1302/starsync-rs --state open`) and existing
+worktrees so no one duplicates work he is already shipping; a PR
+watcher automation also flags new/changed PRs here.
 
 Schedule (AnimeFlow + AniList data sources) is in scope.
 

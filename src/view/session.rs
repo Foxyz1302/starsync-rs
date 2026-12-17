@@ -255,12 +255,10 @@ fn noop_press(_s: &mut State, _tx: &mut Tx) {}
 /// Dart `boostColor` (controls/volume.dart).
 const VOLUME_BOOST: Color = Color { r: 1.0, g: 0.718, b: 0.302, a: 1.0 };
 
-fn volume_bar(s: &State, t: &tok::Theme, dark: bool, width: f32, key: &'static str) -> El {
-    // Dart `_VolumePainter` (controls/volume.dart:183-238): a 24pt
-    // box, 3px track at height/2, fill to min(v,100), boost segment
-    // above 100, a tick at 100, and an r5 thumb circle at
-    // (x(volume), height/2). The drag spans the full width, as in
-    // Dart's `at(x) = x / width * maxVolume`.
+/// Dart `_VolumePainter` (controls/volume.dart:183-238): a 24pt box,
+/// 3px track at height/2, fill to min(v,100), boost segment above 100,
+/// a tick at 100, and an r5 thumb circle at (x(volume), height/2).
+fn volume_bar_art(s: &State, t: &tok::Theme, dark: bool, width: f32, key: &'static str) -> (El, El, El) {
     let v = s.volume.clamp(0.0, 150.0);
     let frac = (v / 150.0) as f32;
     let fill_frac = ((v.min(100.0)) / 150.0) as f32;
@@ -296,6 +294,11 @@ fn volume_bar(s: &State, t: &tok::Theme, dark: bool, width: f32, key: &'static s
         .size(1.5, 10.0)
         .fill(Color::WHITE.alpha(0.3))
         .a11y_hidden();
+    (track, tick, thumb)
+}
+
+fn volume_bar(s: &State, t: &tok::Theme, dark: bool, width: f32, key: &'static str) -> El {
+    let (track, tick, thumb) = volume_bar_art(s, t, dark, width, key);
     el().key(key)
         .role("slider")
         .label("Volume")
@@ -3352,7 +3355,12 @@ fn swap_bar(s: &State, t: &tok::Theme, vw: f32) -> El {
 /// chrome placement. A report of the same size (a move, or a pure
 /// display-scale change) changes nothing the view reads, so it says
 /// live-only instead of costing an extra view commit.
-fn report_video_layout(s: &mut State, r: [f32; 4], tx: &mut Tx) {
+pub(crate) fn report_video_layout(s: &mut State, r: [f32; 4], tx: &mut Tx) {
+    // First layout after a mount arms the 3 s hide countdown (Dart
+    // ControlsFrame initState `_hideLater`).
+    if s.last_pointer_at.is_none() {
+        s.last_pointer_at = Some(tx.clock());
+    }
     let size = (r[2], r[3]);
     if s.video_size == size {
         tx.live_only();
@@ -3426,6 +3434,19 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         .cursor(if visible { rune::Cursor::Default } else { rune::Cursor::Hidden })
         .fill(Color::BLACK)
         .on_layout_tx(report_video_layout)
+        // Dart ControlsFrame's MouseRegion (frame.dart:175-191): the
+        // player frame owns the controls' wake clock; a real move
+        // restarts the 3 s hide countdown and leaving hides at once.
+        .on_pointer_move_local(|s: &mut State, p, tx: &mut Tx| {
+            s.note_video_pointer(tx.clock(), p.window_x, p.window_y);
+        })
+        .on_hover_change(|s: &mut State, inside: bool, tx: &mut Tx| {
+            if inside {
+                s.video_pointer_enter(tx.clock());
+            } else {
+                s.video_pointer_exit();
+            }
+        })
         // Right button on the video: the ⋯ menu (GUIDE; Dart's
         // video menu holds BRB/skip/Out — ours is the same menu).
         // Primary: the double-click-to-fullscreen detector (single
@@ -3442,7 +3463,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                 _ => {}
             }
         })
-        .on_wheel(|s: &mut State, ev: rune::WheelEvent, _tx: &mut Tx| s.video_wheel(&ev))
+        .on_wheel(|s: &mut State, ev: rune::WheelEvent, tx: &mut Tx| s.video_wheel(&ev, tx.clock()))
         .child(media);
 
     if let Some(lines) = crate::danmaku::view(s) {
@@ -3477,6 +3498,50 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         let timeline_h = if visible || s.is_live() { 36.0 * ui_scale } else { 3.0 };
         stack = stack.child(
             timeline(s, dark, visible).absolute(0.0, (vh - timeline_h).max(0.0)).w_full(),
+        );
+    }
+
+    // Volume flash readout (Dart `_volumeReadout` + `VolumeReadout`,
+    // session_player.dart:720-730, volume.dart:144-177): a glass pill
+    // under the top bar (topHeight 72 + 8), shown 1 s after a wheel or
+    // arrow-key step or M, independent of the controls' visibility.
+    if s.volume_flash_at.is_some() {
+        let v = s.volume.clamp(0.0, 150.0);
+        let icon_glyph = if v <= 0.0 { glyphs::VOLUME_OFF } else { glyphs::VOLUME_ON };
+        let icon_color = if v > 100.0 { VOLUME_BOOST } else { Color::WHITE };
+        let (track, tick, thumb) = volume_bar_art(s, &t, dark, 96.0, "volume-readout-bar");
+        let readout = glass(999.0)
+            .key("volume-readout")
+            .items_center()
+            .pl(12.0)
+            .pr(14.0)
+            .py(4.0)
+            .child(icon_text(icon_glyph, 20.0, icon_color).key("volume-readout-icon"))
+            .child(el().w(8.0))
+            .child(
+                el().key("volume-readout-bar")
+                    .w(96.0)
+                    .h(24.0)
+                    .items_center()
+                    .child(track)
+                    .child(tick)
+                    .child(thumb),
+            )
+            .child(el().w(10.0))
+            .child(
+                text(format!("{} %", v.round()))
+                    .key("volume-readout-percent")
+                    .font(TextStyle::new(13.0, 400.0))
+                    .color(Color::WHITE)
+                    .w(44.0)
+                    .align(rune::Align::End),
+            );
+        stack = stack.child(
+            row().key("volume-readout-row")
+                .w_full()
+                .justify_center()
+                .absolute(0.0, 72.0 + 8.0)
+                .child(readout),
         );
     }
 

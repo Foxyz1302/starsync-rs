@@ -419,6 +419,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             s.apply_sub_pos_to(session);
         }
     }
+    if s.poll_volume_flash(now, tx) {
+        changed = true;
+    }
+    if s.poll_mini_snap(now, tx) {
+        changed = true;
+    }
     // Wake at the auto-hide deadline so the bar hides on time
     // even when no frames are being produced.
     if s.transport_visible && !s.paused {
@@ -1018,11 +1024,13 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         rune::Key::Up if full => {
             let next = (s.volume + 5.0).clamp(0.0, 150.0);
             s.set_volume_to(next);
+            s.flash_volume(tx.clock());
             true
         }
         rune::Key::Down if full => {
             let next = (s.volume - 5.0).clamp(0.0, 150.0);
             s.set_volume_to(next);
+            s.flash_volume(tx.clock());
             true
         }
         // Ctrl+1…6 / Ctrl+0: shader presets (Dart player keys).
@@ -1051,6 +1059,7 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             match text.chars().next().unwrap().to_ascii_lowercase() {
                 'm' => {
                     toggle_mute(s);
+                    s.flash_volume(tx.clock());
                     true
                 }
                 'f' => {
@@ -6361,6 +6370,31 @@ mod tests {
     }
 
     #[test]
+    fn controls_hide_when_pointer_leaves_the_video_and_return_on_enter() {
+        // Dart ControlsFrame onExit (frame.dart:182-186): leaving the
+        // player frame hides the controls at once; re-entering wakes
+        // them. Window-wide moves (root listener) must not wake them.
+        let mut rt = session_runtime();
+        rt.state.paused = false;
+        frames(&mut rt, 2);
+        let ([vx, vy, vw, vh], _) = rt.presented("video-area").expect("video area presented");
+        rt.pointer_move(vx + vw * 0.5, vy + vh * 0.5);
+        rt.frame(0.0);
+        assert!(rt.state.transport_visible, "inside the player frame");
+        // Move onto the strip above the player body.
+        rt.pointer_move(10.0, 10.0);
+        for _ in 0..3 {
+            rt.frame(0.0);
+        }
+        assert!(!rt.state.transport_visible, "leaving the frame hides the controls");
+        assert!(rt.find("play-toggle").is_none(), "controls unmounted");
+        // Re-entering wakes them again.
+        rt.pointer_move(vx + 30.0, vy + 30.0);
+        rt.frame(0.0);
+        assert!(rt.state.transport_visible, "returning shows the controls");
+    }
+
+    #[test]
     fn cursor_follows_visibility_and_region() {
         // Dart: player frame cursor basic/none with the controls
         // (frame.dart:179), click over the timeline with a
@@ -6721,10 +6755,12 @@ mod tests {
         let wheel = |rt: &mut Runtime<State>, dy: f32| {
             rt.wheel_event(rune::WheelEvent::new(0.0, dy).at(cx, cy));
         };
-        wheel(&mut rt, -100.0);
-        rt.frame(0.0);
-        assert_eq!(rt.state.volume, 85.0, "wheel up notch steps volume up 5");
         wheel(&mut rt, 100.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, 85.0, "wheel up (Rune dy>0) steps volume up 5");
+        assert!(rt.state.volume_flash_at.is_some(), "a volume step flashes the readout");
+        assert!(rt.find("volume-readout").is_some(), "readout pill mounted");
+        wheel(&mut rt, -100.0);
         rt.frame(0.0);
         assert_eq!(rt.state.volume, 80.0, "wheel down notch steps volume down 5");
         wheel(&mut rt, 25.0);
@@ -6732,7 +6768,12 @@ mod tests {
         assert_eq!(rt.state.volume, 80.0, "sub-notch delta accumulates");
         wheel(&mut rt, 25.0);
         rt.frame(0.0);
-        assert_eq!(rt.state.volume, 75.0, "accumulated 50pt reaches the notch: one step");
+        assert_eq!(rt.state.volume, 85.0, "accumulated 50pt reaches the notch: one step");
+        for _ in 0..13 {
+            rt.frame(0.1);
+        }
+        assert!(rt.state.volume_flash_at.is_none(), "readout expires after its 1s hold");
+        assert!(rt.find("volume-readout").is_none(), "readout unmounted");
     }
 
     /// Dart timeline.dart:351-357: the hover tip follows the pointer
@@ -8212,8 +8253,17 @@ mod tests {
         assert!(rt.state.mini_pos.is_some(), "dragging holds a free position");
         rt.pointer_up(mx - 260.0, my - 130.0);
         rt.frame(0.0);
-        frames(&mut rt, 2);
+        assert!(rt.state.mini_snap_from.is_some(), "release animates to the corner");
+        let ([sx0, sy0, _, _], _) = rt.presented("mini-player").expect("mini presented");
+        frames(&mut rt, 8);
+        let ([sx1, sy1, _, _], _) = rt.presented("mini-player").expect("mini presented");
+        assert!(
+            (sx1 - sx0).abs() + (sy1 - sy0).abs() > 1.0,
+            "mini moves during the snap: {sx0},{sy0} -> {sx1},{sy1}"
+        );
+        frames(&mut rt, 30);
         assert!(rt.state.mini_pos.is_none(), "release snaps");
+        assert!(rt.state.mini_snap_from.is_none(), "snap animation settled");
         assert_eq!(rt.state.mini_corner, (false, false), "snapped top-left by centre");
         // Expand restores the full player.
         tap(&mut rt, "mini-expand");

@@ -44,7 +44,7 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
     let (x, y) = if s.mini_dragging {
         s.mini_pos.unwrap_or_else(|| s.mini_snapped_pos(body_w, body_h))
     } else {
-        s.mini_snapped_pos(body_w, body_h)
+        s.mini_draw_pos(body_w, body_h)
     };
     let t = crate::view::theme(dark);
 
@@ -165,10 +165,8 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
         .clip_rounded(14.0)
         .fill(Color::BLACK)
         .shadow(8.0, 24.0, Color::BLACK.alpha(0.5))
-        .on_layout(|s: &mut State, r: [f32; 4]| {
-            s.video_size = (r[2], r[3]);
-        })
-        .on_drag(move |s: &mut State, drag: &mut Drag, _tx: &mut Tx| {
+        .on_layout_tx(crate::view::session::report_video_layout)
+        .on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
             match drag.phase {
                 Phase::Down => s.mini_drag_down(drag.x, drag.y),
                 Phase::Move => {
@@ -181,7 +179,7 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
                     if drag.clicks >= 2 {
                         s.expand_player();
                     } else {
-                        s.mini_drag_end(body_w, body_h);
+                        s.mini_drag_end(body_w, body_h, tx.clock());
                     }
                 }
             }

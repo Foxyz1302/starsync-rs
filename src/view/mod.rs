@@ -223,17 +223,12 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Dart Scaffold: `backgroundColor: _fullscreen ? Colors.black : scheme.surface`.
         .fill(if s.fullscreen { rune::Color::BLACK } else { t.bg })
         .on_pointer_move_local(|s: &mut State, p, tx: &mut rune::Tx| {
-            // Bookkeeping only (AFK stamp, last-move clock): when the
-            // transport was already visible nothing on screen changes,
-            // so skip the per-move view commit (perf warning at pin:
-            // pointer-move committed 6/8 scroll frames). A move that
-            // reveals hidden controls still commits; AFK ticks are
-            // picked up by poll regardless.
-            let was_visible = s.transport_visible;
+            // AFK stamp only (Dart's root Listener markInput); the
+            // player frame owns its controls' wake clock. Bookkeeping
+            // changes nothing the view reads, so never commit a view
+            // for a window-wide move.
             s.note_pointer(tx.clock(), p.window_x, p.window_y);
-            if was_visible {
-                tx.live_only();
-            }
+            tx.live_only();
         })
         .on_any_press(|s: &mut State, _b, _e, tx: &mut rune::Tx| {
             // Any pointer use anywhere is activity (auto sit-out).

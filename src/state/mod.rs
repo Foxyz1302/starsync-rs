@@ -152,6 +152,52 @@ fn clip_text_hash(text: &str) -> u64 {
 pub(crate) const MINI_W: f32 = 384.0;
 pub(crate) const MINI_H: f32 = 216.0;
 pub(crate) const MINI_MARGIN: f32 = 16.0;
+/// Dart `easeTime` (motion.dart:9) for the mini corner snap.
+pub(crate) const MINI_SNAP_SECS: f64 = 0.32;
+
+/// Dart `Curves.fastEaseInToSlowEaseOut` (a ThreePointCubic).
+pub(crate) fn fast_ease_in_to_slow_ease_out(t: f64) -> f32 {
+    let (a1x, a1y) = (0.056, 0.024);
+    let (b1x, b1y) = (0.108, 0.3085);
+    let (midx, midy) = (0.198, 0.541);
+    let (a2x, a2y) = (0.3655, 1.0);
+    let (b2x, b2y) = (0.5465, 0.989);
+    let cubic = |x1: f64, y1: f64, x2: f64, y2: f64, x: f64| -> f64 {
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..30 {
+            let u = 0.5 * (lo + hi);
+            let v = 1.0 - u;
+            let px = 3.0 * v * v * u * x1 + 3.0 * v * u * u * x2 + u * u * u;
+            if px < x {
+                lo = u;
+            } else {
+                hi = u;
+            }
+        }
+        let u = 0.5 * (lo + hi);
+        let v = 1.0 - u;
+        3.0 * v * v * u * y1 + 3.0 * v * u * u * y2 + u * u * u
+    };
+    let first = t < midx;
+    let (sx, sy, st) = if first {
+        (midx, midy, t / midx)
+    } else {
+        (1.0 - midx, 1.0 - midy, (t - midx) / (1.0 - midx))
+    };
+    let y = if first {
+        cubic(a1x / sx, a1y / sy, b1x / sx, b1y / sy, st) * sy
+    } else {
+        cubic(
+            (a2x - midx) / sx,
+            (a2y - midy) / sy,
+            (b2x - midx) / sx,
+            (b2y - midy) / sy,
+            st,
+        ) * sy
+            + midy
+    };
+    y.clamp(0.0, 1.0) as f32
+}
 
 /// Where the player layer is drawn (Dart `PlayerMode`,
 /// session_player.dart:49): nowhere, the floating mini, or full over
@@ -656,6 +702,12 @@ pub(crate) struct State {
     /// Window coords of the last stamped pointer move (the
     /// auto-hide re-stamp threshold reference).
     pub(crate) last_pointer_pos: Option<(f32, f32)>,
+    /// Window coords of the last video-area pointer position (the
+    /// 0.5 pt movement threshold reference, Dart ControlsFrame._moved).
+    pub(crate) video_pointer_pos: Option<(f32, f32)>,
+    /// `Tx::clock` of the last volume step that flashes the readout
+    /// pill (Dart `VolumeFlash.hold` = 1 s, volume.dart:92).
+    pub(crate) volume_flash_at: Option<f64>,
     pub(crate) fullscreen: bool,
     /// Last fullscreen value actually applied via `Tx` (polled).
     pub(crate) fullscreen_applied: bool,
@@ -1023,6 +1075,11 @@ pub(crate) struct State {
     /// A mini drag is live (Down seen, Up not yet): `mini_pos` only
     /// positions the mini while this holds (Dart `_drag` scope).
     pub(crate) mini_dragging: bool,
+    /// Drag-release corner snap animation (Dart AnimatedPositioned over
+    /// easeTime): start position, clock start and eased progress.
+    pub(crate) mini_snap_from: Option<(f32, f32)>,
+    pub(crate) mini_snap_start: f64,
+    pub(crate) mini_snap_t: f32,
     /// The leave-server confirm (mini Esc, Dart `_confirmLeave`).
     pub(crate) leave_confirm_open: bool,
     /// The player's quick-chat box (Enter; Dart `_quickChatBox`).
@@ -1115,6 +1172,8 @@ impl Default for State {
             seek_width: 0.0,
             last_pointer_at: None,
             last_pointer_pos: None,
+            video_pointer_pos: None,
+            volume_flash_at: None,
             transport_visible: true,
             chapters: Vec::new(),
             tracks: Vec::new(),
@@ -1347,6 +1406,9 @@ impl Default for State {
             mini_corner: (true, true),
             mini_grab: (0.0, 0.0),
             mini_dragging: false,
+            mini_snap_from: None,
+            mini_snap_start: 0.0,
+            mini_snap_t: 0.0,
             leave_confirm_open: false,
             quick_chat_open: false,
         }
@@ -1651,6 +1713,7 @@ impl State {
     pub(crate) fn mini_drag_down(&mut self, x: f32, y: f32) {
         self.mini_grab = (x, y);
         self.mini_dragging = true;
+        self.mini_snap_from = None;
     }
 
     /// Mini drag move (window coords), clamped to the body.
@@ -1666,13 +1729,55 @@ impl State {
     }
 
     /// Mini drag end (Dart `onPanEnd`): snap to the corner nearest
-    /// the mini's centre.
-    pub(crate) fn mini_drag_end(&mut self, body_w: f32, body_h: f32) {
+    /// the mini's centre, animated over easeTime with the Dart curve
+    /// (`AnimatedPositioned` duration `_snapping ? easeTime : 0`).
+    pub(crate) fn mini_drag_end(&mut self, body_w: f32, body_h: f32, now: f64) {
         self.mini_dragging = false;
-        if let Some((x, y)) = self.mini_pos.take() {
-            let w = MINI_W.min(body_w.max(0.0));
-            let h = MINI_H.min(body_h.max(0.0));
-            self.mini_corner = (x + w / 2.0 >= body_w / 2.0, y + h / 2.0 >= body_h / 2.0);
+        let Some((x, y)) = self.mini_pos.take() else {
+            return;
+        };
+        let w = MINI_W.min(body_w.max(0.0));
+        let h = MINI_H.min(body_h.max(0.0));
+        self.mini_corner = (x + w / 2.0 >= body_w / 2.0, y + h / 2.0 >= body_h / 2.0);
+        let target = self.mini_snapped_pos(body_w, body_h);
+        if (x - target.0).abs() > 0.5 || (y - target.1).abs() > 0.5 {
+            self.mini_snap_from = Some((x, y));
+            self.mini_snap_start = now;
+            self.mini_snap_t = 0.0;
+        } else {
+            self.mini_snap_from = None;
+        }
+    }
+
+    /// Advance the mini corner-snap animation; schedules the next frame.
+    pub(crate) fn poll_mini_snap(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        if self.mini_snap_from.is_none() {
+            return false;
+        }
+        let t = ((now - self.mini_snap_start) / MINI_SNAP_SECS).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            self.mini_snap_from = None;
+            self.mini_snap_t = 0.0;
+            return true;
+        }
+        self.mini_snap_t = fast_ease_in_to_slow_ease_out(t);
+        tx.wake_after(std::time::Duration::from_secs_f64(1.0 / 60.0));
+        true
+    }
+
+    /// The mini's drawn position: live drag, animated corner snap, or
+    /// the resting corner.
+    pub(crate) fn mini_draw_pos(&self, body_w: f32, body_h: f32) -> (f32, f32) {
+        let target = self.mini_snapped_pos(body_w, body_h);
+        match self.mini_snap_from {
+            Some(from) => {
+                let e = self.mini_snap_t;
+                (
+                    from.0 + (target.0 - from.0) * e,
+                    from.1 + (target.1 - from.1) * e,
+                )
+            }
+            None => target,
         }
     }
 
@@ -4955,10 +5060,13 @@ impl State {
     /// Wheel over the video steps the volume (Dart `VolumeWheel`,
     /// session_player.dart:514-518 + `WheelSteps` volume.dart:25-58:
     /// vertical only, a ≥50 pt notch is one step, smaller deltas
-    /// accumulate same-sign). Overlays/menus claim their own wheel
-    /// first in Dart; here an open overlay's wheel never steps.
-    /// Returns whether the wheel was claimed.
-    pub(crate) fn video_wheel(&mut self, ev: &rune::WheelEvent) -> bool {
+    /// accumulate same-sign) and flashes the readout. Rune's
+    /// WheelEvent.dy is "points to move content by": positive is wheel
+    /// up (content down) — the opposite sign from Flutter's
+    /// PointerScrollEvent.scrollDelta.dy, so wheel up is dy > 0 here.
+    /// Overlays/menus claim their own wheel first in Dart; here an open
+    /// overlay's wheel never steps. Returns whether the wheel was claimed.
+    pub(crate) fn video_wheel(&mut self, ev: &rune::WheelEvent, now: f64) -> bool {
         if self.player_mode() != PlayerMode::Full
             || self.any_overlay_open()
             || self.quick_chat_open
@@ -4973,7 +5081,7 @@ impl State {
         const NOTCH: f64 = 50.0;
         let step = if dy.abs() >= NOTCH {
             self.wheel_step_sum = 0.0;
-            if dy < 0.0 { 1 } else { -1 }
+            if dy > 0.0 { 1 } else { -1 }
         } else {
             if self.wheel_step_sum != 0.0 && self.wheel_step_sum.signum() != dy.signum() {
                 self.wheel_step_sum = 0.0;
@@ -4982,7 +5090,7 @@ impl State {
             if self.wheel_step_sum.abs() < NOTCH {
                 0
             } else {
-                let step = if self.wheel_step_sum < 0.0 { 1 } else { -1 };
+                let step = if self.wheel_step_sum > 0.0 { 1 } else { -1 };
                 self.wheel_step_sum = 0.0;
                 step
             }
@@ -4990,17 +5098,16 @@ impl State {
         if step != 0 {
             let next = (self.volume + f64::from(step) * 5.0).clamp(0.0, 150.0);
             self.set_volume_to(next);
+            self.flash_volume(now);
         }
         true
     }
 
-    /// Pointer activity restarts the 3 s auto-hide clock — but
-    /// only on a real move (>2pt from the last stamped position,
-    /// window coords): the root move handler otherwise re-stamps
-    /// on synthetic moves the runtime delivers while the pointer
-    /// is stationary (layout churn under a resting cursor), which
-    /// was why the controls never hid in windowed use. Real
-    /// pointer use anywhere is also AFK-watch activity.
+    /// Root pointer activity: AFK-watch activity only. The player
+    /// controls' wake clock belongs to the video frame's MouseRegion
+    /// (Dart ControlsFrame), not to moves anywhere in the window:
+    /// moving over the strip or library must not show the player
+    /// controls.
     pub(crate) fn note_pointer(&mut self, clock: f64, x: f32, y: f32) {
         let moved = match self.last_pointer_pos {
             None => true,
@@ -5010,9 +5117,59 @@ impl State {
             return;
         }
         self.last_pointer_pos = Some((x, y));
+        self.mark_input_clock(clock);
+    }
+
+    /// Pointer move inside the player frame: Dart ControlsFrame's
+    /// MouseRegion (`_moved`, frame.dart:141-147) wakes the controls on
+    /// a real move (>0.5 pt) and restarts the 3 s hide countdown.
+    pub(crate) fn note_video_pointer(&mut self, clock: f64, x: f32, y: f32) {
+        let moved = match self.video_pointer_pos {
+            None => true,
+            Some((lx, ly)) => (x - lx).hypot(y - ly) > 0.5,
+        };
+        if !moved {
+            return;
+        }
+        self.video_pointer_pos = Some((x, y));
         self.last_pointer_at = Some(clock);
         self.transport_visible = true;
-        self.mark_input_clock(clock);
+    }
+
+    /// Pointer entered the player frame (`ControlsFrame` onEnter).
+    pub(crate) fn video_pointer_enter(&mut self, clock: f64) {
+        self.video_pointer_pos = None;
+        self.last_pointer_at = Some(clock);
+        self.transport_visible = true;
+    }
+
+    /// Pointer left the player frame (`ControlsFrame` onExit): hide at
+    /// once unless a hold keeps the controls up (paused, scrubbing,
+    /// menus, panels, queue are handled by update_transport_visibility).
+    pub(crate) fn video_pointer_exit(&mut self) {
+        self.video_pointer_pos = None;
+        self.last_pointer_at = Some(-1.0e12);
+    }
+
+    /// The volume readout pill (`VolumeFlash`): shown for one second
+    /// after a wheel/key step or M.
+    pub(crate) fn flash_volume(&mut self, now: f64) {
+        self.volume_flash_at = Some(now);
+    }
+
+    /// Expire the readout after its 1 s hold; schedules the wake.
+    pub(crate) fn poll_volume_flash(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        let Some(at) = self.volume_flash_at else {
+            return false;
+        };
+        let left = 1.0 - (now - at);
+        if left <= 0.0 {
+            self.volume_flash_at = None;
+            true
+        } else {
+            tx.wake_after(std::time::Duration::from_secs_f64(left));
+            false
+        }
     }
 
     // -- AFK / window activity (Dart AfkWatch wiring) -------------------
