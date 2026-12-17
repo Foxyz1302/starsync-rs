@@ -453,7 +453,8 @@ impl State {
     /// Track the skip pill's announce window (PillGate: a new offer
     /// — OP or the 1:30 fallback, not ED — shows for 5 s even with
     /// the controls down).
-    pub(crate) fn poll_skip_announce(&mut self, now: f64) {
+    pub(crate) fn poll_skip_announce(&mut self, now: f64) -> bool {
+        let before = (self.skip_announce_active, self.next_prompt_seen, self.next_prompt_until);
         let kind = self.skip_offer().map(|o| o.kind);
         if kind != self.skip_kind_seen {
             self.skip_kind_seen = kind;
@@ -462,6 +463,40 @@ impl State {
             }
         }
         self.skip_announce_active = now < self.skip_announce_until;
+        let offered = self.next_episode_prompt().map(|(id, _)| id);
+        if offered != self.next_prompt_seen {
+            self.next_prompt_seen = offered;
+            self.next_prompt_until = if offered.is_some() { now + 5. } else { 0. };
+        } else if now >= self.next_prompt_until {
+            self.next_prompt_until = 0.;
+        }
+        before != (self.skip_announce_active, self.next_prompt_seen, self.next_prompt_until)
+    }
+
+    /// A timed shortcut only for the episode we will actually play.
+    /// Manual picks take priority, even when behind an automatic row.
+    pub(crate) fn next_episode_prompt(&self) -> Option<(i64, &starsync_core::JellyfinItem)> {
+        let room = self.sync.as_ref()?.coord.last_state()?;
+        let media = room.media.as_ref()?;
+        let current = media.jellyfin.as_ref()?;
+        if self.jf_adjacent_for != Some(room.media_id) || self.self_is_out()
+            || media.live || room.transport == "finished" || self.duration <= 0.
+        {
+            return None;
+        }
+        let next = self.jf_adjacent.as_ref()?.1.as_ref()?;
+        if room.queue.iter().any(|q| !q.auto || q.for_media != room.media_id
+            || q.media.jellyfin.as_ref().is_none_or(|r| {
+                r.server_id != current.server_id || r.item_id != next.id
+            }))
+        {
+            return None;
+        }
+        let start = ending_range(&self.segments, &self.marked_chapters())
+            .map(|range| range.start)
+            .filter(|start| *start > 0. && *start < self.duration)
+            .unwrap_or_else(|| (self.duration - 120.).max(0.));
+        (self.position >= start).then_some((room.media_id, next))
     }
 
     /// Whether the skip pill is up: controls shown, or announcing.

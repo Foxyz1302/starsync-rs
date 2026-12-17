@@ -1830,6 +1830,12 @@ mod tests {
                 let picture;
                 let payload: &[u8] = if path == "/Items/0123456789abcdef0123456789abcdef" {
                     br#"{"Id":"0123456789abcdef0123456789abcdef","Name":"The Pilot","Type":"Episode","SeriesId":"show1","SeriesName":"Blue","ParentIndexNumber":2,"IndexNumber":3,"RunTimeTicks":140000000,"ImageTags":{"Primary":"image"},"ProviderIds":{"Tvdb":"9999"}} "#
+                } else if path == "/Items/77777777777777777777777777777777" {
+                    br#"{"Id":"77777777777777777777777777777777","Name":"One","Type":"Episode","SeriesId":"prompt","ParentIndexNumber":1,"IndexNumber":1}"#
+                } else if path == "/Shows/prompt/Episodes" {
+                    br#"{"Items":[{"Id":"77777777777777777777777777777777","Name":"One","Type":"Episode","ParentIndexNumber":1,"IndexNumber":1},{"Id":"88888888888888888888888888888888","Name":"Two","Type":"Episode","SeriesId":"prompt","ParentIndexNumber":1,"IndexNumber":2}]}"#
+                } else if path == "/MediaSegments/77777777777777777777777777777777" {
+                    br#"{"Items":[{"Type":"Outro","StartTicks":40000000,"EndTicks":130000000}]}"#
                 } else if path == "/Items/show1" {
                     br#"{"Id":"show1","Name":"Blue","Type":"Series","ProviderIds":{"Tvdb":"1234","AniList":"5678"}}"#
                 } else if path.ends_with("/Images/Primary") {
@@ -1883,6 +1889,12 @@ mod tests {
             }
         });
         (port, stop, handle)
+    }
+
+    #[test]
+    #[ignore = "uses ffmpeg, a loopback Jellyfin fixture and two mpv players"]
+    fn local_timed_next_episode() {
+        warm_guest_room(starsync_core::QueueHow::Jellyfin, "/prompt");
     }
 
     #[test]
@@ -2232,6 +2244,10 @@ mod tests {
             title: "Episode".into(),
             ..Default::default()
         };
+        let item = if link == "/prompt" {
+            host.update(|s, _| s.settings.set_auto_advance(false));
+            starsync_core::JellyfinRef { item_id: "7".repeat(32), ..item }
+        } else { item };
         host.update(|s, _| match how {
             QueueHow::File => s.add_file_to_queue(clip.to_str().unwrap(), false, 0.).unwrap(),
             QueueHow::Through => s.add_link_to_queue_mode(
@@ -2362,6 +2378,28 @@ mod tests {
                 assert!(Instant::now() < until && player.take_error().is_none());
                 std::thread::sleep(StdDuration::from_millis(20));
             }
+        }
+        if link == "/prompt" {
+            pump_until(&mut host, 5000, "Outro", |s| !s.segments.is_empty());
+            assert!(host.find("next-episode-pill").is_none());
+            host.update(|s, _| s.user_seek_to(6., 1.));
+            pump_until(&mut host, 5000, "timed action", |s| s.next_episode_prompt().is_some());
+            host.frame(1. / 60.);
+            assert!(host.find("skip-pill").is_some());
+            tap(&mut host, "next-episode-pill");
+            let deadline = Instant::now() + StdDuration::from_secs(10);
+            loop {
+                host.frame(1. / 60.);
+                guest.frame(1. / 60.);
+                if [&host, &guest].iter().all(|r| {
+                    let room = r.state.sync.as_ref().unwrap().coord.last_state().unwrap();
+                    room.media.as_ref().and_then(|m| m.jellyfin.as_ref()).is_some_and(|j| j.item_id == "8".repeat(32))
+                        && r.state.session.as_ref().is_some_and(|p| p.position().is_some())
+                }) { break; }
+                assert!(Instant::now() < deadline, "both viewers open episode two");
+                std::thread::sleep(StdDuration::from_millis(15));
+            }
+            assert!(host.find("next-episode-pill").is_none());
         }
         if how == QueueHow::Through {
             assert_eq!(host.state.preload.promotions, 1);

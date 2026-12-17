@@ -775,8 +775,10 @@ pub(crate) struct State {
     /// Skip-pill announce: kind seen last + 5 s window end (Tx clock).
     pub(crate) skip_kind_seen: Option<starsync_core::SkipKind>,
     pub(crate) skip_announce_until: f64,
-    /// Whether the announce window is currently open (polled).
     pub(crate) skip_announce_active: bool,
+    /// Current Next episode offer and its brief announcement over hidden controls.
+    pub(crate) next_prompt_seen: Option<i64>,
+    pub(crate) next_prompt_until: f64,
     /// The Up next panel (from the NEXT chip) is open.
     pub(crate) queue_panel_open: bool,
     /// Queue add-link field open in the panel footer.
@@ -1427,6 +1429,8 @@ impl Default for State {
             start_started: false,
             skip_kind_seen: None,
             skip_announce_until: 0.0,
+            next_prompt_seen: None,
+            next_prompt_until: 0.,
             skip_announce_active: false,
             queue_panel_open: false,
             queue_add_typing: false,

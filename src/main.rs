@@ -794,7 +794,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.refresh_countdown(sync::now_ms());
     s.poll_live(sync::now_ms());
     s.poll_start_card();
-    s.poll_skip_announce(now);
+    changed |= s.poll_skip_announce(now);
     if s.poll_jf_adjacent() {
         changed = true;
     }
@@ -3306,6 +3306,47 @@ mod tests {
             Some(starsync_core::MediaOrigin::File { path: path_text.clone() })
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timed_next_episode_fallback_chapters_and_queue_priority() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let mut room = queue_state(vec![]);
+        room.media_id = 9;
+        room.event_id = 5;
+        room.media.as_mut().unwrap().jellyfin = Some(starsync_core::JellyfinRef {
+            item_id: "one".into(), server_id: "server".into(), ..Default::default()
+        });
+        let push = |room| rec.push(sync::link::LinkEvent::Frame(starsync_core::ServerMsg::State(room)));
+        push(room.clone());
+        frames(&mut rt, 3);
+        let seed = |s: &mut State| {
+            s.jf_adjacent_for = Some(9);
+            s.jf_adjacent = Some((None, Some(starsync_core::JellyfinItem {
+                id: "two".into(), ..Default::default()
+            })));
+            s.duration = 1400.;
+            s.position = 1280.;
+        };
+        let s = &mut rt.state;
+        seed(s);
+        assert!(s.next_episode_prompt().is_some());
+        s.position -= 1.;
+        assert!(s.next_episode_prompt().is_none());
+        s.chapters = vec![mpv_session::Chapter { title: "ED".into(), time: 1210. }];
+        assert!(s.poll_skip_announce(10.));
+        assert_eq!(s.next_prompt_until, 15.);
+        assert!(s.poll_skip_announce(15.));
+        assert_eq!(s.next_prompt_until, 0.);
+        s.position = 1209.;
+        assert!(s.next_episode_prompt().is_none());
+        room.event_id += 1;
+        room.queue.push(qdirect("manual", "m2"));
+        push(room);
+        frames(&mut rt, 3);
+        seed(&mut rt.state);
+        assert!(rt.state.next_episode_prompt().is_none());
     }
 
     #[test]

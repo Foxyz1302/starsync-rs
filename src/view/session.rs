@@ -2212,11 +2212,33 @@ fn skip_pill(s: &State) -> Option<El> {
         SkipKind::Ending => ("Skip ED", format!("Skip to {} for everyone", fmt_time(offer.target))),
         SkipKind::Fixed => ("Skip 1:30", "Skip 1:30 for everyone (Shift+Right)".to_owned()),
     };
+    Some(action_pill("skip-pill", label, tip, move |s, tx| {
+        s.apply_skip_offer(offer, tx.scale());
+    }))
+}
+
+fn next_episode_pill(s: &State) -> Option<El> {
+    if !s.transport_visible && s.ui_clock >= s.next_prompt_until {
+        return None;
+    }
+    let (media_id, episode) = s.next_episode_prompt()?;
+    let id = episode.id.clone();
+    let tip = format!("Next: {}", crate::state::player::episode_label(episode));
+    Some(action_pill("next-episode-pill", "Next episode", tip, move |s, _| {
+        if s.next_episode_prompt().is_some_and(|(mid, next)| mid == media_id && next.id == id) {
+            s.play_next();
+        }
+    }))
+}
+
+fn action_pill(
+    key: &'static str, label: &'static str, tip: String,
+    press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
     // Dart FloatingPill: 0.45 at rest, 1.0 while hovered, white12 fill
     // fading in over 150 ms.
     let fade = || rune::Curve::tween(0.15, rune::Easing::EASE_OUT);
-    Some(
-        el().key("skip-pill")
+    el().key(key)
             .role("button")
             .label(tip.clone())
             .help(tip)
@@ -2225,10 +2247,7 @@ fn skip_pill(s: &State) -> Option<El> {
             .cursor(rune::Cursor::Pointer)
             .hover_group()
             .hover_motion(fade(), fade())
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                let scale = tx.scale();
-                s.apply_skip_offer(offer, scale);
-            })
+            .on_press(press)
             .child(
                 el().px(14.0)
                     .py(7.0)
@@ -2245,8 +2264,7 @@ fn skip_pill(s: &State) -> Option<El> {
                             .child(text(label.to_owned()).font(TextStyle::new(14.0, 600.0)).color(WHITE))
                             .child(icon_text(glyphs::SKIP_FORWARD, 18.0, WHITE)),
                     ),
-            ),
-    )
+            )
 }
 
 /// The end-of-media card (Dart `UpNextCard`): the head item, the
@@ -3905,13 +3923,16 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         stack = stack.child(
             card.absolute((vw - card_w - 12.0).max(0.0), (vh - bottom_h - 210.0).max(0.0)),
         );
-    } else if s.skip_pill_showing() {
-        if let Some(pill) = skip_pill(s) {
+    } else {
+        let mut y = (vh - bottom_h - 52.0).max(0.0);
+        let skip = s.skip_pill_showing().then(|| skip_pill(s)).flatten();
+        for pill in [next_episode_pill(s), skip].into_iter().flatten() {
             stack = stack.child(
                 row().w_full().justify_end().pr(12.0)
-                    .absolute(0.0, (vh - bottom_h - 52.0).max(0.0))
+                    .absolute(0.0, y)
                     .child(pill),
             );
+            y = (y - 42.0).max(0.0);
         }
     }
 
