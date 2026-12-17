@@ -81,15 +81,29 @@ pub(crate) fn shader_choice(settings: &ConnectSettings) -> (Vec<String>, Option<
     }
 }
 
-/// The `glsl-shaders` value for the current shader choice: the
-/// choice's paths joined mpv-style; '' (off) for Off and whenever
-/// the choice has a problem (see `shader_choice`). Open paths put
-/// this on a fresh session; the live/open failure reporting (toast +
-/// saved off) is `apply_player_settings_live` /
-/// `shader_failure_at_open`.
-pub(crate) fn glsl_shaders_value(settings: &ConnectSettings) -> String {
-    let (paths, _problem) = shader_choice(settings);
-    starsync_core::settings_schema::join_shader_paths(&paths)
+/// Resolve shader files only when installing a chain. mpv may accept
+/// the property write but read back a truncated list.
+pub(crate) fn install_shaders(
+    settings: &ConnectSettings,
+    mut set: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
+    use starsync_core::settings_schema::{join_shader_paths, shader_list_matches};
+    let (paths, problem) = shader_choice(settings);
+    let got = set(&join_shader_paths(&paths));
+    if !paths.is_empty() && !shader_list_matches(&paths, got.as_deref()) {
+        set("");
+        return Some("mpv did not take them".to_owned());
+    }
+    problem
+}
+
+/// Startup, Files and room playback (including promoted preloads)
+/// must all honor the same decoder and shader settings.
+pub(crate) fn configure_video(session: &mut Session, settings: &ConnectSettings) -> Option<String> {
+    session.set_render_cap(!settings.screen_res_video);
+    session.set_sub_scale(settings.sub_scale);
+    session.set_hwdec(&settings.effective_hwdec());
+    install_shaders(settings, |value| session.set_glsl_shaders(value))
 }
 
 /// Truncate an error for a log line (Dart `_short`,
@@ -440,6 +454,7 @@ impl RenderTargetSettle {
 
 pub(crate) struct State {
     pub(crate) session: Option<Session>,
+    pub(crate) shader_open_problem: Option<String>,
     pub(crate) page_request: crate::sync::session_sink::PageRequest,
     pub(crate) paused: bool,
     pub(crate) volume: f64,
@@ -1097,6 +1112,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             session: None,
+            shader_open_problem: None,
             page_request: Default::default(),
             paused: false,
             volume: 100.0,
@@ -2907,11 +2923,9 @@ impl State {
                 target,
                 waker: side.waker.clone(),
                 audio: side.audio,
-                sharp: self.settings.screen_res_video,
+                settings: &self.settings,
+                shader_open_problem: &mut self.shader_open_problem,
                 live: false,
-                sub_scale: self.settings.sub_scale,
-                hwdec: self.settings.effective_hwdec(),
-                glsl_shaders: glsl_shaders_value(&self.settings),
             };
             let mut sink = SessionSink::new(backend, &mut *side.opener, side.jellyfin.as_mut());
             sink.set_live_hint(side.coord.is_live());
@@ -5387,15 +5401,8 @@ impl State {
             self.settings.shader_preset,
             self.settings.shader_quality,
         );
-        let (paths, mut problem) = shader_choice(&self.settings);
-        let value = starsync_core::settings_schema::join_shader_paths(&paths);
-        let got = session.set_glsl_shaders(&value);
-        if problem.is_none()
-            && !starsync_core::settings_schema::shader_list_matches(&paths, got.as_deref())
-        {
-            let _ = session.set_glsl_shaders("");
-            problem = Some("mpv did not take them".to_owned());
-        }
+        self.shader_open_problem = None;
+        let problem = install_shaders(&self.settings, |value| session.set_glsl_shaders(value));
         self.apply_sub_pos_to(session);
         match problem {
             Some(problem) => {
@@ -5411,7 +5418,7 @@ impl State {
     /// an earlier session is reported once, at the first open that
     /// would have used it. True when it turned shaders off.
     pub(crate) fn shader_failure_at_open(&mut self, now: f64) -> bool {
-        let (_paths, Some(problem)) = shader_choice(&self.settings) else {
+        let Some(problem) = self.shader_open_problem.take() else {
             return false;
         };
         let label = starsync_core::settings_schema::shader_label(

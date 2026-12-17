@@ -276,10 +276,7 @@ fn setup(s: &mut State, waker: Waker) {
         let options = SessionOptions { audio, ..Default::default() };
         match Session::open_exported(source, Vec::new(), target, waker.clone(), options) {
             Ok(mut session) => {
-                session.set_render_cap(!s.settings.screen_res_video);
-                session.set_sub_scale(s.settings.sub_scale);
-                session.set_hwdec(&s.settings.effective_hwdec());
-                let _ = session.set_glsl_shaders(&state::glsl_shaders_value(&s.settings));
+                s.shader_open_problem = state::configure_video(&mut session, &s.settings);
                 session.set_volume(s.volume);
                 session.set_muted(s.muted);
                 session.set_rate(s.rate);
@@ -588,17 +585,24 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 conn.set_jellyfin_capability(store.has_usable_account());
             }
             coord.set_auto_advance(s.settings.auto_advance);
+            let events = link.poll_events();
+            drain_changed = !events.is_empty();
+            for event in &events {
+                if let sync::link::LinkEvent::Frame(starsync_core::ServerMsg::Welcome(welcome)) = event {
+                    if let Some(url) = &welcome.anime_flow {
+                        s.settings.remember_anime_flow(url);
+                    }
+                }
+            }
             let backend = RealBackend {
                 session: &mut session_slot,
                 preload: &mut s.preload,
                 target,
                 waker: waker.clone(),
                 audio: *audio,
-                sharp: s.settings.screen_res_video,
+                settings: &s.settings,
+                shader_open_problem: &mut s.shader_open_problem,
                 live: false,
-                sub_scale: s.settings.sub_scale,
-                hwdec: s.settings.effective_hwdec(),
-                glsl_shaders: state::glsl_shaders_value(&s.settings),
             };
             let mut sink = SessionSink::new(backend, &mut **opener, jellyfin.as_mut());
             sink.queue_art = Some(&s.art_bytes);
@@ -610,14 +614,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 coord.set_server_endpoint(&params.0, params.1);
                 sink.set_server(&params.0, params.1);
             }
-            let events = link.poll_events();
-            drain_changed = !events.is_empty();
             for event in &events {
-                if let sync::link::LinkEvent::Frame(starsync_core::ServerMsg::Welcome(welcome)) = event {
-                    if let Some(url) = &welcome.anime_flow {
-                        s.settings.remember_anime_flow(url);
-                    }
-                }
                 let intents = conn.on_event(event, now);
                 apply_intents(conn, &mut **link, intents);
                 let was_unloaded = coord.playback_unloaded();
@@ -7814,7 +7811,10 @@ mod tests {
         let (paths, problem) = state::shader_choice(&s.settings);
         assert!(paths.is_empty());
         assert_eq!(problem.as_deref(), Some("no custom shader files picked"));
-        assert_eq!(state::glsl_shaders_value(&s.settings), "", "problem -> off value");
+        assert!(state::install_shaders(&s.settings, |value| {
+            assert_eq!(value, "", "problem -> off value");
+            None
+        }).is_some());
         // A missing custom file.
         s.settings
             .set_custom_shaders(vec!["/nonexistent-dir-xyz/gone.glsl".to_owned()]);
@@ -7843,7 +7843,18 @@ mod tests {
         let (paths, problem) = state::shader_choice(&s.settings);
         assert_eq!(problem, None);
         assert_eq!(paths, vec![good_s.clone()]);
-        assert_eq!(state::glsl_shaders_value(&s.settings), good_s);
+        assert_eq!(state::install_shaders(&s.settings, |value| {
+            assert_eq!(value, good_s);
+            Some(value.to_owned())
+        }), None);
+        // A rejected chain is cleared before playback continues.
+        let mut writes = Vec::new();
+        let problem = state::install_shaders(&s.settings, |value| {
+            writes.push(value.to_owned());
+            Some(String::new())
+        });
+        assert_eq!(problem.as_deref(), Some("mpv did not take them"));
+        assert_eq!(writes, vec![good_s, String::new()]);
         // Off is empty with no problem.
         s.settings.set_shader_preset(ShaderPreset::Off);
         let (paths, problem) = state::shader_choice(&s.settings);
@@ -7858,6 +7869,8 @@ mod tests {
         s.settings.set_shader_preset(ShaderPreset::Custom);
         s.settings
             .set_custom_shaders(vec!["/nonexistent-dir-xyz/gone.glsl".to_owned()]);
+        assert!(!s.shader_failure_at_open(9.0), "poll alone must not resolve shaders");
+        s.shader_open_problem = state::install_shaders(&s.settings, |_| None);
         assert!(s.shader_failure_at_open(10.0), "bad saved choice reported");
         assert_eq!(s.settings.shader_preset, ShaderPreset::Off, "saved off");
         assert_eq!(

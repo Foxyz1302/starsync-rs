@@ -106,18 +106,11 @@ pub struct RealBackend<'a> {
     pub target: (u32, u32),
     pub waker: Waker,
     pub audio: bool,
-    /// Sharp video (screen-size rendering); the session caps its
-    /// render size unless this is on.
-    pub sharp: bool,
+    pub(crate) settings: &'a crate::state::ConnectSettings,
+    pub(crate) shader_open_problem: &'a mut Option<String>,
     /// The next open is a live stream's (opened live: never
     /// cache-paused at its edge).
     pub live: bool,
-    /// Settings put on the fresh session at open (Dart applies the
-    /// same three on join = player start): subtitle size, decoder
-    /// choice, and the joined `glsl-shaders` list ('' = off).
-    pub sub_scale: f64,
-    pub hwdec: String,
-    pub glsl_shaders: String,
 }
 
 impl SessionBackend for RealBackend<'_> {
@@ -181,12 +174,7 @@ impl SessionBackend for RealBackend<'_> {
         };
         match opened {
             Ok(mut session) => {
-                session.set_render_cap(!self.sharp);
-                session.set_sub_scale(self.sub_scale);
-                if !self.hwdec.is_empty() {
-                    session.set_hwdec(&self.hwdec);
-                }
-                let _ = session.set_glsl_shaders(&self.glsl_shaders);
+                *self.shader_open_problem = crate::state::configure_video(&mut session, self.settings);
                 *self.session = Some(session);
                 Ok(())
             }
