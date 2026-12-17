@@ -605,8 +605,7 @@ impl State {
         self.session = None;
         match mpv_session::Session::open_exported(path, Vec::new(), target, waker, options) {
             Ok(mut session) => {
-                session.set_render_cap(!self.settings.screen_res_video);
-                let _ = session.set_glsl_shaders(&super::glsl_shaders_value(&self.settings));
+                self.shader_open_problem = super::configure_video(&mut session, &self.settings);
                 session.set_volume(self.volume);
                 session.set_muted(self.muted);
                 session.set_rate(self.rate);
