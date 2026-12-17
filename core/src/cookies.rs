@@ -430,7 +430,7 @@ pub const SUGGESTED_COOKIE_SITES: &[&str] = &["bilibili.com", "youtube.com"];
 
 /// Browsers `--cookies-from-browser` reads.
 pub const COOKIE_BROWSERS: &[&str] = &[
-    "firefox", "chrome", "chromium", "brave", "edge", "opera", "vivaldi",
+    "firefox", "zen", "chrome", "chromium", "brave", "edge", "opera", "vivaldi",
 ];
 
 /// Where a machine's yt-dlp gets cookies: a private file or a browser.
@@ -769,7 +769,7 @@ mod tests {
         assert_eq!(CookieBrowser::with_profile("edge", "work").spec(), "edge:work");
         assert_eq!(SUGGESTED_COOKIE_SITES, ["bilibili.com", "youtube.com"]);
         for browser in [
-            "firefox", "chrome", "chromium", "brave", "edge", "opera", "vivaldi",
+            "firefox", "zen", "chrome", "chromium", "brave", "edge", "opera", "vivaldi",
         ] {
             assert!(COOKIE_BROWSERS.contains(&browser));
         }

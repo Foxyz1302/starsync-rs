@@ -1759,17 +1759,8 @@ impl State {
         // every resolver this connect builds: one source from the
         // private store (browser wins over the file), legacy raw-path
         // settings as fallback.
-        {
-            use starsync_core::cookies::CookieSource;
-            let (file, browser) = match self.cookie_source() {
-                Some(CookieSource::File(file)) => {
-                    (Some(std::path::PathBuf::from(file.path)), None)
-                }
-                Some(CookieSource::Browser(browser)) => (None, Some(browser.spec())),
-                None => (None, None),
-            };
-            opener.set_cookies(file, browser);
-        }
+        let (file, browser) = Self::resolver_cookies(self.cookie_source().as_ref());
+        opener.set_cookies(file, browser);
         let jellyfin = self.jellyfin_service.clone().map(|service| {
             JellyfinPlayback::new(
                 service,
@@ -4014,6 +4005,15 @@ impl State {
         }
     }
 
+    pub(crate) fn resolver_cookies(source: Option<&starsync_core::cookies::CookieSource>) -> (Option<std::path::PathBuf>, Option<String>) {
+        use starsync_core::cookies::CookieSource;
+        match source {
+            Some(CookieSource::File(file)) => (Some(file.path.clone().into()), None),
+            Some(CookieSource::Browser(browser)) => (None, Some(browser.spec())),
+            None => (None, None),
+        }
+    }
+
     /// Refresh the Web links cookies summary from the cookie store
     /// (Dart `YtDlpCookieSettings._summary`): the private copy's count
     /// + site-grouped sites, the browser pick, or none.
@@ -4021,6 +4021,14 @@ impl State {
         let source = self.cookie_source();
         self.cookies_has_source = source.is_some();
         self.cookies_summary = cookies_summary_for_source(source.as_ref());
+        // Existing workers snapshot the choice for each new job.
+        let (file, browser) = Self::resolver_cookies(source.as_ref());
+        if let Some(side) = &mut self.sync {
+            side.opener.set_cookies(file.clone(), browser.clone());
+        }
+        if let Some(opener) = &mut self.preview_opener {
+            opener.set_cookies(file, browser);
+        }
     }
 
     /// A cookies file was picked: parse it (Netscape or JSON export),
@@ -4055,6 +4063,12 @@ impl State {
     }
 
     pub(crate) fn save_cookies_browser(&mut self, browser: &str, profile: &str) {
+        if browser == "zen" {
+            if let Err(msg) = crate::media::cookies::browser_arg(&format!("zen:{}", profile.trim())) {
+                self.cookies_error = Some(msg.into());
+                return;
+            }
+        }
         let Some(store) = self.cookie_store() else {
             self.cookies_error = Some("Could not save: no data folder".to_owned());
             self.refresh_cookies_summary();

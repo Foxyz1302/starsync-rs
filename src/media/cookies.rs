@@ -133,7 +133,10 @@ impl YtDlpCookies {
         match source.or(fallback.as_ref()) {
             Some(CookieSource::File(file)) => vec!["--cookies".to_string(), file.path.clone()],
             Some(CookieSource::Browser(browser)) => {
-                vec!["--cookies-from-browser".to_string(), browser.spec()]
+                match browser_arg(&browser.spec()) {
+                    Ok(spec) => vec!["--cookies-from-browser".to_string(), spec],
+                    Err(_) => Vec::new(),
+                }
             }
             None => Vec::new(),
         }
@@ -228,6 +231,109 @@ impl YtDlpCookies {
         delete_if_exists(&self.browser_path())?;
         Ok(())
     }
+}
+
+// Zen uses the Firefox backend. Resolve its profile locally only when
+// selected and keep the logical Zen choice in the private store.
+use std::collections::{BTreeMap, BTreeSet};
+const ZEN: &str = "Choose a Zen profile by name or enter its full directory path";
+
+fn zen_roots() -> Vec<PathBuf> {
+    let mut roots = vec![];
+    let var = |key| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(windows) {
+        if let Some(base) = var("APPDATA") {
+            roots.push(base.join("zen"));
+        }
+    } else if let Some(home) = var("HOME") {
+        roots.push(
+            var("XDG_CONFIG_HOME")
+                .unwrap_or_else(|| home.join(".config"))
+                .join("zen"),
+        );
+        roots.push(home.join(".zen"));
+        roots.push(home.join(".var/app/app.zen_browser.zen/config/zen"));
+        roots.push(home.join(".var/app/app.zen_browser.zen/.zen"));
+    }
+    roots
+}
+
+fn zen_profile(root: &Path, selector: &str) -> Option<PathBuf> {
+    let mut ini = String::new();
+    fs::File::open(root.join("profiles.ini"))
+        .ok()?
+        .take(256 * 1024)
+        .read_to_string(&mut ini)
+        .ok()?;
+    let mut sections = Vec::new();
+    for line in ini.lines().map(str::trim) {
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            sections.push((section, BTreeMap::new()));
+        } else if let (Some((_, map)), Some((key, value))) =
+            (sections.last_mut(), line.split_once('='))
+        {
+            map.insert(key.trim(), value.trim());
+        }
+    }
+    let profiles: Vec<_> = sections
+        .iter()
+        .filter(|(name, _)| name.starts_with("Profile"))
+        .filter_map(|(_, map)| {
+            let path = root.join(*map.get("Path")?);
+            path.is_dir().then_some((map, path))
+        })
+        .collect();
+    if !selector.is_empty() {
+        return profiles
+            .into_iter()
+            .find(|(m, p)| {
+                m.get("Name") == Some(&selector) || p.file_name() == Some(selector.as_ref())
+            })
+            .map(|(_, p)| p);
+    }
+    // The install-specific profile can differ from the legacy Default=1.
+    let defaults: BTreeSet<_> = sections
+        .iter()
+        .filter(|(name, _)| name.starts_with("Install"))
+        .filter_map(|(_, m)| Some(root.join(*m.get("Default")?)))
+        .filter(|p| profiles.iter().any(|(_, dir)| dir == p))
+        .collect();
+    if !defaults.is_empty() {
+        return if defaults.len() == 1 {
+            defaults.into_iter().next()
+        } else {
+            None
+        };
+    }
+    if profiles.len() == 1 {
+        return profiles.into_iter().next().map(|(_, p)| p);
+    }
+    profiles
+        .into_iter()
+        .find(|(m, _)| m.get("Default") == Some(&"1"))
+        .map(|(_, p)| p)
+}
+
+pub fn browser_arg(spec: &str) -> Result<String, &'static str> {
+    let (browser, profile) = spec.split_once(':').unwrap_or((spec, ""));
+    if browser != "zen" {
+        return Ok(spec.into());
+    }
+    let path = Path::new(profile);
+    let dir = if path.is_absolute() {
+        path.is_dir().then(|| path.to_path_buf())
+    } else {
+        zen_roots()
+            .into_iter()
+            .find_map(|root| zen_profile(&root, profile))
+    }
+    .ok_or(ZEN)?;
+    let profile = dir.to_str().filter(|s| !s.contains("::")).ok_or(ZEN)?;
+    Ok(format!("firefox:{profile}"))
 }
 
 #[cfg(test)]
@@ -400,5 +506,38 @@ mod tests {
             Some(CookieSource::Browser(CookieBrowser::with_profile("chromium", "profile 1")))
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn zen_prefers_installed_profile_and_honours_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for folder in ["legacy", "active profile", "other"] {
+            fs::create_dir(root.join(folder)).unwrap();
+        }
+        let ini = "[Profile1]\nName=old\nPath=legacy\nDefault=1\n[Profile0]\nName=main\nPath=active profile\n[Profile2]\nName=work\nPath=other\n[InstallABC]\nDefault=active profile\n";
+        fs::write(root.join("profiles.ini"), ini).unwrap();
+        assert_eq!(zen_profile(root, ""), Some(root.join("active profile")));
+        assert_eq!(zen_profile(root, "work"), Some(root.join("other")));
+        assert_eq!(zen_profile(root, "legacy"), Some(root.join("legacy")));
+        assert_eq!(zen_profile(root, "unknown"), None);
+        let folder = root.join("active profile");
+        assert_eq!(
+            browser_arg(&format!("zen:{}", folder.display())).unwrap(),
+            format!("firefox:{}", folder.display())
+        );
+        assert_eq!(browser_arg("firefox:work").unwrap(), "firefox:work");
+        fs::write(
+            root.join("profiles.ini"),
+            format!("{ini}[InstallXYZ]\nDefault=legacy\n"),
+        )
+        .unwrap();
+        assert_eq!(zen_profile(root, ""), None);
+    }
+
+    #[test]
+    #[ignore = "requires a local Zen installation, reads only profiles.ini"]
+    fn zen_installation_resolves_to_an_existing_directory() {
+        let arg = browser_arg("zen").unwrap();
+        assert!(Path::new(arg.strip_prefix("firefox:").unwrap()).is_dir());
     }
 }

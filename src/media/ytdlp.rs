@@ -491,11 +491,13 @@ fn run_dump(
     cookies_browser: Option<&str>,
     shutdown: &AtomicBool,
 ) -> Result<serde_json::Value, String> {
-    let mut args = resolve_args(url, cookies);
-    if let Some(browser) = cookies_browser.filter(|b| !b.trim().is_empty()) {
+    let browser = cookies_browser.filter(|b| !b.trim().is_empty());
+    let mut args = resolve_args(url, cookies.filter(|_| browser.is_none()));
+    if let Some(browser) = browser {
+        let browser = super::cookies::browser_arg(browser)?;
         // --cookies-from-browser rides before the `--` separator.
         let at = args.iter().rposition(|a| a == "--").unwrap_or(args.len());
-        args.insert(at, browser.to_owned());
+        args.insert(at, browser);
         args.insert(at, "--cookies-from-browser".to_owned());
     }
     let mut child: Child = Command::new(exe)
@@ -675,6 +677,54 @@ mod tests {
         assert_eq!(out[0].0, 7);
         assert!(matches!(&out[0].1, ResolveOutcome::Failed(t) if t == NOT_FOUND_TEXT));
         assert!(resolver.resolved().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires yt-dlp, python3 and loopback networking"]
+    fn synthetic_zen_and_json_import_reach_local_media() {
+        use std::io::{BufRead, BufReader, Write};
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("zen profile");
+        std::fs::create_dir(&profile).unwrap();
+        // Only a synthetic language preference for the loopback server.
+        assert!(Command::new("python3").arg("-c").arg(r#"
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE moz_cookies(host, name, value, path, expiry, isSecure, originAttributes)")
+    db.execute("INSERT INTO moz_cookies VALUES ('127.0.0.1','lang','fr','/',4102444800,0,'')")
+"#).arg(profile.join("cookies.sqlite")).status().unwrap().success());
+        let json = root.path().join("export.json");
+        let fixture = r#"[{"domain":"127.0.0.1","name":"lang","value":"fr","hostOnly":true,"expirationDate":4102444800}]"#;
+        std::fs::write(&json, fixture).unwrap();
+        use starsync_core::cookies::CookieSource;
+        let store = crate::media::cookies::YtDlpCookies::new(root.path().join("managed"));
+        for zen in [true, false] {
+            if zen {
+                store.save_browser("zen", profile.to_str().unwrap()).unwrap();
+            } else {
+                store.import(&json, None).unwrap();
+            }
+            let (file, spec) = match store.read().unwrap() {
+                CookieSource::Browser(b) => (None, Some(b.spec())),
+                CookieSource::File(f) => (Some(PathBuf::from(f.path)), None),
+            };
+            assert_eq!(spec.is_some(), zen);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/test.mp4", listener.local_addr().unwrap());
+            let worker = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut headers = BufReader::new(&socket).lines().map_while(Result::ok)
+                    .take_while(|line| !line.is_empty());
+                let ok = headers.any(|line| line.eq_ignore_ascii_case("cookie: lang=fr"));
+                let code = if ok { "200 OK" } else { "403 Forbidden" };
+                write!(socket, "HTTP/1.1 {code}\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest").unwrap();
+                ok
+            });
+            let exe = which::which("yt-dlp").unwrap();
+            run_dump(&exe, &url, file.as_deref(), spec.as_deref(), &AtomicBool::new(false)).unwrap();
+            assert!(worker.join().unwrap());
+        }
+        assert_eq!(std::fs::read_to_string(json).unwrap(), fixture);
     }
 
     // Unix-only: the fake binary is a /bin/sh script made

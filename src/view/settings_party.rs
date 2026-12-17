@@ -760,7 +760,7 @@ pub(crate) fn jf_flow_view(s: &State, t: &tok::Theme, dark: bool) -> El {
     out
 }
 
-const COOKIE_BROWSERS: [&str; 7] = ["firefox", "chrome", "chromium", "brave", "edge", "opera", "vivaldi"];
+use starsync_core::cookies::COOKIE_BROWSERS;
 
 fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
     let prim = primary(dark);
@@ -809,7 +809,8 @@ fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
     let mut buttons = row().gap(8.0).items_center()
         .child(action_button("ytdlp-cookies-browser", "From a browser…", false, t, dark, |s: &mut State, _tx: &mut Tx| {
             s.cookies_browser_open = !s.cookies_browser_open;
-            if s.cookies_browser_pick.is_empty() {
+            if s.cookies_browser_open {
+                s.cookies_profile_text = rune::TextEdit::new(s.settings.ytdlp_cookies_profile.clone());
                 s.cookies_browser_pick = if s.settings.ytdlp_cookies_browser.is_empty() {
                     COOKIE_BROWSERS[0].to_owned()
                 } else {
@@ -865,11 +866,15 @@ fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .child(crate::view::settings::select_control("cookies-browser-pick", COOKIE_BROWSERS[current], t, move |s: &mut State, _tx: &mut Tx| {
                             let cur = COOKIE_BROWSERS.iter().position(|b| *b == s.cookies_browser_pick.as_str()).unwrap_or(0);
                             s.cookies_browser_pick = COOKIE_BROWSERS[(cur + 1) % COOKIE_BROWSERS.len()].to_owned();
+                            s.cookies_profile_text = rune::TextEdit::new(if s.cookies_browser_pick == s.settings.ytdlp_cookies_browser {
+                                s.settings.ytdlp_cookies_profile.clone()
+                            } else { String::new() });
                         })),
                 )
                 .child(text_field(
                     "cookies-browser-profile",
-                    "Profile (optional) — the default profile",
+                    if s.cookies_browser_pick == "zen" { "Zen profile name or folder (optional)" }
+                    else { "Profile (optional) — the default profile" },
                     &s.cookies_profile_text,
                     false,
                     t,

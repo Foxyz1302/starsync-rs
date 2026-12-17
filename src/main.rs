@@ -1738,6 +1738,12 @@ fn scene_settings_notifications(s: &mut State) {
     s.settings_open_folds.push("sounds-each");
 }
 
+fn scene_settings_zen(s: &mut State) {
+    scene_settings_library(s);
+    s.cookies_browser_open = true;
+    s.cookies_browser_pick = "zen".into();
+}
+
 fn scene_settings_library(s: &mut State) {
     scene_settings(s, state::SettingsSection::Library);
 }
@@ -1879,6 +1885,7 @@ fn main() {
             ("settings-party", scene_settings_party),
             ("settings-notifications", scene_settings_notifications),
             ("settings-library", scene_settings_library),
+            ("settings-zen", scene_settings_zen),
             ("settings-updates", scene_settings_updates),
             ("settings-help", scene_settings_help),
             ("shot-overlay", scene_shot_overlay),
@@ -8052,6 +8059,46 @@ mod tests {
         assert!(!message.contains("hunter2secret"), "secret never sent: {message}");
         assert_eq!(json["marks"][0]["note"], "the glitch");
         assert!(json["v"].as_str().unwrap().starts_with("Starsync "), "version sent: {json}");
+    }
+
+    #[test]
+    fn zen_browser_can_be_selected_in_settings() {
+        // Fresh settings window so playback from the video picker does
+        // not leave a floating mini player over the profile controls.
+        let mut rt = library_runtime(fake_library());
+        let profile = tempfile::tempdir().unwrap();
+        rt.state.settings = state::settings::ConnectSettings::load(profile.path().join("settings.txt"));
+        tap(&mut rt, "tab-settings");
+        tap(&mut rt, "settings-library");
+        frames(&mut rt, 40);
+        tap(&mut rt, "ytdlp-cookies-browser");
+        // The expanded picker may extend below the 720pt viewport,
+        // especially with linked accounts or extra Jellyfin settings.
+        rt.set_wheel_glide(false);
+        for _ in 0..6 {
+            if rt.find("cookies-browser-use").is_some_and(|(_,y)| y < 690.0) {
+                break;
+            }
+            rt.wheel(400.0, 150.0, -180.0);
+            frames(&mut rt, 12);
+        }
+        tap(&mut rt, "cookies-browser-pick");
+        assert_eq!(rt.state.cookies_browser_pick, "zen");
+        rt.state.cookies_profile_text = rune::TextEdit::new(profile.path().to_str().unwrap());
+        tap(&mut rt, "cookies-browser-use");
+        assert_eq!(rt.state.settings.ytdlp_cookies_browser, "zen");
+        assert!(rt.state.settings.ytdlp_cookies_file.is_empty());
+        state::settings::flush_persist_worker();
+        let saved = state::settings::ConnectSettings::load(profile.path().join("settings.txt"));
+        assert_eq!(saved.ytdlp_cookies_browser, "zen");
+        let store = crate::media::cookies::YtDlpCookies::new(profile.path().join("yt-dlp"));
+        assert!(matches!(store.read(), Some(starsync_core::cookies::CookieSource::Browser(b)) if b.browser == "zen"));
+        let source = profile.path().join("export.txt");
+        std::fs::write(&source, "example.test\tFALSE\t/\tTRUE\t0\tlang\tfr\n").unwrap();
+        rt.state.on_cookies_file_picked(&source);
+        rt.state.save_cookies_browser("zen", profile.path().join("missing").to_str().unwrap());
+        assert!(rt.state.cookies_error.is_some());
+        assert!(matches!(store.read(), Some(starsync_core::cookies::CookieSource::File(_))));
     }
 
     /// Parity-1 file-dialog audit: every picker button must ask for
