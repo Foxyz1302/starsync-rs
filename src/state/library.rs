@@ -681,6 +681,28 @@ pub(crate) fn image_width_step(physical_width: f32) -> i64 {
 /// our old code sent 90 — images.dart:46).
 pub(crate) const IMAGE_QUALITY: i64 = 85;
 
+/// Longest-side factor for Rune's square `ImageCache::load_scaled`
+/// (`rune-image/src/decode.rs` `EncodedScaled` caps the *longest*
+/// side, not the width like Flutter's `cacheWidth: step`). A 2:3
+/// poster is 1.5× as tall as it is wide; capping the longest side at
+/// 1.5× the URL width step decodes the fetched poster at its full
+/// step width (Flutter's `cacheWidth: step`) and leaves landscape
+/// art at its fetched step width, never upscaled.
+pub(crate) const IMAGE_DECODE_LONG_SIDE_FACTOR: f32 = 1.5;
+
+/// Decode fetched image [bytes] for a box [width_pt] wide at device
+/// [scale], capped at the same width step the URL requested
+/// (Flutter `cacheWidth: step`, images.dart:54).
+pub(crate) fn load_image_scaled(
+    cache: &rune::ImageCache,
+    bytes: impl Into<Arc<[u8]>>,
+    width_pt: f32,
+    scale: f32,
+) -> Image {
+    let step = image_width_step(width_pt * scale.max(0.01)) as f32;
+    cache.load_scaled(bytes, step * IMAGE_DECODE_LONG_SIDE_FACTOR, 1.0)
+}
+
 /// First failure retry delay; subsequent retries back off
 /// exponentially (10 s, 40 s, 160 s) and stop after
 /// [`IMAGE_MAX_ATTEMPTS`] failed fetches. Explicit Refresh clears the
@@ -1767,6 +1789,20 @@ impl State {
             self.load_series_top();
         }
         self.remember_browse_location();
+    }
+
+    /// Return the Library tab to its main page (pressing the active
+    /// Library tab): root Home rows, details panel closed, search
+    /// cleared, and any Files show / file-details panel closed.
+    pub(crate) fn reset_library_home(&mut self) {
+        self.clear_library_search();
+        self.close_details();
+        self.close_file_details();
+        self.close_files_show();
+        self.series_last_tap = None;
+        if self.browse_stack.len() > 1 {
+            self.browse_pop_to(0);
+        }
     }
 
     /// Click/Enter on a card (browse_scope.dart `activate`): playable
@@ -3074,7 +3110,7 @@ impl State {
         for (url, width_pt) in wanted {
             if let Some(bytes) = self.image_bytes.get(&url).cloned() {
                 if let Some(cache) = &self.image_cache {
-                    let image = cache.load_scaled(bytes, width_pt, scale);
+                    let image = load_image_scaled(cache, bytes, width_pt, scale);
                     self.insert_image(url, image);
                     changed = true;
                 }
@@ -3512,7 +3548,7 @@ impl State {
                 self.clear_image_failure(&url);
                 self.remember_image_bytes(url.clone(), bytes.clone());
                 if let Some(cache) = &self.image_cache {
-                    let image = cache.load_scaled(bytes, width_pt, scale);
+                    let image = load_image_scaled(cache, bytes, width_pt, scale);
                     self.insert_image(url, image);
                     true
                 } else {
@@ -3731,7 +3767,7 @@ impl State {
         let mut changed = false;
         for (url, width_pt) in wanted {
             if let Some(bytes) = self.image_bytes.get(&url).cloned() {
-                let decoded = self.image_cache.as_ref().map(|cache| cache.load_scaled(bytes, width_pt, scale));
+                let decoded = self.image_cache.as_ref().map(|cache| load_image_scaled(cache, bytes, width_pt, scale));
                 if let Some(image) = decoded {
                     self.insert_image(url, image);
                     changed = true;
@@ -4461,6 +4497,200 @@ mod image_pipeline_tests {
         s.render_scale = 1.0;
         let poster1 = s.card_image_url("srv1", &item, false).unwrap();
         assert!(poster1.contains("maxWidth=160"), "{poster1}");
+    }
+
+    fn pipeline_state(scale: f32) -> State {
+        let mut s = State::default();
+        let mut store = crate::jellyfin::AccountsStore::ephemeral();
+        store.upsert(crate::jellyfin::JellyfinAccount {
+            server_id: "srv1".to_owned(),
+            server_name: "S".to_owned(),
+            server_version: String::new(),
+            urls: vec!["http://jf.example:8096".to_owned()],
+            user_id: "u".to_owned(),
+            user_name: "me".to_owned(),
+            user_image_tag: None,
+            token: "T".to_owned(),
+            expired: false,
+        });
+        s.jellyfin_accounts = Some(Arc::new(std::sync::Mutex::new(store)));
+        s.render_scale = scale;
+        s.image_cache = Some(new_image_cache());
+        s
+    }
+
+    fn max_width_of(url: &str) -> i64 {
+        url.split("maxWidth=")
+            .nth(1)
+            .and_then(|s| s.split('&').next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("maxWidth in {url}"))
+    }
+
+    fn solid_png(w: u32, h: u32) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([40, 90, 140, 255]));
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut out)
+            .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+            .expect("png encodes");
+        out
+    }
+
+    #[test]
+    fn every_jellyfin_image_url_requests_at_least_the_physical_box_width() {
+        let mut series = JellyfinItem::default();
+        series.id = "series1".to_owned();
+        series.name = "Star Show".to_owned();
+        series.item_type = "Series".to_owned();
+        series.primary_image_aspect_ratio = Some(2.0 / 3.0);
+        series.image_tags.insert("Primary".to_owned(), "p".to_owned());
+        series.image_tags.insert("Thumb".to_owned(), "t".to_owned());
+        series.image_tags.insert("Logo".to_owned(), "l".to_owned());
+        series.backdrop_image_tags.push("b".to_owned());
+        let mut ep = JellyfinItem::default();
+        ep.id = "ep1".to_owned();
+        ep.item_type = "Episode".to_owned();
+        ep.image_tags.insert("Primary".to_owned(), "ep".to_owned());
+        for scale in [1.0f32, 1.5, 2.0] {
+            let s = pipeline_state(scale);
+            let check = |what: &str, box_w: f32, url: String| {
+                let physical = (box_w * scale).ceil() as i64;
+                let want = physical.min(*IMAGE_WIDTH_STEPS.last().unwrap());
+                let got = max_width_of(&url);
+                assert!(got >= want, "{what}@{scale}: maxWidth {got} < physical box {physical}: {url}");
+                assert_eq!(got, image_width_step(box_w * scale), "{what}@{scale}: step for {box_w}pt: {url}");
+            };
+            check("poster card", 150.0, s.card_image_url("srv1", &series, false).unwrap());
+            check("thumb card", 260.0, s.card_image_url("srv1", &series, true).unwrap());
+            check("episode tile", 176.0, s.episode_tile_url("srv1", &ep).unwrap());
+            check("details episode", 64.0, s.details_episode_image_url("srv1", &ep).unwrap());
+            check("series logo", 320.0, s.series_logo_url("srv1", &series).unwrap());
+            // Series backdrop: tracked scroll viewport 1240 -> content 1200.
+            {
+                let cell = s.scroll_cell("series:series1");
+                *cell.lock().unwrap() = [0.0, 0.0, 1240.0, 0.0];
+            }
+            let content_w = series_content_width(&s, "series1");
+            assert!((content_w - 1200.0).abs() < 0.01, "content width {content_w}");
+            check("series backdrop", content_w, s.series_backdrop_url("srv1", &series).unwrap());
+        }
+    }
+
+    #[test]
+    fn requested_urls_match_the_view_lookup_and_cover_the_physical_box() {
+        let mut series = JellyfinItem::default();
+        series.id = "series1".to_owned();
+        series.name = "Star Show".to_owned();
+        series.item_type = "Series".to_owned();
+        series.primary_image_aspect_ratio = Some(2.0 / 3.0);
+        series.image_tags.insert("Primary".to_owned(), "p".to_owned());
+        series.image_tags.insert("Thumb".to_owned(), "t".to_owned());
+        series.image_tags.insert("Logo".to_owned(), "l".to_owned());
+        series.backdrop_image_tags.push("b".to_owned());
+        let mut ep = JellyfinItem::default();
+        ep.id = "ep1".to_owned();
+        ep.item_type = "Episode".to_owned();
+        ep.image_tags.insert("Primary".to_owned(), "ep".to_owned());
+        for scale in [1.0f32, 1.5, 2.0] {
+            let mut s = pipeline_state(scale);
+            {
+                let cell = s.scroll_cell("series:series1");
+                *cell.lock().unwrap() = [0.0, 0.0, 1240.0, 0.0];
+            }
+            let backdrop_w = series_content_width(&s, "series1");
+            let cases: Vec<(&str, f32, ImageRef, String)> = vec![
+                ("poster card", 150.0, card_image_ref(&series, false).unwrap(), s.card_image_url("srv1", &series, false).unwrap()),
+                ("thumb card", 260.0, card_image_ref(&series, true).unwrap(), s.card_image_url("srv1", &series, true).unwrap()),
+                ("episode tile", 176.0, episode_tile_image_ref(&ep).unwrap(), s.episode_tile_url("srv1", &ep).unwrap()),
+                ("details episode", 64.0, details_episode_image_ref(&ep).unwrap(), s.details_episode_image_url("srv1", &ep).unwrap()),
+                ("series logo", 320.0, series.image(ImageType::Logo).unwrap(), s.series_logo_url("srv1", &series).unwrap()),
+                ("series backdrop", backdrop_w, series.image(ImageType::Backdrop).unwrap(), s.series_backdrop_url("srv1", &series).unwrap()),
+            ];
+            for (what, width_pt, ref_, view_url) in cases {
+                let mut seen = HashSet::new();
+                let mut wanted = Vec::new();
+                consider_ref(
+                    "http://jf.example:8096", Some(ref_), width_pt, scale,
+                    &mut seen, &s.images, &s.image_inflight, &s.image_failed_at, 0, &mut wanted,
+                );
+                assert_eq!(wanted.len(), 1, "{what}@{scale}: queued once");
+                let (url, decode_w) = &wanted[0];
+                assert_eq!(url, &view_url, "{what}@{scale}: request URL matches view lookup");
+                assert_eq!(*decode_w, width_pt);
+                assert!(url.contains("quality=85"), "{what}@{scale}: quality 85: {url}");
+                let physical = (width_pt * scale).ceil() as i64;
+                let want = physical.min(*IMAGE_WIDTH_STEPS.last().unwrap());
+                assert!(max_width_of(url) >= want, "{what}@{scale}: maxWidth below physical box");
+            }
+            s.details = Some(DetailsState {
+                server_id: "srv1".to_owned(),
+                item: series.clone(),
+                series: None,
+                seasons: vec![],
+                episodes: vec![],
+                next: None,
+                target_id: None,
+                season_id: None,
+                loading: false,
+                error: None,
+                last_tap: None,
+            });
+            let banner_url = s.details_banner_url().unwrap();
+            let banner_ref = details_banner_ref(&series, &series).unwrap();
+            let mut seen = HashSet::new();
+            let mut wanted = Vec::new();
+            consider_ref(
+                "http://jf.example:8096", Some(banner_ref), 400.0, scale,
+                &mut seen, &s.images, &s.image_inflight, &s.image_failed_at, 0, &mut wanted,
+            );
+            assert_eq!(wanted.len(), 1);
+            assert_eq!(wanted[0].0, banner_url, "details banner@{scale}: request URL matches view lookup");
+            let want = ((400.0 * scale).ceil() as i64).min(*IMAGE_WIDTH_STEPS.last().unwrap());
+            assert!(max_width_of(&banner_url) >= want, "details banner@{scale}: maxWidth below physical box");
+        }
+    }
+
+    #[test]
+    fn decoded_images_cover_their_physical_box_at_1_1_5_and_2x() {
+        // (label, box width pt, box height pt, image aspect w/h)
+        let cases: [(&str, f32, f32, f32); 8] = [
+            ("poster card", 150.0, 225.0, 2.0 / 3.0),
+            ("thumb card", 260.0, 146.0, 16.0 / 9.0),
+            ("episode tile", 176.0, 99.0, 16.0 / 9.0),
+            ("details episode", 64.0, 36.0, 16.0 / 9.0),
+            ("details banner", 400.0, 180.0, 16.0 / 9.0),
+            ("series logo", 320.0, 72.0, 4.0),
+            ("series backdrop", 1200.0, 336.0, 16.0 / 9.0),
+            ("series backdrop portrait primary", 600.0, 220.0, 2.0 / 3.0),
+        ];
+        for scale in [1.0f32, 1.5, 2.0] {
+            for &(label, box_w, box_h, aspect) in &cases {
+                let step = image_width_step(box_w * scale);
+                let src_w = step as u32;
+                let src_h = ((step as f32 / aspect).round() as u32).max(1);
+                let bytes = solid_png(src_w, src_h);
+                let url = format!("http://jf.example/img/{label}/{scale}");
+                let mut s = State::default();
+                s.render_scale = scale;
+                s.image_cache = Some(new_image_cache());
+                s.image_inflight.insert(1, (url.clone(), box_w));
+                assert!(s.apply_image_result(1, Ok(bytes), scale), "{label}@{scale}: applied");
+                let img = s.images.get(&url).expect("decoded insert");
+                let [w, h] = img.wait().expect("image decodes");
+                let need_w = box_w * scale;
+                let need_h = box_h * scale;
+                assert!(
+                    w as f32 + 0.01 >= need_w && h as f32 + 0.01 >= need_h,
+                    "{label}@{scale}: decoded {w}x{h} < physical box {need_w}x{need_h}"
+                );
+                let target_px = (step as f32 * IMAGE_DECODE_LONG_SIDE_FACTOR).ceil() as u32;
+                assert!(
+                    w.max(h) <= target_px.max(src_w.max(src_h)),
+                    "{label}@{scale}: decode {w}x{h} exceeds bounded max-side target {target_px}"
+                );
+            }
+        }
     }
 
     #[test]

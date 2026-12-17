@@ -1868,8 +1868,19 @@ impl State {
         self.player_mode() != PlayerMode::None
     }
 
-    /// A strip tab press (Dart `_selectTab`): switching tabs while
-    /// the player fills the window shrinks it to the mini player.
+    /// A strip tab press: pressing the already-active Library tab
+    /// returns to the library's main page (root Home / closed
+    /// details / cleared search); every press then follows
+    /// [`Self::select_tab`].
+    pub(crate) fn press_tab(&mut self, tab: ShellTab) {
+        if tab == ShellTab::Library && self.tab == ShellTab::Library {
+            self.reset_library_home();
+        }
+        self.select_tab(tab);
+    }
+
+    /// Dart `_selectTab`: switching tabs while the player fills the
+    /// window shrinks it to the mini player.
     pub(crate) fn select_tab(&mut self, tab: ShellTab) {
         self.tab = tab;
         if self.player_mode() == PlayerMode::Full {

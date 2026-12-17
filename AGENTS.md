@@ -269,6 +269,13 @@ around workarounds.
   `--scene` seeds apply at init; `setup()` then reloads persisted
   settings/accounts over them (library fake fields survive,
   settings/recents do not).
+- Rune `ImageCache::load_scaled(bytes, size_pt, scale)` fits a
+  **square** (caps the longest side), unlike Flutter's
+  `cacheWidth: step` (caps width): passing a portrait poster's box
+  width decodes it 2/3 as wide as its box. Step-sized Jellyfin/link
+  images go through `state::library::load_image_scaled` (1.5× the
+  URL width step as the longest side) so posters decode at their box
+  width and landscape art at the fetched step, never upscaled.
 - Windows export handles: mpv-engine owns the pool buffers' shared
   NT handles and Rune closes what it owns — never hand Rune the
   borrowed handle (double-close). Duplicate once per pool buffer
