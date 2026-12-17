@@ -1820,7 +1820,6 @@ fn main() {
             ("settings-party", scene_settings_party),
             ("settings-notifications", scene_settings_notifications),
             ("settings-library", scene_settings_library),
-            ("schedule-demo", schedule::demo),
             ("settings-updates", scene_settings_updates),
             ("settings-help", scene_settings_help),
             ("shot-overlay", scene_shot_overlay),
@@ -1828,6 +1827,7 @@ fn main() {
             ("person-popover", scene_person_popover),
             ("chat-activity", scene_chat_activity),
             ("library-browse", scene_library_browse),
+            ("schedule-demo", schedule::demo),
         ],
         ..AppSpec::new("Starsync RS", (1280.0, 720.0), State::default, view::view)
     })
