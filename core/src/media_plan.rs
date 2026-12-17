@@ -72,8 +72,9 @@ impl ServerEndpoint {
 /// `HttpRelayBytes`, relay.dart:122-130). A page's relay tracks
 /// (core `YtDlpTrack`) become these; `kind` is `video`/`audio`, empty
 /// for a single file holding both.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LinkTrackSource {
+    pub pieces: Option<std::sync::Arc<crate::relay_pieces::UpstreamPieces>>,
     pub kind: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
@@ -908,6 +909,7 @@ mod tests {
                         headers: vec![],
                         chunk_size: None,
                         known_size: Some(42),
+                        pieces: None,
                     }],
                 }
             )),

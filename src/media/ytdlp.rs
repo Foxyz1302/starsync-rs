@@ -431,7 +431,7 @@ fn run_probe(
                 headers: Vec::new(),
                 chunk_size: None,
                 size,
-                is_pieces: false,
+                pieces: None,
             }],
         });
     }
@@ -470,7 +470,7 @@ fn run_probe(
             headers: format.headers.clone(),
             chunk_size: chunk,
             size,
-            is_pieces: format.is_pieces(),
+            pieces: format.is_pieces().then(|| super::pieces::probe(format)),
         });
     }
     Ok(ProbedLink {

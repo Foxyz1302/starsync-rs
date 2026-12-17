@@ -21,6 +21,7 @@ pub mod media_marks;
 pub mod media_plan;
 pub mod presence;
 pub mod relay;
+pub mod relay_pieces;
 pub mod protocol;
 pub mod settings_schema;
 pub mod space_gesture;

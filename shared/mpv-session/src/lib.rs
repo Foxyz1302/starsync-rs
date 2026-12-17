@@ -69,6 +69,8 @@ mod export_session;
 mod meta;
 mod size;
 mod sw_session;
+mod subtitles;
+pub use subtitles::ExternalSubtitle;
 
 use rune::{NativeSurface, Pixels, Waker};
 
@@ -139,19 +141,21 @@ pub struct SessionOptions {
     /// as in the Flutter app (it pins the player, not the media);
     /// other formats ignore the option.
     pub live: bool,
+    /// Set pause before loading so a prepared source never starts playing.
+    pub start_paused: bool,
 }
 
 impl Default for SessionOptions {
     /// Audio on — the interactive library-caller default.
     fn default() -> Self {
-        Self { audio: true, live: false }
+        Self { audio: true, live: false, start_paused: false }
     }
 }
 
 impl SessionOptions {
     /// No audio device is opened (`ao=null`).
     pub fn silent() -> Self {
-        Self { audio: false, live: false }
+        Self { audio: false, live: false, start_paused: false }
     }
 
     #[must_use]
@@ -174,7 +178,7 @@ enum Backend {
 
 /// One playing source on either backend. See the crate docs for the
 /// backend split and thread rules.
-pub struct Session(Backend);
+pub struct Session(Backend, subtitles::Subtitles);
 
 impl Session {
     /// Open with the exported DMA-BUF backend (GPU-resident, primary).
@@ -189,7 +193,7 @@ impl Session {
     ) -> Result<Self, String> {
         Ok(Self(Backend::Exported(export_session::ExportSession::open(
             source, headers, target, waker, options,
-        )?)))
+        )?), Default::default()))
     }
 
     /// Open with the software-render backend (CPU copy-back fallback).
@@ -202,7 +206,7 @@ impl Session {
     ) -> Result<Self, String> {
         Ok(Self(Backend::Sw(sw_session::SwSession::open(
             source, headers, target, waker, options,
-        )?)))
+        )?), Default::default()))
     }
 
     /// The audio output driver mpv actually opened (`ao` property):
@@ -391,6 +395,10 @@ impl Session {
     /// Select a track by kind+id; for subtitles `None` turns them
     /// off; for audio `None` changes nothing.
     pub fn select_track(&mut self, ty: TrackKind, id: Option<i64>) {
+        if ty == TrackKind::Sub {
+            // A manual choice wins even if a saved track is still downloading.
+            self.1.preferred = None;
+        }
         match &mut self.0 {
             Backend::Exported(session) => session.select_track(ty, id),
             Backend::Sw(session) => session.select_track(ty, id),
@@ -470,7 +478,9 @@ impl Session {
     }
 
     /// Reopen the current source from the top (Dart `reloadVideo`).
-    pub fn reload(&self) -> bool {
+    pub fn reload(&mut self) -> bool {
+        let tracks = self.1.tracks.clone();
+        self.attach_subtitles(tracks, self.1.preferred);
         match &self.0 {
             Backend::Exported(session) => session.reload(),
             Backend::Sw(session) => session.reload(),
@@ -637,6 +647,7 @@ impl Session {
     /// Drain the newest frame into the backend's paint handle.
     /// True when a frame landed (the picture changed).
     pub fn poll(&mut self) -> bool {
+        self.poll_subtitles();
         match &mut self.0 {
             Backend::Exported(session) => session.poll(),
             Backend::Sw(session) => session.poll(),
@@ -996,6 +1007,38 @@ mod tests {
             assert!(Instant::now() < deadline, "subtitles-off did not stick");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn external_subtitle_attaches_after_load_and_restores_selection() {
+        let dir = std::env::temp_dir().join(format!("mpv-session-sub-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let Some(clip) = make_meta_clip(&dir) else {
+            eprintln!("skipping: clip generation failed");
+            return;
+        };
+        let sub = dir.join("external.srt");
+        std::fs::write(&sub, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+        let mut session = Session::open_sw(clip.to_string_lossy().into_owned(), vec![], (64, 64),
+            Arc::new(|| {}), SessionOptions::silent()).unwrap();
+        session.attach_subtitles(vec![ExternalSubtitle {
+            index: 18, url: sub.to_string_lossy().into_owned(), title: "Spanish".into(), language: "spa".into(),
+        }], Some(18));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            session.poll();
+            if let Some(&(id, index)) = session.external_subtitle_ids().first() {
+                assert_eq!(index, 18);
+                if session.current_track_ids().1 == Some(id) {
+                    assert!(session.tracks().iter().any(|t| t.external && t.id == id && t.ty == TrackKind::Sub));
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "external track did not load");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(session);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Chapters + tracks through the expanded-property read path on

@@ -79,7 +79,7 @@ impl JellyfinAccount {
         host_of(self.base_url()).unwrap_or_else(|| self.base_url().to_owned())
     }
 
-    fn to_json_value(&self) -> Value {
+    pub(crate) fn to_json_value(&self) -> Value {
         let mut map = JsonMap::new();
         map.insert("serverId".into(), Value::String(self.server_id.clone()));
         map.insert("serverName".into(), Value::String(self.server_name.clone()));
@@ -100,7 +100,7 @@ impl JellyfinAccount {
 
     /// Dart `fromJson` strictness (accounts.dart:87-104): a missing
     /// server id, user id, token or urls list drops the account.
-    fn from_json_value(j: &Value) -> Option<Self> {
+    pub(crate) fn from_json_value(j: &Value) -> Option<Self> {
         let map = j.as_object()?;
         let text = |key: &str| match map.get(key) {
             Some(Value::String(s)) => Some(s.clone()),

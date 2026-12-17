@@ -114,7 +114,7 @@ impl Shared {
 /// One playing source. `poll` moves the newest rendered frame into `pixels`;
 /// transport calls go straight to mpv.
 pub(crate) struct SwSession {
-    engine: Arc<Engine>,
+    pub(super) engine: Arc<Engine>,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
     pixels: Pixels,
@@ -215,9 +215,12 @@ impl SwSession {
                 let _ = engine.set_property("http-header-fields", fields);
             }
         }
-        engine
-            .load(&source)
-            .map_err(|_| "mpv load failed".to_owned())?;
+        if options.start_paused {
+            engine.load_paused(&source)
+        } else {
+            engine.load(&source)
+        }
+        .map_err(|_| "mpv load failed".to_owned())?;
 
         let thread_shared = Arc::clone(&shared);
         let thread_engine = Arc::clone(&engine);
@@ -232,7 +235,7 @@ impl SwSession {
             source_size: None,
             target: (0, 0),
             render_cap: true,
-            paused: AtomicBool::new(false),
+            paused: AtomicBool::new(options.start_paused),
             volume: 100.0,
             muted: false,
             rate: 1.0,

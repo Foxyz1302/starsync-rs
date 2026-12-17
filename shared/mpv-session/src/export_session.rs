@@ -60,7 +60,7 @@ fn buffer_key(frame: &ExportedFrame) -> BufferKey {
 /// One playing source. `poll` moves the newest exported frame into the
 /// `NativeSurface`; transport calls go straight to mpv.
 pub(crate) struct ExportSession {
-    engine: Arc<Engine>,
+    pub(super) engine: Arc<Engine>,
     surface: NativeSurface,
     buffers: HashMap<BufferKey, Arc<DmabufBuffer>>,
     /// Insertion order of `buffers` keys (bounded retention:
@@ -193,9 +193,12 @@ impl ExportSession {
                 let _ = engine.set_property("http-header-fields", fields);
             }
         }
-        engine
-            .load(&source)
-            .map_err(|_| "mpv load failed".to_owned())?;
+        if options.start_paused {
+            engine.load_paused(&source)
+        } else {
+            engine.load(&source)
+        }
+        .map_err(|_| "mpv load failed".to_owned())?;
 
         let mut session = Self {
             engine,
@@ -209,7 +212,7 @@ impl ExportSession {
             target: (0, 0),
             render_cap: true,
             export_size: initial,
-            paused: false,
+            paused: options.start_paused,
             volume: 100.0,
             muted: false,
             rate: 1.0,
