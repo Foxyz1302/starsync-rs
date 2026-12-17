@@ -131,7 +131,11 @@ fn contrast_ratio(a: Color, b: Color) -> f32 {
 /// from the background's in 0.02 steps (hue/saturation kept), at
 /// most 50 steps.
 pub(crate) fn readable_on(color: Color, background: Color) -> Color {
-    if contrast_ratio(color, background) >= 4.5 {
+    readable_on_min(color, background, 4.5)
+}
+
+pub(crate) fn readable_on_min(color: Color, background: Color, min: f32) -> Color {
+    if contrast_ratio(color, background) >= min {
         return color;
     }
     let (mut h, mut s, mut l) = rgb_to_hsl(color);
@@ -139,12 +143,28 @@ pub(crate) fn readable_on(color: Color, background: Color) -> Color {
     for _ in 0..50 {
         l = (l + if up { 0.02 } else { -0.02 }).clamp(0.0, 1.0);
         let c = hsl_to_rgb(h, s, l);
-        if contrast_ratio(c, background) >= 4.5 || l == 0.0 || l == 1.0 {
+        if contrast_ratio(c, background) >= min || l == 0.0 || l == 1.0 {
             return Color { a: color.a, ..c };
         }
     }
     let c = hsl_to_rgb(h, s, l);
     Color { a: color.a, ..c }
+}
+
+/// Text drawn on [background] (a letter avatar's initial; Dart
+/// `textOn`): white while it reads (3:1, the large-text bar), else
+/// whichever of white and `initialsDark` contrasts more.
+pub(crate) fn text_on(background: Color) -> Color {
+    let white = contrast_ratio(Color::WHITE, background);
+    if white >= 3.0 {
+        return Color::WHITE;
+    }
+    let dark = argb(0xFF1B1B1F);
+    if white >= contrast_ratio(dark, background) {
+        Color::WHITE
+    } else {
+        dark
+    }
 }
 
 fn rgb_to_hsl(c: Color) -> (f32, f32, f32) {

@@ -81,8 +81,8 @@ fn num_field(map: &Map<String, Value>, key: &str, default: f64, range: (f64, f64
 }
 
 fn int_field(map: &Map<String, Value>, key: &str, default: i64, range: (i64, i64)) -> i64 {
-    match map.get(key).and_then(Value::as_i64) {
-        Some(v) => clamp_i64(v, range),
+    match map.get(key).and_then(Value::as_f64) {
+        Some(v) if v.is_finite() => clamp_i64(v.round() as i64, range),
         _ => default,
     }
 }
@@ -92,6 +92,32 @@ fn bool_field(map: &Map<String, Value>, key: &str, default: bool) -> bool {
 }
 
 impl DanmakuStyle {
+    /// The text size in a picture `height` px tall: 4.2 % of it (about
+    /// 30 px on a 720 px player), 13 to 44 px, times [`DanmakuStyle::size`].
+    #[must_use]
+    pub fn font_size_for(&self, height: f32) -> f32 {
+        (height * 0.042).clamp(13.0, 44.0) * self.size as f32
+    }
+
+    /// A lane: the line's height plus a little air.
+    #[must_use]
+    pub fn lane_height_for(&self, height: f32) -> f32 {
+        self.font_size_for(height) * 1.5
+    }
+
+    /// Lanes in the band of a picture `height` px tall (at least one).
+    #[must_use]
+    pub fn lanes_for(&self, height: f32) -> usize {
+        let band = (self.band_bottom - self.band_top).clamp(0.0, 1.0) as f32 * height;
+        (band / self.lane_height_for(height)).floor().max(1.0) as usize
+    }
+
+    /// The sender's name: a step bolder than the text, at most 900.
+    #[must_use]
+    pub fn name_weight(&self) -> f32 {
+        (self.weight + 100).min(DanmakuStyleLimits::WEIGHT.1) as f32
+    }
+
     /// The stored JSON (`toJson` in Dart).
     pub fn to_json(&self) -> Value {
         let mut m = Map::new();
