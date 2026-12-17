@@ -153,20 +153,22 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let compact = win_w < STRIP_COMPACT_BELOW;
     let insets = cx.chrome_insets();
 
+    // The tab body width (Dart `_playerLayer(area)`): the window minus
+    // the chat dock only while chat is actually open. The details dock
+    // does not reserve — the mini overlays it. The Library view gets
+    // this actual body width so its card/grid/virtualization geometry
+    // never lays out against the full window behind the chat panel.
+    let body_w = (win_w - if s.chat_open && s.sync.is_some() { chat::CHAT_PANEL_WIDTH } else { 0.0 }).max(1.0);
     let mode = s.player_mode();
     let (body_key, body): (&str, El) = if mode == crate::state::PlayerMode::Full {
         ("player", session::session_view(s, cx, dark))
     } else {
         match s.tab {
-            ShellTab::Library => ("library", library::library_view(s, dark, win_w)),
+            ShellTab::Library => ("library", library::library_view(s, dark, body_w)),
             ShellTab::Schedule => ("schedule", crate::schedule::view::board(s, dark)),
             ShellTab::Settings => ("settings", settings::settings_view(s, dark, win_w)),
         }
     };
-    // The mini's snap area (Dart `_playerLayer(area)`): the tab body
-    // minus the chat dock only while chat is actually open. The
-    // details dock does not reserve — the mini overlays it.
-    let body_w = (win_w - if s.chat_open && s.sync.is_some() { chat::CHAT_PANEL_WIDTH } else { 0.0 }).max(1.0);
     // Dart AppShell: `if (!_fullscreen) PartyStrip(...)`, and the
     // strip is the 60 pt band above the body — fullscreen hands the
     // whole window to the body (session_player fills it).

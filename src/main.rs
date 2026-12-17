@@ -1154,6 +1154,13 @@ fn scene_library_demo(s: &mut State) {
     s.library_fake = Some(std::sync::Arc::new(state::library::demo_fake_library()));
 }
 
+/// Owner screenshot reproduction: populated Jellyfin library (Home
+/// Videos/Movies/Shows) with chat open (340 pt dock) at 1280x720.
+fn scene_library_chat(s: &mut State) {
+    scene_chat_activity(s);
+    scene_library_demo(s);
+}
+
 /// Demo seed for `--scene link-demo` (parity-2): the Link tab
 /// populated — a probed preview in the field and recent cards
 /// with thumbnails absent (the film fallback shows).
@@ -2020,6 +2027,7 @@ fn main() {
         scenes: &[
             ("join-popover", scene_join_popover),
             ("library-demo", scene_library_demo),
+            ("library-chat", scene_library_chat),
             ("details-demo", scene_details_demo),
             ("episode-page", scene_episode_page),
             ("episode-target", scene_episode_page),
@@ -3653,6 +3661,280 @@ mod tests {
         rt
     }
 
+    fn seeded_library_runtime(state: State, w: f32, h: f32) -> Runtime<State> {
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(state, view::view, (w, h), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        frames(&mut rt, 6);
+        rt
+    }
+
+    fn key_rect(rt: &Runtime<State>, key: &str) -> [f32; 4] {
+        element_rect(rt, key).unwrap_or_else(|| panic!("{key} mounted"))
+    }
+
+    fn assert_inside(inner: [f32; 4], outer: [f32; 4], what: &str) {
+        assert!(
+            inner[0] >= outer[0] - 0.6
+                && inner[1] >= outer[1] - 0.6
+                && inner[0] + inner[2] <= outer[0] + outer[2] + 0.6
+                && inner[1] + inner[3] <= outer[1] + outer[3] + 0.6,
+            "{what}: {inner:?} inside {outer:?}"
+        );
+    }
+
+    #[test]
+    fn library_floating_bar_is_frosted_and_inset_clears_content() {
+        let mut rt = library_runtime(fake_library());
+        let screen = key_rect(&rt, "library-screen");
+        let bar = key_rect(&rt, "library-floating-bar");
+        assert_eq!(screen, [0.0, 60.0, 1280.0, 660.0]);
+        assert!((bar[0] - 20.0).abs() <= 0.5, "bar side margin 20: {bar:?}");
+        assert!((bar[1] - 72.0).abs() <= 0.5, "bar top margin 12 below the strip: {bar:?}");
+        assert!((bar[2] - 1240.0).abs() <= 0.5, "bar spans the content gutters: {bar:?}");
+        assert!((bar[3] - 104.0).abs() <= 0.5, "two-row Jellyfin glass bar: {bar:?}");
+        let info = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("library-floating-bar"))
+            .expect("bar element");
+        assert_eq!(info.backdrop_blur, 16.0, "frosted glass sigma 16");
+        let alpha = info.effective_fill.unwrap_or(info.fill).a;
+        assert!((alpha - 0.62).abs() < 1e-3, "glass fill alpha ~0.62: {alpha}");
+        assert!(info.radius >= 18.0, "rounded glass: radius {}", info.radius);
+        for key in [
+            "library-header", "library-source", "library-header-chips",
+            "library-browser-header", "library-server", "library-search", "library-refresh",
+        ] {
+            assert_inside(key_rect(&rt, key), bar, key);
+        }
+        // First content row starts clear below the bar at rest.
+        let first_card = key_rect(&rt, "jf-card-ep9");
+        let bar_bottom = bar[1] + bar[3];
+        assert!(
+            first_card[1] >= bar_bottom + 8.0,
+            "first card clear of the floating bar: card {first_card:?} bar bottom {bar_bottom}"
+        );
+        let continue_wrap = key_rect(&rt, "row-continue-cards-wrap");
+        let latest_head = key_rect(&rt, "row-latest-view1-head");
+        let latest_wrap = key_rect(&rt, "row-latest-view1-cards-wrap");
+        assert!(continue_wrap[1] + continue_wrap[3] <= latest_head[1], "Continue and Latest do not overlap");
+        assert!(latest_head[1] + latest_head[3] <= latest_wrap[1], "Latest head above its cards");
+        // Scrolling moves content beneath the frosted glass.
+        rt.set_wheel_glide(false);
+        rt.wheel(120.0, 300.0, -64.0);
+        frames(&mut rt, 12);
+        let scrolled_card = key_rect(&rt, "jf-card-ep9");
+        assert!(
+            scrolled_card[1] < bar_bottom,
+            "scrolled content passes beneath the glass: card {scrolled_card:?} bar bottom {bar_bottom}"
+        );
+        assert!((key_rect(&rt, "library-floating-bar")[1] - bar[1]).abs() <= 0.5, "bar stays pinned");
+        // Link/Files use the single-row glass bar and their own matching inset.
+        tap(&mut rt, "source-link");
+        frames(&mut rt, 30);
+        let link_bar = key_rect(&rt, "library-floating-bar");
+        assert!((link_bar[3] - 60.0).abs() <= 0.5, "single-row bar for Link: {link_bar:?}");
+        let link_info = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("library-floating-bar"))
+            .expect("link bar");
+        assert_eq!(link_info.backdrop_blur, 16.0);
+        assert!((link_info.effective_fill.unwrap_or(link_info.fill).a - 0.62).abs() < 1e-3);
+        let link_title = key_rect(&rt, "link-title");
+        assert!(
+            link_title[1] >= link_bar[1] + link_bar[3] + 8.0,
+            "Link content clear of its bar: title {link_title:?} bar {link_bar:?}"
+        );
+    }
+
+    #[test]
+    fn library_rows_with_chat_use_body_width_and_never_overlap() {
+        use state::library::{row_block_stride_h, JELLYFIN_TOP_INSET, ROW_BLOCK_GAP, ROW_HEADLINE_H};
+        let mut state = State::default();
+        scene_library_chat(&mut state);
+        let mut rt = seeded_library_runtime(state, 1280.0, 720.0);
+        let chat = key_rect(&rt, "chat-panel");
+        assert_eq!(chat, [940.0, 60.0, 340.0, 660.0]);
+        let screen = key_rect(&rt, "library-screen");
+        assert_eq!(screen, [0.0, 60.0, 940.0, 660.0], "Library body is window minus chat");
+        let content_right = screen[0] + screen[2] - 20.0;
+        let bar = key_rect(&rt, "library-floating-bar");
+        assert!((bar[0] - 20.0).abs() <= 0.5 && (bar[0] + bar[2] - content_right).abs() <= 0.5, "bar in pane: {bar:?}");
+        assert!(bar[0] + bar[2] <= chat[0] + 0.5, "bar never covers chat");
+        // Horizontal rows use the pane content width (940 - 40 = 900).
+        for key in [
+            "row-continue-cards", "row-continue-cards-wrap",
+            "row-latest-view0-cards", "row-latest-view0-head",
+            "row-latest-view2-cards", "row-latest-view2-head",
+        ] {
+            let r = key_rect(&rt, key);
+            assert!((r[0] - 20.0).abs() <= 0.5, "{key} starts at the 20 pt gutter: {r:?}");
+            assert!((r[2] - 900.0).abs() <= 0.5, "{key} uses the 900 pt pane content width: {r:?}");
+            assert!(r[0] + r[2] <= content_right + 0.5, "{key} inside the pane: {r:?}");
+        }
+        let row_clips = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("row-continue-cards"))
+            .expect("row scroll");
+        assert!(row_clips.clips, "horizontal row viewport clips at the content edge");
+        // Rendered blocks follow the exact virtualization geometry.
+        let start = 60.0 + JELLYFIN_TOP_INSET;
+        let continue_wrap = key_rect(&rt, "row-continue-cards-wrap");
+        assert!((continue_wrap[1] - (start + ROW_HEADLINE_H + ROW_BLOCK_GAP)).abs() <= 0.6);
+        let v0_head = key_rect(&rt, "row-latest-view0-head");
+        assert!((v0_head[1] - (start + row_block_stride_h(true))).abs() <= 0.6, "thumb row stride: {v0_head:?}");
+        let v0_wrap = key_rect(&rt, "row-latest-view0-cards-wrap");
+        assert!((v0_wrap[1] - (v0_head[1] + ROW_HEADLINE_H + ROW_BLOCK_GAP)).abs() <= 0.6);
+        assert!(continue_wrap[1] + continue_wrap[3] <= v0_head[1], "Continue clear of Latest Home Videos");
+        assert!(v0_wrap[1] + v0_wrap[3] <= key_rect(&rt, "row-latest-view2-head")[1], "Home Videos clear of Latest Movies");
+        let v2_wrap = key_rect(&rt, "row-latest-view2-cards-wrap");
+        assert!(v2_wrap[1] + v2_wrap[3] <= key_rect(&rt, "row-latest-view1-head")[1], "Movies clear of Latest Shows");
+        // Grid of fully visible row cards fits inside the content box (no card crosses the right edge).
+        for key in ["jf-card-ep1", "jf-card-cont1", "jf-card-cont2", "jf-card-hv1", "jf-card-hv2", "jf-card-hv3"] {
+            let r = key_rect(&rt, key);
+            assert!(r[0] + r[2] <= content_right + 0.5, "{key} fits the content right edge: {r:?}");
+        }
+        // Slight scroll puts content under the bar; blocks keep their spacing.
+        rt.set_wheel_glide(false);
+        rt.wheel(450.0, 400.0, -64.0);
+        frames(&mut rt, 12);
+        let (_, off_y) = rt.scroll_offset_f64("library-rows").unwrap_or((0.0, 0.0));
+        let off_y = off_y as f32;
+        assert!(off_y > 0.0, "wheel scrolled the pane rows");
+        let scrolled_v0_head = key_rect(&rt, "row-latest-view0-head");
+        assert!((scrolled_v0_head[1] - (v0_head[1] - off_y)).abs() <= 0.6, "virtualized blocks shift with scroll");
+        let scrolled_cont = key_rect(&rt, "row-continue-cards-wrap");
+        assert!(scrolled_cont[1] < bar[1] + bar[3], "content scrolls beneath the glass bar");
+        assert!(scrolled_cont[1] + scrolled_cont[3] <= scrolled_v0_head[1], "no overlap while scrolled");
+    }
+
+    #[test]
+    fn library_link_and_files_use_pane_width_with_chat() {
+        // Link with chat: 940 pt pane, 780 column centered, 732 content.
+        let mut state = State::default();
+        scene_chat_activity(&mut state);
+        scene_link_demo(&mut state);
+        let rt = seeded_library_runtime(state, 1280.0, 720.0);
+        let chat = key_rect(&rt, "chat-panel");
+        let bar = key_rect(&rt, "library-floating-bar");
+        assert!((bar[0] + bar[2] - 920.0).abs() <= 0.5, "Link bar stops at the pane gutter: {bar:?}");
+        assert!(bar[0] + bar[2] <= chat[0] + 0.5);
+        let inner = key_rect(&rt, "link-inner");
+        assert!((inner[0] - 80.0).abs() <= 0.5 && (inner[2] - 780.0).abs() <= 0.5, "centered 780 column in 940 pane: {inner:?}");
+        let content_right = inner[0] + inner[2] - 24.0;
+        for e in rt.elements() {
+            if let Some(key) = &e.key {
+                if key.starts_with("link-recent-") && !key.contains("thumb") && !key.contains("title") && !key.contains("remove") {
+                    assert!(
+                        e.rect[0] >= inner[0] + 24.0 - 0.5 && e.rect[0] + e.rect[2] <= content_right + 0.5,
+                        "{key} inside the 732 pt content box: {:?} right {content_right}",
+                        e.rect
+                    );
+                }
+            }
+        }
+        // Files with chat: sidebar 260, main 680, content 648; grids fit.
+        let mut state = State::default();
+        scene_chat_activity(&mut state);
+        scene_files_demo(&mut state);
+        let rt = seeded_library_runtime(state, 1280.0, 720.0);
+        let screen = key_rect(&rt, "library-screen");
+        assert_eq!(screen, [0.0, 60.0, 940.0, 660.0]);
+        let files_screen = key_rect(&rt, "files-screen");
+        assert_eq!(files_screen, [0.0, 60.0, 940.0, 660.0], "files row is bounded by the pane");
+        let main = key_rect(&rt, "files-main");
+        assert_eq!(main, [260.0, 60.0, 680.0, 660.0], "main fills pane minus sidebar");
+        let sidebar = key_rect(&rt, "files-sidebar");
+        let bar = key_rect(&rt, "library-floating-bar");
+        assert!((bar[3] - 60.0).abs() <= 0.5);
+        let place_library = key_rect(&rt, "place-library");
+        assert!(
+            place_library[1] >= bar[1] + bar[3] + 8.0,
+            "files sidebar starts below the bar: {place_library:?} bar {bar:?}"
+        );
+        let files_header = key_rect(&rt, "files-header");
+        assert!(files_header[1] >= bar[1] + bar[3] + 8.0, "files header starts below the bar: {files_header:?}");
+        assert!(sidebar[0] + sidebar[2] <= 260.5);
+        let grid = key_rect(&rt, "files-shows-grid");
+        assert!((grid[0] - 280.0).abs() <= 0.5 && (grid[2] - 640.0).abs() <= 0.5, "grid uses main content width with 20 pt gutters: {grid:?}");
+        for e in rt.elements() {
+            if let Some(key) = &e.key {
+                if key.starts_with("showcard:") || key.starts_with("moviecard:") || key.starts_with("videocard:") {
+                    assert!(e.rect[0] + e.rect[2] <= 920.5, "{key} fits the pane right gutter: {:?}", e.rect);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn library_search_and_browse_grids_fit_pane_width_with_chat() {
+        let mut state = State::default();
+        scene_library_chat(&mut state);
+        let mut search = Vec::new();
+        for i in 0..12 {
+            let mut m = jf_item(&format!("sr{i}"), &format!("Result {i}"), "Movie");
+            m.run_time_ticks = Some(90 * 60 * 10_000_000);
+            search.push(m);
+        }
+        state.library_search = rune::TextEdit::new("result");
+        state.library_search_term = Some("result".to_owned());
+        state.search_results = search;
+        state.search_loading = false;
+        let mut rt = seeded_library_runtime(state, 1280.0, 720.0);
+        let grid = key_rect(&rt, "search-grid");
+        assert!((grid[0] - 20.0).abs() <= 0.5 && (grid[2] - 900.0).abs() <= 0.5, "search grid in pane content: {grid:?}");
+        let mut cards = 0;
+        for e in rt.elements() {
+            if let Some(key) = &e.key {
+                if key.starts_with("jf-card-sr") && !key.contains("title") && !key.contains("sub") {
+                    cards += 1;
+                    assert!(e.rect[0] >= 19.5 && e.rect[0] + e.rect[2] <= 920.5, "{key} fits pane content: {:?}", e.rect);
+                }
+            }
+        }
+        assert_eq!(cards, 12, "all search cards mounted");
+        // Browse grid (movies view) with chat open: 5 columns of 150 in 900 pt.
+        let mut state = State::default();
+        scene_library_chat(&mut state);
+        let view = state.library_fake.as_ref().expect("fake").home.views[1].clone();
+        let mut pool = Vec::new();
+        for i in 0..30 {
+            let mut m = jf_item(&format!("bm{i}"), &format!("Browse {i}"), "Movie");
+            m.run_time_ticks = Some(90 * 60 * 10_000_000);
+            pool.push(m);
+        }
+        let mut fake = (**state.library_fake.as_ref().unwrap()).clone();
+        fake.browse = pool;
+        state.library_fake = Some(std::sync::Arc::new(fake));
+        state.open_top_library(view, Some("name"));
+        let mut rt = seeded_library_runtime(state, 1280.0, 720.0);
+        let body = key_rect(&rt, "library-browse");
+        assert!((body[2] - 940.0).abs() <= 0.5);
+        let grid = key_rect(&rt, "browse-grid");
+        assert!((grid[0] - 20.0).abs() <= 0.5 && (grid[2] - 900.0).abs() <= 0.5, "browse grid content width: {grid:?}");
+        for e in rt.elements() {
+            if let Some(key) = &e.key {
+                if key.starts_with("jf-card-bm") && !key.contains("title") && !key.contains("sub") {
+                    // Virtualized rows only mount what intersects the viewport; each is a fixed 150 pt card.
+                    assert!(e.rect[2] <= 150.5, "{key} poster card width: {:?}", e.rect);
+                }
+            }
+        }
+        for e in rt.elements() {
+            if let Some(key) = &e.key {
+                if key.starts_with("browse-row-") && key.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+                    let r = e.rect;
+                    assert!(r[0] >= 19.5 && r[0] + r[2] <= 920.5, "{key} fits pane content: {r:?}");
+                }
+            }
+        }
+    }
+
     fn fake_library() -> state::LibraryFake {
         use starsync_core::UserData;
         let ticks = |mins: i64| mins * 60 * 10_000_000;
@@ -5183,6 +5465,12 @@ mod tests {
         rt.frame(0.0);
         frames(&mut rt, 6);
         assert!(rt.find("jf-status-banner").is_some(), "expired banner mounted");
+        let bar = element_rect(&rt, "library-floating-bar").expect("floating bar");
+        let banner_text = element_rect(&rt, "jf-status-text").expect("banner text rect");
+        assert!(
+            banner_text[1] >= bar[1] + bar[3],
+            "expired banner sits uncovered below the floating bar: banner {banner_text:?} bar {bar:?}"
+        );
         let text_of = |rt: &Runtime<State>| {
             rt.elements().iter().find(|e| e.key.as_deref() == Some("jf-status-text"))
                 .and_then(|e| e.text.as_deref()).unwrap_or_default().to_owned()
@@ -5206,6 +5494,12 @@ mod tests {
         rt.frame(0.0);
         frames(&mut rt, 6);
         assert!(rt.find("jf-status-banner").is_some(), "offline banner mounted");
+        let bar = element_rect(&rt, "library-floating-bar").expect("floating bar");
+        let banner_text = element_rect(&rt, "jf-status-text").expect("banner text rect");
+        assert!(
+            banner_text[1] >= bar[1] + bar[3],
+            "offline banner sits uncovered below the floating bar: banner {banner_text:?} bar {bar:?}"
+        );
         assert_eq!(text_of(&rt), "Can't reach My Server: connection refused");
         tap(&mut rt, "jf-status-action");
         frames(&mut rt, 2);

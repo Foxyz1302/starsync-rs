@@ -11,6 +11,7 @@ use rune::tok::{self, type_};
 use rune::{Color, Drag, El, Phase, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row, text, text_input};
 use starsync_core::JellyfinItem;
 
+use crate::state::library as lib_vis;
 use crate::state::{LibrarySource, State};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
@@ -180,45 +181,216 @@ fn segment(
         .child(inner)
 }
 
-pub(crate) fn library_view(s: &State, dark: bool, win_w: f32) -> El {
-    let t = theme(dark);
-    let show_labels = win_w >= 620.0;
+/// Floating frosted-glass library bar: the approved runebooru-style
+/// deviation from the solid Flutter header block. It is pinned over
+/// the Library body with 20 pt side margins and 12 pt top margin;
+/// content scroll areas carry the matching top inset so the first row
+/// sits clear at rest and scrolls beneath the glass.
+pub(crate) const LIBRARY_BAR_BLUR_SIGMA: f32 = 16.0;
+pub(crate) const LIBRARY_BAR_FILL_ALPHA: f32 = 0.62;
+const LIBRARY_BAR_RADIUS: f32 = 20.0;
+const LIBRARY_BAR_PAD_X: f32 = 12.0;
+const LIBRARY_BAR_PAD_Y: f32 = 10.0;
+const LIBRARY_BAR_ROW_GAP: f32 = 8.0;
+const LIBRARY_BAR_FROST_SATURATION: f32 = 0.75;
+const LIBRARY_BAR_FROST_BRIGHTNESS: f32 = 0.9;
+
+fn library_bar_frost() -> rune::BackdropBlur {
+    rune::BackdropBlur::new(LIBRARY_BAR_BLUR_SIGMA)
+        .saturate(LIBRARY_BAR_FROST_SATURATION)
+        .brightness(LIBRARY_BAR_FROST_BRIGHTNESS)
+}
+
+fn library_source_segment(
+    s: &State,
+    t: &tok::Theme,
+    dark: bool,
+    show_labels: bool,
+) -> El {
+    el().key("library-source")
+        .radius(12.0)
+        .fill(t.control_track)
+        .padding(3.0)
+        .child(
+            row().gap(2.0)
+                .child(segment(s, t, dark, LibrarySource::Jellyfin, "Jellyfin", glyphs::SERVER, show_labels))
+                .child(segment(s, t, dark, LibrarySource::Link, "Link", glyphs::LINK, show_labels))
+                .child(segment(s, t, dark, LibrarySource::Files, "Files", glyphs::FOLDER, show_labels)),
+        )
+}
+
+/// Row one of the glass bar: source segment + (Jellyfin) library chips.
+fn library_header_row(
+    s: &State,
+    t: &tok::Theme,
+    dark: bool,
+    show_labels: bool,
+) -> El {
     let mut header = row()
         .key("library-header")
         .w_full()
-        .px(20.0)
-        .pt(16.0)
-        .pb(12.0)
-        .gap(16.0)
+        .h(40.0)
+        .gap(12.0)
+        .items_center()
+        .child(library_source_segment(s, t, dark, show_labels));
+    if s.library_source == LibrarySource::Jellyfin {
+        header = header.child(el().grow(1.0).min_w(0.0).child(library_header_chips(s, t, dark)));
+    }
+    header
+}
+
+/// Jellyfin server selector + search + refresh row, inside the glass bar.
+fn library_browser_header_row(s: &State, t: &tok::Theme) -> El {
+    let (server_label, expired, has_account) = jellyfin_server_info(s);
+    let dot = if expired {
+        Color { r: 0.9, g: 0.6, b: 0.2, a: 1.0 }
+    } else {
+        Color { r: 0.3, g: 0.85, b: 0.5, a: 1.0 }
+    };
+    row()
+        .key("library-browser-header")
+        .w_full()
+        .h(36.0)
+        .gap(10.0)
         .items_center()
         .child(
-            el().key("library-source")
-                .radius(12.0)
+            el().key("library-server")
+                .role("button")
+                .label(if server_label.is_empty() { "Jellyfin server".to_owned() } else { server_label.clone() })
+                .focusable(true)
+                .px(10.0)
+                .py(7.0)
+                .radius(8.0)
                 .fill(t.control_track)
-                .padding(3.0)
+                .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
+                .on_press(|s: &mut State| s.cycle_library_account())
                 .child(
-                    row().gap(2.0)
-                        .child(segment(s, &t, dark, LibrarySource::Jellyfin, "Jellyfin", glyphs::SERVER, show_labels))
-                        .child(segment(s, &t, dark, LibrarySource::Link, "Link", glyphs::LINK, show_labels))
-                        .child(segment(s, &t, dark, LibrarySource::Files, "Files", glyphs::FOLDER, show_labels)),
+                    row().gap(7.0).items_center()
+                        .child(el().key("library-server-dot").size(8.0, 8.0).radius(4.0).fill(if has_account { dot } else { t.text_secondary }).a11y_hidden())
+                        .child(text(if server_label.is_empty() { "No server".to_owned() } else { server_label.clone() }).key("library-server-name").font(type_::LABEL).color(t.text))
+                        .child(icon_text(glyphs::CHEVRON_DOWN, 14.0, t.text_secondary)),
                 ),
-        );
-    if s.library_source == LibrarySource::Jellyfin {
-        header = header.child(el().grow(1.0).min_w(0.0).child(library_header_chips(s, &t, dark)));
+        )
+        .child(
+            el().grow(1.0).min_w(0.0).child(
+                row().w_full().gap(8.0).items_center()
+                    .child(icon_text(glyphs::SEARCH, 16.0, t.text_secondary))
+                    .child(
+                        text_input(&s.library_search, type_::BODY)
+                            .key("library-search")
+                            .w_full()
+                            .label("Search".to_owned())
+                            .placeholder("Search  ( / )".to_owned(), t.text_secondary)
+                            .color(t.text)
+                            .h(36.0)
+                            .py(9.0)
+                            .px(4.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .radius(8.0)
+                            .fill(t.control_track)
+                            .single_line()
+                            .on_edit(|s: &mut State| &mut s.library_search)
+                            .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_library_search()),
+                    ),
+            ),
+        )
+        .child(
+            el().key("library-refresh")
+                .role("button")
+                .label("Refresh".to_owned())
+                .focusable(true)
+                .px(9.0)
+                .py(7.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
+                .on_press(|s: &mut State| s.refresh_library())
+                .child(icon_text(glyphs::REFRESH, 16.0, t.text)),
+        )
+}
+
+fn floating_library_bar(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
+    let jellyfin = s.library_source == LibrarySource::Jellyfin;
+    let show_labels = pane_w >= 620.0;
+    let height = if jellyfin {
+        lib_vis::BAR_HEIGHT_JELLYFIN
+    } else {
+        lib_vis::BAR_HEIGHT_SIMPLE
+    };
+    let mut bar = col()
+        .key("library-floating-bar")
+        .pin(
+            Some(lib_vis::LIBRARY_PAD_X),
+            Some(lib_vis::BAR_TOP_MARGIN),
+            Some(lib_vis::LIBRARY_PAD_X),
+            None,
+        )
+        .h(height)
+        .px(LIBRARY_BAR_PAD_X)
+        .py(LIBRARY_BAR_PAD_Y)
+        .gap(LIBRARY_BAR_ROW_GAP)
+        .radius(LIBRARY_BAR_RADIUS)
+        .backdrop_blur(library_bar_frost())
+        .fill(t.card.alpha(LIBRARY_BAR_FILL_ALPHA))
+        .border(1.0, t.card_border.alpha(0.65))
+        .shadow(2.0, 14.0, Color::BLACK.alpha(0.35))
+        .child(library_header_row(s, t, dark, show_labels));
+    if jellyfin {
+        bar = bar.child(library_browser_header_row(s, t));
     }
-    let mut root = col()
+    bar
+}
+
+fn jellyfin_server_info(s: &State) -> (String, bool, bool) {
+    let account_id = s.library_account_id();
+    let has_account = account_id.is_some() || s.library_fake.is_some();
+    let (server_label, expired) = match (&s.jellyfin_accounts, &account_id) {
+        (Some(store), Some(id)) => {
+            let store = store.lock().unwrap_or_else(|e| e.into_inner());
+            match store.account(id) {
+                Some(a) => (a.display_name(), a.expired),
+                None => (id.clone(), false),
+            }
+        }
+        _ => (String::new(), false),
+    };
+    (server_label, expired, has_account)
+}
+
+/// The Library tab body: source segmented control (Jellyfin / Link /
+/// Files), the floating glass bar with the Jellyfin browser controls,
+/// home rows (Continue + Latest), search results, the Link tab, and
+/// the Files tab.
+pub(crate) fn library_view(s: &State, dark: bool, body_w: f32) -> El {
+    let t = theme(dark);
+    // The details dock is inside the shell body row beside the tab
+    // body: subtract it here once (same width rule as view/mod.rs) so
+    // every card/grid geometry below uses the actual pane width
+    // instead of the window width.
+    let dock = if s.details.is_some()
+        && s.library_source == LibrarySource::Jellyfin
+        && body_w >= 1000.0
+    {
+        400.0
+    } else {
+        0.0
+    };
+    let pane_w = (body_w - dock).max(1.0);
+    let body_el = match s.library_source {
+        LibrarySource::Jellyfin => jellyfin_body(s, &t, dark, pane_w),
+        LibrarySource::Link => link_body(s, &t, dark, pane_w),
+        LibrarySource::Files => files_body(s, &t, dark, pane_w),
+    };
+    col()
         .key("library-screen")
         .w_full()
         .h_full()
         .fill(t.bg)
-        .child(header);
-
-    root = match s.library_source {
-        LibrarySource::Jellyfin => root.child(jellyfin_body(s, &t, dark, win_w)),
-        LibrarySource::Link => root.child(link_body(s, &t, dark, win_w)),
-        LibrarySource::Files => root.child(files_body(s, &t, dark, win_w)),
-    };
-    root
+        .child(body_el)
+        .child(floating_library_bar(s, &t, dark, pane_w))
 }
 
 /// One way in on the welcome band (Dart `WayCard`, welcome.dart):
@@ -279,7 +451,7 @@ fn way_card(
 /// the app name + tagline + three ways in (Join a friend first).
 /// Wide windows put the ways beside the name (>=980); narrower
 /// stacks them under (row >=520, else a column).
-fn welcome_band(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
+fn welcome_band(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inset: f32) -> El {
     let prim = primary(dark);
     let hero = row().gap(14.0).items_center()
         .child(
@@ -317,7 +489,7 @@ fn welcome_band(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
             s.library_source = crate::state::LibrarySource::Files;
         }),
     ];
-    let inner_w = (win_w - 40.0).max(1.0);
+    let inner_w = (pane_w - 2.0 * lib_vis::LIBRARY_PAD_X).max(1.0);
     let content = if inner_w >= 940.0 {
         row().w_full().gap(20.0).items_start()
             .child(row().w(280.0).child(hero))
@@ -346,7 +518,8 @@ fn welcome_band(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
     // `ways` elements moved above in the wide branches; silence the
     // unused tail in the narrow-column branch by construction.
     let _ = &ways;
-    row().key("welcome-band").w_full().px(20.0).pt(16.0).child(
+    row().key("welcome-band").w_full().px(lib_vis::LIBRARY_PAD_X)
+        .pt(if top_inset > 0.0 { top_inset } else { 16.0 }).child(
         el().w_full()
             .padding(14.0)
             .radius(18.0)
@@ -382,6 +555,8 @@ fn library_header_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
     };
     let mut chips = row()
         .key("library-header-chips")
+        .w_full()
+        .min_w(0.0)
         .h(40.0)
         .gap(8.0)
         .items_center()
@@ -432,7 +607,7 @@ fn library_header_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
 /// No server linked: what plays with nothing set up (Files, Link),
 /// then Jellyfin as an optional extra whose sign-in opens in place
 /// (Dart `NoJellyfinPanel`, welcome.dart:215-350).
-fn no_jellyfin_panel(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
+fn no_jellyfin_panel(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inset: f32) -> El {
     let prim = primary(dark);
     let files_card = way_card(
         s, t, dark, "no-jf-files", glyphs::FOLDER, "Files",
@@ -446,7 +621,7 @@ fn no_jellyfin_panel(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
         false,
         |s: &mut State, _tx: &mut Tx| s.library_source = LibrarySource::Link,
     );
-    let cards = if win_w - 40.0 < 460.0 {
+    let cards = if pane_w - 2.0 * lib_vis::LIBRARY_PAD_X < 460.0 {
         col().w_full().gap(8.0).child(files_card).child(link_card)
     } else {
         row().w_full().gap(10.0).items_start()
@@ -509,9 +684,9 @@ fn no_jellyfin_panel(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .px(20.0)
-        .pt(4.0)
-        .pb(24.0)
+        .px(lib_vis::LIBRARY_PAD_X)
+        .pt(top_inset.max(4.0))
+        .pb(lib_vis::LIBRARY_PAD_BOTTOM)
         .gap(10.0)
         .child(
             col().w_full().max_w(640.0).gap(10.0)
@@ -522,92 +697,16 @@ fn no_jellyfin_panel(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
         )
 }
 
-fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
+fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
     let account_id = s.library_account_id();
     let has_account = account_id.is_some() || s.library_fake.is_some();
-    let (server_label, expired) = match (&s.jellyfin_accounts, &account_id) {
-        (Some(store), Some(id)) => {
-            let store = store.lock().unwrap_or_else(|e| e.into_inner());
-            match store.account(id) {
-                Some(a) => (a.display_name(), a.expired),
-                None => (id.clone(), false),
-            }
-        }
-        _ => (String::new(), false),
-    };
+    let (server_label, expired, _) = jellyfin_server_info(s);
     let offline_error = if expired { None } else { s.library_offline_error.clone() };
-    let prim = primary(dark);
-    let dot = if expired {
-        Color { r: 0.9, g: 0.6, b: 0.2, a: 1.0 }
-    } else {
-        Color { r: 0.3, g: 0.85, b: 0.5, a: 1.0 }
-    };
-    let header = row()
-        .key("library-browser-header")
-        .w_full()
-        .px(20.0)
-        .pb(8.0)
-        .gap(10.0)
-        .items_center()
-        .child(
-            el().key("library-server")
-                .role("button")
-                .label(if server_label.is_empty() { "Jellyfin server".to_owned() } else { server_label.clone() })
-                .focusable(true)
-                .px(10.0)
-                .py(7.0)
-                .radius(8.0)
-                .fill(t.control_track)
-                .cursor(rune::Cursor::Pointer)
-                .hover(ix::HOVER)
-                .on_press(|s: &mut State| s.cycle_library_account())
-                .child(
-                    row().gap(7.0).items_center()
-                        .child(el().key("library-server-dot").size(8.0, 8.0).radius(4.0).fill(if has_account { dot } else { t.text_secondary }).a11y_hidden())
-                        .child(text(if server_label.is_empty() { "No server".to_owned() } else { server_label.clone() }).key("library-server-name").font(type_::LABEL).color(t.text))
-                        .child(icon_text(glyphs::CHEVRON_DOWN, 14.0, t.text_secondary)),
-                ),
-        )
-        .child(
-            el().grow(1.0).min_w(0.0).child(
-                row().w_full().gap(8.0).items_center()
-                    .child(icon_text(glyphs::SEARCH, 16.0, t.text_secondary))
-                    .child(
-                        text_input(&s.library_search, type_::BODY)
-                            .key("library-search")
-                            .w_full()
-                            .label("Search".to_owned())
-                            .placeholder("Search  ( / )".to_owned(), t.text_secondary)
-                            .color(t.text)
-                            .h(36.0)
-                            .py(9.0)
-                            .px(4.0)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .radius(8.0)
-                            .fill(t.control_track)
-                            .single_line()
-                            .on_edit(|s: &mut State| &mut s.library_search)
-                            .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_library_search()),
-                    ),
-            ),
-        )
-        .child(
-            el().key("library-refresh")
-                .role("button")
-                .label("Refresh".to_owned())
-                .focusable(true)
-                .px(9.0)
-                .py(7.0)
-                .radius(8.0)
-                .fill(t.control_track)
-                .cursor(rune::Cursor::Pointer)
-                .hover(ix::HOVER)
-                .on_press(|s: &mut State| s.refresh_library())
-                .child(icon_text(glyphs::REFRESH, 16.0, t.text)),
-        );
-
-    let mut body = col().key("library-jellyfin").w_full().min_h(0.0).grow(1.0).child(header);
+    let mut body = col().key("library-jellyfin").w_full().min_h(0.0).grow(1.0);
+    // Content top inset matches the floating bar space so the first
+    // row is clear at rest; when the status banner is visible it owns
+    // the inset instead and the content starts right beneath it.
+    let mut content_top = lib_vis::JELLYFIN_TOP_INSET;
     if has_account && (expired || offline_error.is_some()) {
         let (glyph, text_line, action_label) = if expired {
             (
@@ -628,7 +727,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
             Color { r: 0.9, g: 0.5, b: 0.1, a: 0.35 }
         };
         body = body.child(
-            row().key("jf-status-banner").w_full().px(20.0).pt(8.0).child(
+            row().key("jf-status-banner").w_full().px(lib_vis::LIBRARY_PAD_X).pt(lib_vis::JELLYFIN_TOP_INSET).pb(8.0).child(
                 row().w_full().px(12.0).py(6.0).radius(8.0).gap(8.0).items_center().fill(fill)
                     .child(icon_text(glyph, 18.0, t.text))
                     .child(text(text_line).key("jf-status-text").grow(1.0).min_w(0.0).wrap().font(type_::BODY).color(t.text))
@@ -654,35 +753,38 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
                     ),
             ),
         );
+        content_top = 0.0;
     }
 
     if s.library_search_term.is_some() {
-        body = body.child(search_results(s, t, dark));
+        body = body.child(search_results(s, t, dark, pane_w, content_top));
         return body;
     }
 
     if s.browse_page().is_some() {
-        return body.child(browse_page_view(s, t, dark, win_w));
+        return body.child(browse_page_view(s, t, dark, pane_w, content_top));
     }
     if s.series_page().is_some() {
-        return body.child(series_page_view(s, t, dark, win_w));
+        return body.child(series_page_view(s, t, dark, pane_w, content_top));
     }
 
     // First-run welcome band (Dart `WelcomeBand`, welcome.dart):
     // no account, no recents, not dismissed — the three ways in.
-    if !s.settings.welcome_dismissed && !has_account && s.settings.recents.is_empty() {
-        body = body.child(welcome_band(s, t, dark, win_w));
+    let welcome_shown = !s.settings.welcome_dismissed && !has_account && s.settings.recents.is_empty();
+    if welcome_shown {
+        body = body.child(welcome_band(s, t, dark, pane_w, content_top));
     }
 
     if !has_account {
-        body = body.child(no_jellyfin_panel(s, t, dark, win_w));
+        let panel_top = if welcome_shown { 4.0 } else { content_top };
+        body = body.child(no_jellyfin_panel(s, t, dark, pane_w, panel_top));
         return body;
     }
 
     if let Some(error) = &s.home_error {
         if s.home.is_none() {
             body = body.child(
-                col().key("library-error").w_full().grow(1.0).center().gap(8.0)
+                col().key("library-error").w_full().grow(1.0).pt(content_top).center().gap(8.0)
                     .child(text(error.clone()).font(type_::BODY).color(t.text))
                     .child(
                         el().key("library-retry")
@@ -705,13 +807,14 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
 
     let Some(home) = &s.home else {
         return body.child(
-            col().key("library-loading").w_full().grow(1.0).center()
+            col().key("library-loading").w_full().grow(1.0).pt(content_top).center()
                 .child(text("Loading your libraries…").key("library-loading-text").font(type_::BODY).color(t.text_secondary)),
         );
     };
 
+    let top_inset = content_top;
     let server_id = s.home_server.clone().unwrap_or_else(|| account_id.clone().unwrap_or_default());
-    let mut rows = col().key("library-rows").w_full().gap(4.0).px(20.0).pb(24.0);
+    let mut rows = col().key("library-rows").w_full().gap(4.0).px(lib_vis::LIBRARY_PAD_X).pt(top_inset).pb(lib_vis::LIBRARY_PAD_BOTTOM);
 
     // Mount virtualization (same ranges as poster fetching in
     // `request_posters`): row blocks outside the tracked page
@@ -719,9 +822,9 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
     // outside their row's tracked horizontal viewport are
     // replaced by width spacers so the scroll extent is exact.
     // Unknown viewport (first layout) mounts everything.
-    use crate::state::library as lib_vis;
     let page = s.scroll_values("");
-    let mut y = 0.0f32;
+    let row_viewport_w = (pane_w - 2.0 * lib_vis::LIBRARY_PAD_X).max(180.0);
+    let mut y = top_inset;
 
     // Dart passes libraryStrip:false on the Library tab (the header
     // chips replace the home strip, library_tab.dart:264); only the
@@ -759,16 +862,16 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
             let row_el = paged_horizontal_row(
                 s, t, "row-continue-cards".to_owned(), scroll,
                 lib_vis::card_block_h(true), continue_items.len(), 260.0,
-                (win_w - 40.0 - if s.details.is_some() && win_w >= 1000.0 { 400.0 } else { 0.0 }).max(180.0),
+                row_viewport_w,
             );
             rows = rows
-                .child(headline(t, "Continue", "row-continue-title"))
+                .child(row().h(lib_vis::ROW_HEADLINE_H).items_center().child(headline(t, "Continue", "row-continue-title")))
                 .child(row_el)
                 .child(el().h(16.0).a11y_hidden());
         } else {
             rows = rows.child(el().h(total).a11y_hidden());
         }
-        y += total;
+        y += lib_vis::row_block_stride_h(true);
     }
 
     for (view_id, view_name, items) in home.latest.iter() {
@@ -804,7 +907,8 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
             // setting, its on-state shown by fill + check).
             let hide = s.settings.hide_re_releases;
             let view_item = home.views.iter().find(|v| &v.id == view_id).cloned();
-            let mut head = row().key(format!("row-latest-{view_id}-head")).w_full().items_center()
+            let mut head = row().key(format!("row-latest-{view_id}-head")).w_full()
+                .h(lib_vis::ROW_HEADLINE_H).items_center()
                 .child(headline(t, &format!("Latest in {view_name}"), &format!("row-latest-{view_id}-title")))
                 .child(el().grow(1.0).a11y_hidden());
             if let Some(view_item) = view_item {
@@ -847,7 +951,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
             let row_el = paged_horizontal_row(
                 s, t, row_key.clone(), scroll,
                 lib_vis::card_block_h(thumb), cards_list.len(), card_w,
-                (win_w - 40.0 - if s.details.is_some() && win_w >= 1000.0 { 400.0 } else { 0.0 }).max(180.0),
+                row_viewport_w,
             );
             rows = rows
                 .child(head)
@@ -856,7 +960,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
         } else {
             rows = rows.child(el().h(total).a11y_hidden());
         }
-        y += total;
+        y += lib_vis::row_block_stride_h(thumb);
     }
 
     if continue_items.is_empty() && home.latest.iter().all(|(_, _, i)| i.is_empty()) {
@@ -928,7 +1032,7 @@ fn browse_crumbs(s: &State, t: &tok::Theme) -> El {
 /// button, Unwatched/Favorites filter chips, then the card grid
 /// (100-item pages; skeleton cells for the unloaded tail; rows
 /// virtualized like the home rows).
-fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
+fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inset: f32) -> El {
     use crate::state::library::{BrowseRoute, LibrarySort, card_block_h};
     let prim = primary(dark);
     let page = match s.browse_page() {
@@ -998,7 +1102,8 @@ fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
             s.set_browse_favorites(on);
         }));
 
-    let mut body = col().key("library-browse").w_full().min_h(0.0).grow(1.0).px(20.0)
+    let mut body = col().key("library-browse").w_full().min_h(0.0).grow(1.0)
+        .px(lib_vis::LIBRARY_PAD_X).pt(top_inset)
         .child(browse_crumbs(s, t))
         .child(toolbar)
         .child(el().h(12.0).a11y_hidden());
@@ -1044,17 +1149,16 @@ fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
     // poster/thumb sizes of the home rows (the search grid's interim
     // pattern). Rows virtualize on the tracked scroll cell; cells
     // past the loaded edge are skeletons spanning the total count.
-    let dock = if s.details.is_some() && win_w >= 1000.0 { 400.0 } else { 0.0 };
-    let content_w = (win_w - 40.0 - dock).max(180.0);
+    let content_w = (pane_w - 2.0 * lib_vis::LIBRARY_PAD_X).max(180.0);
     let (card_w, card_h) = if thumb { (260.0f32, 146.0f32) } else { (150.0, 225.0) };
-    let cols = (((content_w + 12.0) / (card_w + 12.0)).floor() as i64).max(1) as usize;
-    let pitch = card_block_h(thumb) + 12.0;
+    let cols = (((content_w + lib_vis::CARD_GAP) / (card_w + lib_vis::CARD_GAP)).floor() as i64).max(1) as usize;
+    let pitch = card_block_h(thumb) + lib_vis::CARD_GAP;
     let total = page.total.unwrap_or(page.items.len() as i64).max(0) as usize;
     let shown_rows = total.div_ceil(cols.max(1));
     let loaded_rows = page.items.len().div_ceil(cols.max(1));
     let cell_key = format!("browse:{}", page.folder.id);
     let cell = s.scroll_values(&cell_key);
-    let mut grid = col().key("browse-grid").w_full().gap(12.0);
+    let mut grid = col().key("browse-grid").w_full().gap(lib_vis::CARD_GAP);
     let mut y = 0.0f32;
     for r in 0..shown_rows.max(loaded_rows) {
         if crate::state::library::block_intersects(y, pitch, cell[1], cell[3]) {
@@ -1078,11 +1182,17 @@ fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
             }
             grid = grid.child(line);
         } else {
-            grid = grid.child(el().key(format!("browse-row-spacer-{r}")).h(pitch).a11y_hidden());
+            grid = grid.child(
+                el().key(format!("browse-row-spacer-{r}")).h(card_block_h(thumb)).a11y_hidden(),
+            );
         }
         y += pitch;
     }
-    body = body.child(grid.grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).on_scroll_offset(scroll_writer(s, &cell_key)));
+    body = body.child(
+        grid.grow(1.0).min_h(0.0).pb(lib_vis::LIBRARY_PAD_BOTTOM)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .on_scroll_offset(scroll_writer(s, &cell_key)),
+    );
     if let Some(error) = &page.error {
         body = body.child(
             row().key("browse-error-tail").w_full().gap(8.0).items_center().pt(8.0)
@@ -1140,20 +1250,20 @@ fn filter_chip(
 /// present; the season's episodes as dense 176x99 tiles in a grid
 /// max-cross-axis 760 (113 high) with single-click target /
 /// double-click put up.
-fn series_page_view(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
+fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inset: f32) -> El {
     let Some(page) = s.series_page() else {
         return el().key("series-page-empty").a11y_hidden();
     };
     let prim = primary(dark);
-    let dock = if s.details.is_some() && win_w >= 1000.0 { 400.0 } else { 0.0 };
-    let content_w = (win_w - 40.0 - dock).max(200.0);
+    let content_w = (pane_w - 2.0 * lib_vis::LIBRARY_PAD_X).max(200.0);
     let scroll_key = format!("series:{}", page.series.id);
     let mut root = col()
         .key("series-page")
         .w_full()
         .min_h(0.0)
         .grow(1.0)
-        .px(20.0)
+        .px(lib_vis::LIBRARY_PAD_X)
+        .pt(top_inset)
         .scroll(ScrollSpec { stick_bottom: false })
         .on_scroll_offset(scroll_writer(s, &scroll_key));
 
@@ -1547,7 +1657,7 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
         }
         root = root.child(grid);
     }
-    root.child(el().h(24.0).a11y_hidden())
+    root.child(el().h(lib_vis::LIBRARY_PAD_BOTTOM).a11y_hidden())
 }
 
 /// One series-page episode tile (Dart `EpisodeTile`,
@@ -1683,10 +1793,13 @@ fn episode_tile(
         .child(texts)
 }
 
-fn search_results(s: &State, t: &tok::Theme, dark: bool) -> El {
+fn search_results(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inset: f32) -> El {
     let term = s.library_search_term.clone().unwrap_or_default();
     let server_id = s.home_server.clone().unwrap_or_else(|| s.library_account_id().unwrap_or_default());
-    let mut body = col().key("search-results").w_full().min_h(0.0).grow(1.0).px(20.0).gap(10.0)
+    let content_w = (pane_w - 2.0 * lib_vis::LIBRARY_PAD_X).max(180.0);
+    let cols = (((content_w + lib_vis::CARD_GAP) / (150.0 + lib_vis::CARD_GAP)).floor() as i64).max(1) as usize;
+    let mut body = col().key("search-results").w_full().min_h(0.0).grow(1.0)
+        .px(lib_vis::LIBRARY_PAD_X).pt(top_inset).gap(10.0)
         .child(
             row().w_full().items_center().gap(10.0)
                 .child(headline(t, &format!("Results for “{term}”"), "search-title"))
@@ -1714,14 +1827,17 @@ fn search_results(s: &State, t: &tok::Theme, dark: bool) -> El {
         return body;
     }
     let mut grid = col().key("search-grid").w_full().gap(16.0);
-    for chunk in s.search_results.chunks(4) {
-        let mut line = row().w_full().gap(12.0);
+    for chunk in s.search_results.chunks(cols.max(1)) {
+        let mut line = row().w_full().gap(lib_vis::CARD_GAP);
         for item in chunk {
             line = line.child(card_el(s, t, dark, item, item, None, false, &server_id));
         }
         grid = grid.child(line);
     }
-    body.child(grid.grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }))
+    body.child(
+        grid.grow(1.0).min_h(0.0).pb(lib_vis::LIBRARY_PAD_BOTTOM)
+            .scroll(ScrollSpec { stick_bottom: false }),
+    )
 }
 
 /// One media card (poster 2:3 or thumb 16:9, r10, gap 12; title +
@@ -1783,6 +1899,7 @@ fn card_el(
         .focusable(true)
         .a11y_selected(selected)
         .w(w)
+        .h(lib_vis::card_block_h(thumb))
         .cursor(rune::Cursor::Pointer)
         .hover_group()
         // Dart MediaCard._tap: single click activates (select/open),
@@ -1842,7 +1959,7 @@ fn link_mode_card(s: &State, t: &tok::Theme, dark: bool, mode: starsync_core::Li
         )
 }
 
-fn link_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
+fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
     let prim = primary(dark);
     let alone = s.sync.as_ref().is_none_or(|side| side.coord.is_alone());
     let in_server = s.sync.is_some();
@@ -1851,7 +1968,8 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
     let can_force = preview.as_ref().and_then(|p| p.problem.as_ref()).is_some();
     // The centred 780 column (Dart: SingleChildScrollView padding
     // 24/32, ConstrainedBox maxWidth 780).
-    let mut inner = col().key("link-inner").w_full().max_w(780.0).px(24.0).pt(32.0).pb(32.0)
+    let mut inner = col().key("link-inner").w_full().max_w(780.0).px(24.0)
+        .pt(lib_vis::SIMPLE_TOP_INSET).pb(lib_vis::LIBRARY_PAD_BOTTOM)
         .child(
             row().w_full().justify_center().child(
                 el().key("link-hero-icon")
@@ -1961,10 +2079,10 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
     } else {
         None
     };
-    // The body box is the window minus the chat dock (the centred
-    // column lives inside it, as Dart's LayoutBuilder box does).
-    let body_w = win_w - if s.chat_open && in_server { crate::view::chat::CHAT_PANEL_WIDTH } else { 0.0 };
-    let inner_w = (body_w - 48.0).min(780.0).max(1.0);
+    // `pane_w` is already the actual tab-body width (window minus
+    // chat and details dock, passed from `library_view`); the centred
+    // column's content width is its max width minus its 24 pt gutters.
+    let inner_w = (pane_w.min(780.0) - 48.0).max(1.0);
     if inner_w < 460.0 {
         let mut stack = col().key("link-field-row").w_full().gap(10.0)
             .child(field)
@@ -2438,9 +2556,10 @@ fn missing_text(gap: &EpisodeGap) -> String {
     }
 }
 
-fn files_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
-    let narrow = win_w < FILES_NARROW_WIDTH;
-    let main_w = (win_w - if narrow { 0.0 } else { SIDEBAR_WIDTH } - 32.0).max(200.0);
+fn files_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
+    let narrow = pane_w < FILES_NARROW_WIDTH;
+    let hpad = 2.0 * lib_vis::LIBRARY_PAD_X;
+    let main_w = (pane_w - if narrow { 0.0 } else { SIDEBAR_WIDTH } - hpad).max(180.0);
     let main = files_main(s, t, dark, narrow, main_w);
     if narrow {
         main
@@ -2449,6 +2568,7 @@ fn files_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
             .key("files-screen")
             .w_full()
             .grow(1.0)
+            .min_h(0.0)
             .child(files_sidebar(s, t, dark))
             .child(main)
     }
@@ -2551,9 +2671,9 @@ fn files_sidebar(s: &State, t: &tok::Theme, dark: bool) -> El {
         .key("files-sidebar")
         .w(SIDEBAR_WIDTH)
         .h_full()
-        .px(20.0)
-        .pt(20.0)
-        .pb(20.0)
+        .px(lib_vis::LIBRARY_PAD_X)
+        .pt(lib_vis::SIMPLE_TOP_INSET)
+        .pb(lib_vis::LIBRARY_PAD_BOTTOM)
         .gap(2.0)
         .child(place_row(
             s, t, dark, "place-library", glyphs::LIBRARY, "Library",
@@ -2648,7 +2768,7 @@ fn files_sidebar(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .font(TextStyle::new(11.0, 400.0))
                 .color(t.text_secondary),
         );
-    el().key("files-sidebar-wrap").min_h(0.0).child(col_el.min_h(0.0).scroll(ScrollSpec { stick_bottom: false }))
+    el().key("files-sidebar-wrap").h_full().min_h(0.0).child(col_el.min_h(0.0).scroll(ScrollSpec { stick_bottom: false }))
 }
 
 fn chip_el(
@@ -2873,14 +2993,16 @@ fn files_header(s: &State, t: &tok::Theme, dark: bool) -> El {
 fn files_main(s: &State, t: &tok::Theme, dark: bool, narrow: bool, inner_w: f32) -> El {
     let mut body = col()
         .key("files-main")
-        .w_full()
         .min_h(0.0)
+        .min_w(0.0)
         .grow(1.0)
-        .px(if narrow { 20.0 } else { 12.0 })
-        .pt(20.0)
-        .pr(20.0)
-        .pb(20.0)
-        .child(files_header(s, t, dark));
+        .px(lib_vis::LIBRARY_PAD_X)
+        .pt(lib_vis::SIMPLE_TOP_INSET)
+        .pb(lib_vis::LIBRARY_PAD_BOTTOM);
+    if narrow {
+        body = body.w_full();
+    }
+    let mut body = body.child(files_header(s, t, dark));
     if narrow {
         body = body.child(files_chips(s, t, dark));
     }
