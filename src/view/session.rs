@@ -1215,6 +1215,15 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
     // collapse, minimal_controls): same key, height/y change.
     let mut band = el().key(band_key)
         .transition_motion(ease_tween(0.12), ease_tween(0.12))
+        // Dart timeline.dart:352: click cursor when there is a
+        // duration to seek in; the frame's `none` when collapsed.
+        .cursor(if !expanded {
+            rune::Cursor::Hidden
+        } else if duration > 0.0 {
+            rune::Cursor::Pointer
+        } else {
+            rune::Cursor::Default
+        })
         .role("slider")
         .label("Seek")
         .range_value(position, 0.0, duration.max(1e-6))
@@ -2384,9 +2393,14 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         ),
     };
 
+    // Dart frame.dart:179: the player MouseRegion cursor is
+    // `basic` when the controls show, `none` when they hide —
+    // the cursor hides with the chrome (pin Cursor::Hidden).
+    // Buttons/timeline keep their own Pointer on top.
     let mut stack = el().key("video-area")
         .w_full()
         .grow(1.0)
+        .cursor(if visible { rune::Cursor::Default } else { rune::Cursor::Hidden })
         .fill(Color::BLACK)
         .on_layout(|s: &mut State, r: [f32; 4]| {
             s.video_size = (r[2], r[3]);

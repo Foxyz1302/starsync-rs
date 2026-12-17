@@ -3872,6 +3872,46 @@ mod tests {
     }
 
     #[test]
+    fn cursor_follows_visibility_and_region() {
+        // Dart: player frame cursor basic/none with the controls
+        // (frame.dart:179), click over the timeline with a
+        // duration (timeline.dart:352) and over buttons
+        // (minimal/style.dart:106). Pin Cursor::Hidden is the
+        // `none`; Runtime::cursor() reads the resolved shape.
+        let mut rt = session_runtime();
+        rt.state.duration = 1200.0;
+        rt.state.position = 100.0;
+        frames(&mut rt, 2);
+        assert!(rt.state.transport_visible);
+        let (vx, vy) = rt.find("video-area").expect("video area");
+        rt.pointer_move(vx, vy - 80.0);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), rune::Cursor::Default, "basic arrow over the picture");
+        let (sx, sy) = rt.find("seek-bar").expect("seek bar");
+        rt.pointer_move(sx, sy);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), rune::Cursor::Pointer, "click over the timeline");
+        let (px, py) = rt.find("play-toggle").expect("play toggle");
+        rt.pointer_move(px, py);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), rune::Cursor::Pointer, "click over a button");
+        // Still pointer: chrome hides and the cursor with it —
+        // no stuck pointer hand left over the picture.
+        rt.pointer_move(vx, vy - 80.0);
+        rt.frame(0.0);
+        for _ in 0..40 {
+            rt.frame(0.1);
+        }
+        assert!(!rt.state.transport_visible, "chrome auto-hid");
+        assert_eq!(rt.cursor(), rune::Cursor::Hidden, "cursor hidden with the controls");
+        // A real move brings both back (basic over the picture).
+        rt.pointer_move(vx + 30.0, vy - 80.0);
+        rt.frame(0.0);
+        assert!(rt.state.transport_visible);
+        assert_eq!(rt.cursor(), rune::Cursor::Default);
+    }
+
+    #[test]
     fn session_screen_shows_party_chips_and_transport() {
         let rec = RecordingLink::default();
         let rt = online_runtime(&rec);
