@@ -785,6 +785,7 @@ pub(crate) struct State {
     /// Queue add-link probe in flight (generation counter + url).
     pub(crate) jf_queue: queue::jellyfin::Pending,
     pub(crate) queue_add_seq: u64,
+    queue_web_art: Option<queue::web_art::WebArt>,
     pub(crate) queue_add_pending: Option<(u64, String, bool, starsync_core::LinkRelay)>,
     /// Plain-words note from the last queue add attempt.
     pub(crate) queue_add_note: Option<String>,
@@ -1433,6 +1434,7 @@ impl Default for State {
             queue_add_text: TextEdit::new(""),
             jf_queue: Default::default(),
             queue_add_seq: 1_000_000, // disjoint from swap-probe generations
+            queue_web_art: None,
             queue_add_pending: None,
             queue_add_note: None,
             probe_stash: Vec::new(),

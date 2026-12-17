@@ -9,6 +9,7 @@
 //! keeps the local key map (`register_queue_local` there).
 
 pub(super) mod jellyfin;
+pub(super) mod web_art;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -403,6 +404,7 @@ impl State {
                 return self.queue_jellyfin_link(ref_, next);
             }
         }
+        self.queue_web_art = None;
         self.queue_add_seq += 1;
         let generation = self.queue_add_seq;
         self.queue_add_pending = Some((generation, url.to_owned(), next, mode));
@@ -530,39 +532,49 @@ impl State {
         let Some((generation, url, next, mode)) = self.queue_add_pending.clone() else {
             return false;
         };
-        let mut outcomes = std::mem::take(&mut self.probe_stash);
-        match &mut self.sync {
-            Some(side) => outcomes.extend(side.opener.poll_probes()),
-            None => {
-                self.probe_stash = outcomes;
+        use crate::media::ProbeOutcome;
+        let mut thumb = String::new();
+        let outcome = if let Some(job) = self.queue_web_art.take() {
+            match job.result.try_recv() {
+                Ok(encoded) => thumb = encoded,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.queue_web_art = Some(job);
+                    return false;
+                }
+                Err(_) => {}
+            }
+            ProbeOutcome::Probed(job.link)
+        } else {
+            let Some(side) = &mut self.sync else { return false };
+            self.probe_stash.extend(side.opener.poll_probes());
+            let Some(index) = self.probe_stash.iter().position(|(g, _)| *g == generation) else {
                 return false;
+            };
+            let (_, outcome) = self.probe_stash.remove(index);
+            if let ProbeOutcome::Probed(link) = &outcome
+                && let Some(url) = link.thumbnail.as_ref().filter(|u| !u.is_empty())
+            {
+                let cached = self.image_bytes.get(url).cloned();
+                self.queue_web_art = Some(web_art::WebArt::start(
+                    link.clone(), url.clone(), cached, self.waker.clone(),
+                ));
+                return true;
             }
+            outcome
+        };
+        self.queue_add_pending = None;
+        if self.link_queue_pending && !self.queue_adding() {
+            self.link_queue_pending = false;
+            self.link_busy = false;
         }
-        let mut changed = false;
-        for (g, outcome) in outcomes {
-            if g != generation {
-                self.probe_stash.push((g, outcome));
-                continue;
-            }
-            self.queue_add_pending = None;
-            if self.link_queue_pending && !self.queue_adding() {
-                self.link_queue_pending = false;
-                self.link_busy = false;
-            }
-            changed = true;
-            match outcome {
-                crate::media::ProbeOutcome::Failed(text) => {
-                    self.queue_add_note = Some(text);
-                }
-                crate::media::ProbeOutcome::Probed(link) => {
-                    match self.finish_link_add(&url, &link, now_s, next, mode) {
-                        Ok(()) => {}
-                        Err(e) => self.queue_add_note = Some(e),
-                    }
-                }
-            }
+        let result = match outcome {
+            ProbeOutcome::Failed(text) => Err(text),
+            ProbeOutcome::Probed(link) => self.finish_link_add(&url, &link, now_s, next, mode, &thumb),
+        };
+        if let Err(e) = result {
+            self.queue_add_note = Some(e);
         }
-        changed
+        true
     }
 
     fn finish_link_add(
@@ -572,6 +584,7 @@ impl State {
         now_s: f64,
         next: bool,
         mode: starsync_core::LinkRelay,
+        thumb: &str,
     ) -> Result<(), String> {
         use starsync_core::{LinkRelay, QueueHow};
         // Alone (or live) a link always goes direct (Dart
@@ -643,7 +656,7 @@ impl State {
                 ..QueueItem::default()
             };
             if let Some(side) = &mut self.sync {
-                let msgs = side.coord.queue_add(item, next, "", None, now_ms);
+                let msgs = side.coord.queue_add(item, next, thumb, None, now_ms);
                 self.send_msgs(msgs);
             }
         } else if mode == LinkRelay::Direct {
@@ -663,7 +676,7 @@ impl State {
                 ..QueueItem::default()
             };
             if let Some(side) = &mut self.sync {
-                let msgs = side.coord.queue_add(item, next, "", None, now_ms);
+                let msgs = side.coord.queue_add(item, next, thumb, None, now_ms);
                 self.send_msgs(msgs);
             }
         } else {
@@ -701,7 +714,7 @@ impl State {
                 tracks,
             };
             if let Some(side) = &mut self.sync {
-                let msgs = side.coord.queue_add(item, false, "", Some(origin), now_ms);
+                let msgs = side.coord.queue_add(item, next, thumb, Some(origin), now_ms);
                 self.send_msgs(msgs);
             }
         }

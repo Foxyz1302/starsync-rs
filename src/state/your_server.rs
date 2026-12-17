@@ -548,6 +548,8 @@ impl State {
         self.flush_diag_now();
         self.stop_source();
         self.preload = Default::default();
+        self.queue_web_art = None;
+        self.queue_add_pending = None;
         if self.local_play.is_some() {
             self.checkpoint_local();
             self.local_play = None;
@@ -1823,8 +1825,15 @@ mod tests {
                 // A small Jellyfin fixture for the two-client queue test.
                 let path = head.split_whitespace().nth(1).unwrap_or("").split('?').next().unwrap();
                 if path == "/watch" {
-                    let html = r#"<html><head><title>Example</title></head><body><video src="/next.mkv"></video></body></html>"#;
+                    let art = format!("http://127.0.0.1:{port}/poster.png");
+                    let html = format!(r#"<html><head><title>Example</title><meta property="og:image" content="{art}"></head><body><video poster="{art}" src="/next.mkv"></video></body></html>"#);
                     let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
+                    continue;
+                }
+                if path == "/poster.png" {
+                    let image = crate::demo_art_png();
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", image.len());
+                    let _ = stream.write_all(&image);
                     continue;
                 }
                 let picture;
@@ -2179,6 +2188,10 @@ mod tests {
         let base = format!("http://127.0.0.1:{origin_port}");
         let (_dir, mut state, wake) = own_state("Viewer");
         state.no_player = false;
+        if link == "/watch" {
+            state.image_cache = Some(rune::ImageCache::new(wake.clone()));
+            state.art_fetcher = Some(crate::state::avatars::AvatarFetcher::start(wake.clone()));
+        }
         state.jellyfin_service = Some(JellyfinService::new(wake));
         let mut guest = own_runtime(state);
         wait_home_online(&mut guest);
@@ -2247,6 +2260,9 @@ mod tests {
         });
         let until = Instant::now() + StdDuration::from_secs(22);
         let mut swapped = None;
+        if link == "/watch" {
+            guest.update(|s,_| s.queue_panel_open = true);
+        }
         loop {
             host.frame(1. / 60.);
             guest.frame(1. / 60.);
@@ -2255,6 +2271,18 @@ mod tests {
             let room = h.sync.as_ref().unwrap().coord.last_state().unwrap();
             if swapped.is_none() && g.preload.test_ready() && h.preload.test_ready() {
                 assert!(g.session.is_some());
+                if link == "/watch" {
+                    let row = &g.sync.as_ref().unwrap().coord.last_state().unwrap().queue[0];
+                    assert!(!row.thumb.is_empty(), "page thumbnail missing on guest");
+                    assert!(!serde_json::to_string(row).unwrap().contains("poster.png"));
+                    if g.art_image(&row.thumb).is_none() {
+                        assert!(Instant::now() < until, "guest did not decode thumbnail");
+                        std::thread::sleep(StdDuration::from_millis(15));
+                        continue;
+                    }
+                    let key = format!("queue-thumb-{}", row.id);
+                    assert!(guest.find(&key).is_some(), "guest queue should render the page thumbnail");
+                }
                 assert_eq!(room.queue[0].how, how);
                 assert!(room.queue[0].media.url.is_none());
                 assert!(room.queue[0].media.relay.as_ref().unwrap().live);
