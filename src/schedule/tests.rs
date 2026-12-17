@@ -11,7 +11,7 @@ use chrono::{DateTime, Days, Local, TimeZone, Utc};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -103,10 +103,9 @@ impl FakeServer {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
-                handle_conn(stream, &handler, &seen2);
-                if stop2.load(Ordering::SeqCst) {
-                    break;
-                }
+                let handler = Arc::clone(&handler);
+                let seen = Arc::clone(&seen2);
+                std::thread::spawn(move || handle_conn(stream, &handler, &seen));
             }
         });
         Self {
@@ -2009,6 +2008,346 @@ fn load_anilist_stale_cache_then_error_and_kept_survives_failures() {
 }
 
 #[test]
+fn load_overlaps_anilist_animeflow_and_jellyfin_series() {
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap();
+    let now = local_time(2026, 10, 8, 12, 0);
+    let at = local_time(2026, 10, 1, 20, 0);
+    let server = FakeServer::start(move |req| match req.path.as_str() {
+        "/anilist" => {
+            std::thread::sleep(Duration::from_millis(250));
+            reply_json(
+                200,
+                json!({"data": {"Page": {
+                    "pageInfo": {"hasNextPage": false},
+                    "airingSchedules": [anilist_row(100, 3, at, "R100")],
+                }}}),
+            )
+        }
+        "/flow/me" => {
+            std::thread::sleep(Duration::from_millis(80));
+            reply_json(
+                200,
+                json!({"user_id": "u", "name": "Me", "scopes": ["view"]}),
+            )
+        }
+        "/flow/schedule" => {
+            std::thread::sleep(Duration::from_millis(250));
+            reply_json(200, json!({"items": []}))
+        }
+        "/flow/series" => {
+            std::thread::sleep(Duration::from_millis(250));
+            reply_json(200, json!({"items": []}))
+        }
+        "/flow/library" => {
+            std::thread::sleep(Duration::from_millis(150));
+            reply_json(200, json!({"items": []}))
+        }
+        "/Items" => {
+            std::thread::sleep(Duration::from_millis(250));
+            reply_json(200, json!({"Items": [], "TotalRecordCount": 0}))
+        }
+        _ => reply_json(404, json!({})),
+    });
+    let mut req = LoadRequest::new(start, Arc::new(ScheduleCaches::default()));
+    req.now = now;
+    req.now_secs = now.timestamp() as f64;
+    req.anilist_url = format!("{}/anilist", server.url);
+    req.flow_address = format!("{}/flow", server.url);
+    req.accounts = vec![account("srv", &server.url, "tok", "u")];
+    req.keep = false;
+    let began = Instant::now();
+    let s = data::load(req).unwrap();
+    let elapsed = began.elapsed();
+    assert_eq!(s.entries.len(), 1);
+    assert_eq!(s.me.as_ref().map(|m| m.name.as_str()), Some("Me"));
+    assert!(
+        elapsed < Duration::from_millis(850),
+        "components must overlap, not sum (serial ~1230ms): took {elapsed:?}"
+    );
+    let seen = server.seen();
+    for path in [
+        "/anilist",
+        "/flow/me",
+        "/flow/schedule",
+        "/flow/series",
+        "/flow/library",
+        "/Items",
+    ] {
+        assert!(seen.iter().any(|r| r.path == path), "{path} called");
+    }
+}
+
+#[test]
+fn load_jellyfin_episode_lookups_run_concurrently_bounded() {
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap();
+    let now = local_time(2026, 10, 8, 12, 0);
+    let at = local_time(2026, 10, 1, 20, 0);
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let max_inflight = Arc::new(AtomicUsize::new(0));
+    let inflight2 = Arc::clone(&inflight);
+    let max2 = Arc::clone(&max_inflight);
+    let server = FakeServer::start(move |req| match req.path.as_str() {
+        "/anilist" => {
+            let rows: Vec<Value> = (0..8)
+                .map(|i| anilist_row(100 + i, 1, at, &format!("R{}", 100 + i)))
+                .collect();
+            reply_json(
+                200,
+                json!({"data": {"Page": {
+                    "pageInfo": {"hasNextPage": false},
+                    "airingSchedules": rows,
+                }}}),
+            )
+        }
+        "/Items" => {
+            let items: Vec<Value> = (0..8)
+                .map(|i| {
+                    json!({
+                        "Id": format!("jf{i}"),
+                        "Name": format!("R{}", 100 + i),
+                        "Type": "Series",
+                        "ProviderIds": {"AniList": format!("{}", 100 + i)},
+                    })
+                })
+                .collect();
+            reply_json(200, json!({"Items": items, "TotalRecordCount": 8}))
+        }
+        path if path.starts_with("/Shows/jf") && path.ends_with("/Episodes") => {
+            let cur = inflight2.fetch_add(1, Ordering::SeqCst) + 1;
+            max2.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(120));
+            inflight2.fetch_sub(1, Ordering::SeqCst);
+            reply_json(
+                200,
+                json!({"Items": [
+                    {"Id": "ep1", "Name": "One", "Type": "Episode",
+                     "ParentIndexNumber": 1, "IndexNumber": 1,
+                     "PremiereDate": at.format("%Y-%m-%dT%H:%M:%SZ").to_string()}
+                ], "TotalRecordCount": 1}),
+            )
+        }
+        _ => reply_json(404, json!({})),
+    });
+    let mut req = LoadRequest::new(start, Arc::new(ScheduleCaches::default()));
+    req.now = now;
+    req.now_secs = now.timestamp() as f64;
+    req.anilist_url = format!("{}/anilist", server.url);
+    req.accounts = vec![account("mine", &server.url, "tok", "u")];
+    req.keep = false;
+    let began = Instant::now();
+    let s = data::load(req).unwrap();
+    let elapsed = began.elapsed();
+    assert_eq!(s.entries.len(), 8);
+    let peak = max_inflight.load(Ordering::SeqCst);
+    assert!(peak > 1, "episode lookups ran serially: peak {peak}");
+    assert!(peak <= 6, "episode lookups must be bounded: peak {peak}");
+    assert!(
+        elapsed < Duration::from_millis(650),
+        "8 x 120ms serial is 960ms; took {elapsed:?}"
+    );
+}
+
+#[test]
+fn load_confirm_episode_lookups_run_concurrently_bounded() {
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap();
+    let now = local_time(2026, 10, 8, 12, 0);
+    let at = local_time(2026, 10, 1, 20, 0);
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let max_inflight = Arc::new(AtomicUsize::new(0));
+    let inflight2 = Arc::clone(&inflight);
+    let max2 = Arc::clone(&max_inflight);
+    let server = FakeServer::start(move |req| match req.path.as_str() {
+        "/anilist" => {
+            let rows: Vec<Value> = (0..8)
+                .map(|i| anilist_row(500 + i, 1, at, &format!("Main Show {i}")))
+                .collect();
+            reply_json(
+                200,
+                json!({"data": {"Page": {
+                    "pageInfo": {"hasNextPage": false},
+                    "airingSchedules": rows,
+                }}}),
+            )
+        }
+        "/flow/me" => reply_json(
+            200,
+            json!({"user_id": "u", "name": "Me", "scopes": ["view"]}),
+        ),
+        "/flow/schedule" => {
+            let items: Vec<Value> = (0..8)
+                .map(|i| {
+                    json!({
+                        "season": 1, "episode": 1, "anilist_id": 500 + i, "anilist_episode": 1,
+                        "status": "available", "series_id": 20 + i,
+                        "title": format!("S{i}"), "jellyfin_series_id": format!("cf{i}"),
+                    })
+                })
+                .collect();
+            reply_json(200, json!({"items": items}))
+        }
+        "/flow/series" => reply_json(200, json!({"items": []})),
+        "/flow/library" => reply_json(200, json!({"items": []})),
+        "/Items" => reply_json(200, json!({"Items": [], "TotalRecordCount": 0})),
+        path if path.starts_with("/Shows/cf") && path.ends_with("/Episodes") => {
+            let cur = inflight2.fetch_add(1, Ordering::SeqCst) + 1;
+            max2.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(120));
+            inflight2.fetch_sub(1, Ordering::SeqCst);
+            reply_json(
+                200,
+                json!({"Items": [
+                    {"Id": "ep1", "Name": "One", "Type": "Episode",
+                     "ParentIndexNumber": 1, "IndexNumber": 1}
+                ], "TotalRecordCount": 1}),
+            )
+        }
+        _ => reply_json(404, json!({})),
+    });
+    let mut req = LoadRequest::new(start, Arc::new(ScheduleCaches::default()));
+    req.now = now;
+    req.now_secs = now.timestamp() as f64;
+    req.anilist_url = format!("{}/anilist", server.url);
+    req.flow_address = format!("{}/flow", server.url);
+    req.accounts = vec![account("srv", &server.url, "tok", "u")];
+    req.keep = false;
+    let began = Instant::now();
+    let s = data::load(req).unwrap();
+    let elapsed = began.elapsed();
+    assert_eq!(s.entries.len(), 8);
+    assert!(
+        s.entries
+            .iter()
+            .all(|e| e.kind == StatusKind::Available && e.jellyfin_series_id.is_some())
+    );
+    let peak = max_inflight.load(Ordering::SeqCst);
+    assert!(peak > 1, "confirm lookups ran serially: peak {peak}");
+    assert!(peak <= 6, "confirm lookups must be bounded: peak {peak}");
+    assert!(
+        elapsed < Duration::from_millis(650),
+        "8 x 120ms serial is 960ms; took {elapsed:?}"
+    );
+}
+
+#[test]
+fn load_anilist_disk_cache_fresh_then_stale_after_ttl() {
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap();
+    let now = local_time(2026, 10, 8, 12, 0);
+    let at = local_time(2026, 10, 1, 20, 0);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let down = Arc::new(AtomicBool::new(false));
+    let calls2 = Arc::clone(&calls);
+    let down2 = Arc::clone(&down);
+    let server = FakeServer::start(move |req| {
+        if req.path != "/anilist" {
+            return reply_json(404, json!({}));
+        }
+        calls2.fetch_add(1, Ordering::SeqCst);
+        if down2.load(Ordering::SeqCst) {
+            reply_json(500, json!({"errors": [{"message": "down"}]}))
+        } else {
+            reply_json(
+                200,
+                json!({"data": {"Page": {
+                    "pageInfo": {"hasNextPage": false},
+                    "airingSchedules": [anilist_row(100, 1, at, "R100")],
+                }}}),
+            )
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache");
+    let mk = |now: DateTime<Utc>, caches: Arc<ScheduleCaches>| {
+        let mut req = LoadRequest::new(start, caches);
+        req.now = now;
+        req.now_secs = now.timestamp() as f64;
+        req.cache_dir = Some(cache_dir.clone());
+        req.anilist_url = format!("{}/anilist", server.url);
+        req.keep = false;
+        req
+    };
+    let first = data::load(mk(now, Arc::new(ScheduleCaches::default()))).unwrap();
+    assert_eq!(first.entries.len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let cached = data::load(mk(
+        now + chrono::Duration::minutes(30),
+        Arc::new(ScheduleCaches::default()),
+    ))
+    .unwrap();
+    assert_eq!(cached.entries.len(), 1);
+    assert_eq!(cached.ani_list_stale_since, None);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "fresh disk cache must not hit the network"
+    );
+    down.store(true, Ordering::SeqCst);
+    let stale = data::load(mk(
+        now + chrono::Duration::hours(2),
+        Arc::new(ScheduleCaches::default()),
+    ))
+    .unwrap();
+    assert_eq!(stale.entries.len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "expired disk cache refetches");
+    assert_eq!(
+        stale.ani_list_stale_since.map(|t| t.timestamp()),
+        Some(now.timestamp())
+    );
+}
+
+#[test]
+fn load_deferred_writes_kept_in_background() {
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap();
+    let now = local_time(2026, 10, 8, 12, 0);
+    let at = local_time(2026, 10, 1, 20, 0);
+    let server = FakeServer::start(move |req| match req.path.as_str() {
+        "/anilist" => reply_json(
+            200,
+            json!({"data": {"Page": {
+                "pageInfo": {"hasNextPage": false},
+                "airingSchedules": [anilist_row(100, 3, at, "R100")],
+            }}}),
+        ),
+        "/flow/me" => reply_json(200, json!({"user_id": "u", "name": "Me", "scopes": ["view"]})),
+        "/flow/schedule" => reply_json(
+            200,
+            json!({"items": [{
+                "season": 1, "episode": 3, "anilist_id": 100, "status": "available",
+                "series_id": 7, "title": "Show", "jellyfin_series_id": "jf7",
+            }]}),
+        ),
+        "/flow/series" => reply_json(200, json!({"items": []})),
+        "/flow/library" => reply_json(200, json!({"items": []})),
+        "/Shows/jf7/Episodes" => reply_json(200, json!({"Items": [], "TotalRecordCount": 0})),
+        _ => reply_json(404, json!({})),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache");
+    let mut req = LoadRequest::new(start, Arc::new(ScheduleCaches::default()));
+    req.now = now;
+    req.now_secs = now.timestamp() as f64;
+    req.cache_dir = Some(cache_dir.clone());
+    req.anilist_url = format!("{}/anilist", server.url);
+    req.flow_address = format!("{}/flow", server.url);
+    req.accounts = vec![account("srv", &server.url, "tok", "u")];
+    let s = data::load_deferred(req).unwrap();
+    assert_eq!(s.entries.len(), 1);
+    let key = store::schedule_key_for(
+        &format!("{}/flow", server.url),
+        Some("srv"),
+        Some("u"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(kept) = store::read_kept(&cache_dir, &key) {
+            assert_eq!(kept.snapshot.entries.len(), 1);
+            break;
+        }
+        assert!(Instant::now() < deadline, "kept not written in background");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn flow_numbering_uses_fresh_series_detail_and_resolves_episode() {
     let server = FakeServer::start(|req| match req.path.as_str() {
         "/api/app/v1/series/8" => reply_json(
@@ -2519,6 +2858,73 @@ fn schedule_drag_tracks_one_to_one_then_coasts_and_wheel_takes_over() {
     assert!(
         (after_poll - settled).abs() < 1.0,
         "coast stopped after wheel: {settled} -> {after_poll}"
+    );
+}
+
+#[test]
+fn schedule_drag_fling_paused_before_release_does_not_coast() {
+    let mut rt = schedule_runtime();
+    rt.update(|s, _| {
+        s.schedule.was_visible = true;
+        s.schedule.pending_jump = false;
+    });
+    let (start_x, _) = rt.scroll_offset_f64("schedule-board").unwrap();
+    assert!(start_x > 100.0);
+    rt.pointer_down(600.0, 360.0);
+    for step in 1..=6 {
+        rt.pointer_move(600.0 - step as f32 * 20.0, 360.0);
+        rt.frame(1.0 / 60.0);
+    }
+    let (moved_x, _) = rt.scroll_offset_f64("schedule-board").unwrap();
+    assert!((moved_x - (start_x + 120.0)).abs() < 1.0);
+    for _ in 0..12 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_up(480.0, 360.0);
+    rt.frame(1.0 / 60.0);
+    let mut t = 1.0;
+    for _ in 0..20 {
+        poll_at(&mut rt, t);
+        t += 1.0 / 60.0;
+    }
+    let (after, _) = rt.scroll_offset_f64("schedule-board").unwrap();
+    assert!(
+        (after - moved_x).abs() < 1.0,
+        "paused release must not coast: {moved_x} -> {after}"
+    );
+    assert!(!rt.state.schedule.drag.momentum_active());
+}
+
+#[test]
+fn schedule_drag_slowing_movements_reduce_momentum() {
+    let coast = |step_px: f32| -> f64 {
+        let mut rt = schedule_runtime();
+        rt.update(|s, _| {
+            s.schedule.was_visible = true;
+            s.schedule.pending_jump = false;
+        });
+        rt.pointer_down(600.0, 360.0);
+        for step in 1..=6 {
+            rt.pointer_move(600.0 - step as f32 * step_px, 360.0);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(600.0 - 6.0 * step_px, 360.0);
+        rt.frame(1.0 / 60.0);
+        let (release_x, _) = rt.scroll_offset_f64("schedule-board").unwrap();
+        let mut t = 1.0;
+        for _ in 0..30 {
+            poll_at(&mut rt, t);
+            t += 1.0 / 60.0;
+        }
+        let (end_x, _) = rt.scroll_offset_f64("schedule-board").unwrap();
+        end_x - release_x
+    };
+    let fast = coast(20.0);
+    let slow = coast(4.0);
+    assert!(fast > 20.0, "fast fling continues: {fast}");
+    assert!(
+        slow < fast * 0.5,
+        "slowing movement reduces momentum: slow {slow} vs fast {fast}"
     );
 }
 
@@ -3389,6 +3795,275 @@ fn schedule_kept_pill_shows_and_hides() {
     });
     rt.frame(0.0);
     assert!(rt.find("schedule-kept").is_none());
+}
+
+fn kept_test_snapshot(id: i64, from: chrono::NaiveDate) -> Snapshot {
+    let mut a = airing(id, 1, Utc::now());
+    a.title = format!("Kept {id}");
+    Snapshot {
+        from,
+        to: from + Days::new(28),
+        entries: vec![Entry {
+            airing: a,
+            kind: StatusKind::Upcoming,
+            progress: None,
+            reason: None,
+            last_searched: None,
+            tracked: false,
+            series_id: None,
+            season: None,
+            jellyfin_episode: None,
+            jellyfin_series_id: None,
+            jellyfin_server_id: None,
+            number_guessed: false,
+            watch: None,
+        }],
+        ani_list_error: None,
+        ani_list_stale_since: None,
+        anime_flow_error: None,
+        anime_flow_exception: None,
+        me: None,
+    }
+}
+
+fn poll_schedule_runtime(
+    server_url: &str,
+    cache_dir: PathBuf,
+    add_account: bool,
+) -> rune::Runtime<crate::state::State> {
+    let mut state = crate::state::State::default();
+    state.tab = ShellTab::Schedule;
+    state.waker = Some(Arc::new(|| {}));
+    state.settings.anime_flow_address.clear();
+    state.schedule.cache_dir = Some(cache_dir);
+    state.schedule.anilist_url = Some(format!("{server_url}/anilist"));
+    if add_account
+        && let Some(store) = &state.jellyfin_accounts
+    {
+        store
+            .lock()
+            .unwrap()
+            .upsert(crate::jellyfin::accounts::JellyfinAccount {
+                server_id: "srv".into(),
+                server_name: "Home".into(),
+                server_version: String::new(),
+                urls: vec![server_url.into()],
+                user_id: "u".into(),
+                user_name: "me".into(),
+                user_image_tag: None,
+                token: "tok".into(),
+                expired: false,
+            });
+    }
+    let env = rune::Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    rune::Runtime::new(state, crate::view::view, (1100.0, 700.0), env)
+}
+
+#[test]
+fn schedule_poll_applies_kept_snapshot_async_and_retains_it() {
+    let server = FakeServer::start(|req| match req.path.as_str() {
+        "/anilist" => {
+            std::thread::sleep(Duration::from_millis(150));
+            reply_json(500, json!({"errors": [{"message": "busy"}]}))
+        }
+        "/Items" => reply_json(200, json!({"Items": [], "TotalRecordCount": 0})),
+        _ => reply_json(404, json!({})),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let today = Local::now().date_naive();
+    let from = data::window(today);
+    let saved = Local::now();
+    let key = store::schedule_key_for("", Some("srv"), Some("u"));
+    store::write_kept(dir.path(), &key, &kept_test_snapshot(77, from), saved);
+    let mut rt = poll_schedule_runtime(&server.url, dir.path().to_path_buf(), true);
+    rt.frame(0.0);
+    assert!(rt.state.schedule.snapshot.is_none());
+    let began = Instant::now();
+    rt.update(|s, tx| {
+        s.poll_schedule(0.0, tx);
+    });
+    let elapsed = began.elapsed();
+    assert!(
+        rt.state.schedule.snapshot.is_none(),
+        "kept read must not run synchronously in poll"
+    );
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "poll blocked on the kept read: {elapsed:?}"
+    );
+    assert!(rt.state.schedule.kept_load.is_some());
+    let mut t = 0.01;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while rt.state.schedule.snapshot.is_none() {
+        assert!(Instant::now() < deadline, "kept snapshot did not apply");
+        std::thread::sleep(Duration::from_millis(5));
+        rt.update(|s, tx| {
+            s.poll_schedule(t, tx);
+        });
+        t += 0.01;
+    }
+    let snap = rt.state.schedule.snapshot.as_ref().unwrap();
+    assert_eq!(snap.entries.len(), 1);
+    assert_eq!(snap.entries[0].airing.anilist_id, 77);
+    assert_eq!(
+        rt.state.schedule.kept_at.map(|at| at.timestamp_millis()),
+        Some(saved.timestamp_millis())
+    );
+    rt.update(|s, _| s.tab = ShellTab::Library);
+    rt.update(|s, tx| {
+        s.poll_schedule(t, tx);
+    });
+    assert_eq!(
+        rt.state.schedule.snapshot.as_ref().unwrap().entries[0]
+            .airing
+            .anilist_id,
+        77,
+        "retained snapshot stays across tab switches"
+    );
+    rt.update(|s, _| s.tab = ShellTab::Schedule);
+    rt.update(|s, tx| {
+        s.poll_schedule(t + 0.01, tx);
+    });
+    assert_eq!(
+        rt.state.schedule.snapshot.as_ref().unwrap().entries[0]
+            .airing
+            .anilist_id,
+        77
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !rt.state.schedule.kept_failed && rt.state.schedule.load.is_some() {
+        assert!(Instant::now() < deadline, "load result did not arrive");
+        std::thread::sleep(Duration::from_millis(5));
+        t += 0.01;
+        rt.update(|s, tx| {
+            s.poll_schedule(t, tx);
+        });
+    }
+    rt.update(|s, tx| {
+        s.poll_schedule(t + 0.01, tx);
+    });
+    assert!(
+        rt.state.schedule.kept_failed,
+        "failed refresh keeps the kept snapshot marked"
+    );
+    assert_eq!(
+        rt.state.schedule.snapshot.as_ref().unwrap().entries[0]
+            .airing
+            .anilist_id,
+        77
+    );
+}
+
+#[test]
+fn schedule_poll_drops_kept_read_from_previous_account() {
+    let server = FakeServer::start(|req| match req.path.as_str() {
+        "/anilist" => {
+            std::thread::sleep(Duration::from_millis(400));
+            reply_json(500, json!({"errors": [{"message": "busy"}]}))
+        }
+        "/Items" => reply_json(200, json!({"Items": [], "TotalRecordCount": 0})),
+        _ => reply_json(404, json!({})),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let today = Local::now().date_naive();
+    let from = data::window(today);
+    let key_a = store::schedule_key_for("", Some("srv"), Some("u"));
+    let snap_a = kept_test_snapshot(11, from);
+    let saved_a = Local::now();
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let started = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let gate2 = Arc::clone(&gate);
+    let started2 = Arc::clone(&started);
+    let mut rt = poll_schedule_runtime(&server.url, dir.path().to_path_buf(), true);
+    rt.update(move |s, _| {
+        let key_a = key_a.clone();
+        s.schedule.kept_reader = Some(Arc::new(move |_dir, key| {
+            if key == key_a {
+                {
+                    let (m, c) = &*started2;
+                    *m.lock().unwrap() = true;
+                    c.notify_all();
+                }
+                {
+                    let (m, c) = &*gate2;
+                    let mut released = m.lock().unwrap();
+                    while !*released {
+                        released = c.wait(released).unwrap();
+                    }
+                }
+                Some(store::KeptSchedule {
+                    snapshot: snap_a.clone(),
+                    saved_at: saved_a.clone(),
+                })
+            } else {
+                None
+            }
+        }));
+    });
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        s.poll_schedule(0.0, tx);
+    });
+    {
+        let (m, c) = &*started;
+        let mut started_flag = m.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !*started_flag {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "kept read worker did not start");
+            let (g, _) = c.wait_timeout(started_flag, Duration::from_millis(20)).unwrap();
+            started_flag = g;
+        }
+    }
+    assert!(rt.state.schedule.snapshot.is_none());
+    rt.update(|s, tx| {
+        if let Some(store) = &s.jellyfin_accounts {
+            store
+                .lock()
+                .unwrap()
+                .upsert(crate::jellyfin::accounts::JellyfinAccount {
+                    server_id: "srv".into(),
+                    server_name: "Home".into(),
+                    server_version: String::new(),
+                    urls: vec![server.url.clone()],
+                    user_id: "u2".into(),
+                    user_name: "me2".into(),
+                    user_image_tag: None,
+                    token: "tok2".into(),
+                    expired: false,
+                });
+        }
+        s.poll_schedule(0.01, tx);
+    });
+    let mut t = 0.02;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while rt.state.schedule.kept_load.is_some() {
+        assert!(Instant::now() < deadline, "new kept read did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+        rt.update(|s, tx| {
+            s.poll_schedule(t, tx);
+        });
+        t += 0.01;
+    }
+    assert!(rt.state.schedule.kept_checked);
+    assert!(rt.state.schedule.snapshot.is_none());
+    {
+        let (m, c) = &*gate;
+        *m.lock().unwrap() = true;
+        c.notify_all();
+    }
+    std::thread::sleep(Duration::from_millis(40));
+    rt.update(|s, tx| {
+        s.poll_schedule(t + 0.01, tx);
+    });
+    assert!(
+        rt.state.schedule.snapshot.is_none(),
+        "stale kept read must be dropped after an account change"
+    );
+    assert!(rt.state.schedule.kept_at.is_none());
 }
 
 #[test]

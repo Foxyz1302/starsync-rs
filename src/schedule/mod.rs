@@ -184,6 +184,9 @@ pub struct ResolveJob {
     rx: Receiver<std::result::Result<starsync_core::JellyfinRef, data::ResolveError>>,
 }
 
+pub(super) type KeptReader =
+    Arc<dyn Fn(&std::path::Path, &str) -> Option<store::KeptSchedule> + Send + Sync>;
+
 #[derive(Default)]
 pub struct FlowCardState {
     pub address: String,
@@ -200,6 +203,10 @@ pub struct Board {
     window_start: NaiveDate,
     snapshot: Option<Snapshot>,
     load: Option<Receiver<Result<Snapshot>>>,
+    kept_load: Option<(String, Receiver<Option<store::KeptSchedule>>)>,
+    pub(super) cache_dir: Option<PathBuf>,
+    pub(super) anilist_url: Option<String>,
+    pub(super) kept_reader: Option<KeptReader>,
     next: f64,
     force: bool,
     flow_address: String,
@@ -253,6 +260,10 @@ impl Default for Board {
             window_start: start,
             snapshot: None,
             load: None,
+            kept_load: None,
+            cache_dir: None,
+            anilist_url: None,
+            kept_reader: None,
             next: 0.,
             force: false,
             flow_address: String::new(),
@@ -974,6 +985,7 @@ impl State {
             {
                 b.initialized = true;
                 b.kept_checked = false;
+                b.kept_load = None;
                 b.flow_address = address.clone();
                 b.accounts_sig = accounts_sig.clone();
                 b.configured = configured;
@@ -1012,14 +1024,41 @@ impl State {
                 changed = true;
             }
         }
+        let kept_ready = self
+            .schedule
+            .kept_load
+            .as_ref()
+            .and_then(|(saved_key, rx)| match rx.try_recv() {
+                Ok(kept) => Some((saved_key.clone(), kept)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some((saved_key.clone(), None)),
+            });
+        if let Some((saved_key, kept)) = kept_ready {
+            self.schedule.kept_load = None;
+            if saved_key == key
+                && self.schedule.snapshot.is_none()
+                && let Some(kept) = kept
+            {
+                self.schedule_show_snapshot(kept.snapshot, Some(kept.saved_at), tx);
+                changed = true;
+            }
+        }
         if !self.schedule.kept_checked {
             self.schedule.kept_checked = true;
             if self.schedule.snapshot.is_none() {
-                let dir = schedule_cache_dir();
-                if let Some(kept) = store::read_kept(&dir, &key) {
-                    self.schedule_show_snapshot(kept.snapshot, Some(kept.saved_at), tx);
-                    changed = true;
-                }
+                let dir = self
+                    .schedule
+                    .cache_dir
+                    .clone()
+                    .unwrap_or_else(schedule_cache_dir);
+                let read_key = key.clone();
+                let reader = self.schedule.kept_reader.clone();
+                let rx = worker_job(Some(wake.clone()), move || match reader {
+                    Some(read) => read(&dir, &read_key),
+                    None => store::read_kept(&dir, &read_key),
+                });
+                self.schedule.kept_load = Some((key.clone(), rx));
+                changed = true;
             }
         }
         if !self.schedule.was_visible {
@@ -1273,8 +1312,17 @@ impl State {
                 start,
                 now: wall,
                 now_secs: wall.timestamp() as f64,
-                cache_dir: Some(schedule_cache_dir()),
-                anilist_url: ANILIST.to_owned(),
+                cache_dir: Some(
+                    self.schedule
+                        .cache_dir
+                        .clone()
+                        .unwrap_or_else(schedule_cache_dir),
+                ),
+                anilist_url: self
+                    .schedule
+                    .anilist_url
+                    .clone()
+                    .unwrap_or_else(|| ANILIST.to_owned()),
                 accounts: env.accounts.clone(),
                 default_server_id: env.default_server.clone(),
                 flow_address: env.address.clone(),
@@ -1286,7 +1334,7 @@ impl State {
                 delay_flow: None,
             };
             let wake2 = wake.clone();
-            self.schedule.load = Some(worker_job(Some(wake2), move || data::load(req)));
+            self.schedule.load = Some(worker_job(Some(wake2), move || data::load_deferred(req)));
             changed = true;
         }
         for msg in toasts {
