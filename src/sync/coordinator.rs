@@ -2724,6 +2724,10 @@ impl Coordinator {
         self.continuation_pending
     }
 
+    pub fn continuation_hidden(&self, media_id: i64) -> bool {
+        self.hidden_for == media_id
+    }
+
     /// Mark the continuation of [media_id] settled without adding
     /// one (a file with no next episode; Dart sets `_continuedFor`
     /// before its finder runs, queue_controller.dart:533).

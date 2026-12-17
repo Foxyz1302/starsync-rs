@@ -713,7 +713,8 @@ pub(crate) struct State {
     /// Media id the adjacent fetch belongs to.
     pub(crate) jf_adjacent_for: Option<i64>,
     pub(crate) jf_adjacent_gen: u64,
-    pub(crate) jf_adjacent_loading: bool,
+    pub(crate) jf_further: Vec<starsync_core::JellyfinItem>,
+    jf_adjacent_owner: Option<(String, String, String)>,
     /// Poster image of the current Jellyfin item, when fetched.
     pub(crate) jf_poster: Option<rune::Image>,
     pub(crate) jf_poster_for: Option<i64>,
@@ -1398,7 +1399,8 @@ impl Default for State {
             jf_adjacent: None,
             jf_adjacent_for: None,
             jf_adjacent_gen: 0,
-            jf_adjacent_loading: false,
+            jf_further: Vec::new(),
+            jf_adjacent_owner: None,
             jf_poster: None,
             art_fetcher: None,
             art_images: std::collections::HashMap::new(),

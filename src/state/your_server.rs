@@ -1822,6 +1822,19 @@ mod tests {
                 let head = String::from_utf8_lossy(&raw);
                 // A small Jellyfin fixture for the two-client queue test.
                 let path = head.split_whitespace().nth(1).unwrap_or("").split('?').next().unwrap();
+                if path == "/Items/11111111111111111111111111111111" || path == "/Shows/series/Episodes" {
+                    let episode = |id: u8, season: u8, n: u8| serde_json::json!({
+                        "Id": id.to_string().repeat(32), "SeriesId":"series", "Type":"Episode",
+                        "Name":format!("Episode {n}"), "SeriesName":"Test", "ParentIndexNumber":season,
+                        "IndexNumber":n, "RunTimeTicks":140000000
+                    });
+                    let data = if path.starts_with("/Items/") { episode(1,1,11) } else {
+                        serde_json::json!({"Items":[episode(1,1,11),episode(2,1,12),episode(3,1,12),
+                            episode(4,2,1),episode(5,2,2),episode(6,2,3),episode(7,2,4)]})
+                    }.to_string();
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len());
+                    continue;
+                }
                 if path == "/watch" {
                     let html = r#"<html><head><title>Example</title></head><body><video src="/next.mkv"></video></body></html>"#;
                     let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
@@ -2113,6 +2126,34 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses ffmpeg and two real mpv sessions"]
+    fn local_expanded_continuation() {
+        warm_guest_room(starsync_core::QueueHow::Jellyfin, "/episodes");
+    }
+
+    fn check_continuation(host: &mut Runtime<State>, guest: &mut Runtime<State>) {
+        let has_auto = |s: &State| s.sync.as_ref().unwrap().coord.last_state().unwrap().queue.iter().any(|q| q.auto);
+        pump_until(host, 5000, "automatic continuation", has_auto);
+        pump_until(guest, 5000, "guest sees automatic continuation", has_auto);
+        assert!(guest.state.continuation_choices().is_empty(), "guest has no account");
+        let ids: Vec<_> = host.state.continuation_choices().into_iter().map(|(_,e)| e.id.clone()).collect();
+        assert_eq!(ids, ["4".repeat(32), "5".repeat(32), "6".repeat(32)]);
+        host.update(|s,_| s.queue_panel_open = true);
+        host.frame(1. / 60.);
+        let key = format!("queue-suggest-{}", ids[0]);
+        tap(host, &key);
+        let promoted = |s: &State| s.sync.as_ref().unwrap().coord.last_state().unwrap().queue.iter()
+            .any(|q| !q.auto && q.media.jellyfin.as_ref().is_some_and(|r| r.item_id == ids[0]));
+        pump_until(host, 5000, "promote later episode", promoted);
+        pump_until(guest, 5000, "guest sees added episode", promoted);
+        assert!(host.find(&key).is_none());
+        tap(host, "queue-clear-continuation");
+        pump_until(guest, 5000, "guest sees Clear", |s| !has_auto(s));
+        assert!(promoted(&guest.state));
+        assert!(host.state.continuation_choices().is_empty());
+    }
+
+    #[test]
     #[ignore = "requires ffmpeg, libmpv and native video export"]
     fn local_warm_guest_room() {
         warm_guest_room(starsync_core::QueueHow::Jellyfin, "/next.mkv");
@@ -2228,7 +2269,7 @@ mod tests {
         });
         let item = starsync_core::JellyfinRef {
             server_id: "abc123".into(),
-            item_id: "0123456789abcdef0123456789abcdef".into(),
+            item_id: if link == "/episodes" { "1".repeat(32) } else { "0123456789abcdef0123456789abcdef".into() },
             title: "Episode".into(),
             ..Default::default()
         };
@@ -2289,7 +2330,7 @@ mod tests {
                     assert_eq!(playing.name,"The Pilot");
                     assert_eq!(playing.ref_.as_ref().unwrap()["ep"],3);
                 }
-                assert!(room.queue.is_empty() && relay.live);
+                assert!(room.queue.iter().all(|q| q.auto) && relay.live);
                 assert!(!h.guest_incomplete);
                 let active = g.session.as_ref().unwrap();
                 if how == QueueHow::Jellyfin {
@@ -2369,6 +2410,7 @@ mod tests {
             eprintln!("player and guest read {bytes} origin bytes for {size} bytes of media");
             assert_eq!(bytes, size, "one upstream copy, excluding one-byte probes");
         }
+        if link == "/episodes" { check_continuation(&mut host, &mut guest); }
         guest.state.shutdown_own_server();
         host.state.shutdown_own_server();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);

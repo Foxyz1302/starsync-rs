@@ -474,45 +474,57 @@ impl State {
     /// per media id when this install plays it with its own
     /// account, and clears stale neighbourhood state on media change.
     pub(crate) fn poll_jf_adjacent(&mut self) -> bool {
-        let Some(state) = self
-            .sync
-            .as_ref()
-            .and_then(|side| side.coord.last_state().cloned())
-        else {
-            return false;
-        };
-        let Some(media) = &state.media else {
-            return false;
-        };
-        let Some(ref_) = &media.jellyfin else {
-            return false;
-        };
-        if self.jf_adjacent_for == Some(state.media_id) || self.jf_adjacent_loading {
+        let current = self.sync.as_ref().and_then(|side| side.coord.last_state())
+            .and_then(|room| Some((room.media_id, room.media.as_ref()?.jellyfin.as_ref()?)));
+        let linked = current.and_then(|(id, r)| {
+            let accounts = lock(self.jellyfin_accounts.as_ref()?);
+            let account = accounts.account(&r.server_id).filter(|a| !a.expired)?;
+            Some((id, (r.server_id.clone(), r.item_id.clone(), account.user_id.clone())))
+        });
+        if linked.is_none() && self.jf_adjacent_owner.is_none() { return false; }
+        if self.jf_adjacent_for == linked.as_ref().map(|(id, _)| *id)
+            && self.jf_adjacent_owner.as_ref() == linked.as_ref().map(|(_, owner)| owner)
+        {
             return false;
         }
-        // Media changed (or first jellyfin item): stale neighbourhood goes.
-        self.jf_adjacent = None;
-        self.segments.clear();
-        self.jf_poster = None;
-        self.jf_poster_for = None;
-        let Some(server_id) = (!ref_.server_id.is_empty()).then(|| ref_.server_id.clone()) else {
-            return false;
-        };
-        let linked = self.jellyfin_accounts.as_ref().is_some_and(|store| {
-            lock(store).account(&server_id).is_some_and(|a| !a.expired)
-        });
-        let Some(snap) = linked.then(|| self.account_snap(&server_id)).flatten() else {
-            return false;
-        };
-        let Some(service) = self.jellyfin_service.clone() else {
-            return false;
-        };
+        // Ignore a late result even if a different room reuses the media ID.
+        if self.jf_adjacent_owner.take().is_some() {
+            self.jf_adjacent_gen += 1;
+            self.jf_adjacent_for = None;
+            self.jf_adjacent = None;
+            self.jf_further.clear();
+            self.segments.clear();
+            self.jf_poster = None;
+            self.jf_poster_for = None;
+        }
+        let Some((media_id, owner)) = linked else { return true };
+        let Some(snap) = self.account_snap(&owner.0) else { return false };
+        let Some(service) = self.jellyfin_service.clone() else { return false };
         self.jf_adjacent_gen += 1;
         let generation = self.jf_adjacent_gen;
-        self.jf_adjacent_loading = true;
-        self.jf_adjacent_for = Some(state.media_id);
-        service.start_adjacent(generation, snap, &ref_.item_id);
+        self.jf_adjacent_for = Some(media_id);
+        service.start_adjacent(generation, snap, &owner.1);
+        self.jf_adjacent_owner = Some(owner);
         true
+    }
+
+    /// Local suggestions never reserve queue slots until someone adds one.
+    pub(crate) fn continuation_choices(&self) -> Vec<(&str, &starsync_core::JellyfinItem)> {
+        let Some(side) = &self.sync else { return vec![] };
+        let Some(room) = side.coord.last_state() else { return vec![] };
+        let Some(current) = room.media.as_ref().and_then(|m| m.jellyfin.as_ref()) else { return vec![] };
+        if self.jf_adjacent_for != Some(room.media_id) || side.coord.continuation_hidden(room.media_id)
+            || !self.jf_adjacent_owner.as_ref().is_some_and(|(server, item, _)|
+                server == &current.server_id && item == &current.item_id)
+        {
+            return vec![];
+        }
+        let next = self.jf_adjacent.as_ref().and_then(|(_, next)| next.as_ref());
+        next.into_iter().chain(&self.jf_further)
+            .filter(|ep| !room.queue.iter().any(|q| q.media.jellyfin.as_ref()
+                .is_some_and(|r| r.server_id == current.server_id && r.item_id == ep.id)))
+            .map(|ep| (current.server_id.as_str(), ep))
+            .collect()
     }
 
     /// Land a finished adjacent fetch (BrowseEvent::Adjacent).
@@ -524,10 +536,10 @@ impl State {
         if generation != self.jf_adjacent_gen {
             return false;
         }
-        self.jf_adjacent_loading = false;
         match result {
             Ok(data) => {
                 self.segments = data.segments;
+                self.jf_further = data.further;
                 self.jf_adjacent = Some((data.previous, data.next));
                 if let Some(bytes) = data.poster {
                     if let Some(cache) = &self.image_cache {

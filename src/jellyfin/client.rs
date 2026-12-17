@@ -575,16 +575,26 @@ impl JellyfinClient {
         Ok(episode_after(&list, &episode.id).cloned())
     }
 
-    /// The episodes before and after [episode] (client.dart:463-469).
-    pub fn adjacent_episodes(&self, episode: &JellyfinItem) -> JResult<(Option<JellyfinItem>, Option<JellyfinItem>)> {
+    /// One series request supplies both player navigation and Up next.
+    fn neighbourhood(&self, episode: &JellyfinItem) -> JResult<(Option<JellyfinItem>, Vec<JellyfinItem>)> {
         let Some(series_id) = &episode.series_id else {
-            return Ok((None, None));
+            return Ok((None, Vec::new()));
         };
         let list = self.episodes(series_id, None, false)?;
-        Ok((
-            episode_before(&list, &episode.id).cloned(),
-            episode_after(&list, &episode.id).cloned(),
-        ))
+        let previous = episode_before(&list, &episode.id).cloned();
+        let mut following = Vec::new();
+        let mut cursor = episode.id.as_str();
+        while following.len() < 4 {
+            let Some(next) = episode_after(&list, cursor) else { break };
+            if next.id.is_empty() || next.id == episode.id
+                || following.iter().any(|e: &JellyfinItem| e.id == next.id)
+            {
+                break;
+            }
+            cursor = &next.id;
+            following.push(next.clone());
+        }
+        Ok((previous, following))
     }
 
     // -------------------------------------------------------------- images
@@ -988,6 +998,7 @@ pub struct DetailsData {
 /// `nowPlayingOf`'s art). Poster/segments are best-effort.
 #[derive(Debug, Clone)]
 pub struct AdjacentData {
+    pub further: Vec<JellyfinItem>,
     pub previous: Option<JellyfinItem>,
     pub next: Option<JellyfinItem>,
     pub poster: Option<Vec<u8>>,
@@ -1803,7 +1814,10 @@ fn run_playable(
 fn run_adjacent(account: &AccountSnap, item_id: &str) -> Result<AdjacentData, JellyfinError> {
     let client = browse_client(account);
     let item = client.item(item_id)?;
-    let (previous, next) = client.adjacent_episodes(&item).unwrap_or((None, None));
+    let (previous, following) = client.neighbourhood(&item).unwrap_or_default();
+    let mut following = following.into_iter();
+    let next = following.next();
+    let further = following.collect();
     // MediaSegments (own account only; a server without the endpoint
     // or a segment provider gives none — Dart `_loadSegments`).
     let segments = client.media_segments(item_id).unwrap_or_default();
@@ -1821,7 +1835,7 @@ fn run_adjacent(account: &AccountSnap, item_id: &str) -> Result<AdjacentData, Je
         let url = client.image_url(&image_ref, Some(480), None, 80);
         fetch_image(&url).ok()
     });
-    Ok(AdjacentData { previous, next, poster, segments })
+    Ok(AdjacentData { previous, next, further, poster, segments })
 }
 
 /// Fetch one image URL's bytes, bounded (take, never read-to-EOF on

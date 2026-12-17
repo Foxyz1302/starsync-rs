@@ -8,9 +8,8 @@
 //! buttons instead of drag handles (Rune drag-to-reorder across
 //! rows was judged costly here; moves go through the same
 //! `queue move` intent); play/remove are always visible instead
-//! of hover-only; further-episodes rows under the continuation
-//! need a seasons/episodes fetch the adjacent job does not do yet.
-//! Queue thumbnails load by hash from the room picture cache.
+//! of hover-only. Linked Jellyfin viewers can promote later episodes
+//! to the shared queue. Queue thumbnails load from the room by hash.
 
 use rune::tok::type_;
 use rune::{Color, El, TextStyle, Tx, col, el, row, text};
@@ -221,6 +220,32 @@ fn continues_row(s: &State, item: &QueueItem) -> El {
         )
 }
 
+fn suggestion(server: &str, episode: &starsync_core::JellyfinItem) -> El {
+    let server = server.to_owned();
+    let id = episode.id.clone();
+    let label = episode.episode_label().unwrap_or_else(|| "Episode".into());
+    let runtime = crate::view::session::queue_clock(episode.run_time_secs().unwrap_or_default());
+    row().key(format!("queue-suggest-{id}"))
+        .role("button")
+        .label(format!("Add {label} {} to Up next", episode.name))
+        .help("Add to queue")
+        .focusable(true)
+        .w_full().h(48.0).pl(22.0).pr(16.0).gap(12.0).items_center()
+        .radius(8.0).cursor(rune::Cursor::Pointer).hover_fill(ix::MENU_HOVER)
+        .child(el().w(80.0).h(30.0).radius(6.0).center().fill(Color::srgba(0xFFFFFF10))
+            .child(text(label).font(TextStyle::new(12.0, 600.0)).color(Color::srgba(0xFFFFFFCC))))
+        .child(el().grow(1.0).min_w(0.0).child(text(episode.name.clone())
+            .font(TextStyle::new(14.0, 500.0)).min_w(0.0).color(Color::WHITE)))
+        .child(text(runtime).font(TextStyle::new(12.0, 400.0)).color(Color::srgba(0xFFFFFF99)))
+        .child(icon_text(glyphs::PLUS, 16.0, Color::srgba(0xFFFFFFCC)))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            let Some(item) = s.continuation_choices().into_iter()
+                .find(|(sid, ep)| *sid == server && ep.id == id)
+                .map(|(_, ep)| ep.clone()) else { return };
+            s.run_jellyfin_action(&server, &item, crate::state::menu::JellyfinAction::AddToQueue, tx.clock(), tx);
+        })
+}
+
 pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
     let Some(state) = s.sync.as_ref().and_then(|side| side.coord.last_state()) else {
         return el().size(0.0, 0.0);
@@ -234,20 +259,23 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
     let auto = state.queue.iter().find(|q| q.auto);
     let adding = s.queue_adding();
 
+    let choices = s.continuation_choices();
+    let continuing = auto.is_some() || !choices.is_empty();
     // Height: content, capped like Dart's (260..600 of the window).
     let mut rows_h = 0.0f32;
-    if items.is_empty() && auto.is_none() && !adding {
+    if items.is_empty() && !continuing && !adding {
         rows_h = 120.0;
     } else {
-        if items.is_empty() {
+        if items.is_empty() && !adding && auto.is_some() {
             rows_h += 28.0;
         }
         rows_h += items.len() as f32 * 64.0;
         if adding {
             rows_h += 64.0;
         }
-        if auto.is_some() {
-            rows_h += 28.0 + 64.0;
+        if continuing {
+            rows_h += 28.0 + choices.len() as f32 * 48.0;
+            if auto.is_some() { rows_h += 64.0; }
         }
     }
     let content_h = 40.0 + rows_h + 44.0;
@@ -289,7 +317,7 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
         );
 
     let mut list = col().w_full();
-    if items.is_empty() && auto.is_none() && !adding {
+    if items.is_empty() && !continuing && !adding {
         list = list.child(
             col().w_full().px(20.0).pt(12.0).pb(18.0).items_center()
                 .child(icon_text(glyphs::LIST_VIDEO, 34.0, Color::srgba(0xFFFFFF4D)))
@@ -304,9 +332,9 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
                 ),
         );
     } else {
-        if items.is_empty() && !adding {
+        if items.is_empty() && !adding && auto.is_some() {
             list = list.child(
-                el().px(12.0).pt(2.0).pb(8.0)
+                el().key("queue-empty-note").px(12.0).pt(2.0).pb(8.0)
                     .child(
                         text("Nothing added yet. What plays next is below.")
                             .font(TextStyle::new(12.0, 400.0))
@@ -341,10 +369,10 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
                     ),
             );
         }
-        if let Some(auto) = auto {
+        if continuing {
             list = list
                 .child(
-                    row().w_full().px(12.0)
+                    row().key("queue-continuation-heading").w_full().px(12.0)
                         .child(
                             text("CONTINUES WITH")
                                 .font(TextStyle::new(11.0, 600.0))
@@ -366,8 +394,13 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
                                 })
                                 .child(text("Clear").font(TextStyle::new(12.0, 400.0)).color(Color::srgba(0xFFFFFF8C))),
                         ),
-                )
-                .child(continues_row(s, auto));
+                );
+            if let Some(auto) = auto {
+                list = list.child(continues_row(s, auto));
+            }
+            for (server, episode) in choices {
+                list = list.child(suggestion(server, episode));
+            }
         }
     }
 
