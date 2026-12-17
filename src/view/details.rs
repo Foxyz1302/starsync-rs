@@ -68,6 +68,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                 el().key("details-more")
                     .role("button")
                     .label("More".to_owned())
+                    .help("More")
                     .focusable(true)
                     .px(8.0)
                     .py(6.0)
@@ -88,6 +89,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
             el().key("details-close")
                 .role("button")
                 .label("Close".to_owned())
+                .help("Close")
                 .focusable(true)
                 .px(8.0)
                 .py(6.0)
@@ -106,13 +108,13 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         (Some(t), true) => format!("{verb} · {}", t.episode_label().unwrap_or_else(|| t.name.clone())),
         _ => verb.to_owned(),
     };
-    let mark_label = |played: bool| -> String {
+    let mark_label = |mark_as_played: bool| -> String {
         let what = match subject.kind() {
             ItemKind::Series => "show ",
             ItemKind::Season => "season ",
             _ => "",
         };
-        format!("Mark {what}{}", if played { "watched" } else { "unwatched" })
+        format!("Mark {what}{}", if mark_as_played { "watched" } else { "unwatched" })
     };
 
     let mut head = col().w_full().padding(16.0).gap(12.0)
@@ -136,6 +138,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
     let mut play = el().key("details-play")
         .role("button")
         .label(play_label.clone())
+        .help(play_label.clone())
         .focusable(true)
         .disabled(!play_enabled)
         .px(14.0)
@@ -172,9 +175,11 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
     let add_server = d.server_id.clone();
     let add_next_server = d.server_id.clone();
     let queue_busy = matches!(action_busy, Some(JellyfinAction::AddToQueue | JellyfinAction::PlayNext));
+    let add_tip = "Add to queue (right-click: play next)";
     let mut add_btn = el().key("details-add-queue")
         .role("button")
-        .label("Add to queue (right-click: play next)".to_owned())
+        .label(add_tip.to_owned())
+        .help(add_tip)
         .focusable(true)
         .disabled(busy)
         .px(9.0)
@@ -207,9 +212,11 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         JellyfinAction::MarkWatched
     };
     let mark_busy = matches!(action_busy, Some(JellyfinAction::MarkWatched | JellyfinAction::MarkUnwatched));
+    let mark_tip = mark_label(!subject_played);
     let mut mark_btn = el().key(if subject_played { "details-mark-unplayed" } else { "details-mark-played" })
         .role("button")
-        .label(mark_label(subject_played))
+        .label(mark_tip.clone())
+        .help(mark_tip)
         .focusable(true)
         .disabled(busy)
         .px(9.0)
@@ -234,6 +241,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         let mut open_show = el().key("details-open-show")
             .role("button")
             .label("Open the show page".to_owned())
+            .help("Open the show page")
             .focusable(true)
             .disabled(busy)
             .px(9.0)
@@ -250,6 +258,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         let mut remove = el().key("details-remove-continue")
             .role("button")
             .label("Remove from Continue".to_owned())
+            .help("Remove from Continue")
             .focusable(true)
             .disabled(busy)
             .px(9.0)
@@ -277,6 +286,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
             let mut retry = el().key("details-retry")
                 .role("button")
                 .label("Retry".to_owned())
+                .help("Retry")
                 .focusable(true)
                 .disabled(!retry_enabled)
                 .px(10.0)
@@ -380,9 +390,15 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                 crate::state::menu::JellyfinAction::MarkWatched
             };
             let season_mark_busy = matches!(action_busy, Some(JellyfinAction::MarkWatched | JellyfinAction::MarkUnwatched));
+            let season_mark_tip = if season_played {
+                "Mark season unwatched"
+            } else {
+                "Mark season watched"
+            };
             let mut season_mark = el().key(if season_played { "details-season-mark-unwatched" } else { "details-season-mark-watched" })
                 .role("button")
-                .label(if season_played { "Mark season unwatched".to_owned() } else { "Mark season watched".to_owned() })
+                .label(season_mark_tip.to_owned())
+                .help(season_mark_tip)
                 .focusable(true)
                 .disabled(busy)
                 .px(7.0)
@@ -405,6 +421,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
             let mut season_more = el().key("details-season-more")
                     .role("button")
                     .label("More".to_owned())
+                    .help("More")
                     .focusable(true)
                     .disabled(busy)
                     .px(7.0)
@@ -712,6 +729,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
             el().key("file-details-close")
                 .role("button")
                 .label("Close".to_owned())
+                .help("Close")
                 .focusable(true)
                 .px(8.0)
                 .py(6.0)
@@ -782,6 +800,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
             el().key("file-details-play")
                 .role("button")
                 .label(verb.to_owned())
+                .help(verb.to_owned())
                 .focusable(true)
                 .px(16.0)
                 .py(9.0)
@@ -799,6 +818,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
         el().key("file-details-add-queue")
             .role("button")
             .label("Add to queue".to_owned())
+            .help("Add to queue")
             .focusable(true)
             .px(12.0)
             .py(9.0)
@@ -821,6 +841,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
         el().key(if played { "file-details-mark-unplayed" } else { "file-details-mark-played" })
             .role("button")
             .label(if played { "Mark unwatched".to_owned() } else { "Mark watched".to_owned() })
+            .help(if played { "Mark unwatched" } else { "Mark watched" })
             .focusable(true)
             .px(12.0)
             .py(9.0)
@@ -838,6 +859,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
             el().key("file-details-next")
                 .role("button")
                 .label("Next episode".to_owned())
+                .help("Next episode")
                 .focusable(true)
                 .px(12.0)
                 .py(9.0)

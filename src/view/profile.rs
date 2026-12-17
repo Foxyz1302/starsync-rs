@@ -288,7 +288,8 @@ where
     inner = inner.child(text(label.clone()).font(TextStyle::new(12.0, 600.0)).color(t.text));
     el().key(key)
         .role("button")
-        .label(label)
+        .label(label.clone())
+        .help(label)
         .focusable(true)
         .px(8.0)
         .py(6.0)
@@ -482,6 +483,8 @@ fn card_view(
         el().key("person-picture")
             .role("button")
             .label("View picture".to_owned())
+            .help("View picture")
+            .help_delay(0.5)
             .focusable(true)
             .cursor(Cursor::ZoomIn)
             .on_press(move |s: &mut State, _tx: &mut Tx| s.open_picture_view(name.clone(), img.clone()))
@@ -600,6 +603,7 @@ fn card_view(
             let remove = el().key("profile-remove-picture")
                 .role("button")
                 .label("Remove picture".to_owned())
+                .help("Remove picture")
                 .focusable(true)
                 .px(8.0)
                 .py(4.0)
@@ -706,13 +710,15 @@ fn card_view(
         if !info.app.is_empty() {
             let differs = info.app != crate::sync::APP_VERSION;
             let version_color = if differs { argb(0xFFFFE082) } else { muted.alpha(0.8) };
+            let mut ver = text(info.app.clone())
+                .font(TextStyle::new(11.0, if differs { 600.0 } else { 400.0 }))
+                .color(version_color);
+            if differs {
+                ver = ver.help(format!("You run {}", crate::view::party::short_version()));
+            }
             let app_row = row().items_center()
                 .child(text("Starsync ".to_owned()).font(TextStyle::new(12.5, 400.0)).color(muted))
-                .child(
-                    text(info.app.clone())
-                        .font(TextStyle::new(11.0, if differs { 600.0 } else { 400.0 }))
-                        .color(version_color),
-                );
+                .child(ver);
             facts = facts.child(fact_row("person-app", glyphs::INFO, muted, app_row));
         }
         body = body
@@ -725,6 +731,7 @@ fn card_view(
                     el().key("person-everyone")
                         .role("button")
                         .label("Everyone in the server".to_owned())
+                        .help("Everyone in the server")
                         .focusable(true)
                         .px(8.0)
                         .py(8.0)

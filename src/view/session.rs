@@ -146,6 +146,7 @@ fn min_button<F>(
     glyph: Option<&'static str>,
     text_label: Option<String>,
     a11y: &str,
+    tooltip: String,
     badge: Option<i64>,
     accent: bool,
     enabled: bool,
@@ -155,7 +156,7 @@ fn min_button<F>(
 where
     F: Fn(&mut State, &mut Tx) + 'static,
 {
-    control_button(false, key, glyph, text_label, a11y, badge, accent, enabled, dark, 1.0, press)
+    control_button(false, key, glyph, text_label, a11y, tooltip, badge, accent, enabled, dark, 1.0, press)
 }
 
 /// Shared actions with per-design sizing and emphasis.
@@ -166,6 +167,7 @@ fn control_button<F>(
     glyph: Option<&'static str>,
     text_label: Option<String>,
     a11y: &str,
+    tooltip: String,
     badge: Option<i64>,
     accent: bool,
     enabled: bool,
@@ -209,6 +211,7 @@ where
     let mut button = el().key(key)
         .role("button")
         .label(a11y.to_owned())
+        .help(tooltip)
         .focusable(true)
         .keyboard_focus_only()
         .size(box_size, box_size)
@@ -232,6 +235,12 @@ where
                 .hover_fill(hover_fill)
                 .hover_motion(ix::motion_120(), ix::motion_120());
         }
+    }
+    if standard {
+        button = button.help_delay(0.5);
+    } else {
+        // Dart `MinimalTooltip`: 300 ms above the button.
+        button = button.help_above().help_delay(0.3);
     }
     button = button.center().on_press(press).child(icon_el);
     if has_label {
@@ -629,6 +638,30 @@ fn wants_play(s: &State) -> bool {
     }
 }
 
+/// Dart `controlTooltip(BarControl.playPause, s)` (controls_layout.dart:228-232):
+/// the play/pause button's tooltip follows the play state, not the icon alone.
+pub(crate) fn play_tooltip(s: &State) -> &'static str {
+    let alone = s.sync.as_ref().map(|side| side.coord.is_alone()).unwrap_or(true);
+    match s.sync.as_ref().and_then(|side| side.coord.last_state()) {
+        Some(state) => match state.transport.as_str() {
+            "playing" => "Pause for everyone (Space)",
+            "finished" => "Play (Space)",
+            _ if state.wants_play() => "Waiting for the others; pause for everyone (Space)",
+            _ if alone => "Play (Space)",
+            _ => "Play for everyone (Space)",
+        },
+        None => {
+            if s.local_play.is_some() && !s.paused {
+                "Pause for everyone (Space)"
+            } else if alone {
+                "Play (Space)"
+            } else {
+                "Play for everyone (Space)"
+            }
+        }
+    }
+}
+
 fn top_bar(s: &State, dark: bool, _vw: f32) -> El {
     let standard = s.standard_controls();
     let now = s.now_playing();
@@ -685,6 +718,7 @@ fn top_bar(s: &State, dark: bool, _vw: f32) -> El {
         None,
         Some("•••".to_owned()),
         "Video and session",
+        "Video and session".to_owned(),
         None,
         false,
         true,
@@ -696,15 +730,17 @@ fn top_bar(s: &State, dark: bool, _vw: f32) -> El {
         },
     ));
     let fullscreen = s.fullscreen;
+    let collapse_tip = if fullscreen {
+        "Exit fullscreen (Esc)"
+    } else {
+        "Back to the library (keeps playing)"
+    };
     bar = bar.child(min_button(
         if standard { "standard-collapse" } else { "minimal-collapse" },
         Some(if fullscreen { glyphs::MINIMIZE } else { glyphs::MAXIMIZE }),
         None,
-        if fullscreen {
-            "Exit fullscreen (Esc)"
-        } else {
-            "Back to the library (keeps playing)"
-        },
+        collapse_tip,
+        collapse_tip.to_owned(),
         None,
         false,
         true,
@@ -749,9 +785,11 @@ fn up_next_chip(s: &State, dark: bool) -> El {
     } else {
         format!("NEXT  ·  {}", head.sub)
     };
+    let up_next_tip = format!("Up next: {}", head.title);
     let label = el().key("up-next-button")
         .role("button")
-        .label(format!("Up next: {}", head.title))
+        .label(up_next_tip.clone())
+        .help(up_next_tip)
         .focusable(true)
         .h(46.0)
         .pl(7.0)
@@ -805,11 +843,13 @@ fn up_next_chip(s: &State, dark: bool) -> El {
                 el().size(0.0, 0.0)
             })
             .child(el().w(2.0)));
+    let play_tip = format!("Play {} now  (> or Shift+N)", head.title);
     let play = min_button(
         "up-next-play",
         Some(glyphs::SKIP_FORWARD),
         None,
-        &format!("Play {} now  (> or Shift+N)", head.title),
+        &play_tip,
+        play_tip.clone(),
         None,
         false,
         true,
@@ -835,6 +875,7 @@ fn track_count(s: &State, kind: mpv_session::TrackKind) -> i64 {
 
 fn bottom_buttons(s: &State, dark: bool, width: f32) -> El {
     let playing = wants_play(s);
+    let play_tip = play_tooltip(s).to_owned();
     // Controls size (live): bar buttons, capsule padding and the
     // band heights scale (Dart ControlsSize.scale).
     let standard = s.standard_controls();
@@ -854,6 +895,7 @@ fn bottom_buttons(s: &State, dark: bool, width: f32) -> El {
             Some(if playing { glyphs::PAUSE } else { glyphs::PLAY }),
             None,
             if playing { "Pause for everyone (Space)" } else { "Play for everyone (Space)" },
+            play_tip,
             None,
             true,
             true,
@@ -862,12 +904,14 @@ fn bottom_buttons(s: &State, dark: bool, width: f32) -> El {
             |s: &mut State, _tx: &mut Tx| s.toggle_play_group(),
         )),
     );
-    if s.previous_label().is_some() {
+    if let Some(prev_label) = s.previous_label() {
+        let prev_tip = format!("Previous: {prev_label}  (< or Shift+P)");
         left_children.push(control_button(standard,
             "control-previous",
             Some(glyphs::SKIP_BACK),
             None,
-            &format!("Previous: {}", s.previous_label().unwrap_or_default()),
+            &format!("Previous: {prev_label}"),
+            prev_tip,
             None,
             false,
             true,
@@ -878,12 +922,17 @@ fn bottom_buttons(s: &State, dark: bool, width: f32) -> El {
             },
         ));
     }
-    if let Some((label, _)) = s.next_label() {
+    if let Some((label, up_next)) = s.next_label() {
+        let next_tip = format!(
+            "{}: {label}  (> or Shift+N)",
+            if up_next { "Up next" } else { "Next" }
+        );
         left_children.push(control_button(standard,
             "control-next",
             Some(glyphs::SKIP_FORWARD),
             None,
             &format!("Next: {label}"),
+            next_tip,
             None,
             false,
             true,
@@ -906,6 +955,7 @@ fn bottom_buttons(s: &State, dark: bool, width: f32) -> El {
             Some(glyphs::CHEVRON_LEFT),
             None,
             "Previous chapter (PgDn)",
+            "Previous chapter (PgDn)".to_owned(),
             None,
             false,
             true,
@@ -921,6 +971,7 @@ fn bottom_buttons(s: &State, dark: bool, width: f32) -> El {
             Some(glyphs::CHEVRON_RIGHT),
             None,
             "Next chapter (PgUp)",
+            "Next chapter (PgUp)".to_owned(),
             None,
             false,
             true,
@@ -942,6 +993,7 @@ fn bottom_buttons(s: &State, dark: bool, width: f32) -> El {
         }),
         None,
         "Volume (M mutes, scroll, ↑ / ↓)",
+        format!("Volume {} %  (M mutes, scroll, ↑ / ↓)", s.volume.round() as i64),
         None,
         false,
         true,
@@ -963,6 +1015,7 @@ fn bottom_buttons(s: &State, dark: bool, width: f32) -> El {
             Some(glyphs::SKIP_FORWARD),
             Some("Go live".to_owned()),
             "Everyone back to live",
+            "Everyone back to live".to_owned(),
             None,
             false,
             true,
@@ -982,6 +1035,7 @@ fn bottom_buttons(s: &State, dark: bool, width: f32) -> El {
         Some(glyphs::CAPTIONS),
         None,
         "Subtitles",
+        "Subtitles".to_owned(),
         Some(track_count(s, mpv_session::TrackKind::Sub)),
         false,
         true,
@@ -1000,6 +1054,7 @@ fn bottom_buttons(s: &State, dark: bool, width: f32) -> El {
         Some(glyphs::AUDIO),
         None,
         "Audio",
+        "Audio".to_owned(),
         Some(track_count(s, mpv_session::TrackKind::Audio)),
         false,
         true,
@@ -1017,6 +1072,7 @@ fn bottom_buttons(s: &State, dark: bool, width: f32) -> El {
         Some(glyphs::SETTINGS),
         None,
         "Player settings",
+        "Player settings".to_owned(),
         None,
         false,
         true,
@@ -1033,6 +1089,7 @@ fn bottom_buttons(s: &State, dark: bool, width: f32) -> El {
             Some(glyphs::MESSAGE),
             None,
             "Chat & activity (Tab)",
+            "Chat & activity (Tab)".to_owned(),
             (unread > 0).then_some(unread),
             false,
             true,
@@ -1054,6 +1111,12 @@ fn bottom_buttons(s: &State, dark: bool, width: f32) -> El {
         } else {
             "Fullscreen (F)"
         },
+        if s.fullscreen {
+            "Exit fullscreen (F, Esc)"
+        } else {
+            "Fullscreen (F)"
+        }
+        .to_owned(),
         None,
         false,
         true,
@@ -2155,7 +2218,8 @@ fn skip_pill(s: &State) -> Option<El> {
     Some(
         el().key("skip-pill")
             .role("button")
-            .label(tip)
+            .label(tip.clone())
+            .help(tip)
             .focusable(true)
             .radius(999.0)
             .cursor(rune::Cursor::Pointer)
@@ -3432,6 +3496,7 @@ fn player_panel(s: &State, dark: bool) -> El {
                     el().key("player-panel-close")
                         .role("button")
                         .label("Close (Esc)".to_owned())
+                        .help("Close (Esc)".to_owned())
                         .focusable(true)
                         .px(8.0)
                         .py(6.0)
@@ -3474,6 +3539,7 @@ fn player_panel(s: &State, dark: bool) -> El {
                     el().key("panel-mark-problem")
                         .role("button")
                         .label("Mark a problem".to_owned())
+                        .help("Ctrl+Shift+B")
                         .focusable(true)
                         .px(8.0)
                         .py(6.0)

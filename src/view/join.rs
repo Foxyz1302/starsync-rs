@@ -86,7 +86,8 @@ fn recent_row(s: &State, t: &tok::Theme, index: usize) -> El {
                 .py(1.0)
                 .radius(6.0)
                 .fill(srgb(0x90, 0x00, 0x0a, 1.0))
-                .label(version_message)
+                .label(version_message.clone())
+                .help(version_message)
                 .child(text("needs update").font(TextStyle::new(11.0, 400.0)).color(Color::WHITE)),
         );
     }
@@ -115,6 +116,7 @@ fn recent_row(s: &State, t: &tok::Theme, index: usize) -> El {
             el().key(format!("recent-forget-{index}"))
                 .role("button")
                 .label("Forget".to_owned())
+                .help("Forget")
                 .focusable(true)
                 .px(5.0)
                 .py(3.0)

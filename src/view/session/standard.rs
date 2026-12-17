@@ -3,7 +3,16 @@
 use super::*;
 
 pub(super) fn clock(s: &State, scale: f32) -> El {
-    let mut clock = row().items_center().gap(7.).h(40. * scale).px(8. * scale);
+    let tip = if s.is_live() {
+        if s.behind_live() {
+            "How far everyone is behind live"
+        } else {
+            "Everyone sees the same moment"
+        }
+    } else {
+        "Elapsed / remaining (click to switch)"
+    };
+    let mut clock = row().items_center().gap(7.).h(40. * scale).px(8. * scale).help(tip);
     let font = TextStyle::new(15. * scale, 500.);
     if s.is_live() {
         let behind = s.live_behind_cached;
