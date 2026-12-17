@@ -45,17 +45,6 @@ pub(crate) struct DetailsState {
     /// Last episode tap (double-click-to-play window, Dart
     /// `doubleClickTime`): (episode id, `Tx::clock` seconds).
     pub last_tap: Option<(String, f64)>,
-    /// The episode whose dedicated page the panel shows (parity
-    /// slice 1: a click on an episode row opens its page; Back
-    /// returns to the series list). `None` = the series/item view.
-    pub viewing_episode: Option<String>,
-    /// A fresh pointer-down landed on the episode page since it
-    /// mounted (P0 windowed fix): the native press path fires the
-    /// row's press on button-down and the same click's release on
-    /// the just-mounted page, which must not count as the
-    /// double-click's second tap. Set by the page's `on_any_press`
-    /// (a button-down observer), consumed by the page-root press.
-    pub page_fresh_down: bool,
 }
 
 /// What the Link field's URL turned out to be (Dart `LinkPreview`,
@@ -1182,8 +1171,6 @@ impl State {
             loading: true,
             error: None,
             last_tap: None,
-            viewing_episode: None,
-            page_fresh_down: false,
         });
         if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(server_id)) {
             service.start_details(generation, snap, item_id);
@@ -1253,17 +1240,16 @@ impl State {
             ItemKind::Episode => series,
             _ => None,
         };
-        let season_id = pick_season(&seasons, next.as_ref());
+        // Dart `_body`: the opened episode is the preferred target and
+        // its season wins the pick (details_panel.dart:210-217).
+        let preferred = (item.kind() == ItemKind::Episode).then_some(&item);
+        let season_id = pick_season(&seasons, next.as_ref(), preferred);
         let loading = season_id.is_some() && fake_episodes.is_empty() && self.library_fake.is_none();
         let series_id = if item.kind() == ItemKind::Series {
             Some(item.id.clone())
         } else {
             item.series_id.clone()
         };
-        // Opening an episode item directly lands on its page
-        // (parity slice 1); a series opens on its list.
-        let viewing_episode =
-            (item.kind() == ItemKind::Episode).then(|| item.id.clone());
         self.details = Some(DetailsState {
             server_id: server_id.to_owned(),
             item,
@@ -1276,8 +1262,6 @@ impl State {
             loading,
             error: None,
             last_tap: None,
-            viewing_episode,
-            page_fresh_down: false,
         });
         if let (Some(season_id), Some(series_id)) = (season_id, series_id) {
             self.start_episodes(&series_id, &season_id);
@@ -1316,118 +1300,109 @@ impl State {
         }
     }
 
-    /// Episode row press: a click picks the episode AND opens its
-    /// dedicated page (parity slice 1); a second press on that page
-    /// within the double-click window puts it up — the panel-space
-    /// transplant of Dart's `_tapEpisode`/`EpisodeTile._tap`
-    /// (details_panel.dart:157-164, series_page.dart:369-379: click
-    /// selects, second click soon after puts up), since the row
-    /// itself unmounts under the page. [now] is `Tx::clock` seconds.
+    /// Episode row press (Dart `_tapEpisode`, details_panel.dart:157-164):
+    /// a click only picks the row as the panel target (Play label and
+    /// actions switch to it, the series list stays); a second click on
+    /// the same episode within 350 ms puts it up. [now] is `Tx::clock`
+    /// seconds. The old invented episode page is gone: the row stays
+    /// mounted, so no fresh-down release guard is needed anymore.
     pub(crate) fn tap_episode(&mut self, episode_id: &str, now: f64) {
-        self.diag(&format!(
-            "episode tap {episode_id} viewing={:?}",
-            self.details.as_ref().and_then(|d| d.viewing_episode.as_deref())
-        ));
+        self.diag(&format!("episode tap {episode_id}"));
         let again = self.details.as_ref().is_some_and(|d| {
-            d.viewing_episode.as_deref() == Some(episode_id)
-                && d.last_tap
-                    .as_ref()
-                    .is_some_and(|(id, at)| id == episode_id && now - *at <= 0.35)
+            d.last_tap
+                .as_ref()
+                .is_some_and(|(id, at)| id == episode_id && now - *at < 0.35)
         });
-        if again {
-            if let Some(d) = &mut self.details {
-                d.last_tap = None;
-            }
-            self.play_episode(episode_id);
-            return;
-        }
         if let Some(d) = &mut self.details {
             d.target_id = Some(episode_id.to_owned());
-            d.viewing_episode = Some(episode_id.to_owned());
-            d.last_tap = Some((episode_id.to_owned(), now));
-            d.page_fresh_down = false;
+            d.last_tap = if again { None } else { Some((episode_id.to_owned(), now)) };
+        }
+        if again {
+            self.play_episode(episode_id);
         }
     }
 
-    /// A pointer-down landed on the episode page (its `on_any_press`
-    /// observer): the next press on the page may be the genuine
-    /// second tap of a double-click (P0 windowed fix — see
-    /// `DetailsState::page_fresh_down`).
-    pub(crate) fn note_episode_page_down(&mut self) {
+    /// Right-click on an episode row: it becomes the panel target
+    /// before its menu opens (Dart `_episodeMenu`, details_panel.dart:151-155).
+    pub(crate) fn target_episode(&mut self, episode_id: &str) {
         if let Some(d) = &mut self.details {
-            d.page_fresh_down = true;
+            d.target_id = Some(episode_id.to_owned());
         }
     }
 
-    /// The episode page root's press: the double-click transplant's
-    /// second tap. Ignored when no fresh pointer-down preceded it
-    /// (the same physical click whose down opened the page — the
-    /// native press path fires down on the row, then up here).
-    pub(crate) fn tap_episode_page(&mut self, episode_id: &str, now: f64) {
-        let fresh = self.details.as_ref().is_some_and(|d| d.page_fresh_down);
-        if !fresh {
-            self.diag("episode page press ignored (no fresh down; same-click release)");
-            return;
-        }
-        if let Some(d) = &mut self.details {
-            d.page_fresh_down = false;
-        }
-        self.tap_episode(episode_id, now);
-    }
-
-    /// The episode the panel's page shows, if any (list, next-up,
-    /// else the opened item itself).
-    pub(crate) fn viewing_episode_item(&self) -> Option<JellyfinItem> {
-        let d = self.details.as_ref()?;
-        let id = d.viewing_episode.as_deref()?;
-        d.episodes
-            .iter()
-            .find(|e| e.id == id)
-            .cloned()
-            .or_else(|| (d.item.id == id).then(|| d.item.clone()))
-            .or_else(|| d.next.as_ref().filter(|n| n.id == id).cloned())
-    }
-
-    /// Back from the episode page to the series list (the page's
-    /// Back button and Esc). True when a page was showing.
-    pub(crate) fn back_to_series_list(&mut self) -> bool {
-        match self.details.as_mut() {
-            Some(d) if d.viewing_episode.is_some() => {
-                d.viewing_episode = None;
-                d.last_tap = None;
-                d.page_fresh_down = false;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// The episode Play puts up (series): picked target, else
-    /// next-up, else first unwatched, else first (details_panel).
+    /// The episode Play puts up (Dart details_panel `_body` target
+    /// choice, :210-236): picked target, else the opened episode, else
+    /// next-up, else first unwatched, else first.
     pub(crate) fn details_target(&self) -> Option<JellyfinItem> {
         let d = self.details.as_ref()?;
-        if d.item.kind() == ItemKind::Series {
+        let find = |id: &str| -> Option<JellyfinItem> {
+            d.episodes.iter().find(|e| e.id == id).cloned()
+                .or_else(|| (d.item.id == id).then(|| d.item.clone()))
+                .or_else(|| d.next.as_ref().filter(|n| n.id == id).cloned())
+        };
+        if d.series.is_some() {
             if let Some(tid) = &d.target_id {
-                if let Some(e) = d.episodes.iter().find(|e| &e.id == tid) {
-                    return Some(e.clone());
+                if let Some(e) = find(tid) {
+                    return Some(e);
+                }
+            }
+            if d.item.kind() == ItemKind::Episode {
+                if let Some(e) = find(&d.item.id) {
+                    return Some(e);
                 }
             }
             if let Some(next) = &d.next {
-                if let Some(e) = d.episodes.iter().find(|e| e.id == next.id) {
-                    return Some(e.clone());
+                if let Some(e) = find(&next.id) {
+                    return Some(e);
                 }
                 return Some(next.clone());
             }
-            d.episodes.iter().find(|e| !e.user_data.played).cloned().or_else(|| d.episodes.first().cloned())
-        } else if d.item.kind() == ItemKind::Episode {
+            return d
+                .episodes
+                .iter()
+                .find(|e| !e.user_data.played)
+                .cloned()
+                .or_else(|| d.episodes.first().cloned());
+        }
+        if d.item.kind() == ItemKind::Episode {
             if let Some(tid) = &d.target_id {
-                if let Some(e) = d.episodes.iter().find(|e| &e.id == tid) {
-                    return Some(e.clone());
+                if let Some(e) = find(tid) {
+                    return Some(e);
                 }
             }
+            return Some(d.item.clone());
+        }
+        is_playable(&d.item).then(|| d.item.clone())
+    }
+
+    /// The item whose actions the panel shows (Dart `subject`,
+    /// details_panel.dart:268-274): a series' own (show-wide marks),
+    /// an opened episode's targeted episode, else the item itself.
+    pub(crate) fn details_subject(&self) -> Option<JellyfinItem> {
+        let d = self.details.as_ref()?;
+        match d.item.kind() {
+            ItemKind::Series => Some(d.series.clone().unwrap_or_else(|| d.item.clone())),
+            ItemKind::Episode => Some(self.details_target().unwrap_or_else(|| d.item.clone())),
+            _ => Some(d.item.clone()),
+        }
+    }
+
+    /// The item the panel shows (Dart `shown = d.series ?? d.item`).
+    pub(crate) fn details_shown(&self) -> Option<&JellyfinItem> {
+        let d = self.details.as_ref()?;
+        Some(d.series.as_ref().unwrap_or(&d.item))
+    }
+
+    /// The item Play / Add to queue act on (Dart `to = playable ?? subject`),
+    /// target episode for a series panel, item for a movie.
+    pub(crate) fn details_action_target(&self) -> Option<JellyfinItem> {
+        let d = self.details.as_ref()?;
+        if d.series.is_some() {
+            self.details_target()
+        } else if is_playable(&d.item) {
             Some(d.item.clone())
         } else {
-            is_playable(&d.item).then(|| d.item.clone())
+            self.details_subject()
         }
     }
 
@@ -1442,11 +1417,18 @@ impl State {
     }
 
     pub(crate) fn play_episode(&mut self, episode_id: &str) {
-        let Some(item) = self
-            .details
-            .as_ref()
-            .and_then(|d| d.episodes.iter().find(|e| e.id == episode_id).cloned())
-        else {
+        let Some(item) = self.details.as_ref().and_then(|d| {
+            d.episodes.iter().find(|e| e.id == episode_id).cloned().or_else(|| {
+                (d.item.id == episode_id || d.next.as_ref().is_some_and(|n| n.id == episode_id))
+                    .then(|| {
+                        if d.item.id == episode_id {
+                            d.item.clone()
+                        } else {
+                            d.next.clone().unwrap()
+                        }
+                    })
+            })
+        }) else {
             return;
         };
         self.play_item_ref(&item);
@@ -1480,29 +1462,47 @@ impl State {
         self.details = None;
     }
 
-    /// Mark played/unplayed on the panel subject (a show's marks
-    /// are the whole show's; an episode's its own — details_panel).
-    /// Applied locally at once (Dart `marked`), reported off-thread.
+    /// Mark played/unplayed on the panel subject (Dart `subject`: a
+    /// show's marks are the whole show's, an opened episode's its
+    /// own — details_panel.dart:268-274). Applied locally at once
+    /// (Dart `marked`), reported off-thread; cached lists invalidate.
     pub(crate) fn mark_details(&mut self, played: bool) {
-        let Some(subject_id) = self.details.as_ref().map(|d| {
-            if let Some(ep) = &d.viewing_episode {
-                // The episode page marks the episode itself.
-                ep.clone()
-            } else if d.item.kind() == ItemKind::Series {
-                d.item.id.clone()
-            } else if d.item.kind() == ItemKind::Episode {
-                d.target_id.clone().unwrap_or_else(|| d.item.id.clone())
-            } else {
-                d.item.id.clone()
-            }
-        }) else {
-            return;
-        };
+        let Some(subject) = self.details_subject() else { return };
+        let subject_id = subject.id.clone();
         let server_id = self.details.as_ref().map(|d| d.server_id.clone()).unwrap_or_default();
         if let Some(service) = &self.jellyfin_service {
             service.invalidate_cache(&server_id);
         }
-        self.apply_played_local(&subject_id, &JfUserData { played, ..Default::default() });
+        let data = JfUserData { played, play_count: if played { 1 } else { 0 }, ..subject.user_data.clone() };
+        self.apply_played_local(&subject_id, &data);
+        // A show's mark covers its seasons/episodes locally too (Dart
+        // `marked` applies item/season/series ids; lists reload after).
+        if let Some(d) = &mut self.details {
+            if d.item.kind() == ItemKind::Series || d.series.as_ref().is_some_and(|s| s.id == subject_id) {
+                for season in &mut d.seasons {
+                    season.user_data.played = played;
+                    season.user_data.unplayed_item_count = if played { Some(0) } else { season.user_data.unplayed_item_count };
+                }
+                for ep in &mut d.episodes {
+                    if ep.series_id.as_deref() == Some(subject_id.as_str()) || d.item.kind() == ItemKind::Series {
+                        ep.user_data.played = played;
+                        ep.user_data.play_count = if played { ep.user_data.play_count.max(1) } else { 0 };
+                        ep.user_data.playback_position_ticks = 0;
+                    }
+                }
+                if let Some(series) = &mut d.series {
+                    if series.id == subject_id {
+                        series.user_data.played = played;
+                        series.user_data.unplayed_item_count = if played { Some(0) } else { None };
+                        series.user_data.play_count = if played { 1 } else { 0 };
+                    }
+                }
+                if d.item.kind() == ItemKind::Series && d.item.id == subject_id {
+                    d.item.user_data.played = played;
+                    d.item.user_data.unplayed_item_count = if played { Some(0) } else { None };
+                }
+            }
+        }
         self.jf_marks.push((subject_id.clone(), played));
         if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(&server_id)) {
             service.start_mark(snap, &subject_id, played);
@@ -2285,14 +2285,7 @@ impl State {
     /// resume point (item_actions.dart `inContinue`): the Remove
     /// from Continue button's visibility rule.
     pub(crate) fn details_in_continue(&self) -> bool {
-        let Some(d) = &self.details else { return false };
-        let subject = if d.item.kind() == ItemKind::Series {
-            d.item.clone()
-        } else if d.item.kind() == ItemKind::Episode {
-            self.details_target().unwrap_or_else(|| d.item.clone())
-        } else {
-            d.item.clone()
-        };
+        let Some(subject) = self.details_subject() else { return false };
         if is_playable(&subject) && subject.user_data.is_resumable() {
             return true;
         }
@@ -2310,13 +2303,7 @@ impl State {
     /// `client.clear_resume_position`).
     pub(crate) fn remove_from_continue_details(&mut self) {
         let Some(d) = &self.details else { return };
-        let subject = if d.item.kind() == ItemKind::Series {
-            d.item.clone()
-        } else if d.item.kind() == ItemKind::Episode {
-            self.details_target().unwrap_or_else(|| d.item.clone())
-        } else {
-            d.item.clone()
-        };
+        let Some(subject) = self.details_subject() else { return };
         let server_id = d.server_id.clone();
         let key = continue_key(&subject);
         let now_ms = crate::sync::now_ms();
@@ -2369,9 +2356,13 @@ impl State {
 
 /// Dart's season choice (details_panel.dart:213-217): the target's
 /// season, else the first unwatched season, else the first.
-fn pick_season(seasons: &[JellyfinItem], next: Option<&JellyfinItem>) -> Option<String> {
-    if let Some(next) = next {
-        if let Some(season_id) = &next.season_id {
+fn pick_season(
+    seasons: &[JellyfinItem],
+    next: Option<&JellyfinItem>,
+    preferred: Option<&JellyfinItem>,
+) -> Option<String> {
+    for candidate in preferred.into_iter().chain(next.into_iter()) {
+        if let Some(season_id) = &candidate.season_id {
             if seasons.iter().any(|s| &s.id == season_id) {
                 return Some(season_id.clone());
             }
