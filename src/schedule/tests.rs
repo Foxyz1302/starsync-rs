@@ -1,125 +1,2090 @@
 use super::*;
-use crate::jellyfin::{AccountSnap, AccountsStore};
-use chrono::Local;
+use super::anilist::Airing;
+use super::animeflow::{self, FlowErrorCode, FlowScope, RATE_LIMIT_RETRIES};
+use super::data::{Entry, Snapshot, StatusKind, match_schedule, untracked_entry};
+use super::jellyfin_match::{
+    self, JellyfinEpisodeRef, JellyfinSeriesInfo, confirm_on_jellyfin,
+};
+use super::store;
+use crate::jellyfin::AccountsStore;
+use chrono::{DateTime, Days, Local, TimeZone, Utc};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
 
-fn row(ep: i64) -> Value {
-    json!({"airingAt":Local::now().timestamp()-100,"episode":ep,"media":{"id":7,"title":{"romaji":"Series"},"popularity":4000}})
+// ------------------------------------------------------------- fake server
+
+#[derive(Clone, Debug)]
+struct SeenReq {
+    method: String,
+    target: String,
+    path: String,
+    query: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
+    body: String,
 }
 
-#[test]
-fn split_numbering_takes_priority_and_library_offsets_do_not_guess() {
-    let mut entries: Vec<_> = (1..=3).map(|n| Entry::parse(&row(n)).unwrap()).collect();
-    let rows = [
-        json!({"anilist_id":3,"episode_anilist_id":7,"anilist_episode":1,"episode":13,"season":2,"status":"available","jellyfin_series_id":"abc"}),
-        json!({"anilist_id":7,"episode":2,"season":2,"status":"failed"}),
-        json!({"anilist_id":7,"anilist_episode":3,"series_id":9,"season":2,"episode":15,"status":"unmonitored"}),
-    ];
-    let lookup = data::match_rows(&mut entries, &rows, &[]);
-    assert_eq!(lookup["abc"], [(0, 2, 13)]);
-    assert_eq!(entries[1].status, None);
-    assert_eq!(entries[2].request, Some([9, 2, 15]));
-    let library =
-        json!({"jellyfin_series_id":"abc","anilist_map":[{"season":4,"offset":12,"anilist_id":7}]});
-    let mut entries = [Entry::parse(&row(1)).unwrap()];
-    assert_eq!(
-        data::match_rows(&mut entries, &[], &[library])["abc"],
-        [(0, 4, 13)]
-    );
+impl SeenReq {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+    fn query_param(&self, name: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
 }
 
-#[test]
-fn late_night_broadcast_matches_previous_japan_day() {
-    let mut r = row(1);
-    r["airingAt"] = json!(
-        chrono::DateTime::parse_from_rfc3339("2026-10-10T01:30:00+09:00")
-            .unwrap()
-            .timestamp()
-    );
-    let mut entries = [Entry::parse(&r).unwrap()];
-    data::match_rows(
-        &mut entries,
-        &[
-            json!({"anilist_id":7,"episode":21,"season":1,"air_date":"2026-10-09","status":"downloading","progress":0.5}),
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+fn reply_json(status: u16, body: Value) -> Reply {
+    Reply {
+        status,
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: body.to_string(),
+    }
+}
+
+fn reply_json_etag(status: u16, body: Value, etag: &str) -> Reply {
+    Reply {
+        status,
+        headers: vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("ETag".into(), etag.into()),
         ],
-        &[],
-    );
-    assert_eq!(entries[0].status.as_deref(), Some("Downloading 50%"));
+        body: body.to_string(),
+    }
 }
 
-#[test]
-fn schedule_pagination_filters_cache_and_failure() {
-    let dir = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        let mut excluded = row(8);
-        excluded["media"]["isAdult"] = json!(true);
-        for (page, rows) in [(1, vec![row(1), excluded]), (2, vec![row(1), row(2)])] {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut r = BufReader::new(&socket);
-            let mut len = 0;
-            for line in (&mut r).lines() {
-                let line = line.unwrap().to_lowercase();
-                if line.is_empty() {
+fn reply_empty(status: u16) -> Reply {
+    Reply {
+        status,
+        headers: Vec::new(),
+        body: String::new(),
+    }
+}
+
+type Handler = Arc<dyn Fn(&SeenReq) -> Reply + Send + Sync>;
+
+struct FakeServer {
+    url: String,
+    addr: SocketAddr,
+    seen: Arc<std::sync::Mutex<Vec<SeenReq>>>,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl FakeServer {
+    fn start(handler: impl Fn(&SeenReq) -> Reply + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen2 = Arc::clone(&seen);
+        let stop2 = Arc::clone(&stop);
+        let handler: Handler = Arc::new(handler);
+        let join = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop2.load(Ordering::SeqCst) {
                     break;
                 }
-                assert!(!line.contains("x-emby-token"));
-                if let Some(n) = line.strip_prefix("content-length: ") {
-                    len = n.parse().unwrap();
+                let Ok(stream) = stream else { continue };
+                handle_conn(stream, &handler, &seen2);
+                if stop2.load(Ordering::SeqCst) {
+                    break;
                 }
             }
-            let mut body = vec![0; len];
-            r.read_exact(&mut body).unwrap();
-            assert_eq!(
-                serde_json::from_slice::<Value>(&body).unwrap()["variables"]["page"],
-                page
-            );
-            let answer=json!({"data":{"Page":{"pageInfo":{"hasNextPage":page==1},"airingSchedules":rows}}}).to_string();
-            write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                answer.len(),
-                answer
-            )
-            .unwrap();
+        });
+        Self {
+            url,
+            addr,
+            seen,
+            stop,
+            join: Some(join),
         }
+    }
+
+    fn seen(&self) -> Vec<SeenReq> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Drop for FakeServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn handle_conn(
+    stream: TcpStream,
+    handler: &Handler,
+    seen: &Arc<std::sync::Mutex<Vec<SeenReq>>>,
+) {
+    let mut reader = BufReader::new(&stream);
+    let mut first = String::new();
+    if reader.read_line(&mut first).unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = first.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let method = parts[0].to_owned();
+    let target = parts[1].to_owned();
+    let mut len = 0usize;
+    let mut headers = Vec::new();
+    for line in (&mut reader).lines() {
+        let line = line.unwrap_or_default();
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim().to_ascii_lowercase();
+            let v = v.trim().to_owned();
+            if k == "content-length" {
+                len = v.parse().unwrap_or(0);
+            }
+            headers.push((k, v));
+        }
+    }
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        let _ = reader.read_exact(&mut body);
+    }
+    let parsed = url::Url::parse(&format!("http://localhost{target}")).ok();
+    let path = parsed
+        .as_ref()
+        .map(|u| u.path().to_owned())
+        .unwrap_or_else(|| target.clone());
+    let query: Vec<(String, String)> = parsed
+        .as_ref()
+        .map(|u| {
+            u.query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let req = SeenReq {
+        method,
+        target,
+        path,
+        query,
+        headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    };
+    seen.lock().unwrap().push(req.clone());
+    let reply = handler(&req);
+    let mut out = stream;
+    let mut head = format!(
+        "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n",
+        reply.status,
+        reply.body.len()
+    );
+    for (k, v) in reply.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = out.write_all(head.as_bytes());
+    let _ = out.write_all(reply.body.as_bytes());
+    let _ = out.flush();
+}
+
+fn account(server_id: &str, url: &str, token: &str, user_id: &str) -> AccountInfo {
+    AccountInfo {
+        server_id: server_id.into(),
+        server_name: server_id.into(),
+        urls: vec![url.into()],
+        user_id: user_id.into(),
+        user_name: "n".into(),
+        token: token.into(),
+        expired: false,
+        client_info: AccountsStore::ephemeral().client_info(),
+    }
+}
+
+// ------------------------------------------------------------- time helpers
+
+fn local_time(y: i32, m: u32, d: u32, h: u32, min: u32) -> chrono::DateTime<Utc> {
+    Local
+        .with_ymd_and_hms(y, m, d, h, min, 0)
+        .single()
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+fn airing(id: i64, ep: i64, at: chrono::DateTime<Utc>) -> Airing {
+    Airing {
+        anilist_id: id,
+        title: format!("Show {id}"),
+        title_romaji: format!("Show {id}"),
+        title_native: String::new(),
+        synonyms: Vec::new(),
+        id_mal: None,
+        episode: ep,
+        time: at,
+        cover: None,
+        banner: None,
+        color: None,
+        popularity: 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn item(
+    anilist_id: Option<i64>,
+    ep: i64,
+    status: animeflow::EpisodeStatus,
+    season: i64,
+    absolute: Option<i64>,
+    air: Option<chrono::DateTime<Utc>>,
+    series_id: i64,
+    progress: Option<f64>,
+    reason: Option<&str>,
+) -> animeflow::ScheduleItem {
+    animeflow::ScheduleItem {
+        episode: animeflow::Episode {
+            season,
+            episode: ep,
+            absolute,
+            title: None,
+            air_date: air.map(|t| t.with_timezone(&Local)),
+            anilist_id,
+            anilist_episode: None,
+            status,
+            progress,
+            reason: reason.map(str::to_owned),
+            last_searched_at: None,
+        },
+        series_id,
+        title: "Show".into(),
+        anidb_id: None,
+        tvdb_id: None,
+        jellyfin_series_id: Some(format!("jf{series_id}")),
+    }
+}
+
+// ------------------------------------------------------------- animeflow client tests
+
+#[test]
+fn flow_me_token_header_scopes_cached_for_a_minute() {
+    let server = FakeServer::start(|req| {
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.path, "/api/app/v1/me");
+        reply_json(
+            200,
+            json!({"user_id": "u1", "name": "Foxyz", "scopes": ["view", "request", "bogus"]}),
+        )
     });
-    let start = data::window(Local::now().date_naive());
-    let load = |force| data::load(start, dir.path(), &endpoint, None, force).unwrap();
-    assert_eq!(load(false).entries.len(), 2);
-    server.join().unwrap();
-    assert!(load(false).notice.is_none());
-    let stale = load(true);
-    assert!(stale.notice.is_some());
-    assert_eq!(stale.entries.len(), 2);
-    let mut board = Board::default();
-    assert!(!board.visible(&stale.entries[0]));
-    board.niche = true;
-    assert!(board.visible(&stale.entries[0]));
-    board.filter = Filter::Jellyfin;
-    assert!(!board.visible(&stale.entries[0]));
-    board.filter = Filter::All;
-    assert!(board.visible(&stale.entries[0]));
-    assert_eq!(board.start, data::window(Local::now().date_naive()));
-    assert_eq!(start, board.start);
+    let now = Arc::new(std::sync::Mutex::new(1000.0f64));
+    let now2 = Arc::clone(&now);
+    let delays = Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+    let delays2 = Arc::clone(&delays);
+    let cache = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let c = FlowClient::with_token(format!("{}/api/app/v1", server.url), "test-token", cache)
+        .with_clock(
+            Arc::new(move || *now2.lock().unwrap()),
+            Arc::new(move |d| delays2.lock().unwrap().push(d)),
+        );
+    let me = c.me(false).unwrap();
+    let seen = server.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].header("x-emby-token"), Some("test-token"));
+    assert!(seen[0].header("user-agent").unwrap().starts_with("Starsync/"));
+    assert_eq!(me.user_id, "u1");
+    assert_eq!(me.name, "Foxyz");
+    assert_eq!(me.scopes, vec!["view", "request"]);
+    assert!(!me.can_manage());
+    c.me(false).unwrap();
+    assert_eq!(server.seen().len(), 1);
+    *now.lock().unwrap() += 61.0;
+    c.me(false).unwrap();
+    assert_eq!(server.seen().len(), 2);
 }
 
 #[test]
-fn visible_columns_tracks_board_scroll_and_overscan() {
-    // 4 visible columns at 1280 wide with no scroll, plus one overscan
-    // on each side.
-    let range = super::visible_columns([0.0, 0.0, 1280.0, 600.0], 28);
-    assert!(range.start == 0 && range.end >= 5 && range.end <= 6, "{range:?}");
-    // Today's column (index 10) jumped into view.
-    let x = 10.0 * COLUMN_PITCH;
-    let range = super::visible_columns([x, 0.0, 1280.0, 600.0], 28);
-    assert!(range.start <= 10 && range.end >= 15, "{range:?}");
-    // Unknown viewport before first layout fetches nothing.
-    assert_eq!(super::visible_columns([0.0; 4], 28), 0..0);
+fn flow_schedule_query_etag_304_returns_cached_body() {
+    let etag_hits = Arc::new(AtomicUsize::new(0));
+    let hits2 = Arc::clone(&etag_hits);
+    let server = FakeServer::start(move |req| {
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.path, "/api/app/v1/schedule");
+        if req.header("if-none-match") == Some("W/\"s1\"") {
+            hits2.fetch_add(1, Ordering::SeqCst);
+            return reply_empty(304);
+        }
+        reply_json_etag(
+            200,
+            json!({
+                "from": req.query_param("from"),
+                "to": req.query_param("to"),
+                "items": [{
+                    "season": 2, "episode": 3, "absolute": 15, "episode_title": "Three",
+                    "air_date": "2026-10-08T19:36:32Z", "anilist_id": 222,
+                    "status": "downloading", "progress": 0.5,
+                    "series_id": 7, "title": "Show", "anidb_id": 70, "tvdb_id": 700,
+                    "jellyfin_series_id": "jf7",
+                }],
+            }),
+            "W/\"s1\"",
+        )
+    });
+    let cache = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let c = FlowClient::with_token(format!("{}/api/app/v1", server.url), "t", cache);
+    let from = Utc.with_ymd_and_hms(2026, 9, 28, 0, 0, 0).unwrap();
+    let to = Utc.with_ymd_and_hms(2026, 10, 26, 0, 0, 0).unwrap();
+    let w = c.schedule(from, to).unwrap();
+    let seen = server.seen();
+    assert_eq!(seen[0].query_param("from"), Some("2026-09-28T00:00:00Z"));
+    assert_eq!(seen[0].query_param("to"), Some("2026-10-26T00:00:00Z"));
+    assert_eq!(w.from, Some(from.with_timezone(&Local)));
+    let it = &w.items[0];
+    assert_eq!(it.series_id, 7);
+    assert_eq!(it.title, "Show");
+    assert_eq!(it.anidb_id, Some(70));
+    assert_eq!(it.tvdb_id, Some(700));
+    assert_eq!(it.jellyfin_series_id.as_deref(), Some("jf7"));
+    let e = &it.episode;
+    assert_eq!((e.season, e.episode, e.absolute), (2, 3, Some(15)));
+    assert_eq!(e.title.as_deref(), Some("Three"));
+    assert_eq!(e.anilist_id, Some(222));
+    assert_eq!(
+        e.air_date.map(|d| d.with_timezone(&Utc)),
+        Some(Utc.with_ymd_and_hms(2026, 10, 8, 19, 36, 32).unwrap())
+    );
+    assert_eq!(e.status, animeflow::EpisodeStatus::Downloading);
+    assert_eq!(e.progress, Some(0.5));
+    let again = c.schedule(from, to).unwrap();
+    assert_eq!(etag_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(again.items[0].episode.anilist_id, Some(222));
 }
+
+#[test]
+fn flow_schedule_range_checked_locally() {
+    let server = FakeServer::start(|_| reply_json(200, json!({"items": []})));
+    let cache = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let c = FlowClient::with_token(format!("{}/api/app/v1", server.url), "t", cache);
+    let from = Utc.with_ymd_and_hms(2026, 10, 1, 0, 0, 0).unwrap();
+    let err = c.schedule(from, from).unwrap_err();
+    assert_eq!(err.code, FlowErrorCode::InvalidRange);
+    let err = c
+        .schedule(from, from + chrono::Duration::days(46))
+        .unwrap_err();
+    assert_eq!(err.code, FlowErrorCode::InvalidRange);
+    assert!(server.seen().is_empty());
+}
+
+#[test]
+fn flow_series_and_series_detail() {
+    let server = FakeServer::start(|req| match req.path.as_str() {
+        "/api/app/v1/series" => reply_json_etag(
+            200,
+            json!({"items": [{
+                "series_id": 7, "title": "Show", "anidb_id": 70, "tvdb_id": 700,
+                "anilist_id": 111, "jellyfin_series_id": "jf7", "state": "released",
+                "monitored": true, "episodes_total": 24, "episodes_available": 20,
+                "next_air_date": null,
+            }]}),
+            "W/\"a\"",
+        ),
+        "/api/app/v1/series/7" => reply_json_etag(
+            200,
+            json!({
+                "series_id": 7, "title": "Show", "jellyfin_series_id": "jf7",
+                "episodes": [
+                    {"season": 0, "episode": 1, "status": "available"},
+                    {"season": 1, "episode": 1, "status": "failed", "reason": "No release"},
+                ],
+            }),
+            "W/\"b\"",
+        ),
+        _ => reply_json(404, json!({"code": "not_found", "detail": "Not found"})),
+    });
+    let cache = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let c = FlowClient::with_token(format!("{}/api/app/v1", server.url), "t", cache);
+    let s = c.series().unwrap().into_iter().next().unwrap();
+    assert_eq!(s.series_id, 7);
+    assert_eq!(s.anilist_id, Some(111));
+    assert_eq!(s.state, animeflow::SeriesState::Released);
+    assert!(s.monitored);
+    assert_eq!((s.episodes_total, s.episodes_available), (24, 20));
+    assert_eq!(s.next_air_date, None);
+    let d = c.series_detail(7).unwrap();
+    assert_eq!(d.episodes.len(), 2);
+    assert_eq!(d.episodes[0].season, 0);
+    assert_eq!(d.episodes[1].status, animeflow::EpisodeStatus::Failed);
+    assert_eq!(d.episodes[1].reason.as_deref(), Some("No release"));
+}
+
+#[test]
+fn flow_search_and_three_request_bodies() {
+    let server = FakeServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/app/v1/search") => reply_json(
+            200,
+            json!({"items": [
+                {"anidb_id": 70, "title": "Show", "anilist_id": 111, "series_id": 7},
+                {"anidb_id": 71, "title": "Other"},
+            ]}),
+        ),
+        ("POST", "/api/app/v1/requests") => {
+            let mut body: Value = serde_json::from_str(&req.body).unwrap();
+            let map = body.as_object_mut().unwrap();
+            map.insert("id".into(), json!(9));
+            map.insert("kind".into(), json!("season"));
+            map.insert("status".into(), json!("searching"));
+            reply_json(202, body)
+        }
+        _ => reply_json(404, json!({"code": "not_found"})),
+    });
+    let cache = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let c = FlowClient::with_token(format!("{}/api/app/v1", server.url), "t", cache);
+    let hits = c.search("show").unwrap();
+    let seen = server.seen();
+    assert_eq!(seen[0].query_param("q"), Some("show"));
+    assert_eq!(
+        hits.iter()
+            .map(|h| (h.anidb_id, h.title.as_str(), h.anilist_id, h.series_id))
+            .collect::<Vec<_>>(),
+        vec![
+            (70, "Show", Some(111), Some(7)),
+            (71, "Other", None, None)
+        ]
+    );
+    let r = c.request_series(70).unwrap();
+    assert_eq!(r.id, 9);
+    assert_eq!(r.status, "searching");
+    c.request_season(7, 2).unwrap();
+    c.request_episode(7, 2, 3).unwrap();
+    let seen = server.seen();
+    let bodies: Vec<Value> = seen[1..]
+        .iter()
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            json!({"anidb_id": 70}),
+            json!({"series_id": 7, "season": 2}),
+            json!({"series_id": 7, "season": 2, "episode": 3}),
+        ]
+    );
+    assert_eq!(
+        seen.last().unwrap().header("content-type"),
+        Some("application/json")
+    );
+}
+
+#[test]
+fn flow_requests_own_all_approve_reject() {
+    let server = FakeServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/app/v1/requests") => {
+            let mut item = json!({
+                "id": 9, "kind": "season", "title": "Show S2", "series_id": 7,
+                "season": 2, "status": "searching",
+                "created_at": "2026-10-01T10:00:00Z",
+                "updated_at": "2026-10-02T10:00:00Z",
+            });
+            if req.query_param("scope") == Some("all") {
+                item["user_id"] = json!("u2");
+                item["user_name"] = json!("Bob");
+            }
+            reply_json(200, json!({"items": [item]}))
+        }
+        ("POST", "/api/app/v1/requests/9/approve") => reply_json(
+            200,
+            json!({"id": 9, "kind": "season", "status": "approved", "title": "Show S2"}),
+        ),
+        ("POST", "/api/app/v1/requests/9/reject") => reply_empty(204),
+        _ => reply_json(404, json!({"code": "not_found"})),
+    });
+    let cache = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let c = FlowClient::with_token(format!("{}/api/app/v1", server.url), "t", cache);
+    let own = c.requests(false).unwrap();
+    assert_eq!(own.len(), 1);
+    let r = &own[0];
+    assert_eq!(r.kind, "season");
+    assert_eq!(
+        (r.series_id, r.season, r.episode, r.user_name.clone()),
+        (Some(7), Some(2), None, None)
+    );
+    assert_eq!(
+        r.created_at.map(|t| t.with_timezone(&Utc)),
+        Some(Utc.with_ymd_and_hms(2026, 10, 1, 10, 0, 0).unwrap())
+    );
+    let all = c.requests(true).unwrap();
+    assert_eq!(all[0].user_name.as_deref(), Some("Bob"));
+    let approved = c.approve(9).unwrap().unwrap();
+    assert_eq!(approved.status, "approved");
+    assert!(c.reject(9, Some("nope")).unwrap().is_none());
+    let seen = server.seen();
+    assert_eq!(
+        serde_json::from_str::<Value>(&seen.last().unwrap().body).unwrap(),
+        json!({"reason": "nope"})
+    );
+    c.reject(9, None).unwrap();
+    let seen = server.seen();
+    assert_eq!(
+        serde_json::from_str::<Value>(&seen.last().unwrap().body).unwrap(),
+        json!({})
+    );
+}
+
+#[test]
+fn flow_users_and_set_scopes() {
+    let server = FakeServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/app/v1/users") => reply_json(
+            200,
+            json!({"items": [{
+                "user_id": "u2", "name": "Bob", "scopes": ["view"],
+                "revoked": true, "last_seen_at": "2026-10-07T08:00:00Z",
+            }]}),
+        ),
+        ("PUT", "/api/app/v1/users/u2/scopes") => reply_empty(204),
+        _ => reply_json(404, json!({"code": "not_found"})),
+    });
+    let cache = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let c = FlowClient::with_token(format!("{}/api/app/v1", server.url), "t", cache);
+    let u = c.users().unwrap().into_iter().next().unwrap();
+    assert_eq!(
+        (u.user_id.as_str(), u.name.as_str(), u.revoked),
+        ("u2", "Bob", true)
+    );
+    assert_eq!(u.scopes, vec!["view"]);
+    assert_eq!(
+        u.last_seen_at.map(|t| t.with_timezone(&Utc)),
+        Some(Utc.with_ymd_and_hms(2026, 10, 7, 8, 0, 0).unwrap())
+    );
+    c.set_scopes("u2", &[FlowScope::Request, FlowScope::View], Some(false))
+        .unwrap();
+    let seen = server.seen();
+    assert_eq!(
+        serde_json::from_str::<Value>(&seen.last().unwrap().body).unwrap(),
+        json!({"scopes": ["view", "request"], "revoked": false})
+    );
+}
+
+#[test]
+fn flow_error_codes_map_to_typed_errors() {
+    let next = Arc::new(std::sync::Mutex::new(json!({})));
+    let next2 = Arc::clone(&next);
+    let status = Arc::new(AtomicUsize::new(200));
+    let status2 = Arc::clone(&status);
+    let server = FakeServer::start(move |_| {
+        let body = next2.lock().unwrap().clone();
+        reply_json(status2.load(Ordering::SeqCst) as u16, body)
+    });
+    let cache = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let c = FlowClient::with_token(format!("{}/api/app/v1", server.url), "t", cache);
+    let cases: Vec<(&str, u16, FlowErrorCode)> = vec![
+        ("missing_token", 401, FlowErrorCode::MissingToken),
+        ("bad_token", 401, FlowErrorCode::BadToken),
+        ("revoked", 403, FlowErrorCode::Revoked),
+        ("missing_scope", 403, FlowErrorCode::MissingScope),
+        ("own_account", 403, FlowErrorCode::OwnAccount),
+        ("jellyfin_unreachable", 503, FlowErrorCode::JellyfinUnreachable),
+        ("search_unavailable", 503, FlowErrorCode::SearchUnavailable),
+        ("invalid_request", 400, FlowErrorCode::InvalidRequest),
+        ("invalid_time", 400, FlowErrorCode::InvalidTime),
+        ("invalid_range", 400, FlowErrorCode::InvalidRange),
+        ("not_found", 404, FlowErrorCode::NotFound),
+        ("series_not_found", 404, FlowErrorCode::SeriesNotFound),
+        ("episode_not_found", 404, FlowErrorCode::EpisodeNotFound),
+        ("request_not_found", 404, FlowErrorCode::RequestNotFound),
+        ("user_not_found", 404, FlowErrorCode::UserNotFound),
+        ("already_tracked", 409, FlowErrorCode::AlreadyTracked),
+        ("already_available", 409, FlowErrorCode::AlreadyAvailable),
+        ("already_requested", 409, FlowErrorCode::AlreadyRequested),
+        ("invalid_state", 409, FlowErrorCode::InvalidState),
+        ("something_new", 409, FlowErrorCode::InvalidState),
+    ];
+    for (wire, st, code) in cases {
+        *next.lock().unwrap() = json!({"detail": format!("because {wire}"), "code": wire});
+        status.store(st as usize, Ordering::SeqCst);
+        let err = c.series().unwrap_err();
+        assert_eq!(
+            (err.status_code, err.code, err.detail.as_str()),
+            (st, code, format!("because {wire}").as_str()),
+            "{wire}"
+        );
+    }
+}
+
+#[test]
+fn flow_nginx_html_429_backs_off_then_succeeds_or_gives_up() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let count2 = Arc::clone(&count);
+    let server = FakeServer::start(move |_| {
+        if count2.fetch_add(1, Ordering::SeqCst) < 2 {
+            Reply {
+                status: 429,
+                headers: vec![("Content-Type".into(), "text/html".into())],
+                body: "<html><body><h1>429 Too Many Requests</h1></body></html>".into(),
+            }
+        } else {
+            reply_json(200, json!({"items": []}))
+        }
+    });
+    let delays = Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+    let delays2 = Arc::clone(&delays);
+    let cache = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let c = FlowClient::with_token(format!("{}/api/app/v1", server.url), "t", cache)
+        .with_clock(
+            Arc::new(|| 1000.0),
+            Arc::new(move |d| delays2.lock().unwrap().push(d)),
+        );
+    assert!(c.series().unwrap().is_empty());
+    assert_eq!(
+        *delays.lock().unwrap(),
+        vec![Duration::from_secs(1), Duration::from_secs(2)]
+    );
+    let always = FakeServer::start(|_| Reply {
+        status: 429,
+        headers: vec![("Content-Type".into(), "text/html".into())],
+        body: "<html>429</html>".into(),
+    });
+    delays.lock().unwrap().clear();
+    let cache = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let delays3 = Arc::clone(&delays);
+    let c = FlowClient::with_token(format!("{}/api/app/v1", always.url), "t", cache)
+        .with_clock(
+            Arc::new(|| 1000.0),
+            Arc::new(move |d| delays3.lock().unwrap().push(d)),
+        );
+    let err = c.series().unwrap_err();
+    assert!(err.is_rate_limited());
+    assert_eq!(err.status_code, 429);
+    assert_eq!(delays.lock().unwrap().len(), RATE_LIMIT_RETRIES as usize);
+}
+
+#[test]
+fn flow_missing_token_and_oversized_body_sent_nothing() {
+    let server = FakeServer::start(|_| reply_json(200, json!({"items": []})));
+    let cache = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let c = FlowClient::new(format!("{}/api/app/v1", server.url), Arc::clone(&cache));
+    let err = c.series().unwrap_err();
+    assert_eq!(err.code, FlowErrorCode::MissingToken);
+    let c = FlowClient::with_token(format!("{}/api/app/v1", server.url), "t", cache);
+    let huge = "x".repeat(17000);
+    let err = c.reject(1, Some(&huge)).unwrap_err();
+    assert_eq!(err.code, FlowErrorCode::InvalidRequest);
+    assert!(server.seen().is_empty());
+}
+
+#[test]
+fn flow_unreachable_is_network_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let cache = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let c = FlowClient::with_token(format!("http://{addr}/api/app/v1"), "t", cache);
+    let err = c.me(false).unwrap_err();
+    assert_eq!(err.code, FlowErrorCode::Network);
+}
+
+#[test]
+fn flow_refused_token_tries_next_linked_account_and_keeps_working_one() {
+    let server = FakeServer::start(|req| {
+        if req.path == "/api/app/v1/me" && req.header("x-emby-token") == Some("good") {
+            reply_json(
+                200,
+                json!({"user_id": "u1", "name": "Foxyz", "scopes": ["view"]}),
+            )
+        } else {
+            reply_json(
+                401,
+                json!({"detail": "Invalid token", "code": "invalid_token"}),
+            )
+        }
+    });
+    let now = Arc::new(std::sync::Mutex::new(1000.0f64));
+    let now2 = Arc::clone(&now);
+    let cache = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let c = FlowClient::with_candidates(
+        format!("{}/api/app/v1", server.url),
+        vec!["other-jellyfin".into(), "good".into()],
+        true,
+        cache,
+    )
+    .with_clock(Arc::new(move || *now2.lock().unwrap()), Arc::new(|_| {}));
+    let me = c.me(false).unwrap();
+    assert_eq!(me.name, "Foxyz");
+    assert_eq!(c.current_token().as_deref(), Some("good"));
+    let tokens: Vec<String> = server
+        .seen()
+        .iter()
+        .map(|r| r.header("x-emby-token").unwrap_or("").to_owned())
+        .collect();
+    assert_eq!(tokens, vec!["other-jellyfin", "good"]);
+    *now.lock().unwrap() += 61.0;
+    c.me(false).unwrap();
+    let seen = server.seen();
+    assert_eq!(seen.last().unwrap().header("x-emby-token"), Some("good"));
+}
+
+#[test]
+fn flow_tokens_for_same_domain_first_then_others() {
+    let a = account("a", "https://jelly.example.net", "tok-a", "u");
+    let b = account("b", "https://media.example.org", "tok-b", "u");
+    let accounts = vec![a.clone(), b.clone()];
+    assert_eq!(
+        animeflow::tokens_for(&accounts, "https://anime.example.org/api"),
+        vec!["tok-b", "tok-a"]
+    );
+    assert_eq!(
+        animeflow::tokens_for(&[a.clone()], "https://anime.example.org/api"),
+        vec!["tok-a"]
+    );
+    let base = "https://anime.example.org/api/app/v1";
+    let a2 = account("c", "https://example.org", "tok-c", "u");
+    let a3 = account("d", "https://notexample.org", "tok-d", "u");
+    assert_eq!(animeflow::token_for(&[a3.clone()], base), None);
+    assert_eq!(
+        animeflow::token_for(
+            &[account("e", "https://jf.home.example.org", "tok-e", "u")],
+            base
+        ),
+        Some("tok-e".into())
+    );
+    assert_eq!(
+        animeflow::token_for(&[a2.clone()], "https://anime.example.net/api"),
+        None
+    );
+    assert_eq!(animeflow::token_for(&accounts, ""), None);
+    assert_eq!(
+        animeflow::registrable_domain("anime.example.org"),
+        "example.org"
+    );
+    assert_eq!(
+        animeflow::registrable_domain("a.b.Example.org"),
+        "example.org"
+    );
+    assert_eq!(
+        animeflow::registrable_domain("anime.example.co.uk"),
+        "example.co.uk"
+    );
+    assert_eq!(
+        animeflow::registrable_domain("flow.example.de"),
+        "example.de"
+    );
+    assert_eq!(
+        animeflow::registrable_domain("192.168.1.5"),
+        "192.168.1.5"
+    );
+    assert_eq!(animeflow::registrable_domain("localhost"), "localhost");
+}
+
+#[test]
+fn flow_not_configured_and_base_url_trims_trailing_slashes() {
+    let server = FakeServer::start(|_| {
+        reply_json(
+            200,
+            json!({"user_id": "u1", "name": "Ann", "scopes": ["view"]}),
+        )
+    });
+    let cache = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let c = FlowClient::with_token("", "tok", Arc::clone(&cache));
+    assert!(!c.configured());
+    let err = c.me(false).unwrap_err();
+    assert_eq!(err.code, FlowErrorCode::NotConfigured);
+    assert!(server.seen().is_empty());
+    let c = FlowClient::with_token(format!("{}/api/app/v1/", server.url), "tok", cache);
+    assert_eq!(c.base_url(), format!("{}/api/app/v1", server.url));
+    assert_eq!(c.me(false).unwrap().name, "Ann");
+}
+
+// ------------------------------------------------------------- model tests
+
+#[test]
+fn match_schedule_library_anilist_map_and_confirm() {
+    let now = Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap();
+    let out = match_schedule(
+        vec![
+            airing(172192, 1, Utc.with_ymd_and_hms(2026, 10, 6, 9, 0, 0).unwrap()),
+            airing(172192, 2, Utc.with_ymd_and_hms(2026, 10, 13, 9, 0, 0).unwrap()),
+            airing(999, 1, Utc.with_ymd_and_hms(2026, 10, 6, 9, 0, 0).unwrap()),
+        ],
+        &[],
+        &[],
+        &[animeflow::LibraryItem::parse(&json!({
+            "jellyfin_series_id": "jfR", "name": "Returner",
+            "anilist_ids": {"1": 163142, "2": 172192},
+        }))],
+        &HashMap::new(),
+        true,
+        now,
+    );
+    assert_eq!(
+        out.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![
+            StatusKind::InLibrary,
+            StatusKind::Upcoming,
+            StatusKind::NotTracked
+        ]
+    );
+    assert_eq!(out[0].jellyfin_series_id.as_deref(), Some("jfR"));
+    assert_eq!(out[0].season, Some(2));
+    assert!(!out[0].tracked);
+    assert!(out[1].on_jellyfin());
+    assert!(!out[2].on_jellyfin());
+
+    let item = animeflow::LibraryItem::parse(&json!({
+        "jellyfin_series_id": "jfJ", "name": "JoJo",
+        "anilist_ids": {"6": 190327},
+        "anilist_map": [
+            {"season": 6, "anilist_id": 190327, "first_episode": 1, "offset": 0},
+            {"season": 6, "anilist_id": 210482, "first_episode": 2, "offset": 1},
+        ],
+    }));
+    let out = match_schedule(
+        vec![airing(210482, 3, Utc.with_ymd_and_hms(2026, 10, 6, 9, 0, 0).unwrap())],
+        &[],
+        &[],
+        &[item],
+        &HashMap::new(),
+        true,
+        now,
+    );
+    assert_eq!(out[0].kind, StatusKind::InLibrary);
+    assert_eq!(out[0].jellyfin_series_id.as_deref(), Some("jfJ"));
+    assert_eq!(out[0].season, Some(6));
+}
+
+#[test]
+fn confirm_on_jellyfin_requires_episode_with_run_offset() {
+    let now = Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap();
+    let lib = animeflow::LibraryItem::parse(&json!({
+        "jellyfin_series_id": "jfJ", "name": "JoJo",
+        "anilist_map": [{"season": 6, "anilist_id": 210482, "first_episode": 13, "offset": 12}],
+    }));
+    let matched = match_schedule(
+        vec![
+            airing(210482, 1, Utc.with_ymd_and_hms(2026, 10, 1, 9, 0, 0).unwrap()),
+            airing(210482, 2, Utc.with_ymd_and_hms(2026, 10, 8, 2, 0, 0).unwrap()),
+            airing(172192, 3, Utc.with_ymd_and_hms(2026, 10, 6, 9, 0, 0).unwrap()),
+        ],
+        &[],
+        &[],
+        &[
+            lib,
+            animeflow::LibraryItem::parse(&json!({
+                "jellyfin_series_id": "jfR", "name": "Returner",
+                "anilist_ids": {"2": 172192},
+            })),
+        ],
+        &HashMap::new(),
+        true,
+        now,
+    );
+    assert_eq!(
+        matched
+            .iter()
+            .map(|e| e.jellyfin_episode)
+            .collect::<Vec<_>>(),
+        vec![Some(13), Some(14), Some(3)]
+    );
+    let mut episodes = HashMap::new();
+    episodes.insert(
+        "jfJ".to_owned(),
+        vec![
+            JellyfinEpisodeRef::new(6, 12),
+            JellyfinEpisodeRef::new(6, 13).with_watch(EpisodeWatch::new(false, 0.4)),
+            JellyfinEpisodeRef::new(1, 14),
+        ],
+    );
+    let out = confirm_on_jellyfin(matched, &episodes);
+    assert_eq!(
+        out.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![
+            StatusKind::InLibrary,
+            StatusKind::NotOnJellyfin,
+            StatusKind::Aired
+        ]
+    );
+    assert_eq!(out[1].jellyfin_series_id.as_deref(), Some("jfJ"));
+    assert_eq!(
+        out.iter().map(|e| e.watch).collect::<Vec<_>>(),
+        vec![Some(EpisodeWatch::new(false, 0.4)), None, None]
+    );
+}
+
+#[test]
+fn match_schedule_available_watched_and_anilist_episode_wins() {
+    let now = Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap();
+    let row = |ep: i64, abs: Option<i64>, status| {
+        let mut it = item(Some(100), ep, status, 1, abs, None, 7, None, None);
+        it.episode.episode = ep;
+        it.episode.absolute = abs;
+        it
+    };
+    let mut it200 = item(
+        Some(200),
+        1,
+        animeflow::EpisodeStatus::Available,
+        1,
+        None,
+        None,
+        7,
+        None,
+        None,
+    );
+    it200.episode.anilist_id = Some(200);
+    let matched = match_schedule(
+        vec![
+            airing(100, 3, Utc.with_ymd_and_hms(2026, 10, 1, 9, 0, 0).unwrap()),
+            airing(100, 4, Utc.with_ymd_and_hms(2026, 10, 7, 5, 0, 0).unwrap()),
+            airing(200, 1, Utc.with_ymd_and_hms(2026, 10, 1, 9, 0, 0).unwrap()),
+        ],
+        &[
+            row(3, None, animeflow::EpisodeStatus::Available),
+            row(40, Some(4), animeflow::EpisodeStatus::Available),
+            it200,
+        ],
+        &[],
+        &[],
+        &HashMap::new(),
+        true,
+        now,
+    );
+    assert_eq!(
+        matched
+            .iter()
+            .map(|e| e.jellyfin_episode)
+            .collect::<Vec<_>>(),
+        vec![Some(3), Some(40), Some(1)]
+    );
+    let mut episodes = HashMap::new();
+    episodes.insert(
+        "jf7".to_owned(),
+        vec![
+            JellyfinEpisodeRef::new(1, 3).with_watch(EpisodeWatch::new(true, 0.0)),
+            JellyfinEpisodeRef::new(1, 4)
+                .with_premiere(Utc.with_ymd_and_hms(2026, 10, 6, 15, 0, 0).unwrap())
+                .with_watch(EpisodeWatch::new(false, 0.5)),
+        ],
+    );
+    let out = confirm_on_jellyfin(matched, &episodes);
+    assert_eq!(
+        out.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![
+            StatusKind::Available,
+            StatusKind::Available,
+            StatusKind::Available
+        ]
+    );
+    assert_eq!(
+        out.iter().map(|e| e.watch).collect::<Vec<_>>(),
+        vec![
+            Some(EpisodeWatch::new(true, 0.0)),
+            Some(EpisodeWatch::new(false, 0.5)),
+            None
+        ]
+    );
+
+    let mut split = item(
+        Some(300),
+        13,
+        animeflow::EpisodeStatus::Available,
+        2,
+        None,
+        None,
+        7,
+        None,
+        None,
+    );
+    split.episode.anilist_episode = Some(1);
+    split.episode.anilist_id = Some(300);
+    let out = match_schedule(
+        vec![airing(300, 1, Utc.with_ymd_and_hms(2026, 10, 7, 11, 0, 0).unwrap())],
+        &[split],
+        &[],
+        &[],
+        &HashMap::new(),
+        true,
+        now,
+    );
+    assert_eq!(out[0].kind, StatusKind::Available);
+    assert_eq!(out[0].season, Some(2));
+}
+
+#[test]
+fn match_schedule_numbering_split_cour_and_absolute_day() {
+    let now = Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap();
+    let row = |tvdb_ep: i64, ani_ep: i64, st: animeflow::EpisodeStatus| {
+        let mut it = item(Some(210482), tvdb_ep, st, 6, None, None, 40, None, None);
+        it.episode.anilist_episode = Some(ani_ep);
+        it.episode.anilist_id = Some(210482);
+        it.jellyfin_series_id = Some("jfJ".into());
+        it
+    };
+    let out = match_schedule(
+        vec![
+            airing(210482, 3, Utc.with_ymd_and_hms(2026, 10, 9, 2, 0, 0).unwrap()),
+            airing(210482, 4, Utc.with_ymd_and_hms(2026, 10, 16, 2, 0, 0).unwrap()),
+        ],
+        &[
+            row(4, 3, animeflow::EpisodeStatus::Available),
+            row(5, 4, animeflow::EpisodeStatus::Upcoming),
+        ],
+        &[],
+        &[],
+        &HashMap::new(),
+        true,
+        now,
+    );
+    assert_eq!(
+        out.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![StatusKind::Available, StatusKind::Upcoming]
+    );
+
+    let out = match_schedule(
+        vec![
+            airing(100, 3, Utc.with_ymd_and_hms(2026, 10, 1, 11, 0, 0).unwrap()),
+            airing(200, 3, Utc.with_ymd_and_hms(2026, 10, 9, 11, 0, 0).unwrap()),
+        ],
+        &[
+            item(
+                Some(100),
+                3,
+                animeflow::EpisodeStatus::Available,
+                1,
+                None,
+                None,
+                7,
+                None,
+                None,
+            ),
+            item(
+                Some(200),
+                3,
+                animeflow::EpisodeStatus::Downloading,
+                2,
+                None,
+                None,
+                7,
+                Some(0.4),
+                None,
+            ),
+        ],
+        &[animeflow::Series::parse(&json!({
+            "series_id": 7, "title": "Show", "anilist_id": 100, "jellyfin_series_id": "jf7",
+        }))],
+        &[],
+        &HashMap::new(),
+        true,
+        now,
+    );
+    assert_eq!(
+        out.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![StatusKind::Available, StatusKind::Downloading]
+    );
+    assert_eq!(out[1].progress, Some(0.4));
+    assert!(out.iter().all(|e| e.tracked && e.series_id == Some(7)));
+    assert!(out
+        .iter()
+        .all(|e| e.jellyfin_series_id.as_deref() == Some("jf7")));
+
+    let out = match_schedule(
+        vec![airing(200, 1, Utc.with_ymd_and_hms(2026, 10, 2, 11, 0, 0).unwrap())],
+        &[item(
+            Some(100),
+            1,
+            animeflow::EpisodeStatus::Available,
+            1,
+            None,
+            None,
+            7,
+            None,
+            None,
+        )],
+        &[],
+        &[],
+        &HashMap::new(),
+        true,
+        now,
+    );
+    assert_eq!(out[0].kind, StatusKind::NotTracked);
+    assert!(!out[0].tracked);
+}
+
+#[test]
+fn match_schedule_absolute_and_japan_air_day() {
+    let now = Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap();
+    let out = match_schedule(
+        vec![
+            airing(300, 1100, Utc.with_ymd_and_hms(2026, 10, 5, 0, 0, 0).unwrap()),
+            airing(400, 13, Utc.with_ymd_and_hms(2026, 10, 6, 14, 30, 0).unwrap()),
+            airing(401, 13, Utc.with_ymd_and_hms(2026, 10, 7, 16, 30, 0).unwrap()),
+        ],
+        &[
+            item(
+                Some(300),
+                5,
+                animeflow::EpisodeStatus::Available,
+                22,
+                Some(1100),
+                None,
+                7,
+                None,
+                None,
+            ),
+            item(
+                Some(400),
+                1,
+                animeflow::EpisodeStatus::Failed,
+                2,
+                None,
+                Some(Utc.with_ymd_and_hms(2026, 10, 5, 15, 0, 0).unwrap()),
+                7,
+                None,
+                Some("No release"),
+            ),
+            item(
+                Some(401),
+                1,
+                animeflow::EpisodeStatus::Available,
+                1,
+                None,
+                Some(Utc.with_ymd_and_hms(2026, 10, 7, 0, 0, 0).unwrap()),
+                7,
+                None,
+                None,
+            ),
+        ],
+        &[],
+        &[],
+        &HashMap::new(),
+        true,
+        now,
+    );
+    assert_eq!(out[0].kind, StatusKind::Available);
+    assert_eq!(out[0].season, Some(22));
+    assert_eq!(out[1].kind, StatusKind::Failed);
+    assert_eq!(out[1].reason.as_deref(), Some("No release"));
+    assert_eq!(out[2].kind, StatusKind::Available);
+
+    let out = match_schedule(
+        vec![airing(400, 13, Utc.with_ymd_and_hms(2026, 10, 7, 11, 0, 0).unwrap())],
+        &[item(
+            Some(400),
+            1,
+            animeflow::EpisodeStatus::Available,
+            1,
+            None,
+            Some(Utc.with_ymd_and_hms(2026, 10, 5, 15, 0, 0).unwrap()),
+            7,
+            None,
+            None,
+        )],
+        &[],
+        &[],
+        &HashMap::new(),
+        true,
+        now,
+    );
+    assert_eq!(out[0].kind, StatusKind::Missing);
+    assert!(out[0].tracked);
+}
+
+#[test]
+fn match_schedule_tracked_unmatched_missing_or_upcoming() {
+    let now = Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap();
+    let out = match_schedule(
+        vec![
+            airing(500, 2, Utc.with_ymd_and_hms(2026, 10, 7, 11, 0, 0).unwrap()),
+            airing(500, 3, Utc.with_ymd_and_hms(2026, 10, 14, 11, 0, 0).unwrap()),
+        ],
+        &[],
+        &[animeflow::Series::parse(&json!({
+            "series_id": 9, "title": "S", "anilist_id": 500,
+        }))],
+        &[],
+        &HashMap::new(),
+        true,
+        now,
+    );
+    assert_eq!(
+        out.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![StatusKind::Missing, StatusKind::Upcoming]
+    );
+    assert!(out.iter().all(|e| e.series_id == Some(9)));
+}
+
+#[test]
+fn match_schedule_own_match_without_animeflow() {
+    let now = Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap();
+    let series = |id: &str| JellyfinSeriesInfo {
+        server_id: "mine".into(),
+        id: id.into(),
+        name: "S".into(),
+        original_title: None,
+        year: None,
+        provider_ids: BTreeMap::new(),
+    };
+    let on = |id: &str, placement: Option<jellyfin_match::RunPlacement>| {
+        jellyfin_match::DirectMatch {
+            series_match: jellyfin_match::JellyfinSeriesMatch {
+                series: series(id),
+                kind: jellyfin_match::SeriesMatchKind::Title,
+            },
+            placement,
+        }
+    };
+    let mut direct = HashMap::new();
+    direct.insert(
+        10,
+        on("jfA", Some(jellyfin_match::RunPlacement::new(2, 12, true))),
+    );
+    direct.insert(20, on("jfB", None));
+    let matched = match_schedule(
+        vec![
+            airing(10, 5, Utc.with_ymd_and_hms(2026, 10, 1, 9, 0, 0).unwrap()),
+            airing(10, 6, Utc.with_ymd_and_hms(2026, 10, 8, 2, 0, 0).unwrap()),
+            airing(10, 7, Utc.with_ymd_and_hms(2026, 10, 15, 2, 0, 0).unwrap()),
+            airing(20, 1, Utc.with_ymd_and_hms(2026, 10, 6, 9, 0, 0).unwrap()),
+            airing(30, 1, Utc.with_ymd_and_hms(2026, 10, 6, 9, 0, 0).unwrap()),
+            airing(30, 2, Utc.with_ymd_and_hms(2026, 10, 13, 9, 0, 0).unwrap()),
+        ],
+        &[],
+        &[],
+        &[],
+        &direct,
+        false,
+        now,
+    );
+    assert_eq!(
+        matched.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![
+            StatusKind::InLibrary,
+            StatusKind::InLibrary,
+            StatusKind::Upcoming,
+            StatusKind::InLibrary,
+            StatusKind::Aired,
+            StatusKind::Upcoming
+        ]
+    );
+    assert_eq!(
+        matched
+            .iter()
+            .map(|e| e.jellyfin_episode)
+            .collect::<Vec<_>>(),
+        vec![Some(17), Some(18), Some(19), None, None, None]
+    );
+    assert_eq!(matched[0].season, Some(2));
+    assert_eq!(matched[0].jellyfin_server_id.as_deref(), Some("mine"));
+    assert_eq!(matched[0].jellyfin_key().as_deref(), Some("mine|jfA"));
+    assert!(matched
+        .iter()
+        .take(4)
+        .all(|e| e.on_jellyfin() && !e.tracked));
+    let mut episodes = HashMap::new();
+    episodes.insert(
+        "mine|jfA".to_owned(),
+        vec![JellyfinEpisodeRef::new(2, 17).with_watch(EpisodeWatch::new(true, 0.0))],
+    );
+    episodes.insert("mine|jfB".to_owned(), vec![JellyfinEpisodeRef::new(1, 1)]);
+    let out = confirm_on_jellyfin(matched, &episodes);
+    assert_eq!(
+        out.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![
+            StatusKind::InLibrary,
+            StatusKind::NotOnJellyfin,
+            StatusKind::Upcoming,
+            StatusKind::NotOnJellyfin,
+            StatusKind::Aired,
+            StatusKind::Upcoming
+        ]
+    );
+    assert_eq!(out[0].watch, Some(EpisodeWatch::new(true, 0.0)));
+}
+
+#[test]
+fn confirm_guessed_number_premiered_weeks_away_is_another_episode() {
+    let now = Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap();
+    let mk = |id: i64, jf: &str| {
+        let _ = id;
+        jellyfin_match::DirectMatch {
+            series_match: jellyfin_match::JellyfinSeriesMatch {
+                series: JellyfinSeriesInfo {
+                    server_id: "mine".into(),
+                    id: jf.into(),
+                    name: "S".into(),
+                    original_title: None,
+                    year: None,
+                    provider_ids: BTreeMap::new(),
+                },
+                kind: jellyfin_match::SeriesMatchKind::Title,
+            },
+            placement: Some(jellyfin_match::RunPlacement::new(1, 0, false)),
+        }
+    };
+    let mut direct = HashMap::new();
+    direct.insert(10, mk(10, "jfA"));
+    direct.insert(11, mk(11, "jfB"));
+    let matched = match_schedule(
+        vec![
+            airing(10, 3, Utc.with_ymd_and_hms(2026, 10, 1, 5, 30, 0).unwrap()),
+            airing(11, 3, Utc.with_ymd_and_hms(2026, 10, 1, 5, 30, 0).unwrap()),
+        ],
+        &[],
+        &[],
+        &[],
+        &direct,
+        false,
+        now,
+    );
+    assert!(matched.iter().all(|e| e.number_guessed));
+    let mut episodes = HashMap::new();
+    episodes.insert(
+        "mine|jfA".to_owned(),
+        vec![JellyfinEpisodeRef::new(1, 3)
+            .with_premiere(Utc.with_ymd_and_hms(2026, 4, 15, 0, 0, 0).unwrap())],
+    );
+    episodes.insert(
+        "mine|jfB".to_owned(),
+        vec![JellyfinEpisodeRef::new(1, 3)
+            .with_premiere(Utc.with_ymd_and_hms(2026, 10, 2, 15, 0, 0).unwrap())],
+    );
+    let out = confirm_on_jellyfin(matched, &episodes);
+    assert_eq!(
+        out.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![StatusKind::NotOnJellyfin, StatusKind::InLibrary]
+    );
+    let mut unknown = HashMap::new();
+    unknown.insert(
+        "mine|jfA".to_owned(),
+        vec![JellyfinEpisodeRef::new(1, 3)
+            .with_premiere(Utc.with_ymd_and_hms(1970, 1, 1, 0, 0, 0).unwrap())],
+    );
+    let matched = match_schedule(
+        vec![airing(10, 3, Utc.with_ymd_and_hms(2026, 10, 1, 5, 30, 0).unwrap())],
+        &[],
+        &[],
+        &[],
+        &direct,
+        false,
+        now,
+    );
+    let unknown = confirm_on_jellyfin(matched, &unknown);
+    assert_eq!(unknown[0].kind, StatusKind::InLibrary);
+}
+
+#[test]
+fn match_schedule_with_animeflow_one_status_per_episode() {
+    let now = Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap();
+    let on = |id: &str, placement: Option<jellyfin_match::RunPlacement>| {
+        jellyfin_match::DirectMatch {
+            series_match: jellyfin_match::JellyfinSeriesMatch {
+                series: JellyfinSeriesInfo {
+                    server_id: "mine".into(),
+                    id: id.into(),
+                    name: "S".into(),
+                    original_title: None,
+                    year: None,
+                    provider_ids: BTreeMap::new(),
+                },
+                kind: jellyfin_match::SeriesMatchKind::Title,
+            },
+            placement,
+        }
+    };
+    let mut direct = HashMap::new();
+    direct.insert(100, on("jfOurs100", None));
+    direct.insert(
+        200,
+        on(
+            "jfOurs200",
+            Some(jellyfin_match::RunPlacement::new(1, 0, true)),
+        ),
+    );
+    direct.insert(300, on("jfOurs300", None));
+    direct.insert(
+        400,
+        on(
+            "jfOurs400",
+            Some(jellyfin_match::RunPlacement::new(1, 0, true)),
+        ),
+    );
+    let out = match_schedule(
+        vec![
+            airing(100, 3, Utc.with_ymd_and_hms(2026, 10, 1, 9, 0, 0).unwrap()),
+            airing(200, 1, Utc.with_ymd_and_hms(2026, 10, 1, 9, 0, 0).unwrap()),
+            airing(300, 1, Utc.with_ymd_and_hms(2026, 10, 1, 9, 0, 0).unwrap()),
+            airing(400, 1, Utc.with_ymd_and_hms(2026, 10, 1, 9, 0, 0).unwrap()),
+            airing(500, 1, Utc.with_ymd_and_hms(2026, 10, 1, 9, 0, 0).unwrap()),
+        ],
+        &[item(
+            Some(100),
+            3,
+            animeflow::EpisodeStatus::Downloading,
+            1,
+            None,
+            None,
+            7,
+            Some(0.5),
+            None,
+        )],
+        &[animeflow::Series::parse(&json!({
+            "series_id": 3, "title": "T", "anilist_id": 300,
+        }))],
+        &[animeflow::LibraryItem::parse(&json!({
+            "jellyfin_series_id": "jfLib", "name": "L", "anilist_ids": {"4": 200},
+        }))],
+        &direct,
+        true,
+        now,
+    );
+    assert_eq!(
+        out.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![
+            StatusKind::Downloading,
+            StatusKind::InLibrary,
+            StatusKind::Missing,
+            StatusKind::InLibrary,
+            StatusKind::NotTracked
+        ]
+    );
+    assert_eq!(
+        out.iter()
+            .map(|e| e.jellyfin_series_id.as_deref())
+            .collect::<Vec<_>>(),
+        vec![
+            Some("jf7"),
+            Some("jfLib"),
+            Some("jfOurs300"),
+            Some("jfOurs400"),
+            None
+        ]
+    );
+    assert_eq!(
+        out.iter()
+            .map(|e| e.jellyfin_server_id.as_deref())
+            .collect::<Vec<_>>(),
+        vec![None, None, Some("mine"), Some("mine"), None]
+    );
+    assert_eq!(out[1].season, Some(4));
+}
+
+#[test]
+fn match_schedule_progress_only_downloading_reason_only_failed() {
+    let now = Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap();
+    let out = match_schedule(
+        vec![airing(600, 1, Utc.with_ymd_and_hms(2026, 10, 1, 11, 0, 0).unwrap())],
+        &[item(
+            Some(600),
+            1,
+            animeflow::EpisodeStatus::Available,
+            1,
+            None,
+            None,
+            7,
+            Some(1.0),
+            Some("x"),
+        )],
+        &[],
+        &[],
+        &HashMap::new(),
+        true,
+        now,
+    );
+    assert_eq!(out[0].progress, None);
+    assert_eq!(out[0].reason, None);
+}
+
+#[test]
+fn default_window_is_last_monday_to_four_weeks_later() {
+    let thursday = Local.with_ymd_and_hms(2026, 10, 8, 15, 0, 0).unwrap();
+    let (from, to) = data::default_window(thursday);
+    assert_eq!(from, chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap());
+    assert_eq!(to, chrono::NaiveDate::from_ymd_opt(2026, 10, 26).unwrap());
+    let monday = Local.with_ymd_and_hms(2026, 10, 5, 1, 0, 0).unwrap();
+    let (from, _) = data::default_window(monday);
+    assert_eq!(from, chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap());
+}
+
+// ------------------------------------------------------------- load tests
+
+fn anilist_row(id: i64, ep: i64, at: chrono::DateTime<Utc>, title: &str) -> Value {
+    json!({
+        "airingAt": at.timestamp(),
+        "episode": ep,
+        "media": {
+            "id": id,
+            "title": {"romaji": format!("R{id}"), "english": title},
+            "isAdult": false,
+            "format": "TV",
+        },
+    })
+}
+
+#[test]
+fn load_both_ok_merged_sorted_and_kept_per_account() {
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap();
+    let now = local_time(2026, 10, 8, 12, 0);
+    let at = local_time(2026, 10, 1, 20, 0);
+    let server = FakeServer::start(move |req| match req.path.as_str() {
+        "/anilist" => {
+            let page = serde_json::from_str::<Value>(&req.body).unwrap()["variables"]["page"]
+                .as_i64()
+                .unwrap();
+            if page != 1 {
+                return reply_json(200, json!({"data": {"Page": {"pageInfo": {"hasNextPage": false}, "airingSchedules": []}}}));
+            }
+            reply_json(
+                200,
+                json!({"data": {"Page": {
+                    "pageInfo": {"hasNextPage": false},
+                    "airingSchedules": [
+                        anilist_row(100, 3, at, "R100"),
+                        anilist_row(900, 1, at + chrono::Duration::days(20), "R900"),
+                        anilist_row(901, 1, at, "R901"),
+                    ],
+                }}}),
+            )
+        }
+        "/flow/me" => reply_json(
+            200,
+            json!({"user_id": "u", "name": "Me", "scopes": ["view"]}),
+        ),
+        "/flow/schedule" => reply_json(
+            200,
+            json!({"items": [{
+                "season": 1, "episode": 3, "anilist_id": 100, "status": "available",
+                "series_id": 7, "title": "Show", "jellyfin_series_id": "jf7",
+            }]}),
+        ),
+        "/flow/series" => reply_json(200, json!({"items": []})),
+        "/flow/library" => reply_json(200, json!({"items": []})),
+        "/Shows/jf7/Episodes" => {
+            reply_json(200, json!({"Items": [], "TotalRecordCount": 0}))
+        }
+        _ => reply_json(404, json!({"detail": "Not found", "code": "not_found"})),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache");
+    let caches = Arc::new(ScheduleCaches::default());
+    let mut req = LoadRequest::new(start, Arc::clone(&caches));
+    req.now = now;
+    req.now_secs = now.timestamp() as f64;
+    req.cache_dir = Some(cache_dir.clone());
+    req.anilist_url = format!("{}/anilist", server.url);
+    req.flow_address = format!("{}/flow", server.url);
+    req.accounts = vec![account("srv", &server.url, "tok", "u")];
+    let s = data::load(req).unwrap();
+    assert_eq!(s.ani_list_error, None);
+    assert_eq!(s.anime_flow_error, None);
+    assert_eq!(s.me.as_ref().map(|m| m.name.as_str()), Some("Me"));
+    assert_eq!(
+        s.entries
+            .iter()
+            .map(|e| (e.airing.anilist_id, e.kind))
+            .collect::<Vec<_>>(),
+        vec![
+            (100, StatusKind::Available),
+            (901, StatusKind::NotTracked),
+            (900, StatusKind::NotTracked)
+        ]
+    );
+    let seen = server.seen();
+    let ani_req = seen.iter().find(|r| r.path == "/anilist").unwrap();
+    let vars = &serde_json::from_str::<Value>(&ani_req.body).unwrap()["variables"];
+    let from_local = Local
+        .with_ymd_and_hms(2026, 9, 28, 0, 0, 0)
+        .single()
+        .unwrap()
+        .timestamp();
+    assert_eq!(vars["from"].as_i64(), Some(from_local - 1));
+    let sched = seen.iter().find(|r| r.path == "/flow/schedule").unwrap();
+    let want_from = Local
+        .with_ymd_and_hms(2026, 9, 28, 0, 0, 0)
+        .single()
+        .unwrap()
+        .with_timezone(&Utc)
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    assert_eq!(sched.query_param("from"), Some(want_from.as_str()));
+
+    let base = format!("{}/flow", server.url);
+    let key = store::schedule_key_for(&base, Some("srv"), Some("u"));
+    let kept = store::read_kept(&cache_dir, &key).unwrap();
+    assert_eq!(kept.saved_at.timestamp(), now.timestamp());
+    assert_eq!(
+        kept.snapshot.me.as_ref().map(|m| m.name.as_str()),
+        Some("Me")
+    );
+    let entries = kept
+        .snapshot
+        .entries
+        .iter()
+        .map(|e| (e.airing.anilist_id, e.kind))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        entries,
+        vec![
+            (100, StatusKind::Available),
+            (901, StatusKind::NotTracked),
+            (900, StatusKind::NotTracked)
+        ]
+    );
+    assert!(
+        store::read_kept(
+            &cache_dir,
+            &store::schedule_key_for(&base, Some("srv"), Some("other"))
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn load_animeflow_failure_uses_anilist_only_statuses_and_error() {
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap();
+    let now = local_time(2026, 10, 8, 12, 0);
+    let at = local_time(2026, 10, 1, 20, 0);
+    let server = FakeServer::start(move |req| match req.path.as_str() {
+        "/anilist" => reply_json(
+            200,
+            json!({"data": {"Page": {
+                "pageInfo": {"hasNextPage": false},
+                "airingSchedules": [
+                    anilist_row(100, 3, at, "R100"),
+                    anilist_row(901, 1, at, "R901"),
+                    anilist_row(900, 1, at + chrono::Duration::days(20), "R900"),
+                ],
+            }}}),
+        ),
+        "/flow/me" | "/flow/schedule" | "/flow/series" => reply_json(
+            503,
+            json!({"detail": "Jellyfin is down", "code": "jellyfin_unreachable"}),
+        ),
+        _ => reply_json(404, json!({"detail": "Not found", "code": "not_found"})),
+    });
+    let mut req = LoadRequest::new(start, Arc::new(ScheduleCaches::default()));
+    req.now = now;
+    req.now_secs = now.timestamp() as f64;
+    req.anilist_url = format!("{}/anilist", server.url);
+    req.flow_address = format!("{}/flow", server.url);
+    req.accounts = vec![account("srv", &server.url, "tok", "u")];
+    req.keep = false;
+    let s = data::load(req).unwrap();
+    assert_eq!(
+        s.anime_flow_exception.as_ref().map(|e| e.code),
+        Some(FlowErrorCode::JellyfinUnreachable)
+    );
+    assert!(
+        s.anime_flow_error
+            .as_deref()
+            .unwrap()
+            .contains("Jellyfin is down")
+    );
+    assert!(s.me.is_none());
+    assert_eq!(
+        s.entries
+            .iter()
+            .map(|e| (e.airing.anilist_id, e.kind, e.tracked))
+            .collect::<Vec<_>>(),
+        vec![
+            (100, StatusKind::Aired, false),
+            (901, StatusKind::Aired, false),
+            (900, StatusKind::Upcoming, false)
+        ]
+    );
+}
+
+#[test]
+fn load_no_account_animeflow_takes_says_nothing_and_keeps() {
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap();
+    let now = local_time(2026, 10, 8, 12, 0);
+    let at = local_time(2026, 10, 1, 20, 0);
+    let server = FakeServer::start(move |req| match req.path.as_str() {
+        "/anilist" => reply_json(
+            200,
+            json!({"data": {"Page": {
+                "pageInfo": {"hasNextPage": false},
+                "airingSchedules": [anilist_row(100, 3, at, "R100")],
+            }}}),
+        ),
+        "/flow/me" => reply_json(
+            401,
+            json!({"detail": "Invalid token", "code": "bad_token"}),
+        ),
+        _ => reply_json(404, json!({"detail": "Not found", "code": "not_found"})),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache");
+    let base = format!("{}/flow", server.url);
+    for (accounts, expected_key) in [
+        (Vec::new(), store::schedule_key_for(&base, None, None)),
+        (
+            vec![account("other", "http://localhost:1", "their-own-jellyfin", "u")],
+            store::schedule_key_for(&base, Some("other"), Some("u")),
+        ),
+    ] {
+        let mut req = LoadRequest::new(start, Arc::new(ScheduleCaches::default()));
+        req.now = now;
+        req.now_secs = now.timestamp() as f64;
+        req.cache_dir = Some(cache_dir.clone());
+        req.anilist_url = format!("{}/anilist", server.url);
+        req.flow_address = base.clone();
+        req.accounts = accounts;
+        let s = data::load(req).unwrap();
+        assert_eq!(s.anime_flow_error, None);
+        assert_eq!(s.anime_flow_exception, None);
+        assert_eq!(s.entries[0].kind, StatusKind::Aired);
+        assert!(
+            store::read_kept(&cache_dir, &expected_key).is_some(),
+            "kept for {}",
+            expected_key
+        );
+    }
+    // AnimeFlow's own Jellyfin refuses: worth saying.
+    let mut req = LoadRequest::new(start, Arc::new(ScheduleCaches::default()));
+    req.now = now;
+    req.now_secs = now.timestamp() as f64;
+    req.anilist_url = format!("{}/anilist", server.url);
+    req.flow_address = base.clone();
+    req.accounts = vec![account("srv", &server.url, "expired", "u")];
+    req.keep = false;
+    let s = data::load(req).unwrap();
+    assert_eq!(
+        s.anime_flow_error.as_deref(),
+        Some("AnimeFlow: sign in to Jellyfin again")
+    );
+}
+
+#[test]
+fn load_without_animeflow_matches_and_places_linked_jellyfin() {
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap();
+    let now = local_time(2026, 10, 8, 12, 0);
+    let at = local_time(2026, 10, 1, 20, 0);
+    let later = local_time(2026, 10, 21, 20, 0);
+    let asked_series = Arc::new(AtomicUsize::new(0));
+    let asked_eps = Arc::new(AtomicUsize::new(0));
+    let walk = Arc::clone(&asked_series);
+    let eps_count = Arc::clone(&asked_eps);
+    let server = FakeServer::start(move |req| match req.path.as_str() {
+        "/anilist" => reply_json(
+            200,
+            json!({"data": {"Page": {
+                "pageInfo": {"hasNextPage": false},
+                "airingSchedules": [
+                    anilist_row(100, 3, at, "R100"),
+                    anilist_row(901, 1, at, "R901"),
+                    anilist_row(900, 1, later, "R900"),
+                ],
+            }}}),
+        ),
+        "/Items" => {
+            walk.fetch_add(1, Ordering::SeqCst);
+            reply_json(
+                200,
+                json!({"Items": [
+                    {"Id": "jf100", "Name": "R100", "Type": "Series", "ProviderIds": {}},
+                    {"Id": "jf900", "Name": "Other", "Type": "Series", "ProviderIds": {"AniList": "900"}},
+                ], "TotalRecordCount": 2}),
+            )
+        }
+        "/Shows/jf100/Episodes" => {
+            eps_count.fetch_add(1, Ordering::SeqCst);
+            reply_json(
+                200,
+                json!({"Items": [
+                    {"Id": "ep3", "Name": "Three", "Type": "Episode",
+                     "ParentIndexNumber": 1, "IndexNumber": 3,
+                     "PremiereDate": at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                     "UserData": {"Played": true}},
+                ], "TotalRecordCount": 1}),
+            )
+        }
+        "/Shows/jf900/Episodes" => {
+            eps_count.fetch_add(1, Ordering::SeqCst);
+            reply_json(200, json!({"Items": [], "TotalRecordCount": 0}))
+        }
+        _ => reply_json(404, json!({"detail": "Not found", "code": "not_found"})),
+    });
+    let caches = Arc::new(ScheduleCaches::default());
+    let mut req = LoadRequest::new(start, Arc::clone(&caches));
+    req.now = now;
+    req.now_secs = now.timestamp() as f64;
+    req.anilist_url = format!("{}/anilist", server.url);
+    req.accounts = vec![account("mine", &server.url, "tok", "u")];
+    req.keep = false;
+    let s = data::load(req).unwrap();
+    assert_eq!(s.anime_flow_error, None);
+    assert_eq!(
+        s.entries
+            .iter()
+            .map(|e| (
+                e.airing.anilist_id,
+                e.kind,
+                e.jellyfin_series_id.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (100, StatusKind::InLibrary, Some("jf100")),
+            (901, StatusKind::Aired, None),
+            (900, StatusKind::Upcoming, Some("jf900")),
+        ]
+    );
+    assert_eq!(s.entries[0].watch, Some(EpisodeWatch::new(true, 0.0)));
+    assert_eq!(s.entries[0].jellyfin_server_id.as_deref(), Some("mine"));
+    let seen = server.seen();
+    assert_eq!(asked_series.load(Ordering::SeqCst), 1);
+    assert_eq!(asked_eps.load(Ordering::SeqCst), 1);
+    assert!(!seen.iter().any(|r| r.path == "/Shows/jf900/Episodes"));
+    let mut req2 = LoadRequest::new(start, Arc::clone(&caches));
+    req2.now = now;
+    req2.now_secs = now.timestamp() as f64;
+    req2.anilist_url = format!("{}/anilist", server.url);
+    req2.accounts = vec![account("mine", &server.url, "tok", "u")];
+    req2.keep = false;
+    data::load(req2).unwrap();
+    assert_eq!(asked_series.load(Ordering::SeqCst), 1, "series index kept");
+}
+
+#[test]
+fn load_no_animeflow_no_address_anilist_only() {
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap();
+    let now = local_time(2026, 10, 8, 12, 0);
+    let at = local_time(2026, 10, 1, 20, 0);
+    let server = FakeServer::start(move |req| match req.path.as_str() {
+        "/anilist" => reply_json(
+            200,
+            json!({"data": {"Page": {
+                "pageInfo": {"hasNextPage": false},
+                "airingSchedules": [
+                    anilist_row(100, 3, at, "R100"),
+                    anilist_row(901, 1, at, "R901"),
+                    anilist_row(900, 1, local_time(2026, 10, 21, 20, 0), "R900"),
+                ],
+            }}}),
+        ),
+        _ => reply_json(404, json!({})),
+    });
+    let mut req = LoadRequest::new(start, Arc::new(ScheduleCaches::default()));
+    req.now = now;
+    req.now_secs = now.timestamp() as f64;
+    req.anilist_url = format!("{}/anilist", server.url);
+    req.flow_address = String::new();
+    req.keep = false;
+    let s = data::load(req).unwrap();
+    assert_eq!(s.anime_flow_error, None);
+    assert!(s.me.is_none());
+    assert_eq!(s.entries.len(), 3);
+    assert_eq!(
+        s.entries.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![StatusKind::Aired, StatusKind::Aired, StatusKind::Upcoming]
+    );
+}
+
+#[test]
+fn load_anilist_stale_cache_then_error_and_kept_survives_failures() {
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap();
+    let now = local_time(2026, 10, 8, 12, 0);
+    let at = local_time(2026, 10, 1, 20, 0);
+    let ani_down = Arc::new(AtomicBool::new(false));
+    let ani_down2 = Arc::clone(&ani_down);
+    let flow_status = Arc::new(AtomicUsize::new(200));
+    let flow_status2 = Arc::clone(&flow_status);
+    let server = FakeServer::start(move |req| match req.path.as_str() {
+        "/anilist" => {
+            if ani_down2.load(Ordering::SeqCst) {
+                reply_json(500, json!({"errors": [{"message": "down"}]}))
+            } else {
+                reply_json(
+                    200,
+                    json!({"data": {"Page": {
+                        "pageInfo": {"hasNextPage": false},
+                        "airingSchedules": [
+                            anilist_row(100, 3, at, "R100"),
+                            anilist_row(901, 1, at, "R901"),
+                            anilist_row(900, 1, local_time(2026, 10, 21, 20, 0), "R900"),
+                        ],
+                    }}}),
+                )
+            }
+        }
+        "/flow/me" => {
+            if flow_status2.load(Ordering::SeqCst) == 200 {
+                reply_json(
+                    200,
+                    json!({"user_id": "u", "name": "Me", "scopes": ["view"]}),
+                )
+            } else {
+                reply_json(
+                    503,
+                    json!({"detail": "Jellyfin is down", "code": "jellyfin_unreachable"}),
+                )
+            }
+        }
+        "/flow/schedule" => {
+            if flow_status2.load(Ordering::SeqCst) == 200 {
+                reply_json(
+                    200,
+                    json!({"items": [{
+                        "season": 1, "episode": 3, "anilist_id": 100, "status": "available",
+                        "series_id": 7, "title": "Show", "jellyfin_series_id": "jf7",
+                    }]}),
+                )
+            } else {
+                reply_json(
+                    503,
+                    json!({"detail": "Jellyfin is down", "code": "jellyfin_unreachable"}),
+                )
+            }
+        }
+        "/flow/series" => reply_json(200, json!({"items": []})),
+        "/flow/library" => reply_json(200, json!({"items": []})),
+        "/Shows/jf7/Episodes" => reply_json(200, json!({"Items": [], "TotalRecordCount": 0})),
+        _ => reply_json(404, json!({"detail": "Not found", "code": "not_found"})),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache");
+    let caches = Arc::new(ScheduleCaches::default());
+    let mk = |force: bool| {
+        let mut req = LoadRequest::new(start, Arc::clone(&caches));
+        req.now = now;
+        req.now_secs = now.timestamp() as f64;
+        req.cache_dir = Some(cache_dir.clone());
+        req.anilist_url = format!("{}/anilist", server.url);
+        req.flow_address = format!("{}/flow", server.url);
+        req.accounts = vec![account("srv", &server.url, "tok", "u")];
+        req.force = force;
+        req
+    };
+    let base = format!("{}/flow", server.url);
+    let key = store::schedule_key_for(&base, Some("srv"), Some("u"));
+    ani_down.store(true, Ordering::SeqCst);
+    let fail = data::load(mk(false)).unwrap();
+    assert!(fail.entries.is_empty());
+    assert!(fail.ani_list_error.as_deref().unwrap().contains("500"));
+    assert!(store::read_kept(&cache_dir, &key).is_none());
+    ani_down.store(false, Ordering::SeqCst);
+    let ok = data::load(mk(false)).unwrap();
+    assert_eq!(ok.entries[0].kind, StatusKind::Available);
+    assert!(store::read_kept(&cache_dir, &key).is_some());
+    flow_status.store(503, Ordering::SeqCst);
+    let degraded = data::load(mk(true)).unwrap();
+    assert!(degraded.anime_flow_error.is_some());
+    assert_eq!(
+        store::read_kept(&cache_dir, &key)
+            .unwrap()
+            .snapshot
+            .me
+            .as_ref()
+            .unwrap()
+            .name,
+        "Me"
+    );
+    flow_status.store(200, Ordering::SeqCst);
+    ani_down.store(true, Ordering::SeqCst);
+    let stale = data::load(mk(true)).unwrap();
+    assert!(stale.ani_list_stale_since.is_some());
+    assert_eq!(stale.entries.len(), 3);
+    assert_eq!(
+        store::read_kept(&cache_dir, &key)
+            .unwrap()
+            .snapshot
+            .me
+            .as_ref()
+            .unwrap()
+            .name,
+        "Me"
+    );
+}
+
+#[test]
+fn flow_numbering_uses_fresh_series_detail_and_resolves_episode() {
+    let server = FakeServer::start(|req| match req.path.as_str() {
+        "/api/app/v1/series/8" => reply_json(
+            200,
+            json!({
+                "series_id": 8, "title": "Missing Show",
+                "episodes": [
+                    {"season": 2, "episode": 1, "absolute": 5, "anilist_id": 222, "status": "missing"},
+                ],
+            }),
+        ),
+        "/Shows/jf7/Episodes" => reply_json(
+            200,
+            json!({"Items": [
+                {"Id": "ep2", "Name": "Two", "Type": "Episode", "SeriesName": "Avail Show",
+                 "IndexNumber": 2, "ParentIndexNumber": 1, "UserData": {"Played": true}},
+                {"Id": "ep3", "Name": "Three", "Type": "Episode", "SeriesName": "Avail Show",
+                 "IndexNumber": 1, "ParentIndexNumber": 2, "RunTimeTicks": 1000,
+                 "UserData": {"PlaybackPositionTicks": 250}},
+            ], "TotalRecordCount": 2}),
+        ),
+        _ => reply_json(404, json!({"code": "not_found", "detail": "nope"})),
+    });
+    let base = format!("{}/api/app/v1", server.url);
+    let cache = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let flow = FlowClient::with_token(base.clone(), "t", cache);
+    let mut entry = untracked_entry(airing(222, 5, Utc::now()), Utc::now());
+    entry.tracked = true;
+    entry.series_id = Some(8);
+    entry.season = Some(1);
+    entry.jellyfin_episode = Some(5);
+    assert_eq!(data::flow_numbering(Some(&flow), &entry).unwrap(), (2, 1));
+
+    // Fallback when the detail cannot be read (non-auth error).
+    let bad = entry.clone();
+    let mut bad2 = bad.clone();
+    bad2.series_id = Some(999);
+    bad2.season = Some(3);
+    bad2.jellyfin_episode = Some(7);
+    assert_eq!(
+        data::flow_numbering(Some(&flow), &bad2).unwrap(),
+        (3, 7)
+    );
+
+    // Auth errors rethrow.
+    let auth_server = FakeServer::start(|_| {
+        reply_json(401, json!({"detail": "Invalid token", "code": "bad_token"}))
+    });
+    let cache2 = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let auth_flow = FlowClient::with_token(
+        format!("{}/api/app/v1", auth_server.url),
+        "t",
+        cache2,
+    );
+    let err = data::flow_numbering(Some(&auth_flow), &bad).unwrap_err();
+    assert_eq!(err.code, FlowErrorCode::BadToken);
+
+    // Resolve a fresh Jellyfin episode using AnimeFlow's numbering.
+    let accounts = vec![account("srv", &server.url, "tok", "uid")];
+    entry.airing.anilist_id = 222;
+    entry.airing.episode = 5;
+    entry.jellyfin_series_id = Some("jf7".into());
+    let resolved = data::resolve_jellyfin_episode(
+        &accounts,
+        None,
+        &base,
+        Some("t"),
+        Some(&flow),
+        &entry,
+    )
+    .unwrap();
+    assert_eq!(resolved.item_id, "ep3");
+    assert_eq!(resolved.server_id, "srv");
+}
+
+// ------------------------------------------------------------- UI and drag tests
 
 fn schedule_runtime() -> rune::Runtime<crate::state::State> {
     let env = rune::Env {
@@ -179,13 +2144,10 @@ fn schedule_page_mounts_controls_cards_and_toggles_views() {
     ] {
         assert!(rt.find(key).is_some(), "{key} mounted");
     }
-    // Default filter follows AnimeFlow (On Jellyfin): untracked, not on
-    // Jellyfin cards are hidden.
     assert!(rt.find("card-7-1").is_none());
     assert!(rt.find("card-12-1").is_none());
     assert!(rt.find("schedule-niche").is_none());
 
-    // Request on the unmonitored tracked episode (Moonlit Station).
     assert!(rt.find("action-6-2").is_some(), "Request button mounted");
     tap_key(&mut rt, "action-6-2");
     assert!(rt
@@ -201,8 +2163,10 @@ fn schedule_page_mounts_controls_cards_and_toggles_views() {
     assert!(rt.find("card-7-1").is_some());
     assert!(rt.find("card-12-1").is_some());
     assert!(rt.find("schedule-niche").is_some());
-    // Untracked series request.
-    assert!(rt.find("action-7-1").is_some(), "Request series button mounted");
+    assert!(
+        rt.find("action-7-1").is_some(),
+        "Request series button mounted"
+    );
     tap_key(&mut rt, "action-7-1");
     assert!(rt
         .state
@@ -219,19 +2183,41 @@ fn schedule_page_mounts_controls_cards_and_toggles_views() {
     }
     let (short, _) = rt.presented("card-1-7").expect("compact card presented");
     assert!(short[3] < 80.0, "compact card height {}", short[3]);
-    assert!(rt.find("action-1-7").is_none(), "compact play has no big action button");
+    assert!(
+        rt.find("action-1-7").is_none(),
+        "compact play has no big action button"
+    );
 
     tap_key(&mut rt, "schedule-requests");
-    for key in ["requests-sheet", "request-1", "request-2", "retry-1", "decline-2"] {
+    for key in [
+        "requests-sheet",
+        "request-1",
+        "request-2",
+        "retry-1",
+        "decline-2",
+    ] {
         assert!(rt.find(key).is_some(), "{key} mounted in sheet");
     }
     assert!(rt.find("retry-2").is_none());
     assert!(rt.find("decline-1").is_none());
     tap_key(&mut rt, "retry-1");
-    assert!(rt.find("retry-1").is_none(), "retry approved the failed request");
-    assert!(rt.find("decline-1").is_some(), "approved request can now be declined");
+    assert!(
+        rt.find("retry-1").is_none(),
+        "retry approved the failed request"
+    );
+    assert!(
+        rt.find("decline-1").is_some(),
+        "approved request can now be declined"
+    );
     tap_key(&mut rt, "requests-close");
     assert!(rt.find("requests-sheet").is_none());
+}
+
+fn poll_at(rt: &mut rune::Runtime<crate::state::State>, t: f64) {
+    rt.update(|s, tx| {
+        s.poll_schedule(t, tx);
+    });
+    rt.frame(1.0 / 60.0);
 }
 
 #[test]
@@ -251,8 +2237,6 @@ fn schedule_board_and_columns_scroll_independently() {
     let (_, cards_y0) = rt.scroll_offset_f64(&cards_key).unwrap_or((0.0, 0.0));
     assert_eq!(cards_y0, 0.0);
 
-    // Plain wheel over a day column scrolls that column vertically, not
-    // the horizontal board.
     rt.wheel(120.0, 360.0, -160.0);
     for _ in 0..8 {
         rt.frame(1.0 / 60.0);
@@ -262,9 +2246,11 @@ fn schedule_board_and_columns_scroll_independently() {
     let (board_x2, _) = rt
         .scroll_offset_f64("schedule-board")
         .unwrap_or((0.0, 0.0));
-    assert!((board_x2 - board_x).abs() < 0.5, "board did not move: {board_x2}");
+    assert!(
+        (board_x2 - board_x).abs() < 0.5,
+        "board did not move: {board_x2}"
+    );
 
-    // Horizontal wheel gesture scrolls the board sideways.
     rt.wheel_xy(600.0, 360.0, -200.0, 0.0);
     for _ in 0..8 {
         rt.frame(1.0 / 60.0);
@@ -272,11 +2258,16 @@ fn schedule_board_and_columns_scroll_independently() {
     let (board_x3, _) = rt
         .scroll_offset_f64("schedule-board")
         .unwrap_or((0.0, 0.0));
-    assert!(board_x3 > board_x2 + 10.0, "board scrolled sideways: {board_x3}");
+    assert!(
+        board_x3 > board_x2 + 10.0,
+        "board scrolled sideways: {board_x3}"
+    );
     let (_, cards_y2) = rt.scroll_offset_f64(&cards_key).unwrap_or((0.0, 0.0));
-    assert!((cards_y2 - cards_y).abs() < 0.5, "column stayed put: {cards_y2}");
+    assert!(
+        (cards_y2 - cards_y).abs() < 0.5,
+        "column stayed put: {cards_y2}"
+    );
 
-    // Today button animates back to today's column.
     rt.update(|_, tx| tx.scroll_to_instant("schedule-board", 0.0, 0.0));
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
@@ -306,8 +2297,6 @@ fn schedule_board_mouse_drag_scrolls_sideways_not_columns() {
         .scroll_offset_f64("schedule-board")
         .unwrap_or((0.0, 0.0));
     let (_, cards_y) = rt.scroll_offset_f64(&cards_key).unwrap_or((0.0, 0.0));
-    // Left-mouse drag across a card: board pans (Dart HScroll dragDevices
-    // all pointer kinds), the column does not.
     rt.pointer_down(220.0, 360.0);
     for step in 1..=6 {
         rt.pointer_move(220.0 - step as f32 * 20.0, 360.0);
@@ -326,8 +2315,6 @@ fn schedule_board_mouse_drag_scrolls_sideways_not_columns() {
     );
     let (_, cards_y_after) = rt.scroll_offset_f64(&cards_key).unwrap_or((0.0, 0.0));
     assert!((cards_y_after - cards_y).abs() < 0.5);
-    // Vertical mouse drag in a column does not scroll it (Dart removes
-    // the mouse from the column's dragDevices).
     let (bx, _) = (board_after, 0.0);
     rt.pointer_down(320.0, 320.0);
     for step in 1..=5 {
@@ -347,9 +2334,95 @@ fn schedule_board_mouse_drag_scrolls_sideways_not_columns() {
 }
 
 #[test]
+fn schedule_drag_tracks_one_to_one_then_coasts_and_wheel_takes_over() {
+    let mut rt = schedule_runtime();
+    rt.update(|s, _| {
+        s.schedule.was_visible = true;
+        s.schedule.pending_jump = false;
+    });
+    let (start_x, _) = rt.scroll_offset_f64("schedule-board").unwrap();
+    assert!(start_x > 100.0);
+    rt.pointer_down(600.0, 360.0);
+    for step in 1..=6 {
+        rt.pointer_move(600.0 - step as f32 * 20.0, 360.0);
+        rt.frame(1.0 / 60.0);
+        let (x, _) = rt.scroll_offset_f64("schedule-board").unwrap();
+        let want = start_x + step as f64 * 20.0;
+        assert!((x - want).abs() < 1.0, "drag step {step}: {x} vs {want}");
+    }
+    let release_x = start_x + 120.0;
+    rt.pointer_up(480.0, 360.0);
+    rt.frame(1.0 / 60.0);
+    let mut t = 0.1;
+    let mut coast_x = release_x;
+    for _ in 0..6 {
+        poll_at(&mut rt, t);
+        t += 1.0 / 60.0;
+        let (x, _) = rt.scroll_offset_f64("schedule-board").unwrap();
+        coast_x = x;
+    }
+    assert!(
+        coast_x > release_x + 20.0,
+        "momentum coasted: release {release_x} -> {coast_x}"
+    );
+    assert!(rt.state.schedule.drag.momentum_active());
+    let before_wheel = coast_x;
+    rt.wheel_event(
+        rune::WheelEvent::new(-120.0, 0.0)
+            .at(600.0, 360.0)
+            .notch(true),
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.state.schedule.drag.momentum_active(),
+        "wheel cancelled coast"
+    );
+    let (after_one, _) = rt.scroll_offset_f64("schedule-board").unwrap();
+    assert!(
+        after_one >= before_wheel - 1.0 && after_one <= before_wheel + 120.0 + 1.0,
+        "wheel handoff smooth: before {before_wheel}, after {after_one}"
+    );
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (settled, _) = rt.scroll_offset_f64("schedule-board").unwrap();
+    assert!(
+        settled > before_wheel + 10.0,
+        "wheel moved board sideways: {before_wheel} -> {settled}"
+    );
+    let mut t2 = 10.0;
+    for _ in 0..10 {
+        poll_at(&mut rt, t2);
+        t2 += 1.0 / 60.0;
+    }
+    let (after_poll, _) = rt.scroll_offset_f64("schedule-board").unwrap();
+    assert!(
+        (after_poll - settled).abs() < 1.0,
+        "coast stopped after wheel: {settled} -> {after_poll}"
+    );
+}
+
+#[test]
+fn schedule_card_tap_still_activates_after_drag_physics() {
+    let mut rt = schedule_runtime();
+    assert!(rt.find("action-6-2").is_some());
+    tap_key(&mut rt, "action-6-2");
+    assert!(rt.state.schedule.requested.contains(&"6#2".to_owned()));
+    let (cx, cy) = rt.find("card-1-7").unwrap();
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        rt.state.toasts.current().map(|t| t.text.as_str()),
+        Some("Demo: playing episode")
+    );
+}
+
+#[test]
 fn schedule_chooser_menu_and_error_states() {
     let mut rt = schedule_runtime();
-    // AniDB chooser with hits, pick one.
     rt.update(|s, _| {
         s.schedule.chooser = Some(Chooser {
             index: 6,
@@ -368,7 +2441,6 @@ fn schedule_chooser_menu_and_error_states() {
     }
     tap_key(&mut rt, "anidb-77");
     assert!(rt.find("anidb-choose").is_none(), "chooser closes on pick");
-    // Empty hits: "not found" dialog with OK.
     rt.update(|s, _| {
         s.schedule.chooser = Some(Chooser {
             index: 6,
@@ -382,7 +2454,6 @@ fn schedule_chooser_menu_and_error_states() {
     tap_key(&mut rt, "anidb-ok");
     assert!(rt.find("anidb-choose").is_none());
 
-    // Right-click menu for a playable card.
     rt.update(|s, _| {
         s.schedule.menu = Some(Menu {
             index: 0,
@@ -402,15 +2473,24 @@ fn schedule_chooser_menu_and_error_states() {
     tap_key(&mut rt, "schedule-menu-queue");
     assert!(rt.find("schedule-menu").is_none(), "menu closes on pick");
 
-    // Loading and error panel states.
     rt.update(|s, _| {
         s.schedule.snapshot = None;
-        s.schedule.error = None;
+        s.schedule.kept_at = None;
     });
     rt.frame(0.0);
     assert!(rt.find("schedule-loading").is_some());
     rt.update(|s, _| {
-        s.schedule.error = Some("AniList unreachable: boom".into());
+        let now = Local::now();
+        s.schedule.snapshot = Some(Snapshot {
+            from: data::window(now.date_naive()),
+            to: data::window(now.date_naive()) + Days::new(28),
+            entries: vec![],
+            ani_list_error: Some("AniList unreachable: boom".into()),
+            ani_list_stale_since: None,
+            anime_flow_error: None,
+            anime_flow_exception: None,
+            me: None,
+        });
     });
     rt.frame(0.0);
     assert!(rt.find("schedule-error").is_some());
@@ -418,68 +2498,126 @@ fn schedule_chooser_menu_and_error_states() {
 }
 
 #[test]
-fn board_posters_prune_without_requeue_on_apply() {
-    let mut board = Board::default();
-    board.posters.insert("https://s4.anilist.co/a.jpg".into());
-    board.posters.insert("https://s4.anilist.co/old.jpg".into());
-    let mut e = Entry::parse(&row(1)).unwrap();
-    e.cover = Some("https://s4.anilist.co/a.jpg".into());
-    board.apply(Ok(Snapshot {
-        entries: vec![e],
-        notice: None,
-        flow: true,
-        configured: true,
-        me: None,
-        stale_since: None,
-    }));
-    assert!(board.posters.contains("https://s4.anilist.co/a.jpg"));
-    assert!(!board.posters.contains("https://s4.anilist.co/old.jpg"));
+fn schedule_kept_pill_shows_and_hides() {
+    let mut rt = schedule_runtime();
+    let now = Local::now();
+    rt.update(|s, _| {
+        s.schedule.kept_at = Some(now);
+        s.schedule.kept_failed = false;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("schedule-kept").is_some(), "kept pill shown");
+    rt.update(|s, _| {
+        s.schedule.kept_at = Some(now - Days::new(1));
+        s.schedule.kept_failed = true;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("schedule-kept").is_some(), "kept failed pill shown");
+    rt.update(|s, _| {
+        s.schedule.kept_at = None;
+        s.schedule.kept_failed = false;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("schedule-kept").is_none());
+}
+
+#[test]
+fn board_snapshot_apply_prunes_posters_and_jumps_or_shifts() {
+    let mut rt = schedule_runtime();
+    rt.update(|s, tx| {
+        s.schedule.posters.insert("https://s4.anilist.co/a.jpg".into());
+        s.schedule.posters.insert("https://s4.anilist.co/old.jpg".into());
+        let mut a = airing(1, 1, Utc::now());
+        a.cover = Some("https://s4.anilist.co/a.jpg".into());
+        let e = Entry {
+            airing: a,
+            kind: StatusKind::Available,
+            progress: None,
+            reason: None,
+            last_searched: None,
+            tracked: true,
+            series_id: None,
+            season: None,
+            jellyfin_episode: None,
+            jellyfin_series_id: None,
+            jellyfin_server_id: None,
+            number_guessed: false,
+            watch: None,
+        };
+        let from = data::window(Local::now().date_naive());
+        s.schedule_show_snapshot(
+            Snapshot {
+                from,
+                to: from + Days::new(28),
+                entries: vec![e],
+                ani_list_error: None,
+                ani_list_stale_since: None,
+                anime_flow_error: None,
+                anime_flow_exception: None,
+                me: None,
+            },
+            None,
+            tx,
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.state.schedule.posters.contains("https://s4.anilist.co/a.jpg"));
+    assert!(!rt.state.schedule.posters.contains("https://s4.anilist.co/old.jpg"));
+
+    // Window moves a week later: the board shifts to keep the same days on screen.
+    let mut rt = schedule_runtime();
+    let (at, _) = rt.scroll_offset_f64("schedule-board").unwrap();
+    rt.update(|s, tx| {
+        let from = data::window(Local::now().date_naive());
+        s.schedule_show_snapshot(
+            Snapshot {
+                from: from + Days::new(7),
+                to: from + Days::new(35),
+                entries: s.schedule.snapshot.as_ref().unwrap().entries.clone(),
+                ani_list_error: None,
+                ani_list_stale_since: None,
+                anime_flow_error: None,
+                anime_flow_exception: None,
+                me: None,
+            },
+            None,
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    let (shifted, _) = rt.scroll_offset_f64("schedule-board").unwrap();
+    let want = at - 7.0 * f64::from(COLUMN_PITCH);
+    assert!(
+        (shifted - want.max(0.0)).abs() < 2.0,
+        "scroll shifted with window: {at} -> {shifted}, want {want}"
+    );
 }
 
 #[test]
 fn flow_requests_decide_and_search_endpoints() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let account = AccountSnap {
-        server_id: "srv".into(),
-        base_url: base.clone(),
-        user_id: "viewer".into(),
-        token: "fixture".into(),
-        client_info: AccountsStore::ephemeral().client_info(),
-    };
-    let flow = Flow::paired(&base, account, false).unwrap();
-    let server = std::thread::spawn(move || {
-        for (first, answer) in [
-            ("GET /requests ", json!({"items":[{"id":3,"kind":"episode","status":"failed","title":"Req 3","series_id":8,"season":1,"episode":3,"reason":"no release","user_name":"Alice"}]})),
-            ("GET /requests?scope=all ", json!({"items":[]})),
-            ("POST /requests/3/approve ", json!({"id":3})),
-            ("POST /requests/3/reject ", json!({"id":3})),
-            ("GET /search?q=Some+Show ", json!({"items":[{"anidb_id":77,"title":"Some Show","anilist_id":9}]})),
-            ("POST /requests ", json!({"id":4})),
-        ] {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut r = BufReader::new(&socket);
-            let mut line = String::new();
-            r.read_line(&mut line).unwrap();
-            assert!(line.starts_with(first), "{line} vs {first}");
-            let mut len = 0;
-            for line in (&mut r).lines() {
-                let line = line.unwrap().to_lowercase();
-                if line.is_empty() {
-                    break;
-                }
-                if let Some(n) = line.strip_prefix("content-length: ") {
-                    len = n.parse().unwrap();
-                }
+    let server = FakeServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/app/v1/requests") => {
+            if req.query_param("scope") == Some("all") {
+                reply_json(200, json!({"items": []}))
+            } else {
+                reply_json(
+                    200,
+                    json!({"items": [{"id": 3, "kind": "episode", "status": "failed", "title": "Req 3",
+                        "series_id": 8, "season": 1, "episode": 3, "reason": "no release", "user_name": "Alice"}]}),
+                )
             }
-            if first.starts_with("POST") && len > 0 {
-                let mut body = vec![0; len];
-                r.read_exact(&mut body).unwrap();
-            }
-            let text = answer.to_string();
-            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",text.len(),text).unwrap();
         }
+        ("POST", "/api/app/v1/requests/3/approve") => reply_json(200, json!({"id": 3})),
+        ("POST", "/api/app/v1/requests/3/reject") => reply_json(200, json!({"id": 3})),
+        ("GET", "/api/app/v1/search") => reply_json(
+            200,
+            json!({"items": [{"anidb_id": 77, "title": "Some Show", "anilist_id": 9}]}),
+        ),
+        ("POST", "/api/app/v1/requests") => reply_json(200, json!({"id": 4})),
+        _ => reply_json(404, json!({"code": "not_found"})),
     });
+    let cache = Arc::new(std::sync::Mutex::new(FlowCache::default()));
+    let flow = FlowClient::with_token(format!("{}/api/app/v1", server.url), "fixture", cache);
     let list = flow.requests(false).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].what(), "Req 3 · S1E3");
@@ -487,75 +2625,457 @@ fn flow_requests_decide_and_search_endpoints() {
     assert_eq!(list[0].reason.as_deref(), Some("no release"));
     assert_eq!(list[0].user_name.as_deref(), Some("Alice"));
     assert!(flow.requests(true).unwrap().is_empty());
-    flow.decide(3, true).unwrap();
-    flow.decide(3, false).unwrap();
+    flow.approve(3).unwrap();
+    flow.reject(3, None).unwrap();
     let hits = flow.search("Some Show").unwrap();
     assert_eq!(hits[0].anidb_id, 77);
     flow.request_series(77).unwrap();
-    server.join().unwrap();
 }
 
 #[test]
-fn flow_is_scoped_to_the_selected_account_and_confirms_playable_episode() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let account = AccountSnap {
-        server_id: "srv".into(),
-        base_url: base.clone(),
-        user_id: "viewer".into(),
-        token: "fixture".into(),
-        client_info: AccountsStore::ephemeral().client_info(),
-    };
-    assert!(Flow::paired("https://unrelated.invalid", account.clone(), false).is_none());
-    let flow = Flow::paired(&base, account, false).unwrap();
-    let server = std::thread::spawn(move || {
-        for (path, answer) in [
-            (
-                "GET /schedule?",
-                json!({"items":[{"anilist_id":7,"episode":1,"season":2,"status":"available","jellyfin_series_id":"abc"},{"anilist_id":7,"episode":2,"season":2,"series_id":3,"status":"unmonitored"}]}),
-            ),
-            ("GET /library ", json!({"items":[]})),
-            ("GET /me ", json!({"scopes":["request"]})),
-            (
-                "GET /Shows/abc/Episodes?",
-                json!({"Items":[{"Id":"ep","Name":"One","Type":"Episode","ParentIndexNumber":2,"IndexNumber":1,"UserData":{"Played":true}}]}),
-            ),
-            ("POST /requests ", json!({"id":1})),
-        ] {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut r = BufReader::new(&socket);
-            let mut first = String::new();
-            r.read_line(&mut first).unwrap();
-            assert!(first.starts_with(path), "{path}");
-            let mut len = 0;
-            for line in (&mut r).lines() {
-                let line = line.unwrap().to_lowercase();
-                if line.is_empty() {
-                    break;
-                }
-                if let Some(n) = line.strip_prefix("content-length: ") {
-                    len = n.parse().unwrap();
-                }
-            }
-            if path.starts_with("POST") {
-                let mut body = vec![0; len];
-                r.read_exact(&mut body).unwrap();
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&body).unwrap(),
-                    json!({"series_id":3,"season":2,"episode":2})
-                );
-            }
-            let text = answer.to_string();
-            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",text.len(),text).unwrap();
+fn animeflow_card_builder_states_and_hidden() {
+    fn view(s: &crate::state::State, _: &mut rune::Cx<crate::state::State>) -> rune::El {
+        let t = rune::tok::theme(true);
+        crate::schedule::view::animeflow_settings_card(s, &t, true)
+    }
+    let env = rune::Env::default();
+    let state = crate::state::State::default();
+    let mut rt = rune::Runtime::new(state, view, (700.0, 500.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("animeflow-status").is_none(),
+        "hidden with no address"
+    );
+    rt.update(|s, _| {
+        s.settings.anime_flow_address = "https://anime.example.org/api/app/v1".into();
+        s.schedule.flow_card.result = Some(Ok(Me {
+            user_id: "u1".into(),
+            name: "Foxy".into(),
+            scopes: vec!["view".into(), "request".into(), "manage".into()],
+        }));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("animeflow-status").is_some());
+    assert!(rt.find("animeflow-check").is_some());
+    rt.update(|s, _| {
+        s.schedule.flow_card.result = Some(Err(FlowError::new(
+            401,
+            FlowErrorCode::BadToken,
+            "Invalid token",
+        )));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("animeflow-status").is_some());
+}
+
+#[test]
+fn animeflow_card_state_checks_and_rechecks_again_server() {
+    let connected = Arc::new(AtomicBool::new(true));
+    let connected2 = Arc::clone(&connected);
+    let server = FakeServer::start(move |req| {
+        if req.path == "/api/app/v1/me" && connected2.load(Ordering::SeqCst) {
+            reply_json(
+                200,
+                json!({"user_id": "u1", "name": "Foxyz", "scopes": ["view", "request"]}),
+            )
+        } else {
+            reply_json(400, json!({"detail": "Invalid token", "code": "bad_token"}))
         }
     });
-    let mut entries = [
-        Entry::parse(&row(1)).unwrap(),
-        Entry::parse(&row(2)).unwrap(),
-    ];
-    flow.overlay(&data::agent(), 1, 3601, &mut entries).unwrap();
-    assert!(entries[0].watched);
-    assert_eq!(entries[0].play.as_ref().unwrap().item_id, "ep");
-    flow.request(entries[1].request.unwrap()).unwrap();
-    server.join().unwrap();
+    let env = rune::Env::default();
+    let mut state = crate::state::State::default();
+    state.tab = ShellTab::Settings;
+    state.settings_section = SettingsSection::Library;
+    state.settings.anime_flow_address = format!("{}/api/app/v1", server.url);
+    if let Some(store) = &state.jellyfin_accounts {
+        store.lock().unwrap().upsert(crate::jellyfin::accounts::JellyfinAccount {
+            server_id: "srv".into(),
+            server_name: "Home".into(),
+            server_version: String::new(),
+            urls: vec![server.url.clone()],
+            user_id: "uid".into(),
+            user_name: "me".into(),
+            user_image_tag: None,
+            token: "tok".into(),
+            expired: false,
+        });
+    }
+    let mut rt = rune::Runtime::new(state, crate::view::view, (1100.0, 700.0), env);
+    rt.frame(0.0);
+    let mut result = None;
+    for _ in 0..200 {
+        std::thread::sleep(Duration::from_millis(5));
+        rt.update(|s, tx| {
+            s.poll_schedule(0.0, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        if let Some(res) = rt.state.schedule.flow_card.result.clone() {
+            result = Some(res);
+            break;
+        }
+    }
+    let me = result.expect("flow card checked").unwrap();
+    assert_eq!(me.name, "Foxyz");
+    connected.store(false, Ordering::SeqCst);
+    rt.update(|s, _| s.schedule_flow_card_recheck());
+    let mut err = None;
+    for _ in 0..200 {
+        std::thread::sleep(Duration::from_millis(5));
+        rt.update(|s, tx| {
+            s.poll_schedule(0.0, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        if let Some(res) = rt.state.schedule.flow_card.result.clone() {
+            err = Some(res);
+            break;
+        }
+    }
+    let err = err.expect("flow card rechecked").unwrap_err();
+    assert_eq!(err.code, FlowErrorCode::BadToken);
+}
+
+#[test]
+fn store_write_replaces_existing_kept_file() {
+    let dir = tempfile::tempdir().unwrap();
+    use super::store::{kept_from_json, kept_to_json, read_kept, schedule_key_for, write_kept};
+    let key = schedule_key_for("https://a", Some("s"), Some("u"));
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap();
+    let snap = |name: &str| Snapshot {
+        from: start,
+        to: start + Days::new(28),
+        entries: Vec::new(),
+        ani_list_error: None,
+        ani_list_stale_since: None,
+        anime_flow_error: None,
+        anime_flow_exception: None,
+        me: Some(Me {
+            user_id: "u".into(),
+            name: name.into(),
+            scopes: vec!["view".into()],
+        }),
+    };
+    let at1 = Local.with_ymd_and_hms(2026, 11, 7, 21, 40, 0).unwrap();
+    let at2 = at1 + chrono::Duration::minutes(5);
+    write_kept(dir.path(), &key, &snap("First"), at1);
+    write_kept(dir.path(), &key, &snap("Second"), at2);
+    let back = read_kept(dir.path(), &key).expect("replaced file reads back");
+    assert_eq!(back.saved_at, at2);
+    assert_eq!(back.snapshot.me.unwrap().name, "Second");
+    let j = kept_to_json(&snap("X"), at1, &key);
+    assert_eq!(kept_from_json(&j, &key).unwrap().snapshot.me.unwrap().name, "X");
+}
+
+#[test]
+fn load_anilist_429_retries_once_and_500_reports_message() {
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap();
+    let now = local_time(2026, 10, 8, 12, 0);
+    let at = local_time(2026, 10, 1, 20, 0);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls2 = Arc::clone(&calls);
+    let down = Arc::new(AtomicBool::new(false));
+    let down2 = Arc::clone(&down);
+    let server = FakeServer::start(move |req| {
+        if req.path != "/anilist" {
+            return reply_json(404, json!({}));
+        }
+        let n = calls2.fetch_add(1, Ordering::SeqCst);
+        if down2.load(Ordering::SeqCst) {
+            return reply_json(500, json!({"errors": [{"message": "down"}]}));
+        }
+        if n == 0 {
+            return Reply {
+                status: 429,
+                headers: vec![("Retry-After".into(), "3".into())],
+                body: "<html>429</html>".into(),
+            };
+        }
+        reply_json(
+            200,
+            json!({"data": {"Page": {
+                "pageInfo": {"hasNextPage": false},
+                "airingSchedules": [anilist_row(100, 3, at, "R100")],
+            }}}),
+        )
+    });
+    let delays = Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+    let delays2 = Arc::clone(&delays);
+    let mut req = LoadRequest::new(start, Arc::new(ScheduleCaches::default()));
+    req.now = now;
+    req.now_secs = now.timestamp() as f64;
+    req.anilist_url = format!("{}/anilist", server.url);
+    req.keep = false;
+    req.delay_anilist = Some(Arc::new(move |d| delays2.lock().unwrap().push(d)));
+    let s = data::load(req).unwrap();
+    assert_eq!(s.entries.len(), 1);
+    assert_eq!(*delays.lock().unwrap(), vec![Duration::from_secs(3)]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // A 500 with an AniList error body carries its message.
+    down.store(true, Ordering::SeqCst);
+    let mut req = LoadRequest::new(start, Arc::new(ScheduleCaches::default()));
+    req.now = now;
+    req.now_secs = now.timestamp() as f64;
+    req.anilist_url = format!("{}/anilist", server.url);
+    req.keep = false;
+    let s = data::load(req).unwrap();
+    assert_eq!(s.ani_list_error.as_deref(), Some("AniList HTTP 500: down"));
+}
+
+#[test]
+fn flow_error_snapshot_text_and_friendly_mapping() {
+    let check = |code, status, detail: &str, snapshot: &str, friendly: &str| {
+        let e = FlowError::new(status, code, detail);
+        assert_eq!(e.snapshot_text(), snapshot, "{code:?}");
+        assert_eq!(e.friendly(), friendly, "{code:?}");
+    };
+    check(
+        FlowErrorCode::MissingToken,
+        401,
+        "No linked Jellyfin account for AnimeFlow",
+        "Link the Jellyfin server to see AnimeFlow statuses",
+        "Link the Jellyfin server to use AnimeFlow",
+    );
+    check(
+        FlowErrorCode::BadToken,
+        401,
+        "Invalid token",
+        "AnimeFlow: sign in to Jellyfin again",
+        "AnimeFlow: sign in to Jellyfin again",
+    );
+    check(
+        FlowErrorCode::Revoked,
+        403,
+        "Revoked",
+        "AnimeFlow: access revoked",
+        "Your AnimeFlow access was revoked",
+    );
+    check(
+        FlowErrorCode::RateLimited,
+        429,
+        "Too many requests, try again shortly",
+        "AnimeFlow: too many requests, try again shortly",
+        "AnimeFlow is busy, try again shortly",
+    );
+    check(
+        FlowErrorCode::JellyfinUnreachable,
+        503,
+        "Jellyfin is down",
+        "AnimeFlow: Jellyfin is down",
+        "AnimeFlow cannot reach Jellyfin right now",
+    );
+    check(
+        FlowErrorCode::AlreadyRequested,
+        409,
+        "dup",
+        "AnimeFlow: dup",
+        "Already requested",
+    );
+    check(
+        FlowErrorCode::MissingScope,
+        403,
+        "scope",
+        "AnimeFlow: scope",
+        "The owner has not allowed you to do that on AnimeFlow",
+    );
+    check(
+        FlowErrorCode::SearchUnavailable,
+        503,
+        "search",
+        "AnimeFlow: search",
+        "AniDB search is unavailable right now",
+    );
+    check(
+        FlowErrorCode::InvalidState,
+        409,
+        "state",
+        "AnimeFlow: state",
+        "That cannot be done in its current state",
+    );
+    check(
+        FlowErrorCode::Network,
+        0,
+        "AnimeFlow unreachable: boom",
+        "AnimeFlow: AnimeFlow unreachable: boom",
+        "AnimeFlow is unreachable",
+    );
+}
+
+#[test]
+fn board_max_offset_matches_the_scroll_viewport() {
+    let mut rt = schedule_runtime();
+    rt.update(|_, tx| tx.scroll_to_instant("schedule-board", 100000.0, 0.0));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (x, _) = rt.scroll_offset_f64("schedule-board").unwrap();
+    let vals = rt.state.scroll_values("schedule-board");
+    assert!(vals[2] > 0.0);
+    let want = f64::from(board_max_offset(vals[2]));
+    assert!(
+        (x - want).abs() < 1.0,
+        "board content width matches engine max: {x} vs {want} (viewport {})",
+        vals[2]
+    );
+}
+
+fn state_with_account(account: AccountInfo) -> crate::state::State {
+    let mut s = crate::state::State::default();
+    let store = s.jellyfin_accounts.as_ref().unwrap();
+    store.lock().unwrap().upsert(crate::jellyfin::accounts::JellyfinAccount {
+        server_id: account.server_id.clone(),
+        server_name: account.server_name.clone(),
+        server_version: String::new(),
+        urls: account.urls.clone(),
+        user_id: account.user_id.clone(),
+        user_name: account.user_name.clone(),
+        user_image_tag: None,
+        token: account.token.clone(),
+        expired: false,
+    });
+    s.waker = Some(Arc::new(|| {}));
+    s
+}
+
+#[test]
+fn schedule_action_requests_episode_with_flow_numbering() {
+    let server = FakeServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/app/v1/series/8") => reply_json(
+            200,
+            json!({
+                "series_id": 8, "title": "Missing Show",
+                "episodes": [
+                    {"season": 2, "episode": 1, "absolute": 5, "anilist_id": 222, "status": "missing"},
+                ],
+            }),
+        ),
+        ("POST", "/api/app/v1/requests") => reply_json(200, json!({"id": 50})),
+        _ => reply_json(404, json!({"detail": "nope", "code": "not_found"})),
+    });
+    let mut s = state_with_account(account("srv", &server.url, "t", "uid"));
+    s.settings.anime_flow_address = format!("{}/api/app/v1", server.url);
+    let now = Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap();
+    let mut a = airing(222, 5, now + chrono::Duration::hours(1));
+    a.title = "Missing Show".into();
+    let entry = Entry {
+        airing: a,
+        kind: StatusKind::Unmonitored,
+        progress: None,
+        reason: None,
+        last_searched: None,
+        tracked: true,
+        series_id: Some(8),
+        season: Some(1),
+        jellyfin_episode: Some(5),
+        jellyfin_series_id: Some("jf8".into()),
+        jellyfin_server_id: None,
+        number_guessed: false,
+        watch: None,
+    };
+    let from = data::window(now.with_timezone(&Local).date_naive());
+    s.schedule.snapshot = Some(Snapshot {
+        from,
+        to: from + Days::new(28),
+        entries: vec![entry],
+        ani_list_error: None,
+        ani_list_stale_since: None,
+        anime_flow_error: None,
+        anime_flow_exception: None,
+        me: Some(Me {
+            user_id: "u".into(),
+            name: "Foxy".into(),
+            scopes: vec!["view".into(), "request".into()],
+        }),
+    });
+    s.schedule_action(0, ActionMode::Request, 0.0);
+    assert!(s.schedule.busy.contains("222#5"));
+    let rx = &s.schedule.request.as_ref().expect("request worker").2;
+    rx_wait(rx);
+    let seen = server.seen();
+    let post = seen
+        .iter()
+        .find(|r| r.method == "POST" && r.path == "/api/app/v1/requests")
+        .expect("request POST");
+    assert_eq!(
+        serde_json::from_str::<Value>(&post.body).unwrap(),
+        json!({"series_id": 8, "season": 2, "episode": 1})
+    );
+}
+
+fn rx_wait<T>(rx: &std::sync::mpsc::Receiver<T>) -> T {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match rx.try_recv() {
+            Ok(v) => return v,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                assert!(std::time::Instant::now() < deadline, "worker reply timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("worker gone"),
+        }
+    }
+}
+
+#[test]
+fn schedule_action_play_resolves_fresh_jellyfin_episode() {
+    let server = FakeServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/app/v1/series/8") => reply_json(
+            200,
+            json!({
+                "series_id": 8, "title": "Avail Show",
+                "episodes": [
+                    {"season": 1, "episode": 3, "anilist_id": 111, "status": "available"},
+                ],
+            }),
+        ),
+        ("GET", "/Shows/jf7/Episodes") => reply_json(
+            200,
+            json!({"Items": [
+                {"Id": "ep3", "Name": "Three", "Type": "Episode", "SeriesName": "Avail Show",
+                 "IndexNumber": 3, "ParentIndexNumber": 1},
+            ], "TotalRecordCount": 1}),
+        ),
+        _ => reply_json(404, json!({"detail": "nope", "code": "not_found"})),
+    });
+    let mut s = state_with_account(account("srv", &server.url, "t", "uid"));
+    s.settings.anime_flow_address = format!("{}/api/app/v1", server.url);
+    let now = Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap();
+    let mut a = airing(111, 3, now);
+    a.title = "Avail Show".into();
+    let entry = Entry {
+        airing: a,
+        kind: StatusKind::Available,
+        progress: None,
+        reason: None,
+        last_searched: None,
+        tracked: true,
+        series_id: Some(8),
+        season: Some(1),
+        jellyfin_episode: Some(3),
+        jellyfin_series_id: Some("jf7".into()),
+        jellyfin_server_id: None,
+        number_guessed: false,
+        watch: None,
+    };
+    let from = data::window(now.with_timezone(&Local).date_naive());
+    s.schedule.snapshot = Some(Snapshot {
+        from,
+        to: from + Days::new(28),
+        entries: vec![entry],
+        ani_list_error: None,
+        ani_list_stale_since: None,
+        anime_flow_error: None,
+        anime_flow_exception: None,
+        me: None,
+    });
+    s.schedule_action(0, ActionMode::PlayOrPutUp, 0.0);
+    assert!(s.schedule.busy.contains("play:111#3"));
+    let result = {
+        let job = s.schedule.resolve.as_ref().expect("resolve worker");
+        rx_wait(&job.rx)
+    };
+    let item = result.expect("resolved Jellyfin episode");
+    assert_eq!(item.item_id, "ep3");
+    assert_eq!(item.server_id, "srv");
+    let seen = server.seen();
+    assert!(seen.iter().any(|r| r.path == "/api/app/v1/series/8"));
+    assert!(seen.iter().any(|r| r.path == "/Shows/jf7/Episodes"));
 }

@@ -1,30 +1,40 @@
-//! Flutter schedule_model.dart / anilist.dart / animeflow.dart subset.
-//! Persist only public AniList rows. Account-specific matches are rebuilt
-//! in memory.
-use crate::jellyfin::{AccountSnap, client::JellyfinClient};
-use chrono::{DateTime, Days, Local, NaiveDate, TimeZone, Timelike, Utc};
-use serde_json::{Value, json};
+//! Schedule data (`schedule_model.dart`): AniList airings merged with
+//! AnimeFlow statuses and the app's own Jellyfin matches. Pure matching
+//! plus the worker entry [`load`]; kept-snapshot storage lives in
+//! `store.rs`.
+
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate, TimeZone, Utc};
 use starsync_core::JellyfinRef;
 use std::{
     collections::{HashMap, HashSet},
-    io::{Read, Write},
-    path::Path,
+    path::PathBuf,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
-pub type Result<T> = std::result::Result<T, &'static str>;
-pub const ANILIST: &str = "https://graphql.anilist.co";
-const QUERY: &str = r#"query($from:Int,$to:Int,$page:Int){Page(page:$page,perPage:50){pageInfo{hasNextPage}
- airingSchedules(airingAt_greater:$from,airingAt_lesser:$to,sort:TIME){airingAt episode
- media{id title{romaji english} coverImage{large color} isAdult popularity format}}}}"#;
-const ERROR: &str = "Could not load AniList. Try refreshing.";
-const FLOW_ERROR: &str = "AnimeFlow unavailable. Showing AniList airings.";
-const LIMIT: u64 = 8 << 20;
+use super::{
+    anilist::{Airing, AniListCache, AniListClient, ANILIST},
+    animeflow::{
+        Episode, EpisodeStatus, LibraryItem, ScheduleItem, Series, jellyfin_account_for,
+    },
+    jellyfin_match::{
+        confirm_on_jellyfin, jellyfin_episodes_key, match_direct,
+        needs_jellyfin_lookup, same_air_day, DirectMatch, JellyfinEpisodeRef,
+        JellyfinSeriesInfo, JellyfinSeriesMatcher, SeriesIndex,
+    },
+    store,
+};
 
-/// Dart `ScheduleStatus`. `None` on an entry means the source was not
-/// available (no AnimeFlow, no Jellyfin lookup): the card falls back to
-/// upcoming/aired by air time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub use super::animeflow::{
+    AccountInfo, FlowCache, FlowClient, FlowError, FlowErrorCode, Me, Request, SearchHit,
+};
+pub use super::jellyfin_match::EpisodeWatch;
+
+pub type Result<T> = std::result::Result<T, String>;
+
+pub const LIMIT_BODY: u64 = 8 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StatusKind {
     Available,
     Downloading,
@@ -38,828 +48,1038 @@ pub enum StatusKind {
     Aired,
 }
 
-#[derive(Clone, Debug)]
+impl StatusKind {
+    /// Dart `ScheduleStatus.name` (the kept-store wire spelling).
+    pub fn as_name(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Downloading => "downloading",
+            Self::Upcoming => "upcoming",
+            Self::Missing => "missing",
+            Self::Failed => "failed",
+            Self::Unmonitored => "unmonitored",
+            Self::NotTracked => "notTracked",
+            Self::InLibrary => "inLibrary",
+            Self::NotOnJellyfin => "notOnJellyfin",
+            Self::Aired => "aired",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        Some(match s {
+            "available" => Self::Available,
+            "downloading" => Self::Downloading,
+            "upcoming" => Self::Upcoming,
+            "missing" => Self::Missing,
+            "failed" => Self::Failed,
+            "unmonitored" => Self::Unmonitored,
+            "notTracked" => Self::NotTracked,
+            "inLibrary" => Self::InLibrary,
+            "notOnJellyfin" => Self::NotOnJellyfin,
+            "aired" => Self::Aired,
+            _ => return None,
+        })
+    }
+}
+
+/// One airing with what AnimeFlow and Jellyfin know about it
+/// (Dart `ScheduleEntry`).
+#[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
-    pub id: i64,
-    pub episode: i64,
-    pub title: String,
-    pub romaji: String,
-    pub time: DateTime<Local>,
-    pub cover: Option<String>,
-    pub color: Option<String>,
-    pub popularity: u64,
-    pub tracked: bool,
-    /// Display summary kept for provider tests and old callers.
-    pub status: Option<String>,
-    pub kind: Option<StatusKind>,
+    pub airing: Airing,
+    pub kind: StatusKind,
+    /// 0..1 while downloading.
     pub progress: Option<f64>,
+    /// Why it failed, or (missing) why the releases found were rejected.
     pub reason: Option<String>,
-    pub last_searched: Option<DateTime<Local>>,
-    pub play: Option<JellyfinRef>,
-    pub watched: bool,
-    pub watch_progress: f64,
-    pub jellyfin_series_id: Option<String>,
+    /// AnimeFlow's last search for it (missing).
+    pub last_searched: Option<DateTime<Utc>>,
+    /// AnimeFlow tracks the series.
+    pub tracked: bool,
+    /// AnimeFlow's series id (requests).
     pub series_id: Option<i64>,
+    /// The AnimeFlow season of the matched episode (requests); untracked
+    /// on Jellyfin: the TVDB season of the AniList entry.
     pub season: Option<i64>,
-    pub request: Option<[i64; 3]>,
+    /// The TVDB episode number in `season`.
+    pub jellyfin_episode: Option<i64>,
+    /// Play target once available.
+    pub jellyfin_series_id: Option<String>,
+    /// The linked server [jellyfin_series_id] is on; null: the account
+    /// AnimeFlow uses (else the default one).
+    pub jellyfin_server_id: Option<String>,
+    /// [season] and [jellyfin_episode] are a guess (not anchored).
+    pub number_guessed: bool,
+    /// This user's progress on the Jellyfin episode.
+    pub watch: Option<EpisodeWatch>,
 }
 
 impl Entry {
-    pub fn parse(row: &Value) -> Option<Self> {
-        let media = &row["media"];
-        if media["isAdult"] == true || media["format"] == "MUSIC" {
-            return None;
-        }
-        let title = ["english", "romaji"]
-            .iter()
-            .find_map(|key| media["title"][*key].as_str().filter(|s| !s.is_empty()))?;
-        let romaji = media["title"]["romaji"].as_str().unwrap_or("").to_owned();
-        Some(Self {
-            id: media["id"].as_i64()?,
-            episode: row["episode"].as_i64()?,
-            title: title.into(),
-            romaji,
-            time: Local.timestamp_opt(row["airingAt"].as_i64()?, 0).single()?,
-            cover: media["coverImage"]["large"]
-                .as_str()
-                .filter(|u| {
-                    u.starts_with("https://s4.anilist.co/")
-                        || u.starts_with("https://s.anilist.co/")
-                })
-                .map(str::to_owned),
-            color: media["coverImage"]["color"]
-                .as_str()
-                .filter(|c| {
-                    c.len() == 7
-                        && c.starts_with('#')
-                        && c[1..].bytes().all(|b| b.is_ascii_hexdigit())
-                })
-                .map(str::to_owned),
-            popularity: media["popularity"].as_u64().unwrap_or(0),
-            tracked: false,
-            status: None,
-            kind: None,
-            progress: None,
-            reason: None,
-            last_searched: None,
-            play: None,
-            watched: false,
-            watch_progress: 0.0,
-            jellyfin_series_id: None,
-            series_id: None,
-            season: None,
-            request: None,
-        })
-    }
-
     pub fn on_jellyfin(&self) -> bool {
         self.jellyfin_series_id.is_some()
-            || matches!(
-                self.kind,
-                Some(StatusKind::Available | StatusKind::InLibrary | StatusKind::NotOnJellyfin)
-            )
-            || self.play.is_some()
+    }
+
+    pub fn jellyfin_key(&self) -> Option<String> {
+        self.jellyfin_series_id
+            .as_deref()
+            .map(|id| jellyfin_episodes_key(self.jellyfin_server_id.as_deref(), id))
     }
 
     /// Dart `_key`: tracked episodes by AniList id + episode, untracked
     /// series by AniList id.
     pub fn request_key(&self) -> String {
         if self.tracked {
-            format!("{}#{}", self.id, self.episode)
+            format!("{}#{}", self.airing.anilist_id, self.airing.episode)
         } else {
-            format!("series:{}", self.id)
+            format!("series:{}", self.airing.anilist_id)
+        }
+    }
+
+    pub fn copy_with(
+        &self,
+        kind: Option<StatusKind>,
+        watch: Option<EpisodeWatch>,
+    ) -> Self {
+        let mut out = self.clone();
+        if let Some(kind) = kind {
+            out.kind = kind;
+        }
+        if let Some(watch) = watch {
+            out.watch = Some(watch);
+        }
+        out
+    }
+}
+
+/// Without AnimeFlow (and no Jellyfin match): future airings are
+/// upcoming, past ones aired.
+pub fn untracked_entry(a: Airing, now: DateTime<Utc>) -> Entry {
+    Entry {
+        kind: if a.time > now {
+            StatusKind::Upcoming
+        } else {
+            StatusKind::Aired
+        },
+        airing: a,
+        progress: None,
+        reason: None,
+        last_searched: None,
+        tracked: false,
+        series_id: None,
+        season: None,
+        jellyfin_episode: None,
+        jellyfin_series_id: None,
+        jellyfin_server_id: None,
+        number_guessed: false,
+        watch: None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    /// Sorted by air time.
+    pub entries: Vec<Entry>,
+    /// AniList failed and nothing was cached.
+    pub ani_list_error: Option<String>,
+    /// AniList failed; entries come from the cache fetched then.
+    pub ani_list_stale_since: Option<DateTime<Local>>,
+    /// AnimeFlow is unreachable or refuses an account on its own domain.
+    pub anime_flow_error: Option<String>,
+    pub anime_flow_exception: Option<FlowError>,
+    /// Who we are on AnimeFlow (null when it failed or is not offered).
+    pub me: Option<Me>,
+}
+
+impl Snapshot {
+    pub fn has_anime_flow(&self) -> bool {
+        self.me.is_some()
+    }
+}
+
+#[derive(Default)]
+pub struct EpisodeMemo {
+    entries: HashMap<(String, String), (f64, Vec<JellyfinEpisodeRef>)>,
+}
+
+impl EpisodeMemo {
+    const TTL: f64 = 180.0;
+
+    fn get(&self, server_id: &str, series_id: &str, now: f64) -> Option<Vec<JellyfinEpisodeRef>> {
+        let (at, eps) = self
+            .entries
+            .get(&(server_id.to_owned(), series_id.to_owned()))?;
+        (now - *at < Self::TTL).then(|| eps.clone())
+    }
+
+    fn put(
+        &mut self,
+        server_id: &str,
+        series_id: &str,
+        now: f64,
+        eps: Vec<JellyfinEpisodeRef>,
+    ) {
+        self.entries
+            .insert((server_id.to_owned(), series_id.to_owned()), (now, eps));
+    }
+}
+
+pub struct ScheduleCaches {
+    pub anilist: Arc<Mutex<AniListCache>>,
+    pub series: Mutex<SeriesIndex>,
+    pub episodes: Mutex<EpisodeMemo>,
+    pub flow: Arc<Mutex<FlowCache>>,
+}
+
+impl Default for ScheduleCaches {
+    fn default() -> Self {
+        Self {
+            anilist: Arc::new(Mutex::new(AniListCache::default())),
+            series: Mutex::new(SeriesIndex::default()),
+            episodes: Mutex::new(EpisodeMemo::default()),
+            flow: Arc::new(Mutex::new(FlowCache::default())),
         }
     }
 }
 
+pub const REFRESH_SECS: f64 = 60.0;
+
 pub fn window(today: NaiveDate) -> NaiveDate {
-    use chrono::Datelike;
     today - Days::new(7 + today.weekday().num_days_from_monday() as u64)
 }
 
-fn midnight(day: NaiveDate) -> Result<DateTime<Local>> {
-    (0..24)
-        .find_map(|hour| {
-            Local
-                .from_local_datetime(&day.and_hms_opt(hour, 0, 0)?)
-                .earliest()
-        })
-        .ok_or(ERROR)
+pub fn default_window(now: DateTime<Local>) -> (NaiveDate, NaiveDate) {
+    let today = now.date_naive();
+    let from = window(today);
+    (from, from + Days::new(28))
 }
 
-fn json_body(response: ureq::http::Response<ureq::Body>) -> Option<Value> {
-    if !response.status().is_success() {
-        return None;
-    }
-    json_body_any(response)
-}
-
-fn json_body_any(mut response: ureq::http::Response<ureq::Body>) -> Option<Value> {
-    let mut data = vec![];
-    response
-        .body_mut()
-        .as_reader()
-        .take(LIMIT + 1)
-        .read_to_end(&mut data)
-        .ok()?;
-    if data.len() as u64 > LIMIT {
-        return None;
-    }
-    serde_json::from_slice(&data).ok()
-}
-
-pub fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(20)))
-        .user_agent("Starsync-RS/0.1")
-        .build()
-        .new_agent()
-}
-
-fn fetch(agent: &ureq::Agent, endpoint: &str, from: i64, to: i64) -> Result<Vec<Value>> {
-    let mut all = vec![];
-    for page in 1..=32 {
-        let body = json!({"query":QUERY,"variables":{"from":from-1,"to":to,"page":page}});
-        let data = agent
-            .post(endpoint)
-            .header("Content-Type", "application/json")
-            .send(body.to_string().as_str())
-            .ok()
-            .and_then(json_body)
-            .ok_or(ERROR)?;
-        let page = &data["data"]["Page"];
-        let rows = page["airingSchedules"].as_array().ok_or(ERROR)?;
-        all.extend(rows.iter().cloned());
-        if page["pageInfo"]["hasNextPage"] != true {
-            return Ok(all);
-        }
-        if rows.is_empty() {
-            return Err(ERROR);
-        }
-    }
-    Err(ERROR)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Me {
-    pub user_id: String,
-    pub name: String,
-    pub scopes: Vec<String>,
-}
-
-impl Me {
-    pub fn parse(v: &Value) -> Option<Self> {
-        if !v.is_object() || v.as_object().is_some_and(|o| o.is_empty()) {
-            return None;
-        }
-        let scopes = v["scopes"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        Some(Self {
-            user_id: v["user_id"].as_str().unwrap_or("").to_owned(),
-            name: v["name"].as_str().unwrap_or("").to_owned(),
-            scopes,
-        })
-    }
-
-    pub fn can(&self, scope: &str) -> bool {
-        self.scopes.iter().any(|s| s == scope)
-    }
-
-    pub fn can_request(&self) -> bool {
-        self.can("request")
-    }
-
-    pub fn can_manage(&self) -> bool {
-        self.can("manage")
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Request {
-    pub id: i64,
-    pub kind: String,
-    pub status: String,
-    pub title: String,
-    pub series_id: Option<i64>,
-    pub season: Option<i64>,
-    pub episode: Option<i64>,
-    pub reason: Option<String>,
-    pub user_name: Option<String>,
-}
-
-impl Request {
-    pub fn parse(v: &Value) -> Option<Self> {
-        let id = v["id"].as_i64()?;
-        let kind = v["kind"]
-            .as_str()
-            .filter(|s| matches!(*s, "series" | "season" | "episode"))
-            .unwrap_or("series")
-            .to_owned();
-        let status = v["status"]
-            .as_str()
-            .filter(|s| {
-                matches!(
-                    *s,
-                    "pending" | "approved" | "searching" | "done" | "rejected" | "failed"
-                )
-            })
-            .unwrap_or("pending")
-            .to_owned();
-        Some(Self {
-            id,
-            kind,
-            status,
-            title: v["title"].as_str().unwrap_or("").to_owned(),
-            series_id: v["series_id"].as_i64(),
-            season: v["season"].as_i64(),
-            episode: v["episode"].as_i64(),
-            reason: v["reason"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            user_name: v["user_name"].as_str().map(str::to_owned),
-        })
-    }
-
-    pub fn active(&self) -> bool {
-        matches!(self.status.as_str(), "pending" | "approved" | "searching")
-    }
-
-    /// Dart `requestWhat`.
-    pub fn what(&self) -> String {
-        match self.kind.as_str() {
-            "season" => format!(
-                "{} · season {}",
-                self.title,
-                self.season.map_or("?".to_owned(), |n| n.to_string())
-            ),
-            "episode" => format!(
-                "{} · S{}E{}",
-                self.title,
-                self.season.map_or("?".to_owned(), |n| n.to_string()),
-                self.episode.map_or("?".to_owned(), |n| n.to_string())
-            ),
-            _ => self.title.clone(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SearchHit {
-    pub anidb_id: i64,
-    pub title: String,
-    pub anilist_id: Option<i64>,
-    pub series_id: Option<i64>,
-}
-
-impl SearchHit {
-    pub fn parse(v: &Value) -> Option<Self> {
-        Some(Self {
-            anidb_id: v["anidb_id"].as_i64()?,
-            title: v["title"].as_str().unwrap_or("").to_owned(),
-            anilist_id: v["anilist_id"].as_i64(),
-            series_id: v["series_id"].as_i64(),
-        })
-    }
-}
-
-pub struct Overlay {
-    pub me: Option<Me>,
-}
-
-#[derive(Clone, Debug)]
-pub struct Snapshot {
-    pub entries: Vec<Entry>,
-    pub notice: Option<String>,
-    /// AnimeFlow answered for this account.
-    pub flow: bool,
-    /// AnimeFlow address + linked account were configured.
-    pub configured: bool,
-    pub me: Option<Me>,
-    /// AniList fetch failed and these rows are the saved fallback, fetched then.
-    pub stale_since: Option<DateTime<Local>>,
-}
-
-pub fn load(
-    start: NaiveDate,
-    cache: &Path,
-    endpoint: &str,
-    flow: Option<&Flow>,
-    force: bool,
-) -> Result<Snapshot> {
-    let agent = agent();
-    let from = midnight(start)?.timestamp();
-    let to = midnight(start + Days::new(28))?.timestamp();
-    let file = cache.join("airings.json");
-    let saved = std::fs::File::open(&file)
-        .ok()
-        .and_then(|f| serde_json::from_reader::<_, Value>(f.take(LIMIT)).ok())
-        .filter(|v| v["from"] == from && v["to"] == to && v["rows"].is_array());
-    let now = Utc::now().timestamp();
-    let fresh = saved
-        .as_ref()
-        .and_then(|v| v["saved"].as_i64())
-        .is_some_and(|s| (0..3600).contains(&now.saturating_sub(s)));
-    let mut notice: Option<String> = None;
-    let mut stale_since = None;
-    let rows = if !force && fresh {
-        saved.unwrap()["rows"].take()
-    } else {
-        match fetch(&agent, endpoint, from, to) {
-            Ok(rows) => {
-                let mut data = json!({"from":from,"to":to,"saved":now});
-                data["rows"] = Value::Array(rows);
-                if std::fs::create_dir_all(cache).is_ok() {
-                    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(cache) {
-                        if serde_json::to_writer(&mut tmp, &data).is_ok() && tmp.flush().is_ok() {
-                            let _ = tmp.persist(&file);
-                        }
-                    }
-                }
-                data["rows"].take()
-            }
-            Err(e) => {
-                notice = Some("Refresh failed. Showing saved airings.".into());
-                let mut saved = saved.ok_or(e)?;
-                stale_since = saved["saved"]
-                    .as_i64()
-                    .and_then(|s| Local.timestamp_opt(s, 0).single());
-                saved["rows"].take()
-            }
-        }
-    };
-    let mut seen = HashSet::new();
-    let mut entries: Vec<_> = rows
-        .as_array()
-        .ok_or(ERROR)?
-        .iter()
-        .filter_map(Entry::parse)
-        .filter(|e| {
-            (from..to).contains(&e.time.timestamp())
-                && seen.insert((e.id, e.episode, e.time.timestamp()))
-        })
-        .collect();
-    entries.sort_by_key(|e| e.time);
-    let mut connected = false;
-    let mut me = None;
-    if let Some(flow) = flow {
-        match flow.overlay(&agent, from, to, &mut entries) {
-            Ok(overlay) => {
-                connected = true;
-                me = overlay.me;
-            }
-            Err(e) => notice = Some(e.to_owned()),
-        }
-    }
-    Ok(Snapshot {
-        entries,
-        notice,
-        flow: connected,
-        configured: flow.is_some(),
-        me,
-        stale_since,
+fn local_midnight(day: NaiveDate) -> Option<DateTime<Local>> {
+    (0..24).find_map(|hour| {
+        Local
+            .from_local_datetime(&day.and_hms_opt(hour, 0, 0)?)
+            .earliest()
     })
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub struct Flow {
-    pub base: String,
-    pub account: AccountSnap,
+pub struct LoadRequest {
+    pub start: NaiveDate,
+    pub now: DateTime<Utc>,
+    pub now_secs: f64,
+    pub cache_dir: Option<PathBuf>,
+    pub anilist_url: String,
+    pub accounts: Vec<AccountInfo>,
+    pub default_server_id: Option<String>,
+    pub flow_address: String,
+    pub flow_explicit_server: Option<String>,
+    pub force: bool,
+    pub keep: bool,
+    pub caches: Arc<ScheduleCaches>,
+    pub delay_anilist: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
+    pub delay_flow: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
 }
 
-impl Flow {
-    // A welcome is untrusted. Never send the linked Jellyfin token to
-    // an arbitrary host it advertises. Separate origins require a local,
-    // explicit pairing of the API URL and the linked server ID.
-    pub fn paired(address: &str, account: AccountSnap, explicit: bool) -> Option<Self> {
-        let url = url::Url::parse(address).ok()?;
-        let jf = url::Url::parse(&account.base_url).ok()?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || account.token.is_empty()
-            || (!explicit && url.origin() != jf.origin())
-        {
-            return None;
+impl LoadRequest {
+    pub fn new(start: NaiveDate, caches: Arc<ScheduleCaches>) -> Self {
+        let now = Utc::now();
+        Self {
+            start,
+            now,
+            now_secs: now.timestamp() as f64,
+            cache_dir: None,
+            anilist_url: ANILIST.to_owned(),
+            accounts: Vec::new(),
+            default_server_id: None,
+            flow_address: String::new(),
+            flow_explicit_server: None,
+            force: false,
+            keep: true,
+            caches,
+            delay_anilist: None,
+            delay_flow: None,
         }
-        Some(Self {
-            base: url.as_str().trim_end_matches('/').into(),
-            account,
+    }
+}
+
+pub fn load(req: LoadRequest) -> Result<Snapshot> {
+    let caches = Arc::clone(&req.caches);
+    let start = req.start;
+    let end = start + Days::new(28);
+    let from_dt = local_midnight(start).ok_or("Could not load AniList. Try refreshing.")?;
+    let to_dt = local_midnight(end).ok_or("Could not load AniList. Try refreshing.")?;
+    let from_secs = from_dt.timestamp();
+    let to_secs = to_dt.timestamp();
+    let now_secs = req.now_secs;
+    let anilist_clock = Arc::new(move || now_secs);
+    let anilist = AniListClient::new(
+        req.anilist_url.clone(),
+        req.cache_dir.clone(),
+        Arc::clone(&caches.anilist),
+    )
+    .with_clock(
+        anilist_clock,
+        req.delay_anilist.unwrap_or_else(|| Arc::new(|d| std::thread::sleep(d))),
+    );
+    let ani = match anilist.schedule(from_secs, to_secs, req.force) {
+        Ok(ani) => ani,
+        Err(err) => {
+            return Ok(Snapshot {
+                from: start,
+                to: end,
+                entries: Vec::new(),
+                ani_list_error: Some(err.message),
+                ani_list_stale_since: None,
+                anime_flow_error: None,
+                anime_flow_exception: None,
+                me: None,
+            });
+        }
+    };
+    let mut airings = ani.airings;
+    airings.retain(|a| {
+        let t = a.time.timestamp();
+        (from_secs..to_secs).contains(&t)
+    });
+    airings.sort_by_key(|a| a.time);
+    let mut seen = HashSet::new();
+    airings.retain(|a| seen.insert((a.anilist_id, a.episode, a.time.timestamp())));
+
+    let address = req.flow_address.trim().to_owned();
+    let base = address.trim_end_matches('/').to_owned();
+    let configured = !base.is_empty();
+    let flow_client = configured.then(|| {
+        let client = FlowClient::from_accounts(
+            &address,
+            &req.accounts,
+            req.flow_explicit_server.as_deref(),
+            Arc::clone(&caches.flow),
+        )
+        .with_clock(
+            Arc::new(move || now_secs),
+            req.delay_flow
+                .clone()
+                .unwrap_or_else(|| Arc::new(|d| std::thread::sleep(d))),
+        );
+        if req.force {
+            client.clear_cache();
+        }
+        client
+    });
+
+    let mut flow_error: Option<FlowError> = None;
+    let mut flow_off = true;
+    let mut flow_me: Option<Me> = None;
+    let mut scheduled: Vec<ScheduleItem> = Vec::new();
+    let mut tracked_series: Vec<Series> = Vec::new();
+    let mut library_series: Vec<LibraryItem> = Vec::new();
+    if let Some(client) = &flow_client {
+        match client.me(false) {
+            Err(err) => {
+                let off = not_ours(client, &err);
+                flow_off = off;
+                if !off {
+                    flow_error = Some(err);
+                }
+            }
+            Ok(me) => match (
+                client.schedule(from_dt.with_timezone(&Utc), to_dt.with_timezone(&Utc)),
+                client.series(),
+            ) {
+                (Ok(window), Ok(series)) => {
+                    scheduled = window.items;
+                    tracked_series = series;
+                    library_series = client.library().unwrap_or_default();
+                    flow_me = Some(me);
+                }
+                (Err(a), Err(_)) | (Err(a), _) => flow_error = Some(a),
+                (Ok(_), Err(b)) => flow_error = Some(b),
+            },
+        }
+    }
+    let anime_flow = flow_me.is_some();
+    if let Some(err) = &flow_error {
+        flow_off = false;
+        let _ = err;
+    }
+
+    let preferred = jellyfin_account_for(
+        &req.accounts,
+        flow_client
+            .as_ref()
+            .and_then(|c| c.current_token())
+            .as_deref(),
+        &base,
+        req.default_server_id.as_deref(),
+    );
+    let mut servers: Vec<String> = Vec::new();
+    if let Some(first) = preferred {
+        servers.push(first.server_id.clone());
+    }
+    for a in &req.accounts {
+        if !servers.contains(&a.server_id) {
+            servers.push(a.server_id.clone());
+        }
+    }
+    let series_list: Vec<JellyfinSeriesInfo> = {
+        let mut index = caches.series.lock().unwrap_or_else(|e| e.into_inner());
+        index.series(&servers, now_secs, req.force, &mut |server_id| {
+            let account = req.accounts.iter().find(|a| a.server_id == server_id)?;
+            if account.base_url().is_empty() {
+                return None;
+            }
+            let client = crate::jellyfin::client::JellyfinClient::with_auth(
+                account.base_url(),
+                account.client_info.clone(),
+                Some(account.token.clone()),
+                Some(account.user_id.clone()),
+                Duration::from_secs(10),
+            );
+            let items = client.all_series().ok()?;
+            Some(
+                items
+                    .iter()
+                    .map(|i| JellyfinSeriesInfo::from_item(server_id, i))
+                    .collect(),
+            )
         })
-    }
-
-    pub(super) fn overlay(
-        &self,
-        agent: &ureq::Agent,
-        from: i64,
-        to: i64,
-        entries: &mut [Entry],
-    ) -> Result<Overlay> {
-        let stamp = |n| {
-            DateTime::<Utc>::from_timestamp(n, 0)
-                .unwrap()
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string()
-        };
-        let get = |path: &str| {
-            agent
-                .get(format!("{}{path}", self.base))
-                .header("X-Emby-Token", self.account.token.as_str())
-                .call()
-                .ok()
-                .and_then(json_body)
-        };
-        let data = get(&format!("/schedule?from={}&to={}", stamp(from), stamp(to)))
-            .ok_or(FLOW_ERROR)?;
-        let rows = data["items"].as_array().ok_or(FLOW_ERROR)?;
-        let library = get("/library").unwrap_or_default();
-        let lookup = match_rows(
-            entries,
-            rows,
-            library["items"].as_array().map_or(&[], Vec::as_slice),
-        );
-        let me_json = get("/me").unwrap_or_default();
-        let me = Me::parse(&me_json);
-        if !me.as_ref().is_some_and(Me::can_request) {
-            for e in entries.iter_mut() {
-                e.request = None;
-            }
-        }
-        let a = &self.account;
-        let client = JellyfinClient::with_auth(
-            &a.base_url,
-            a.client_info.clone(),
-            Some(a.token.clone()),
-            Some(a.user_id.clone()),
-            Duration::from_secs(10),
-        );
-        // Do not let one slow media server hold up the entire board.
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        for (series, targets) in lookup {
-            if std::time::Instant::now() > deadline {
-                break;
-            }
-            let Ok(items) = client.episodes(&series, None, false) else {
-                continue;
-            };
-            for (index, season, number) in targets {
-                let entry = &mut entries[index];
-                let item = items.iter().find(|i| {
-                    i.parent_index_number == Some(season) && i.index_number == Some(number)
-                });
-                let item = item.or_else(|| {
-                    if !entry.tracked {
-                        return None;
-                    }
-                    let mut same_day = items.iter().filter(|i| {
-                        i.premiere_date_ms
-                            .and_then(DateTime::<Utc>::from_timestamp_millis)
-                            .is_some_and(|t| {
-                                air_day(
-                                    entry.time,
-                                    &(t + chrono::Duration::hours(9)).date_naive().to_string(),
-                                )
-                            })
-                    });
-                    let first = same_day.next()?;
-                    same_day.next().is_none().then_some(first)
-                });
-                if let Some(item) = item {
-                    entry.watched = item.user_data.played;
-                    entry.watch_progress = if entry.watched {
-                        0.0
-                    } else {
-                        watch_progress(item)
-                    };
-                    entry.play = Some(JellyfinRef::from_item(item, &a.server_id));
-                    entry.jellyfin_series_id = Some(series.clone());
-                    entry.season = Some(season);
-                    if !entry.tracked {
-                        entry.kind = Some(StatusKind::InLibrary);
-                    }
-                    entry.status = Some(
-                        if entry.watched {
-                            "Watched"
-                        } else {
-                            "On Jellyfin"
-                        }
-                        .into(),
-                    );
-                } else if !entry.tracked {
-                    entry.kind = Some(StatusKind::NotOnJellyfin);
-                    entry.status = Some("Not on Jellyfin yet".into());
-                }
-            }
-        }
-        Ok(Overlay { me })
-    }
-
-    fn post(&self, path: &str, body: &str) -> Result<()> {
-        let response = agent()
-            .post(format!("{}{path}", self.base))
-            .header("X-Emby-Token", self.account.token.as_str())
-            .header("Content-Type", "application/json")
-            .send(body)
-            .ok();
-        let Some(response) = response else {
-            return Err("AnimeFlow is unreachable");
-        };
-        let status = response.status();
-        if status.is_success() {
-            return Ok(());
-        }
-        let data = json_body_any(response).unwrap_or_default();
-        Err(friendly(&data, status.as_u16()))
-    }
-
-    fn get_checked(&self, agent: &ureq::Agent, path: &str) -> Result<Value> {
-        let response = agent
-            .get(format!("{}{path}", self.base))
-            .header("X-Emby-Token", self.account.token.as_str())
-            .call();
-        let Ok(response) = response else {
-            return Err("AnimeFlow is unreachable");
-        };
-        let status = response.status().as_u16();
-        if response.status().is_client_error() || response.status().is_server_error() {
-            let data = json_body_any(response).unwrap_or_default();
-            return Err(friendly(&data, status));
-        }
-        let Some(data) = json_body_any(response) else {
-            return Err("AnimeFlow: bad response");
-        };
-        if data["code"].is_string() || data["detail"].is_string() {
-            return Err(friendly(&data, status));
-        }
-        Ok(data)
-    }
-
-    pub fn request(&self, [series, season, episode]: [i64; 3]) -> Result<()> {
-        let body = json!({"series_id":series,"season":season,"episode":episode});
-        self.post("/requests", body.to_string().as_str())
-    }
-
-    pub fn request_series(&self, anidb_id: i64) -> Result<()> {
-        let body = json!({"anidb_id": anidb_id});
-        self.post("/requests", body.to_string().as_str())
-    }
-
-    pub fn requests(&self, all: bool) -> Result<Vec<Request>> {
-        let path = if all { "/requests?scope=all" } else { "/requests" };
-        let data = self.get_checked(&agent(), path)?;
-        let items = items_of(&data).ok_or("AnimeFlow: bad response")?;
-        Ok(items.iter().filter_map(Request::parse).collect())
-    }
-
-    pub fn decide(&self, id: i64, approve: bool) -> Result<()> {
-        let path = format!(
-            "/requests/{id}/{}",
-            if approve { "approve" } else { "reject" }
-        );
-        self.post(&path, "{}")
-    }
-
-    pub fn search(&self, query: &str) -> Result<Vec<SearchHit>> {
-        let encoded: String =
-            url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
-        let data = self.get_checked(&agent(), &format!("/search?q={encoded}"))?;
-        let items = items_of(&data).ok_or("AnimeFlow: bad response")?;
-        Ok(items.iter().filter_map(SearchHit::parse).collect())
-    }
-
-    /// Dart `findOnAniDb`: search English then romaji by title; a hit
-    /// with the same AniList id wins, else every distinct hit found.
-    pub fn find_series(
-        &self,
-        title: &str,
-        romaji: &str,
-        anilist_id: i64,
-    ) -> Result<(Option<SearchHit>, Vec<SearchHit>)> {
-        let mut hits: Vec<SearchHit> = Vec::new();
-        let mut queries = vec![title.to_owned()];
-        if !romaji.is_empty() && romaji != title {
-            queries.push(romaji.to_owned());
-        }
-        for query in queries {
-            let found = self.search(&query)?;
-            if let Some(hit) = found
-                .iter()
-                .find(|h| h.anilist_id == Some(anilist_id))
-                .cloned()
-            {
-                return Ok((Some(hit), found));
-            }
-            for hit in found {
-                if hits.iter().all(|h| h.anidb_id != hit.anidb_id) {
-                    hits.push(hit);
-                }
-            }
-        }
-        Ok((None, hits))
-    }
-}
-
-fn items_of(v: &Value) -> Option<&Vec<Value>> {
-    if let Some(a) = v.as_array() {
-        Some(a)
+    };
+    let matcher = if series_list.is_empty() {
+        None
     } else {
-        v["items"].as_array()
+        Some(JellyfinSeriesMatcher::new(series_list))
+    };
+
+    let flow_token = flow_client.as_ref().and_then(|c| c.current_token());
+    let direct = if let Some(matcher) = &matcher {
+        let accounts = &req.accounts;
+        let caches_ref = &caches;
+        let mut lookup = |server: &str, series_id: &str| -> Option<Vec<JellyfinEpisodeRef>> {
+            let account = accounts.iter().find(|a| a.server_id == server)?;
+            look_up_episodes(account, caches_ref, series_id, now_secs)
+        };
+        match_direct(&airings, matcher, &mut lookup, req.now)
+    } else {
+        HashMap::new()
+    };
+
+    let mut entries = match_schedule(
+        airings,
+        &scheduled,
+        &tracked_series,
+        &library_series,
+        &direct,
+        anime_flow,
+        req.now,
+    );
+
+    let mut keys: Vec<(String, Option<String>, String)> = Vec::new();
+    for e in &entries {
+        if !needs_jellyfin_lookup(e) {
+            continue;
+        }
+        let Some(series_id) = e.jellyfin_series_id.clone() else {
+            continue;
+        };
+        let key = jellyfin_episodes_key(e.jellyfin_server_id.as_deref(), &series_id);
+        if keys.iter().all(|(k, _, _)| k != &key) {
+            keys.push((key, e.jellyfin_server_id.clone(), series_id));
+        }
     }
+    let mut found: HashMap<String, Vec<JellyfinEpisodeRef>> = HashMap::new();
+    for (key, server_id, series_id) in keys {
+        let account = account_for(
+            &req.accounts,
+            server_id.as_deref(),
+            flow_token.as_deref(),
+            &base,
+            req.default_server_id.as_deref(),
+        );
+        let Some(account) = account else { continue };
+        if let Some(eps) = look_up_episodes(account, &caches, &series_id, now_secs) {
+            found.insert(key, eps);
+        }
+    }
+    entries = confirm_on_jellyfin(entries, &found);
+
+    let stale_since = ani
+        .stale_since
+        .and_then(|secs| Local.timestamp_opt(secs as i64, 0).single());
+    let anime_flow_error = if flow_error.is_none() || flow_off {
+        None
+    } else {
+        flow_error.as_ref().map(FlowError::snapshot_text)
+    };
+    let anime_flow_exception = if flow_off { None } else { flow_error };
+    let snap = Snapshot {
+        from: start,
+        to: end,
+        entries,
+        ani_list_error: None,
+        ani_list_stale_since: stale_since,
+        anime_flow_error,
+        anime_flow_exception,
+        me: flow_me,
+    };
+    if snap.ani_list_stale_since.is_none()
+        && (snap.anime_flow_error.is_none() || flow_off)
+        && req.keep
+        && let Some(dir) = &req.cache_dir
+    {
+        let token = caches
+            .flow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_token_for(&base);
+        let account = jellyfin_account_for(
+            &req.accounts,
+            token.as_deref(),
+            &base,
+            req.default_server_id.as_deref(),
+        );
+        let key = store::schedule_key_for(
+            &base,
+            account.map(|a| a.server_id.as_str()),
+            account.map(|a| a.user_id.as_str()),
+        );
+        let saved_at = Local
+            .timestamp_opt(req.now_secs as i64, 0)
+            .single()
+            .unwrap_or_else(Local::now);
+        store::write_kept(dir, &key, &snap, saved_at);
+    }
+    Ok(snap)
 }
 
-fn friendly(data: &Value, status: u16) -> &'static str {
-    match data["code"].as_str().unwrap_or("") {
-        "already_requested" => "Already requested",
-        "already_tracked" => "AnimeFlow already tracks this series",
-        "already_available" => "Already on Jellyfin",
-        "missing_scope" => "The owner has not allowed you to do that on AnimeFlow",
-        "revoked" => "Your AnimeFlow access was revoked",
-        "missing_token" => "Link the Jellyfin server to use AnimeFlow",
-        "bad_token" => "AnimeFlow: sign in to Jellyfin again",
-        "own_account" => "You cannot change your own account",
-        "search_unavailable" => "AniDB search is unavailable right now",
-        "series_not_found" => "AnimeFlow does not know this series",
-        "episode_not_found" => "AnimeFlow does not know this episode",
-        "request_not_found" => "That request is gone",
-        "not_found" => "AnimeFlow: not found",
-        "invalid_state" => "That cannot be done in its current state",
-        "rate_limited" => "AnimeFlow is busy, try again shortly",
-        "network" => "AnimeFlow is unreachable",
-        "jellyfin_unreachable" => "AnimeFlow cannot reach Jellyfin right now",
-        _ => match status {
-            401 => "AnimeFlow: sign in to Jellyfin again",
-            403 => "The owner has not allowed you to do that on AnimeFlow",
-            409 => "Already requested",
-            429 => "AnimeFlow is busy, try again shortly",
-            _ => "AnimeFlow request failed",
-        },
+fn not_ours(client: &FlowClient, err: &FlowError) -> bool {
+    if err.code == FlowErrorCode::MissingToken {
+        return true;
     }
+    if err.code != FlowErrorCode::BadToken {
+        return false;
+    }
+    !client.has_home_account()
 }
 
-fn watch_progress(item: &starsync_core::JellyfinItem) -> f64 {
+fn look_up_episodes(
+    account: &AccountInfo,
+    caches: &ScheduleCaches,
+    series_id: &str,
+    now_secs: f64,
+) -> Option<Vec<JellyfinEpisodeRef>> {
+    if let Some(hit) = caches
+        .episodes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&account.server_id, series_id, now_secs)
+    {
+        return Some(hit);
+    }
+    if account.base_url().is_empty() {
+        return None;
+    }
+    let client = crate::jellyfin::client::JellyfinClient::with_auth(
+        account.base_url(),
+        account.client_info.clone(),
+        Some(account.token.clone()),
+        Some(account.user_id.clone()),
+        Duration::from_secs(10),
+    );
+    let items = client.episodes(series_id, None, false).ok()?;
+    let eps: Vec<JellyfinEpisodeRef> = items
+        .iter()
+        .filter_map(|item| {
+            let season = item.parent_index_number?;
+            let episode = item.index_number?;
+            Some(JellyfinEpisodeRef {
+                season,
+                episode,
+                premiere: item
+                    .premiere_date_ms
+                    .and_then(DateTime::<Utc>::from_timestamp_millis),
+                watch: watch_of(item),
+            })
+        })
+        .collect();
+    caches
+        .episodes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(&account.server_id, series_id, now_secs, eps.clone());
+    Some(eps)
+}
+
+pub fn watch_of(item: &starsync_core::JellyfinItem) -> EpisodeWatch {
+    if item.user_data.played {
+        return EpisodeWatch::new(true, 0.0);
+    }
     let run = item.run_time_ticks.unwrap_or(0);
     let pos = item.user_data.playback_position_ticks;
-    if run <= 0 || pos <= 0 {
-        return 0.0;
-    }
-    (pos as f64 / run as f64).clamp(0.0, 1.0)
-}
-
-fn air_day(t: DateTime<Local>, date: &str) -> bool {
-    let japan = t.with_timezone(&Utc) + chrono::Duration::hours(9);
-    let Some(day) = date.get(..10).and_then(|s| s.parse::<NaiveDate>().ok()) else {
-        return false;
+    let progress = if run <= 0 || pos <= 0 {
+        0.0
+    } else {
+        (pos as f64 / run as f64).clamp(0.0, 1.0)
     };
-    day == japan.date_naive() || (japan.hour() < 5 && day.succ_opt() == Some(japan.date_naive()))
+    EpisodeWatch::new(false, progress)
 }
 
-type Lookup = HashMap<String, Vec<(usize, i64, i64)>>;
-pub(super) fn match_rows(entries: &mut [Entry], rows: &[Value], library: &[Value]) -> Lookup {
-    let mut lookup = Lookup::new();
+pub fn account_for<'a>(
+    accounts: &'a [AccountInfo],
+    server_id: Option<&str>,
+    flow_token: Option<&str>,
+    base: &str,
+    default_server_id: Option<&str>,
+) -> Option<&'a AccountInfo> {
+    if let Some(sid) = server_id {
+        return accounts.iter().find(|a| a.server_id == sid);
+    }
+    jellyfin_account_for(accounts, flow_token, base, default_server_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn match_schedule(
+    airings: Vec<Airing>,
+    schedule: &[ScheduleItem],
+    series: &[Series],
+    library: &[LibraryItem],
+    direct: &HashMap<i64, DirectMatch>,
+    anime_flow: bool,
+    now: DateTime<Utc>,
+) -> Vec<Entry> {
     let mut lib: HashMap<i64, (String, i64, i64)> = HashMap::new();
-    for series in library {
-        let Some(jf) = series["jellyfin_series_id"].as_str() else {
-            continue;
-        };
-        if jf.is_empty() {
+    for item in library {
+        if item.jellyfin_series_id.is_empty() {
             continue;
         }
-        for r in series["anilist_map"].as_array().into_iter().flatten() {
-            if let (Some(id), Some(season)) = (r["anilist_id"].as_i64(), r["season"].as_i64()) {
-                lib.entry(id)
-                    .or_insert((jf.to_owned(), season, r["offset"].as_i64().unwrap_or(0)));
-            }
+        for r in &item.anilist_map {
+            lib.entry(r.anilist_id).or_insert((
+                item.jellyfin_series_id.clone(),
+                r.season,
+                r.offset,
+            ));
         }
-        for (season, id) in series["anilist_ids"].as_object().into_iter().flatten() {
-            if let (Ok(season), Some(id)) = (season.parse::<i64>(), id.as_i64()) {
-                lib.entry(id).or_insert((jf.to_owned(), season, 0));
-            }
+        for (season, id) in &item.anilist_ids {
+            lib.entry(*id).or_insert((
+                item.jellyfin_series_id.clone(),
+                *season,
+                0,
+            ));
         }
     }
-    let now = Local::now();
-    for (index, e) in entries.iter_mut().enumerate() {
-        let candidates: Vec<_> = rows
-            .iter()
-            .filter(|r| {
-                r["episode_anilist_id"]
-                    .as_i64()
-                    .or_else(|| r["anilist_id"].as_i64())
-                    == Some(e.id)
-            })
-            .collect();
-        let numbered = candidates.iter().any(|r| r["anilist_episode"].is_i64());
-        let by = |key: &str| candidates.iter().copied().find(|r| r[key] == e.episode);
-        let row = if numbered {
-            by("anilist_episode")
+    struct SeriesRef {
+        series_id: i64,
+        jellyfin_series_id: Option<String>,
+    }
+    let mut refs: HashMap<i64, SeriesRef> = HashMap::new();
+    for s in series {
+        if let Some(id) = s.anilist_id {
+            refs.entry(id).or_insert(SeriesRef {
+                series_id: s.series_id,
+                jellyfin_series_id: s.jellyfin_series_id.clone(),
+            });
+        }
+    }
+    let mut by_ani: HashMap<String, &ScheduleItem> = HashMap::new();
+    let mut by_ep: HashMap<String, &ScheduleItem> = HashMap::new();
+    let mut by_abs: HashMap<String, &ScheduleItem> = HashMap::new();
+    let mut by_day: HashMap<String, &ScheduleItem> = HashMap::new();
+    let mut numbered: HashSet<i64> = HashSet::new();
+    for it in schedule {
+        let e = &it.episode;
+        let Some(id) = e.anilist_id else { continue };
+        refs.entry(id).or_insert(SeriesRef {
+            series_id: it.series_id,
+            jellyfin_series_id: it.jellyfin_series_id.clone(),
+        });
+        if let Some(ae) = e.anilist_episode {
+            numbered.insert(id);
+            by_ani
+                .entry(format!("{id}#{ae}"))
+                .or_insert(it);
+        }
+        by_ep.entry(format!("{id}#{}", e.episode)).or_insert(it);
+        if let Some(abs) = e.absolute {
+            by_abs.entry(format!("{id}#{abs}")).or_insert(it);
+        }
+        if let Some(air) = e.air_date {
+            let d = super::jellyfin_match::jst_day(air.with_timezone(&Utc));
+            by_day
+                .entry(format!("{id}@{}", day_key(d)))
+                .or_insert(it);
+        }
+    }
+    let jf = |flow: Option<String>,
+              id: i64,
+              own: Option<&DirectMatch>|
+     -> (Option<String>, Option<String>) {
+        let id_owned = id;
+        if flow.is_some() || lib.contains_key(&id_owned) {
+            let out = flow.or_else(|| lib.get(&id_owned).map(|x| x.0.clone()));
+            (out, None)
+        } else if let Some(own) = own {
+            (Some(own.series().id.clone()), Some(own.series().server_id.clone()))
         } else {
-            by("episode").or_else(|| by("absolute")).or_else(|| {
-                candidates
-                    .iter()
+            (None, None)
+        }
+    };
+    airings
+        .into_iter()
+        .map(|a| {
+            let id = a.anilist_id;
+            let rf = refs.get(&id);
+            let it = if numbered.contains(&id) {
+                by_ani.get(&format!("{id}#{}", a.episode)).copied()
+            } else {
+                by_ep
+                    .get(&format!("{id}#{}", a.episode))
                     .copied()
-                    .find(|r| r["air_date"].as_str().is_some_and(|d| air_day(e.time, d)))
-            })
-        };
-        let lib_match = lib.get(&e.id).cloned();
-        e.tracked = !candidates.is_empty();
-        let mut target = None;
-        if let Some(r) = row {
-            let status = r["status"].as_str().unwrap_or("");
-            e.kind = match status {
-                "missing" => Some(StatusKind::Missing),
-                "failed" => Some(StatusKind::Failed),
-                "downloading" => Some(StatusKind::Downloading),
-                "unmonitored" => Some(StatusKind::Unmonitored),
-                "available" => Some(StatusKind::Available),
-                _ => None,
+                    .or_else(|| by_abs.get(&format!("{id}#{}", a.episode)).copied())
+                    .or_else(|| {
+                        air_days(a.time)
+                            .into_iter()
+                            .find_map(|d| by_day.get(&format!("{id}@{}", day_key(d))).copied())
+                    })
             };
-            e.progress = if status == "downloading" {
-                r["progress"].as_f64().map(|p| p.clamp(0.0, 1.0))
-            } else {
-                None
-            };
-            e.reason = if matches!(status, "failed" | "missing") {
-                r["reason"].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
-            } else {
-                None
-            };
-            e.last_searched = r["last_searched_at"]
-                .as_str()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|t| t.with_timezone(&Local));
-            e.status = match status {
-                "missing" => Some("Waiting for release".into()),
-                "failed" => Some("Failed".into()),
-                "downloading" => Some(r["progress"].as_f64().map_or("Downloading".into(), |p| {
-                    format!("Downloading {:.0}%", p.clamp(0., 1.) * 100.)
-                })),
-                "unmonitored" => Some("Not monitored".into()),
-                "available" => Some("Available".into()),
-                _ => None,
-            };
-            e.series_id = r["series_id"].as_i64();
-            e.season = r["season"].as_i64();
-            if let (Some(season), Some(episode)) = (r["season"].as_i64(), r["episode"].as_i64()) {
-                if status == "unmonitored" {
-                    e.request = r["series_id"].as_i64().map(|id| [id, season, episode]);
-                }
-                if status == "available" {
-                    let jf = r["jellyfin_series_id"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .or_else(|| lib_match.as_ref().map(|x| x.0.clone()));
-                    e.jellyfin_series_id = jf.clone();
-                    if let Some(jf) = jf.filter(|id| valid_jf_id(id)) {
-                        target = Some((jf, season, episode));
-                    }
-                }
+            let own = direct.get(&id);
+            if let Some(it) = it {
+                let e = &it.episode;
+                let flow_jf = it
+                    .jellyfin_series_id
+                    .clone()
+                    .or_else(|| rf.and_then(|r| r.jellyfin_series_id.clone()));
+                let (jf_id, jf_server) = jf(flow_jf, id, own);
+                return Entry {
+                    kind: match e.status {
+                        EpisodeStatus::Available => StatusKind::Available,
+                        EpisodeStatus::Downloading => StatusKind::Downloading,
+                        EpisodeStatus::Upcoming => StatusKind::Upcoming,
+                        EpisodeStatus::Missing => StatusKind::Missing,
+                        EpisodeStatus::Failed => StatusKind::Failed,
+                        EpisodeStatus::Unmonitored => StatusKind::Unmonitored,
+                    },
+                    progress: if e.status == EpisodeStatus::Downloading {
+                        e.progress
+                    } else {
+                        None
+                    },
+                    reason: if matches!(e.status, EpisodeStatus::Failed | EpisodeStatus::Missing) {
+                        e.reason.clone()
+                    } else {
+                        None
+                    },
+                    last_searched: e.last_searched_at.map(|t| t.with_timezone(&Utc)),
+                    tracked: true,
+                    series_id: Some(it.series_id),
+                    season: Some(e.season),
+                    jellyfin_episode: Some(e.episode),
+                    jellyfin_series_id: jf_id,
+                    jellyfin_server_id: jf_server,
+                    number_guessed: false,
+                    watch: None,
+                    airing: a,
+                };
             }
-        } else if e.tracked {
-            e.kind = Some(if e.time > now {
-                StatusKind::Upcoming
-            } else {
-                StatusKind::Missing
-            });
-            if let Some((jf, season, offset)) = &lib_match {
-                e.jellyfin_series_id = Some(jf.clone());
-                e.season = Some(*season);
-                if e.time <= now {
-                    target = Some((jf.clone(), *season, e.episode.saturating_add(*offset)));
+            if let Some(rf) = rf {
+                let flow_jf = rf.jellyfin_series_id.clone();
+                let (jf_id, jf_server) = jf(flow_jf, id, own);
+                return Entry {
+                    kind: if a.time > now {
+                        StatusKind::Upcoming
+                    } else {
+                        StatusKind::Missing
+                    },
+                    progress: None,
+                    reason: None,
+                    last_searched: None,
+                    tracked: true,
+                    series_id: Some(rf.series_id),
+                    season: None,
+                    jellyfin_episode: None,
+                    jellyfin_series_id: jf_id,
+                    jellyfin_server_id: jf_server,
+                    number_guessed: false,
+                    watch: None,
+                    airing: a,
+                };
+            }
+            if let Some(on_jf) = lib.get(&id) {
+                return Entry {
+                    kind: if a.time > now {
+                        StatusKind::Upcoming
+                    } else {
+                        StatusKind::InLibrary
+                    },
+                    progress: None,
+                    reason: None,
+                    last_searched: None,
+                    tracked: false,
+                    series_id: None,
+                    season: Some(on_jf.1),
+                    jellyfin_episode: Some(a.episode + on_jf.2),
+                    jellyfin_series_id: Some(on_jf.0.clone()),
+                    jellyfin_server_id: None,
+                    number_guessed: false,
+                    watch: None,
+                    airing: a,
+                };
+            }
+            if let Some(own) = own {
+                let p = own.placement.as_ref();
+                let (jf_id, jf_server) = jf(None, id, Some(own));
+                return Entry {
+                    kind: if a.time > now {
+                        StatusKind::Upcoming
+                    } else {
+                        StatusKind::InLibrary
+                    },
+                    progress: None,
+                    reason: None,
+                    last_searched: None,
+                    tracked: false,
+                    series_id: None,
+                    season: p.map(|p| p.season),
+                    jellyfin_episode: p.map(|p| a.episode + p.offset),
+                    jellyfin_series_id: jf_id,
+                    jellyfin_server_id: jf_server,
+                    number_guessed: p.is_some_and(|p| !p.anchored),
+                    watch: None,
+                    airing: a,
+                };
+            }
+            if anime_flow {
+                Entry {
+                    kind: StatusKind::NotTracked,
+                    progress: None,
+                    reason: None,
+                    last_searched: None,
+                    tracked: false,
+                    series_id: None,
+                    season: None,
+                    jellyfin_episode: None,
+                    jellyfin_series_id: None,
+                    jellyfin_server_id: None,
+                    number_guessed: false,
+                    watch: None,
+                    airing: a,
                 }
-            }
-        } else if let Some((jf, season, offset)) = &lib_match {
-            e.jellyfin_series_id = Some(jf.clone());
-            e.season = Some(*season);
-            e.kind = Some(if e.time > now {
-                StatusKind::Upcoming
             } else {
-                StatusKind::InLibrary
-            });
-            if e.time <= now {
-                target = Some((jf.clone(), *season, e.episode.saturating_add(*offset)));
+                untracked_entry(a, now)
             }
-        } else {
-            e.kind = Some(StatusKind::NotTracked);
-        }
-        if let Some((id, season, number)) = target.filter(|(id, _, _)| valid_jf_id(id)) {
-            lookup
-                .entry(id)
-                .or_default()
-                .push((index, season, number));
-        }
-    }
-    lookup
+        })
+        .collect()
 }
 
-fn valid_jf_id(id: &str) -> bool {
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+fn day_key(d: NaiveDate) -> String {
+    format!("{}-{}-{}", d.year(), d.month(), d.day())
+}
+
+/// The Japan days whose air date fits a broadcast at [airing_at]: its own
+/// and, for a late-night slot (before 05:00 JST), the evening before.
+fn air_days(airing_at: DateTime<Utc>) -> Vec<NaiveDate> {
+    use chrono::Timelike;
+    let j = airing_at + chrono::Duration::hours(9);
+    let d = j.date_naive();
+    let mut out = vec![d];
+    if j.hour() < 5
+        && let Some(prev) = d.pred_opt()
+    {
+        out.push(prev);
+    }
+    out
+}
+
+/// AnimeFlow's episode for [e] from the fresh series detail: same AniList
+/// id and episode, else absolute number, else the same air day.
+pub fn flow_episode_for(
+    client: &FlowClient,
+    entry: &Entry,
+) -> std::result::Result<Option<Episode>, FlowError> {
+    let Some(series_id) = entry.series_id else {
+        return Ok(None);
+    };
+    let detail = client.series_detail(series_id)?;
+    let a = &entry.airing;
+    let mine: Vec<&Episode> = detail
+        .episodes
+        .iter()
+        .filter(|x| x.anilist_id.is_none() || x.anilist_id == Some(a.anilist_id))
+        .collect();
+    Ok(mine
+        .iter()
+        .find(|x| x.anilist_id == Some(a.anilist_id) && x.episode == a.episode)
+        .or_else(|| mine.iter().find(|x| x.absolute == Some(a.episode)))
+        .or_else(|| {
+            mine.iter().find(|x| {
+                x.air_date
+                    .is_some_and(|d| same_air_day(d.with_timezone(&Utc), a.time))
+            })
+        })
+        .map(|x| (*x).clone()))
+}
+
+/// The (season, episode) AnimeFlow uses for [e]; falls back to the matched
+/// season and AniList's number when the detail has nothing. Unauthorized
+/// and forbidden errors rethrow, others fall back.
+pub fn flow_numbering(
+    client: Option<&FlowClient>,
+    entry: &Entry,
+) -> std::result::Result<(i64, i64), FlowError> {
+    if let Some(client) = client {
+        match flow_episode_for(client, entry) {
+            Ok(Some(ep)) => return Ok((ep.season, ep.episode)),
+            Ok(None) => {}
+            Err(err) if err.is_unauthorized() || err.is_forbidden() => return Err(err),
+            Err(_) => {}
+        }
+    }
+    Ok((
+        entry.season.unwrap_or(1),
+        entry
+            .jellyfin_episode
+            .unwrap_or(entry.airing.episode),
+    ))
+}
+
+#[derive(Debug)]
+pub struct ResolveError {
+    pub message: String,
+    pub expired_server: Option<String>,
+}
+
+pub fn resolve_jellyfin_episode(
+    accounts: &[AccountInfo],
+    default_server_id: Option<&str>,
+    flow_base: &str,
+    flow_token: Option<&str>,
+    flow_client: Option<&FlowClient>,
+    entry: &Entry,
+) -> std::result::Result<JellyfinRef, ResolveError> {
+    let Some(series_id) = entry.jellyfin_series_id.as_deref() else {
+        return Err(ResolveError {
+            message: "This series is not on Jellyfin yet".into(),
+            expired_server: None,
+        });
+    };
+    let account = account_for(
+        accounts,
+        entry.jellyfin_server_id.as_deref(),
+        flow_token,
+        flow_base,
+        default_server_id,
+    )
+    .ok_or_else(|| ResolveError {
+        message: "Link the Jellyfin server first (Settings)".into(),
+        expired_server: None,
+    })?;
+    let (season, episode) = flow_numbering(flow_client, entry).map_err(|e| ResolveError {
+        message: e.friendly(),
+        expired_server: None,
+    })?;
+    if account.base_url().is_empty() {
+        return Err(ResolveError {
+            message: "Link the Jellyfin server first (Settings)".into(),
+            expired_server: None,
+        });
+    }
+    let client = crate::jellyfin::client::JellyfinClient::with_auth(
+        account.base_url(),
+        account.client_info.clone(),
+        Some(account.token.clone()),
+        Some(account.user_id.clone()),
+        Duration::from_secs(10),
+    );
+    let eps = match client.episodes(series_id, None, false) {
+        Ok(eps) => eps,
+        Err(err) => {
+            return Err(ResolveError {
+                message: format!("Jellyfin: {}", err.message),
+                expired_server: err.is_unauthorized().then(|| account.server_id.clone()),
+            });
+        }
+    };
+    let a = &entry.airing;
+    let by_number = eps
+        .iter()
+        .find(|x| {
+            x.parent_index_number == Some(season) && x.index_number == Some(episode)
+        })
+        .cloned();
+    let item = by_number.or_else(|| {
+        let mut same_day = eps.iter().filter(|x| {
+            x.premiere_date_ms
+                .and_then(DateTime::<Utc>::from_timestamp_millis)
+                .is_some_and(|p| same_air_day(p, a.time))
+        });
+        let first = same_day.next()?;
+        same_day.next().is_none().then(|| first.clone())
+    });
+    let item = item.or_else(|| {
+        let mut numbered = eps
+            .iter()
+            .filter(|x| x.index_number == Some(a.episode));
+        let first = numbered.next()?;
+        numbered.next().is_none().then(|| first.clone())
+    });
+    let Some(item) = item else {
+        return Err(ResolveError {
+            message: format!(
+                "Episode {} of {} is not on Jellyfin yet",
+                a.episode, a.title
+            ),
+            expired_server: None,
+        });
+    };
+    Ok(JellyfinRef::from_item(&item, &account.server_id))
+}
+
+/// `find_on_anidb`: search English then romaji by title; a hit with the
+/// same AniList id wins, else every distinct hit found.
+pub fn find_on_anidb(
+    client: &FlowClient,
+    a: &Airing,
+) -> std::result::Result<(Option<SearchHit>, Vec<SearchHit>), FlowError> {
+    let mut hits: Vec<SearchHit> = Vec::new();
+    let mut queries = vec![a.title.clone()];
+    if !a.title_romaji.is_empty() && a.title_romaji != a.title {
+        queries.push(a.title_romaji.clone());
+    }
+    for query in queries {
+        let found = client.search(&query)?;
+        if let Some(hit) = found
+            .iter()
+            .find(|h| h.anilist_id == Some(a.anilist_id))
+            .cloned()
+        {
+            return Ok((Some(hit), found));
+        }
+        for hit in found {
+            if hits.iter().all(|h| h.anidb_id != hit.anidb_id) {
+                hits.push(hit);
+            }
+        }
+    }
+    Ok((None, hits))
+}
+
+/// `_now()` helper for tests.
+pub fn utc_now() -> DateTime<Utc> {
+    Utc::now()
+}
+
+pub fn request_new() -> Request {
+    Request {
+        id: 0,
+        kind: "series".into(),
+        status: "pending".into(),
+        title: String::new(),
+        anidb_id: None,
+        series_id: None,
+        season: None,
+        episode: None,
+        reason: None,
+        created_at: None,
+        updated_at: None,
+        user_id: None,
+        user_name: None,
+    }
 }
