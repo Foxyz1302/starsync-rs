@@ -9530,7 +9530,13 @@ mod tests {
         let rec = RecordingLink::default();
         let mut rt = online_runtime(&rec);
         let png = solid_png(120, 180, [200, 90, 40, 255]);
+        // The headless cache normally has a no-op waker. Forward decode
+        // notifications to the runtime like the desktop event loop does.
+        let (wake, decoded) = std::sync::mpsc::channel();
         rt.update(|s, _tx| {
+            s.image_cache = Some(rune::ImageCache::new(std::sync::Arc::new(move || {
+                let _ = wake.send(());
+            })));
             let img = s
                 .image_cache
                 .as_ref()
@@ -9559,6 +9565,9 @@ mod tests {
         // Decode is on the cache worker: wait (bounded) for ready.
         let mut shown = false;
         for _ in 0..100 {
+            if decoded.try_recv().is_ok() {
+                rt.update(|_, _| {});
+            }
             rt.frame(1.0 / 60.0);
             if rt.find("now-playing-cover-img").is_some() {
                 shown = true;
