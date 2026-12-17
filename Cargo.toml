@@ -77,6 +77,8 @@ starsync-core = { path = "core" }
 starsync-server = { path = "server" }
 starsync-server-core = { path = "server-core" }
 tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
 serde = { version = "1", features = ["derive"] }
 ring = "0.17"
 semver = "1"

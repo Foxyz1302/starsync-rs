@@ -1,12 +1,12 @@
 //! The server link: a `Link` trait (so every consumer above it is
-//! testable without sockets) and its real implementation, a blocking
+//! testable without sockets) and its real implementation, an async
 //! tungstenite socket on a dedicated thread.
 //!
 //! Events flow thread -> UI over an mpsc queue; the UI side drains them
 //! in `poll_events` and is woken via the Rune `Waker`. Commands (connect,
 //! frames to send, disconnect) flow UI -> thread over a second mpsc.
-//! The thread loops with a ~100 ms socket read timeout so it notices
-//! commands and shutdown promptly. Its connect sequence is: `/health`
+//! The worker waits for commands and network readiness together.
+//! Its connect sequence is: `/health`
 //! probe (version gate, see `connection::probe_health`) -> TCP/WebSocket
 //! handshake -> hello. A health refusal is reported as
 //! `LinkEvent::Refused`, never as a dial.
@@ -14,18 +14,16 @@
 //! Plain `ws://` only (no TLS): the hosted server speaks ws; a `wss://`
 //! address is a later slice.
 
+use futures_util::{SinkExt, StreamExt};
 use std::collections::VecDeque;
-use std::io::ErrorKind;
-use std::net::TcpStream;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use tokio::{net::TcpStream, sync::mpsc as commands, time::timeout};
 
 use rune::Waker;
 use starsync_core::{ClientMsg, ServerMsg};
-use tungstenite::client::IntoClientRequest;
-use tungstenite::handshake::client::ClientHandshake;
-use tungstenite::protocol::{Message, WebSocket};
+use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
 
 use super::connection::{HealthFail, probe_health};
 
@@ -69,11 +67,11 @@ enum LinkCmd {
     Shutdown,
 }
 
-type Socket = WebSocket<TcpStream>;
+type Socket = WebSocketStream<TcpStream>;
 
-/// Real transport: one blocking tungstenite socket on its own thread.
+/// Real transport: one async tungstenite socket on its own thread.
 pub struct WsLink {
-    cmd_tx: mpsc::Sender<LinkCmd>,
+    cmd_tx: commands::UnboundedSender<LinkCmd>,
     event_rx: mpsc::Receiver<LinkEvent>,
     open: bool,
     join: Option<JoinHandle<()>>,
@@ -81,7 +79,7 @@ pub struct WsLink {
 
 impl WsLink {
     pub fn new(waker: Waker) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<LinkCmd>();
+        let (cmd_tx, cmd_rx) = commands::unbounded_channel::<LinkCmd>();
         let (event_tx, event_rx) = mpsc::channel::<LinkEvent>();
         let join = std::thread::Builder::new()
             .name("starsync-link".to_owned())
@@ -147,7 +145,7 @@ impl Drop for WsLink {
     fn drop(&mut self) {
         // Finish queued frames (a `bye` sent just before leaving) and let
         // the thread exit on its own; don't block the UI thread joining a
-        // thread that may sit in a read timeout or a dial.
+        // thread that may still be writing or dialing.
         let _ = self.cmd_tx.send(LinkCmd::Shutdown);
         if let Some(join) = self.join.take() {
             drop(join);
@@ -162,239 +160,124 @@ fn emit(tx: &mpsc::Sender<LinkEvent>, waker: &Waker, event: LinkEvent) {
 }
 
 fn link_thread(
-    cmd_rx: mpsc::Receiver<LinkCmd>,
+    cmd_rx: commands::UnboundedReceiver<LinkCmd>,
     event_tx: mpsc::Sender<LinkEvent>,
+    waker: Waker,
+) {
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(run_link(cmd_rx, event_tx, waker)),
+        Err(e) => emit(&event_tx, &waker, failed(format!("connection worker: {e}"))),
+    }
+}
+
+fn failed(detail: String) -> LinkEvent {
+    LinkEvent::Closed { detail, code: None }
+}
+
+const WRITE_LIMIT: Duration = Duration::from_secs(5);
+
+async fn run_link(
+    mut commands: commands::UnboundedReceiver<LinkCmd>,
+    events: mpsc::Sender<LinkEvent>,
     waker: Waker,
 ) {
     let mut socket: Option<Socket> = None;
     loop {
-        match &mut socket {
-            None => {
-                // Idle: wait for a connect (or shutdown / stray sends).
-                match cmd_rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(LinkCmd::Connect {
-                        host,
-                        port,
-                        hello_json,
-                    }) => {
-                        socket = dial(&event_tx, &waker, &host, port, &hello_json);
-                    }
-                    Ok(LinkCmd::Send(_)) => {} // nowhere to send yet
-                    Ok(LinkCmd::Disconnect) => {}
-                    Ok(LinkCmd::Shutdown) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-            Some(sock) => {
-                // Drain outbound frames first…
-                let mut disconnected = false;
-                let mut shutdown = false;
-                if let Ok(cmd) = cmd_rx.try_recv() {
-                    match cmd {
-                        LinkCmd::Send(text) => {
-                            if let Err(e) = sock
-                                .write(Message::Text(text.into()))
-                                .and_then(|_| sock.flush())
-                            {
-                                emit(
-                                    &event_tx,
-                                    &waker,
-                                    LinkEvent::Closed {
-                                        detail: format!("send failed: {e}"),
-                                        code: None,
-                                    },
-                                );
-                                disconnected = true;
+        let cmd = if let Some(sock) = socket.as_mut() {
+            tokio::select! {
+                cmd = commands.recv() => cmd,
+                frame = sock.next() => {
+                    let closed = match frame {
+                        Some(Ok(Message::Text(text))) => {
+                            if let Ok(msg) = serde_json::from_str(&text) {
+                                emit(&events, &waker, LinkEvent::Frame(msg));
                             }
+                            continue;
                         }
-                        LinkCmd::Disconnect => disconnected = true,
-                        LinkCmd::Shutdown => {
-                            disconnected = true;
-                            shutdown = true;
-                        }
-                        LinkCmd::Connect { .. } => {
-                            // A fresh dial supersedes: drop and redial by
-                            // requeueing is overkill — close and let the
-                            // idle branch take the next Connect.
-                            disconnected = true;
-                        }
-                    }
-                }
-                if disconnected {
-                    let _ = sock.close(None);
-                    socket = None;
-                    if shutdown {
-                        break;
-                    }
-                    continue;
-                }
-                // …then one read (≤100 ms timeout on the TCP stream).
-                match sock.read() {
-                    Ok(Message::Text(text)) => {
-                        if let Ok(msg) = serde_json::from_str::<ServerMsg>(&text) {
-                            emit(&event_tx, &waker, LinkEvent::Frame(msg));
-                        }
-                        // Unparseable frames are dropped, as Dart does.
-                    }
-                    Ok(Message::Ping(payload)) => {
-                        let _ = sock.write(Message::Pong(payload));
-                    }
-                    Ok(Message::Pong(_)) => {}
-                    Ok(Message::Binary(_)) => {}
-                    Ok(Message::Frame(_)) => {}
-                    Ok(Message::Close(frame)) => {
-                        emit(
-                            &event_tx,
-                            &waker,
+                        Some(Ok(Message::Close(frame))) => {
+                            // Flush tungstenite's automatic close reply.
+                            let _ = timeout(WRITE_LIMIT, sock.flush()).await;
                             LinkEvent::Closed {
-                                detail: frame
-                                    .as_ref()
-                                    .map(|f| f.reason.to_string())
+                                detail: frame.as_ref().map(|f| f.reason.to_string())
                                     .unwrap_or_else(|| "closed".to_owned()),
                                 code: frame.map(|f| i64::from(u16::from(f.code))),
-                            },
-                        );
-                        socket = None;
-                    }
-                    Err(tungstenite::Error::Io(e))
-                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-                    Err(tungstenite::Error::ConnectionClosed) => {
-                        socket = None;
-                    }
-                    Err(e) => {
-                        emit(
-                            &event_tx,
-                            &waker,
-                            LinkEvent::Closed {
-                                detail: format!("read failed: {e}"),
-                                code: None,
-                            },
-                        );
-                        socket = None;
-                    }
+                            }
+                        }
+                        // The next read also flushes automatic pong replies.
+                        Some(Ok(_)) => continue,
+                        Some(Err(e)) => failed(format!("read failed: {e}")),
+                        None => failed("closed".to_owned()),
+                    };
+                    emit(&events, &waker, closed);
+                    socket = None;
+                    continue;
                 }
             }
+        } else {
+            commands.recv().await
+        };
+        if let Some(LinkCmd::Send(text)) = cmd {
+            if let Some(sock) = socket.as_mut() {
+                let error = match timeout(WRITE_LIMIT, sock.send(Message::Text(text.into()))).await
+                {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(e)) => format!("send failed: {e}"),
+                    Err(_) => "send timed out".to_owned(),
+                };
+                emit(&events, &waker, failed(error));
+                socket = None;
+            }
+            continue;
+        }
+        // Connect replaces an existing socket. Process earlier sends (including
+        // bye) first, even when the UI has already dropped its handle.
+        if let Some(mut old) = socket.take() {
+            let _ = timeout(WRITE_LIMIT, old.close(None)).await;
+        }
+        match cmd {
+            Some(LinkCmd::Connect {
+                host,
+                port,
+                hello_json,
+            }) => match dial(&host, port, hello_json).await {
+                Ok(sock) => {
+                    socket = Some(sock);
+                    emit(&events, &waker, LinkEvent::Open);
+                }
+                Err(event) => emit(&events, &waker, event),
+            },
+            Some(LinkCmd::Disconnect) => {}
+            _ => break,
         }
     }
 }
 
-/// Health gate, then the WebSocket handshake, then the hello.
-fn dial(
-    event_tx: &mpsc::Sender<LinkEvent>,
-    waker: &Waker,
-    host: &str,
-    port: u16,
-    hello_json: &str,
-) -> Option<Socket> {
-    if let Err(HealthFail { code, message }) = probe_health(host, port) {
-        emit(
-            event_tx,
-            waker,
-            LinkEvent::Refused { code, message },
-        );
-        return None;
-    }
-    let url = format!("ws://{host}:{port}/sync");
-    let request = match url.as_str().into_client_request() {
-        Ok(request) => request,
-        Err(e) => {
-            emit(
-                event_tx,
-                waker,
-                LinkEvent::Closed {
-                    detail: format!("bad address: {e}"),
-                    code: None,
-                },
-            );
-            return None;
-        }
+async fn dial(host: &str, port: u16, hello: String) -> Result<Socket, LinkEvent> {
+    // This dedicated thread owns no other sockets during the blocking health gate.
+    probe_health(host, port)
+        .map_err(|HealthFail { code, message }| LinkEvent::Refused { code, message })?;
+    let connect = async {
+        let tcp = TcpStream::connect((host, port)).await?;
+        tcp.set_nodelay(true)?;
+        let authority = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        client_async(format!("ws://{authority}:{port}/sync"), tcp).await
     };
-    // Our own TCP stream (100 ms read timeout for the command loop),
-    // handshake done by hand: `client::connect` hides the stream.
-    let tcp = match TcpStream::connect((host, port)) {
-        Ok(tcp) => tcp,
-        Err(e) => {
-            emit(
-                event_tx,
-                waker,
-                LinkEvent::Closed {
-                    detail: format!("connect failed: {e}"),
-                    code: None,
-                },
-            );
-            return None;
-        }
-    };
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-    // Generous timeout until the handshake completes: the 100 ms
-    // poll timeout (set after, below) would abort slow internet
-    // handshakes — a 119 ms RTT to the real server was enough to
-    // trip it live, and tungstenite reports that starved read as
-    // Interrupted (retry), not failure.
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
-    let mut mid = match ClientHandshake::<TcpStream>::start(tcp, request, None) {
-        Err(e) => {
-            emit(
-                event_tx,
-                waker,
-                LinkEvent::Closed {
-                    detail: format!("connect failed: {e}"),
-                    code: None,
-                },
-            );
-            return None;
-        }
-        Ok(mid) => mid,
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let mut sock = loop {
-        match mid.handshake() {
-            Ok((sock, _response)) => break sock,
-            Err(tungstenite::handshake::HandshakeError::Interrupted(m)) => {
-                if std::time::Instant::now() >= deadline {
-                    emit(
-                        event_tx,
-                        waker,
-                        LinkEvent::Closed {
-                            detail: "connect failed: handshake interrupted".to_owned(),
-                            code: None,
-                        },
-                    );
-                    return None;
-                }
-                mid = m;
-            }
-            Err(tungstenite::handshake::HandshakeError::Failure(e)) => {
-                emit(
-                    event_tx,
-                    waker,
-                    LinkEvent::Closed {
-                        detail: format!("connect failed: {e}"),
-                        code: None,
-                    },
-                );
-                return None;
-            }
-        }
-    };
-    let _ = sock.get_ref().set_read_timeout(Some(Duration::from_millis(100)));
-    if let Err(e) = sock
-        .write(Message::Text(hello_json.to_owned().into()))
-        .and_then(|_| sock.flush())
-    {
-        emit(
-            event_tx,
-            waker,
-            LinkEvent::Closed {
-                detail: format!("hello failed: {e}"),
-                code: None,
-            },
-        );
-        return None;
-    }
-    emit(event_tx, waker, LinkEvent::Open);
-    Some(sock)
+    let (mut socket, _) = timeout(Duration::from_secs(10), connect)
+        .await
+        .map_err(|_| failed("connect timed out".to_owned()))?
+        .map_err(|e| failed(format!("connect failed: {e}")))?;
+    timeout(WRITE_LIMIT, socket.send(Message::Text(hello.into())))
+        .await
+        .map_err(|_| failed("hello timed out".to_owned()))?
+        .map_err(|e| failed(format!("hello failed: {e}")))?;
+    Ok(socket)
 }
 
 /// Test double: queued inbound events, recorded outbound frames.
@@ -519,20 +402,49 @@ mod tests {
     }
 
     #[test]
-    fn tcp_stream_read_timeout_helper_compiles() {
-        use std::io::Read;
-        // The read-timeout plumbing `dial` relies on (100 ms loop).
+    fn quiet_peer_receives_burst_in_order_before_shutdown() {
+        use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let stream = TcpStream::connect(addr).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
-        let mut buf = [0u8; 1];
-        let mut stream = stream;
-        assert_eq!(
-            stream.read(&mut buf).unwrap_err().kind(),
-            ErrorKind::WouldBlock
+        let port = listener.local_addr().unwrap().port();
+        let mut link = WsLink::new(Arc::new(|| {}));
+        link.connect(
+            "127.0.0.1",
+            port,
+            &ClientMsg::Hello(HelloMessage::default()),
         );
+        let (mut health, _) = listener.accept().unwrap();
+        let mut buf = [0; 1024];
+        assert!(health.read(&mut buf).unwrap() > 0);
+        write!(health, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{{\"ok\":true,\"proto\":17,\"protoMin\":17,\"protoMax\":17}}").unwrap();
+        drop(health);
+        listener.set_nonblocking(true).unwrap();
+        let start = std::time::Instant::now();
+        let tcp = loop {
+            if let Ok((tcp, _)) = listener.accept() {
+                break tcp;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "{:?}",
+                link.poll_events()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        tcp.set_nonblocking(false).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut peer = tungstenite::accept(tcp).unwrap();
+        assert!(peer.read().unwrap().is_text());
+        let start = std::time::Instant::now();
+        for client_ms in 0..12 {
+            link.send(&ClientMsg::Ping(starsync_core::PingMessage { client_ms }));
+        }
+        drop(link);
+        for i in 0..12 {
+            let message = peer.read().unwrap();
+            let value: serde_json::Value =
+                serde_json::from_str(message.to_text().unwrap()).unwrap();
+            assert_eq!(value["c"], i);
+        }
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 }
