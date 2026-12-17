@@ -4167,6 +4167,15 @@ mod tests {
         use starsync_core::ClientMsg;
         let rec = RecordingLink::default();
         let mut rt = online_idle_runtime(&rec);
+        let mut room = starsync_core::StateBroadcast {
+            members: vec![starsync_core::Member {
+                id: "m1".into(), presence: "in".into(), ..Default::default()
+            }],
+            transport: "held".into(),
+            ..Default::default()
+        };
+        rec.push(sync::link::LinkEvent::Frame(starsync_core::ServerMsg::State(room.clone())));
+        frames(&mut rt, 2);
         assert!(!rt.state.player_open(), "idle: library is the body");
         tap(&mut rt, "jf-card-ep9");
         frames(&mut rt, 60);
@@ -4182,6 +4191,15 @@ mod tests {
         assert!(rt.state.media_opened, "player body opens");
         assert!(rt.find("session-screen").is_some(), "player is the body after Play");
         assert!(rt.state.details.is_none(), "panel closes into the player");
+        assert!(!sent.iter().any(|m| matches!(m, ClientMsg::Seek(_))));
+        room.media_id = 1;
+        room.event_id = 1;
+        let mut media = swap.media.clone();
+        media.swap_by = Some("m1".into());
+        room.media = Some(media);
+        rec.push(sync::link::LinkEvent::Frame(starsync_core::ServerMsg::State(room)));
+        frames(&mut rt, 3);
+        assert!(rec.sent().iter().any(|m| matches!(m, ClientMsg::Seek(s) if s.position == 720.0)));
     }
 
     #[test]

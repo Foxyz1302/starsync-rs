@@ -41,6 +41,8 @@
 //! All clocks are injected local epoch ms; server-clock math goes
 //! through core `ClockSync`/`server_position_at`.
 
+mod resume;
+
 use starsync_core::constants::MAX_MEMBER_ERROR_LENGTH;
 use starsync_core::media_plan::{
     MediaOrigin, ServerEndpoint, ViewerPlanInput, ViewerSource, alone_in, file_swap_decision,
@@ -215,6 +217,7 @@ pub const SOURCE_GONE_NOTE: &str = "the source is gone — playing what the serv
 pub struct Coordinator {
     clock: ClockSync,
     diff: StateDiff,
+    pending_resume: Option<resume::PendingResume>,
     seek_gate: UserSeekGate,
     seek_retry: SeekRetry,
     last_state: Option<StateBroadcast>,
@@ -369,6 +372,7 @@ impl Coordinator {
         Self {
             clock: ClockSync::new(),
             diff: StateDiff::new(),
+            pending_resume: None,
             seek_gate: UserSeekGate::new(),
             seek_retry: SeekRetry::new(),
             last_state: None,
@@ -614,6 +618,7 @@ impl Coordinator {
         use starsync_core::ClientMsg;
         match msg {
             ServerMsg::Welcome(welcome) => {
+                self.pending_resume = None;
                 self.own_member_id = welcome.member_id.clone();
                 self.own_token = welcome.token.clone();
                 // The 1 s heartbeat starts at the welcome (Dart's
@@ -842,7 +847,8 @@ impl Coordinator {
         // put up what the server asks of us, decide the continuation.
         // (The countdown and warm-preload are display/app concerns.)
         self.queue_prune(state, now_ms);
-        let queue_out = self.queue_on_state(state, now_ms);
+        let mut queue_out = self.queue_on_state(state, now_ms);
+        queue_out.extend(self.resume_on_swap(state, now_ms));
 
         let server_now = self.clock.server_now(now_ms);
         let server_pos = server_position_at(state, server_now);
@@ -1597,6 +1603,7 @@ impl Coordinator {
         if self.last_state.as_ref().is_some_and(is_live_state) {
             return Vec::new();
         }
+        self.pending_resume = None;
         self.seek_gate.request(position, now_ms);
         self.seek_retry.clear();
         sink.seek(position);
@@ -1992,6 +1999,7 @@ impl Coordinator {
     }
 
     fn supersede_serving(&mut self) {
+        self.pending_resume = None;
         self.pending_origin = None;
         if self.serving_media_id.take().is_some() {
             self.source_actions.push(SourceAction::Stop);
@@ -3556,6 +3564,97 @@ mod tests {
             ..Media::default()
         });
         st
+    }
+
+    fn solo_pick() -> (
+        Coordinator,
+        FakePlayer,
+        starsync_core::JellyfinItem,
+        StateBroadcast,
+    ) {
+        let mut c = welcomed();
+        c.set_jellyfin_servers(vec!["srv1".into()]);
+        let mut sink = FakePlayer::default();
+        let mut before = state(1, "held", 0.0, 1);
+        before.members.truncate(1);
+        c.on_server_msg(&ServerMsg::State(before), t0(), &mut sink);
+        let mut item = starsync_core::JellyfinItem::default();
+        item.id = "ep1".into();
+        item.run_time_ticks = Some(900_000_000);
+        item.user_data.playback_position_ticks = 425_000_000;
+        let mut echo = jellyfin_state(2, 2, "srv1", "ep1");
+        echo.members.truncate(1);
+        echo.media.as_mut().unwrap().swap_by = Some("m1".into());
+        (c, sink, item, echo)
+    }
+
+    #[test]
+    fn solo_resume_waits_for_swap_then_follows_only_the_server_seek() {
+        let (mut c, mut sink, item, mut echo) = solo_pick();
+        let before = c.last_state.clone().unwrap();
+        assert!(matches!(
+            c.play_library_item("srv1", &item, t0()).as_slice(),
+            [ClientMsg::Swap(_)]
+        ));
+        assert!(
+            c.on_server_msg(&ServerMsg::State(before), t0() + 1, &mut sink)
+                .is_empty()
+        );
+        let swap = ServerMsg::State(echo.clone());
+        let out = c.on_server_msg(&swap, t0() + 2, &mut sink);
+        assert!(matches!(out.as_slice(), [ClientMsg::Seek(s)] if s.position == 42.5 && s.seq == 0));
+        assert!(c.on_server_msg(&swap, t0() + 3, &mut sink).is_empty());
+        echo.event_id += 1;
+        echo.position = 42.5;
+        echo.seek_by = Some("m1".into());
+        echo.seek_seq = Some(0);
+        c.on_server_msg(&ServerMsg::State(echo), t0() + 4, &mut sink);
+        assert_eq!(sink.seeks.last(), Some(&42.5));
+    }
+
+    #[test]
+    fn solo_resume_drops_stale_shared_or_superseded_picks() {
+        for case in [
+            "joined", "shared", "actor", "item", "server", "late", "newer", "played", "zero", "end",
+            "moved", "live",
+        ] {
+            let (mut c, mut sink, mut item, mut echo) = solo_pick();
+            let valid = echo.clone();
+            match case {
+                "shared" => c
+                    .last_state
+                    .as_mut()
+                    .unwrap()
+                    .members
+                    .push(member("m2", "Bob", "in")),
+                "played" => item.user_data.played = true,
+                "zero" => item.user_data.playback_position_ticks = 0,
+                "end" => item.user_data.playback_position_ticks = item.run_time_ticks.unwrap(),
+                _ => {}
+            }
+            c.play_library_item("srv1", &item, t0());
+            let media = echo.media.as_mut().unwrap();
+            match case {
+                "joined" => echo.members.push(member("m2", "Bob", "in")),
+                "actor" => media.swap_by = Some("m2".into()),
+                "item" => media.jellyfin.as_mut().unwrap().item_id = "ep2".into(),
+                "server" => media.jellyfin.as_mut().unwrap().server_id = "srv2".into(),
+                "newer" => {
+                    c.swap_jellyfin(media.jellyfin.as_ref().unwrap(), None);
+                }
+                "moved" => echo.position = 9.0,
+                "live" => media.live = true,
+                _ => {}
+            }
+            let at = t0() + if case == "late" { 10_001 } else { 3 };
+            for st in [echo, valid] {
+                let out = c.on_server_msg(&ServerMsg::State(st), at, &mut sink);
+                assert!(
+                    !out.iter().any(|m| matches!(m, ClientMsg::Seek(_))),
+                    "{case}"
+                );
+            }
+        }
     }
 
     fn report_of(out: &[ClientMsg]) -> Option<ReportMessage> {

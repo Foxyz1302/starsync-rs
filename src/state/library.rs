@@ -2188,9 +2188,8 @@ impl State {
             }
             return;
         }
-        let ref_ = JellyfinRef::from_item(item, server_id);
         if let Some(side) = &mut self.sync {
-            let msgs = side.coord.swap_jellyfin(&ref_, None);
+            let msgs = side.coord.play_library_item(server_id, item, crate::sync::now_ms());
             self.send_msgs(msgs);
         }
         // Send-side art (Dart `_sendArt` jellyfin branch).
