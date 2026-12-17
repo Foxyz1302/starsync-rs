@@ -244,7 +244,7 @@ fn setup(s: &mut State, waker: Waker) {
                 s.settings.folders.push(dir.clone());
             }
             let scan = files::scan_folder_sync(&dir);
-            s.files_scans.insert(dir, scan);
+            s.files_scans.insert(dir, scan.into());
             s.files_lib_dirty = true;
             s.library_source = state::LibrarySource::Files;
         }
@@ -1725,16 +1725,13 @@ fn scene_files_demo(s: &mut State) {
     add("ShowA/[Grp] ShowA - Opening 1.mkv", &mut videos);
     add("A Film (2023).mkv", &mut videos);
     add("clip.mp4", &mut videos);
-    let lib = starsync_core::library::group_local(&videos, &[root.to_owned()]);
-    s.files_scans.insert(
-        root.to_owned(),
-        files::FolderScan {
-            videos,
-            ..files::FolderScan::default()
-        },
-    );
-    s.files_libs
-        .insert(state::files::LIBRARY_PLACE_KEY.to_owned(), lib);
+    let scan = std::sync::Arc::new(files::FolderScan {
+        videos,
+        ..files::FolderScan::default()
+    });
+    let grouped = state::files::group_scans(std::slice::from_ref(&scan), &[root.to_owned()]);
+    s.files_scans.insert(root.to_owned(), scan);
+    s.install_files_library(grouped);
     s.files_lib_dirty = false;
     s.library_source = state::LibrarySource::Files;
 }
