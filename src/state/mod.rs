@@ -715,7 +715,6 @@ pub(crate) struct State {
     /// (negative cache so a missing/403 poster is not re-queued every
     /// poll or every 10 s forever; explicit refresh clears it).
     pub(crate) image_failed_at: std::collections::HashMap<String, library::ImageFailure>,
-    pub(crate) image_failed_order: std::collections::VecDeque<String>,
     /// Device scale (Dpr) from the last poll; image width steps use
     /// box width × scale like Dart `JellyfinImage` (images.dart:42-46).
     pub(crate) render_scale: f32,
@@ -1179,7 +1178,6 @@ impl Default for State {
             image_bytes_order: std::collections::VecDeque::new(),
             image_inflight: std::collections::HashMap::new(),
             image_failed_at: std::collections::HashMap::new(),
-            image_failed_order: std::collections::VecDeque::new(),
             render_scale: 1.0,
             image_cache: Some(library::new_image_cache()),
             library_scroll: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),

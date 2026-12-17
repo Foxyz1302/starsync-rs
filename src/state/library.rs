@@ -696,8 +696,6 @@ const IMAGE_CACHE_CAP: usize = 512;
 /// decoded entry was evicted instead of fetching the URL again.
 pub(crate) const IMAGE_BYTES_CAP: usize = 512;
 pub(crate) const IMAGE_BYTES_MAX: usize = 32 << 20;
-/// Negative-cache membership cap (FIFO eviction).
-const IMAGE_FAILED_CAP: usize = 512;
 
 /// One failed image fetch's retry bookkeeping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1133,7 +1131,6 @@ impl State {
         // is session state, not a permanent ban); cached posters and
         // raw bytes stay so successful images are not refetched.
         self.image_failed_at.clear();
-        self.image_failed_order.clear();
         self.jf_home_gen += 1;
         self.home = None;
         self.home_server = None;
@@ -2968,21 +2965,11 @@ impl State {
     }
 
     pub(crate) fn record_image_failed(&mut self, url: String, now_ms: i64, status: Option<u16>) {
-        if !self.image_failed_at.contains_key(&url) {
-            self.image_failed_order.push_back(url.clone());
-        }
         record_image_failure(&mut self.image_failed_at, url, now_ms, status);
-        while self.image_failed_at.len() > IMAGE_FAILED_CAP {
-            let Some(old) = self.image_failed_order.pop_front() else {
-                break;
-            };
-            self.image_failed_at.remove(&old);
-        }
     }
 
     pub(crate) fn clear_image_failure(&mut self, url: &str) {
         self.image_failed_at.remove(url);
-        self.image_failed_order.retain(|u| u != url);
     }
 
     /// The decoded poster for [url], if landed and usable.
