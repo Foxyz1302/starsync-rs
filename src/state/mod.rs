@@ -1009,6 +1009,8 @@ pub(crate) struct State {
     pub(crate) thumb_service: Option<crate::files::ThumbService>,
     /// Landed posters by file path.
     pub(crate) thumbs: std::collections::HashMap<String, files::ThumbEntry>,
+    /// Resident local images in order of last visibility or arrival.
+    pub(crate) thumb_order: std::collections::VecDeque<String>,
     /// Poster requests queued/running (per path).
     pub(crate) thumbs_inflight: std::collections::HashSet<String>,
     /// Viewport visibility reported by tile `on_intersection`
@@ -1523,6 +1525,7 @@ impl Default for State {
             watch_store: crate::files::WatchStore::ephemeral(),
             thumb_service: None,
             thumbs: std::collections::HashMap::new(),
+            thumb_order: Default::default(),
             thumbs_inflight: std::collections::HashSet::new(),
             thumb_observer_seen: false,
             thumb_visible: std::collections::HashSet::new(),

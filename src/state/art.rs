@@ -419,7 +419,7 @@ impl State {
     /// Ask the thumbnail service for [path]'s frame (once), so a
     /// file swap's art lands via `poll_thumbs` → `thumb_bytes`.
     fn request_file_thumb(&mut self, path: &str) {
-        if self.thumbs_inflight.contains(path) || self.thumbs.contains_key(path) {
+        if self.thumbs_inflight.contains(path) || self.thumbs.get(path).is_some_and(|t| t.failed) {
             return;
         }
         let Some(svc) = &self.thumb_service else { return };
