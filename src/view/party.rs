@@ -326,14 +326,23 @@ fn strip_tab(s: &State, t: &tok::Theme, dark: bool, tab: ShellTab, compact: bool
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State| s.select_tab(tab))
         .child(
+            // Dart (party_strip.dart:416-448): Column centered in
+            // the 60pt strip — [3pt spacer, label, 4pt, underline].
+            // `items_center` alone is cross-axis only (horizontal
+            // here); the col stretches to the full strip height, so
+            // main-axis centring needs justify_center too (the
+            // measured 17.75pt top-pin).
             col()
-                .gap(4.0)
+                .h_full()
+                .justify_center()
                 .items_center()
+                .child(el().h(3.0).a11y_hidden())
                 .child(
                     text(tab.label().to_owned())
                         .font(TextStyle::new(14.0, if selected { 700.0 } else { 500.0 }))
                         .color(if selected { prim } else { t.text_secondary }),
                 )
+                .child(el().h(4.0).a11y_hidden())
                 .child(
                     el().key(format!("{key}-underline"))
                         .w(if selected { 22.0 } else { 0.0 })

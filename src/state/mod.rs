@@ -817,7 +817,9 @@ impl Default for State {
             modifier: None,
             error: None,
             status: "0.0 / 0.0s · buffered 0.0s · hwdec: -".to_owned(),
-            video_size: (880.0, 480.0),
+            // 0 until the surface's on_layout reports: a stale
+            // guessed size here fed the render fit at startup.
+            video_size: (0.0, 0.0),
             last_sample: 0.0,
             sync: None,
             chat_count: 0,

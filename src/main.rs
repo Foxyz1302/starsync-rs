@@ -3751,6 +3751,31 @@ mod tests {
     }
 
     #[test]
+    fn strip_tab_and_volume_slider_are_vertically_centered() {
+        // Centering report (measured defects): the tab stack sat
+        // 17.75pt too high in the 60pt strip (cross-axis-only
+        // centring), and the volume track sat 11pt above the
+        // capsule centre with no thumb. Dart: Column centered in
+        // the strip (party_strip.dart:416-448); volume thumb r5 at
+        // (x(volume), height/2) in a 24pt box (volume.dart).
+        let mut rt = session_runtime();
+        frames(&mut rt, 4);
+        let under = element_rect(&rt, "tab-library-underline").expect("underline mounted");
+        let under_cy = under[1] + under[3] / 2.0;
+        assert!(under_cy > 34.0 && under_cy < 52.0, "underline in the strip's lower half, not top-pinned: {under:?}");
+        let thumb = element_rect(&rt, "volume-bar-thumb").expect("volume thumb mounted");
+        let icon = element_rect(&rt, "volume-icon").expect("volume icon mounted");
+        let bar = element_rect(&rt, "volume-bar").expect("volume bar mounted");
+        assert_eq!(bar[3], 24.0, "Dart volume box is 24pt: {bar:?}");
+        let thumb_cy = thumb[1] + thumb[3] / 2.0;
+        let icon_cy = icon[1] + icon[3] / 2.0;
+        assert!((thumb_cy - icon_cy).abs() <= 2.0, "thumb centred with icon: thumb {thumb_cy} icon {icon_cy}");
+        assert!(thumb[0] >= bar[0] - 0.5 && thumb[0] + thumb[2] <= bar[0] + bar[2] + 0.5, "thumb inside the bar: thumb {thumb:?} bar {bar:?}");
+        assert_eq!(thumb[2], 10.0, "r5 thumb is 10pt across");
+        assert_eq!(thumb[3], 10.0);
+    }
+
+    #[test]
     fn session_screen_shows_party_chips_and_transport() {
         let rec = RecordingLink::default();
         let rt = online_runtime(&rec);

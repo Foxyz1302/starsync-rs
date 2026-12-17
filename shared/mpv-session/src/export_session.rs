@@ -27,6 +27,18 @@ use crate::size::fit_render_size_capped;
 /// resize).
 type BufferKey = (i32, u64, u64, u32, u32, u32, u64, u32, u32);
 
+/// Per-buffer / render-size diagnostics are env-gated
+/// (`STARSYNC_DMABUF_LOG=1`): at 60fps the unconditional lines were
+/// log spam in normal use (owner windowed log).
+fn dmabuf_log() -> bool {
+    static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOG.get_or_init(|| {
+        std::env::var("STARSYNC_DMABUF_LOG")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+    })
+}
+
 fn buffer_key(frame: &ExportedFrame) -> BufferKey {
     let raw = frame.dma_buf_fd().as_raw_fd();
     let (dev, ino) = std::fs::metadata(format!("/proc/self/fd/{raw}"))
@@ -51,6 +63,10 @@ pub(crate) struct ExportSession {
     engine: Arc<Engine>,
     surface: NativeSurface,
     buffers: HashMap<BufferKey, Arc<DmabufBuffer>>,
+    /// Insertion order of `buffers` keys (bounded retention:
+    /// oldest evicted past the cap, across resizes — the layout
+    /// tuple in each key makes stale-size entries inert).
+    buffer_order: std::collections::VecDeque<BufferKey>,
     frame_id: u64,
     size: (u32, u32),
     /// (fourcc, modifier, stride) of the newest pushed frame.
@@ -182,6 +198,7 @@ impl ExportSession {
             engine,
             surface,
             buffers: HashMap::new(),
+            buffer_order: std::collections::VecDeque::new(),
             frame_id: 0,
             size: (0, 0),
             frame_info: None,
@@ -471,11 +488,18 @@ impl ExportSession {
         if size == self.export_size || size.0 < 2 || size.1 < 2 {
             return;
         }
+        if dmabuf_log() {
+            eprintln!(
+                "mpv-session: render size target={:?} source={:?} capped={} export={size:?}",
+                self.target, self.source_size, self.render_cap
+            );
+        }
         self.export_size = size;
-        // Old-size pool buffers retire inside mpv-engine; dropping our
-        // cached DmabufBuffers lets stale fd->buffer entries die with
-        // them (frames already pushed keep their own Arc alive).
-        self.buffers.clear();
+        // Buffer cache survives resizes (bounded FIFO below): keys
+        // carry the full layout tuple, so stale-size entries are
+        // inert and returning to a previous size hits the cache
+        // instead of re-importing (the wholesale clear on every
+        // resize was the repeated "new dmabuf buffer" churn).
         if let Err(e) = self.engine.set_export_size(size.0, size.1) {
             self.error = Some(format!("mpv export resize failed: {e}"));
         }
@@ -519,7 +543,9 @@ impl ExportSession {
         // device is noted, Some(render_node) after).
         let target_now = format!("{:?}", import_target());
         if self.import_target_seen.as_deref() != Some(target_now.as_str()) {
-            eprintln!("mpv-session: import_target={target_now}");
+            if dmabuf_log() {
+                eprintln!("mpv-session: import_target={target_now}");
+            }
             self.import_target_seen = Some(target_now);
         }
         // Latest-wins: intermediates return to the pool unpushed.
@@ -561,12 +587,25 @@ impl ExportSession {
                     Ok(buffer) => {
                         let buffer = Arc::new(buffer);
                         self.buffers.insert(key, Arc::clone(&buffer));
-                        eprintln!(
-                            "mpv-session: new dmabuf buffer key={key:?}                              ({width}x{height} fourcc={:#x} modifier={:#x} stride={})",
-                            frame.fourcc(),
-                            frame.modifier(),
-                            frame.stride()
-                        );
+                        self.buffer_order.push_back(key);
+                        // Bounded retention across resizes (the pool
+                        // cycles a handful of buffers per size).
+                        while self.buffer_order.len() > 32 {
+                            match self.buffer_order.pop_front() {
+                                Some(old) => {
+                                    self.buffers.remove(&old);
+                                }
+                                None => break,
+                            }
+                        }
+                        if dmabuf_log() {
+                            eprintln!(
+                                "mpv-session: new dmabuf buffer key={key:?}                              ({width}x{height} fourcc={:#x} modifier={:#x} stride={})",
+                                frame.fourcc(),
+                                frame.modifier(),
+                                frame.stride()
+                            );
+                        }
                         buffer
                     }
                     Err(e) => {
@@ -585,15 +624,17 @@ impl ExportSession {
         };
         if !self.logged_first_frame {
             self.logged_first_frame = true;
-            eprintln!(
-                "mpv-session: export frame {width}x{height} fourcc={:#x} modifier={:#x} \
-                 stride={} offset={} buffer_key={key:?} cached={cached} import_target={:?}",
-                info.0,
-                info.1,
-                info.2,
-                frame.plane_offset(),
-                import_target()
-            );
+            if dmabuf_log() {
+                eprintln!(
+                    "mpv-session: export frame {width}x{height} fourcc={:#x} modifier={:#x} \
+                     stride={} offset={} buffer_key={key:?} cached={cached} import_target={:?}",
+                    info.0,
+                    info.1,
+                    info.2,
+                    frame.plane_offset(),
+                    import_target()
+                );
+            }
         }
         self.frame_id += 1;
         let frame_id = self.frame_id;

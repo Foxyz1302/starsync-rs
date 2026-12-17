@@ -179,7 +179,9 @@ where
 }
 
 fn capsule(children: Vec<El>) -> El {
-    let mut capsule = glass(14.0).padding(4.0).gap(2.0);
+    // items_center: shorter children (the 24pt volume bar) centre
+    // in the capsule instead of top-pinning (measured 11pt defect).
+    let mut capsule = glass(14.0).padding(4.0).gap(2.0).items_center();
     for child in children {
         capsule = capsule.child(child);
     }
@@ -188,21 +190,50 @@ fn capsule(children: Vec<El>) -> El {
 
 fn noop_press(_s: &mut State, _tx: &mut Tx) {}
 
+/// Dart `boostColor` (controls/volume.dart).
+const VOLUME_BOOST: Color = Color { r: 1.0, g: 0.718, b: 0.302, a: 1.0 };
+
 fn volume_bar(s: &State, t: &tok::Theme, dark: bool, width: f32, key: &'static str) -> El {
-    let fraction = ((s.volume / 150.0) as f32).clamp(0.0, 1.0);
+    // Dart `_VolumePainter` (controls/volume.dart:183-238): a 24pt
+    // box, 3px track at height/2, fill to min(v,100), boost segment
+    // above 100, a tick at 100, and an r5 thumb circle at
+    // (x(volume), height/2). The drag spans the full width, as in
+    // Dart's `at(x) = x / width * maxVolume`.
+    let v = s.volume.clamp(0.0, 150.0);
+    let frac = (v / 150.0) as f32;
+    let fill_frac = ((v.min(100.0)) / 150.0) as f32;
+    let boost_frac = (((v - 100.0).max(0.0)) / 150.0) as f32;
     let track = row()
         .w_full()
-        .h(5.0)
-        .radius(3.0)
-        .clip_rounded(3.0)
+        .h(3.0)
+        .radius(2.0)
+        .clip_rounded(2.0)
         .fill(t.control_track)
         .a11y_hidden()
         .child(
-            el().grow(fraction.max(0.0001))
+            el().grow(fill_frac.max(0.0001))
                 .h_full()
                 .fill(primary(dark)),
-        )
-        .child(el().grow((1.0 - fraction).max(0.0001)).h_full());
+        );
+    let track = if boost_frac > 0.0 {
+        track.child(el().grow(boost_frac).h_full().fill(VOLUME_BOOST))
+    } else {
+        track
+    };
+    let track = track.child(el().grow((1.0 - frac).max(0.0001)).h_full());
+    let thumb_x = (width * frac - 5.0).clamp(0.0, (width - 10.0).max(0.0));
+    let thumb = el().key(format!("{key}-thumb"))
+        .absolute(thumb_x, 7.0)
+        .size(10.0, 10.0)
+        .radius(5.0)
+        .fill(if v > 100.0 { VOLUME_BOOST } else { Color::WHITE })
+        .a11y_hidden();
+    let tick_x = width * (100.0 / 150.0) - 0.75;
+    let tick = el()
+        .absolute(tick_x, 7.0)
+        .size(1.5, 10.0)
+        .fill(Color::WHITE.alpha(0.3))
+        .a11y_hidden();
     el().key(key)
         .role("slider")
         .label("Volume")
@@ -213,7 +244,7 @@ fn volume_bar(s: &State, t: &tok::Theme, dark: bool, width: f32, key: &'static s
         .keyboard_focus_only()
         .cursor(rune::Cursor::Pointer)
         .w(width)
-        .h(16.0)
+        .h(24.0)
         .items_center()
         .on_step(|s: &mut State, steps: i32, _tx: &mut Tx| {
             let next = (s.volume + f64::from(steps) * 5.0).clamp(0.0, 150.0);
@@ -230,6 +261,8 @@ fn volume_bar(s: &State, t: &tok::Theme, dark: bool, width: f32, key: &'static s
             s.set_volume_to(value);
         })
         .child(track)
+        .child(tick)
+        .child(thumb)
 }
 
 /// Dart `MpvTrack.label` (track_prefs.dart:56-62) over the sampled
@@ -750,7 +783,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
         |s: &mut State, _tx: &mut Tx| toggle_mute(s),
     ));
     left_children.push(
-        el().px(2.0).child(volume_bar(s, &crate::view::theme(dark), dark, 72.0, "volume-bar")),
+        el().px(2.0).items_center().child(volume_bar(s, &crate::view::theme(dark), dark, 72.0, "volume-bar")),
     );
     // Go live: last in the left cluster, only while the group watches
     // behind live (Dart controls_layout: `s.live && s.behindLive`).
@@ -2196,12 +2229,18 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                     .key("video")
                     .w_full()
                     .h_full()
+                    .on_layout(|s: &mut State, r: [f32; 4]| {
+                        s.video_size = (r[2], r[3]);
+                    })
                     .native_surface(surface, SurfaceFit::Fit)
             } else if let Some(pixels) = session.pixels() {
                 el()
                     .key("video")
                     .w_full()
                     .h_full()
+                    .on_layout(|s: &mut State, r: [f32; 4]| {
+                        s.video_size = (r[2], r[3]);
+                    })
                     .pixels_fit(pixels, SurfaceFit::Fit)
             } else {
                 el().w_full().h_full().center().child(text("loading…").font(type_::BODY).color(t.text_secondary))
