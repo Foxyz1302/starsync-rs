@@ -798,6 +798,7 @@ pub(crate) fn library_page(s: &State, t: &tok::Theme, dark: bool) -> El {
 
     col().key("settings-library-page").w_full().gap(16.0)
         .child(jf)
+        .child(crate::schedule::view::animeflow_settings_card(s, t, dark))
         .child(web_links_panel(s, t, dark))
 }
 
