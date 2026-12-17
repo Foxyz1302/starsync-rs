@@ -36,6 +36,7 @@ use crate::jellyfin::{
     AccountSnap, AccountsStore, JellyfinService, PlayerSnapshot, ReportEvent, Reporter, ResolveEvent,
     TrackPrefsStore, choose_tracks,
 };
+use crate::media::ytdlp::{Page, PageConfig};
 use crate::media::{MediaOpener, OpenPlan, ResolveOutcome};
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -45,6 +46,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// One playing source behind the sink (the real one wraps the
 /// shell's session slot; tests record opens instead of opening mpv).
 pub trait SessionBackend {
+    fn take_page(&mut self, _url: &str, _config: &PageConfig) -> Option<Page> { None }
     fn position(&self) -> f64;
     fn duration(&self) -> f64;
     fn buffered_secs(&self) -> f64;
@@ -117,6 +119,9 @@ pub struct RealBackend<'a> {
 }
 
 impl SessionBackend for RealBackend<'_> {
+    fn take_page(&mut self, url: &str, config: &PageConfig) -> Option<Page> {
+        self.preload.take_page(url, config)
+    }
     fn position(&self) -> f64 {
         self.session.as_ref().and_then(|s| s.position()).unwrap_or(0.0)
     }
@@ -839,37 +844,39 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
         self.page.pending.is_some()
     }
 
+    fn open_page(&mut self, (media, mut bili): Page) {
+        self.page.pending = None;
+        let load = media.load.clone();
+        let headers = media.headers.clone();
+        let resolved_live = media.is_live;
+        let mut subtitles = page_subtitles(&media);
+        if let Some(player) = bili.as_mut() {
+            player.tracks.append(&mut subtitles);
+            subtitles = player.tracks.clone();
+        }
+        self.resolved = Some(media);
+        self.backend.set_live(self.live_hint || resolved_live);
+        match self.backend.open(&load, &headers) {
+            Ok(()) => {
+                let preferred = bili.as_ref().and_then(|p| p.preferred());
+                self.backend.attach_subtitles(subtitles, preferred);
+                self.page.bili = bili;
+                self.opened = true;
+                self.just_opened = true;
+            }
+            Err(error) => {
+                self.pending_error = Some(error);
+            }
+        }
+    }
+
     fn apply_pending(&mut self) {
         for (generation, outcome) in self.opener.poll() {
             if self.page.pending != Some(generation) {
                 continue; // superseded by a newer open or a stop
             }
             match outcome {
-                ResolveOutcome::Resolved(media, mut bili) => {
-                    self.page.pending = None;
-                    let load = media.load.clone();
-                    let headers = media.headers.clone();
-                    let resolved_live = media.is_live;
-                    let mut subtitles = page_subtitles(&media);
-                    if let Some(player) = bili.as_mut() {
-                        player.tracks.append(&mut subtitles);
-                        subtitles = player.tracks.clone();
-                    }
-                    self.resolved = Some(media);
-                    self.backend.set_live(self.live_hint || resolved_live);
-                    match self.backend.open(&load, &headers) {
-                        Ok(()) => {
-                            let preferred = bili.as_ref().and_then(|p| p.preferred());
-                            self.backend.attach_subtitles(subtitles, preferred);
-                            self.page.bili = bili;
-                            self.opened = true;
-                            self.just_opened = true;
-                        }
-                        Err(error) => {
-                            self.pending_error = Some(error);
-                        }
-                    }
-                }
+                ResolveOutcome::Resolved(media, bili) => self.open_page((media, bili)),
                 ResolveOutcome::Failed(text) => {
                     self.page.pending = None;
                     self.pending_error = Some(text);
@@ -955,6 +962,14 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
                 // Nobody sees the previous media while the page
                 // resolves (Dart's pipeline stops it at once).
                 self.backend.stop();
+                if !self.live_hint
+                    && let Some(config) = self.opener.page_config()
+                    && let Some(page) = self.backend.take_page(url, &config)
+                {
+                    self.opener.remember_page(&page.0);
+                    self.open_page(page);
+                    return;
+                }
                 self.opener.start(url, self.page.generation);
                 self.page.pending = Some(self.page.generation);
             }

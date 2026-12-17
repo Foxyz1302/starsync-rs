@@ -80,6 +80,10 @@ pub enum ProbeOutcome {
 /// player sink. Implementations resolve off the calling thread;
 /// `poll` drains finished resolutions without blocking.
 pub trait MediaOpener {
+    fn page_config(&self) -> Option<ytdlp::PageConfig> { None }
+    fn remember_page(&mut self, _media: &ResolvedMedia) {}
+
+
     /// Direct or page? The default is core's page rule (http(s) not
     /// named like a media file — Dart media_plan.dart:221).
     fn plan(&self, url: &str) -> OpenPlan {

@@ -2,21 +2,48 @@
 //! can promote it. Preparation never starts a progress reporter.
 use super::{State, lock};
 use crate::jellyfin::{AccountSnap, client::JellyfinClient};
+use crate::media::ytdlp::{Page, PageConfig};
 use mpv_session::{Session, SessionOptions};
 use rune::Waker;
 use starsync_core::{JellyfinRef, MediaOrigin, QueueHow, QueueItem, ServerEndpoint};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{sync::mpsc, time::Duration};
 
 #[derive(Clone, PartialEq)]
 enum Source {
     Load(String),
+    Page(String, PageConfig),
     Own(AccountSnap, JellyfinRef),
 }
 
+struct Resolved {
+    url: String,
+    headers: Vec<(String, String)>,
+    page: Option<Page>,
+}
+
 impl Source {
-    fn resolve(self) -> Option<String> {
+    fn resolve(self, cancel: &AtomicBool) -> Option<Resolved> {
         match self {
-            Self::Load(url) => Some(url),
+            Self::Page(url, config) => {
+                let page = config.resolve(&url, cancel)?;
+                if page.0.is_live {
+                    return None;
+                }
+                Some(Resolved {
+                    url: page.0.load.clone(),
+                    headers: page.0.headers.clone(),
+                    page: Some(page),
+                })
+            }
+            Self::Load(url) => Some(Resolved {
+                url,
+                headers: vec![],
+                page: None,
+            }),
             Self::Own(account, item) => {
                 let client = JellyfinClient::with_auth(
                     &account.base_url,
@@ -30,7 +57,12 @@ impl Source {
                 let source = id
                     .and_then(|id| info.media_sources.iter().find(|s| s.id == id))
                     .or_else(|| info.primary_source())?;
-                client.stream_url(&item.item_id, Some(&source.id)).ok()
+                let url = client.stream_url(&item.item_id, Some(&source.id)).ok()?;
+                Some(Resolved {
+                    url,
+                    headers: vec![],
+                    page: None,
+                })
             }
         }
     }
@@ -42,11 +74,18 @@ fn source_for(
     relay_next: bool,
     local: Option<&MediaOrigin>,
     account: Option<AccountSnap>,
+    config: Option<PageConfig>,
 ) -> Option<Source> {
     if head.media.live || head.id.is_empty() {
         return None;
     }
     let direct = |url: &str| {
+        if starsync_core::is_page_url(url) {
+            if crate::sync::session_sink::url_is_on_server(url, &endpoint.host, endpoint.port) {
+                return None;
+            }
+            return Some(Source::Page(url.to_owned(), config?));
+        }
         ((url.starts_with("https://") || url.starts_with("http://"))
             && starsync_core::has_media_extension(url))
         .then(|| Source::Load(url.to_owned()))
@@ -98,12 +137,28 @@ struct Want {
 }
 
 #[derive(Default)]
+struct Cancellation(Arc<AtomicBool>);
+
+impl Drop for Cancellation {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct Prepared {
+    player: Session,
+    page: Option<Page>,
+}
+
+#[derive(Default)]
 pub(crate) struct QueuePreload {
+    #[cfg(test)]
+    pub(super) promotions: usize,
     requested: Option<Want>,
     // One job at a time. A reorder invalidates the result immediately.
-    opening: Option<mpsc::Receiver<Option<Session>>>,
-    prepared: Option<Session>,
-    lifetime: std::sync::Arc<()>,
+    opening: Option<mpsc::Receiver<Option<Prepared>>>,
+    prepared: Option<Prepared>,
+    lifetime: Cancellation,
 }
 
 impl QueuePreload {
@@ -140,7 +195,7 @@ impl QueuePreload {
             }
             self.opening = None;
         }
-        if let Some(player) = &mut self.prepared {
+        if let Some(Prepared { player, .. }) = &mut self.prepared {
             player.poll();
             if player.take_error().is_some() {
                 self.prepared = None;
@@ -152,7 +207,7 @@ impl QueuePreload {
         if self.requested.is_some() {
             return;
         }
-        let lifetime = std::sync::Arc::downgrade(&self.lifetime);
+        let lifetime = self.lifetime.0.clone();
         let source = want.source.clone();
         self.requested = Some(want);
         let (tx, rx) = mpsc::channel();
@@ -160,12 +215,14 @@ impl QueuePreload {
         let _ = std::thread::Builder::new()
             .name("queue-preload".into())
             .spawn(move || {
-                let session = source.resolve().and_then(|url| {
-                    // A cancelled PlaybackInfo lookup must not start another player.
-                    lifetime.upgrade()?;
-                    open(
+                let session = (|| {
+                    let Resolved { url, headers, page } = source.resolve(&lifetime)?;
+                    if lifetime.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    let player = open(
                         url,
-                        vec![],
+                        headers,
                         target,
                         wake.clone(),
                         SessionOptions {
@@ -174,12 +231,32 @@ impl QueuePreload {
                             start_paused: true,
                         },
                     )
-                    .ok()
-                });
+                    .ok()?;
+                    Some(Prepared { player, page })
+                })();
                 if tx.send(session).is_ok() {
                     wake();
                 }
             });
+    }
+
+    // Transfer the reader and subtitles only on the original page open.
+    // The backend then checks the final load and headers before taking mpv.
+    pub(crate) fn take_page(&mut self, url: &str, config: &PageConfig) -> Option<Page> {
+        let Source::Page(original, settings) = &self.requested.as_ref()?.source else {
+            return None;
+        };
+        if original != url || settings != config {
+            return None;
+        }
+        let prepared = self.prepared.as_mut()?;
+        prepared.player.poll();
+        prepared.player.position()?;
+        if prepared.player.take_error().is_some() {
+            self.prepared = None;
+            return None;
+        }
+        prepared.page.take()
     }
 
     pub(crate) fn promote(
@@ -188,16 +265,21 @@ impl QueuePreload {
         headers: &[(String, String)],
         live: bool,
     ) -> Option<Session> {
-        let mut player = self.prepared.take()?;
+        let Prepared { mut player, page } = self.prepared.take()?;
         self.requested = None;
         let (url, fields) = player.opened_load()?;
-        if live
+        if page.is_some()
+            || live
             || url != load
             || fields != headers
             || player.position().is_none()
             || player.take_error().is_some()
         {
             return None;
+        }
+        #[cfg(test)]
+        {
+            self.promotions += 1;
         }
         Some(player)
     }
@@ -244,7 +326,14 @@ impl State {
             let local = (head.by == side.coord.own_member_id())
                 .then(|| side.coord.queue_local_origin(&head.key))
                 .flatten();
-            let source = source_for(head, &endpoint, state.relay_next, local, account)?;
+            let source = source_for(
+                head,
+                &endpoint,
+                state.relay_next,
+                local,
+                account,
+                side.opener.page_config(),
+            )?;
             Some(Want {
                 id: head.id.clone(),
                 source,
@@ -274,7 +363,7 @@ mod tests {
             ..Default::default()
         };
         let load = |item: &QueueItem, login, local| match source_for(
-            item, &endpoint, login, local, None,
+            item, &endpoint, login, local, None, None,
         ) {
             Some(Source::Load(url)) => Some(url),
             _ => None,
@@ -322,6 +411,35 @@ mod tests {
     }
 
     #[test]
+    fn pages_use_the_resolver_only_for_direct_or_locally_owned_links() {
+        use crate::media::{MediaOpener, YtDlpResolver};
+        let opener = YtDlpResolver::missing(Arc::new(|| {}));
+        let url = "https://site/watch";
+        let mut item = QueueItem {
+            id: "q1".into(),
+            ..Default::default()
+        };
+        item.media.url = Some(url.into());
+        let page = |head: &QueueItem, local| {
+            matches!(
+                source_for(head, &ServerEndpoint::default(), false, local, None, opener.page_config()),
+                Some(Source::Page(original, _)) if original == url
+            )
+        };
+        assert!(page(&item, None));
+        item.media.live = true;
+        assert!(!page(&item, None));
+        item.media.live = false;
+        item.how = QueueHow::Through;
+        assert!(!page(&item, None));
+        let link = MediaOrigin::Link {
+            url: url.into(),
+            tracks: vec![],
+        };
+        assert!(page(&item, Some(&link)));
+    }
+
+    #[test]
     fn jellyfin_preload_resolves_the_requested_version_without_reporting() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -360,10 +478,17 @@ mod tests {
             media_source_id: Some("preferred".into()),
             ..Default::default()
         });
-        let source =
-            source_for(&item, &ServerEndpoint::default(), true, None, Some(account)).unwrap();
+        let source = source_for(
+            &item,
+            &ServerEndpoint::default(),
+            true,
+            None,
+            Some(account),
+            None,
+        )
+        .unwrap();
         assert_eq!(
-            source.resolve().unwrap(),
+            source.resolve(&AtomicBool::default()).unwrap().url,
             format!("{base}/Videos/ep/stream?static=true&mediaSourceId=preferred&api_key=test")
         );
         server.join().unwrap();
@@ -382,7 +507,9 @@ mod tests {
             ..Default::default()
         };
         let wake: Waker = Arc::new(|| {});
+        let cancel = queue.lifetime.0.clone();
         queue.poll(Some(want("b")), (64, 64), false, wake.clone());
+        assert!(cancel.load(Ordering::Acquire));
         assert!(queue.requested.is_none());
         queue.poll(Some(want("a")), (64, 64), false, wake.clone());
         assert!(queue.requested.is_none());
@@ -432,7 +559,7 @@ mod tests {
                 if queue
                     .prepared
                     .as_ref()
-                    .and_then(Session::position)
+                    .and_then(|p| p.player.position())
                     .is_some()
                 {
                     break;
@@ -441,7 +568,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
             std::thread::sleep(Duration::from_millis(200));
-            let prepared = queue.prepared.as_ref().unwrap();
+            let prepared = &queue.prepared.as_ref().unwrap().player;
             assert!(prepared.is_paused());
             assert!(prepared.position().unwrap() < 0.1);
             if !promote {
@@ -458,5 +585,106 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(clip);
+    }
+
+    #[test]
+    #[ignore = "requires yt-dlp and a playable STARSYNC_TEST_PAGE_URL"]
+    fn queue_page_to_playback() {
+        use crate::media::{MediaOpener, YtDlpResolver};
+        use crate::sync::{
+            coordinator::PlayerSink,
+            session_sink::{RealBackend, SessionSink},
+        };
+        use std::time::Instant;
+        let url = std::env::var("STARSYNC_TEST_PAGE_URL").unwrap();
+        let mut item = QueueItem {
+            id: "q".into(),
+            ..Default::default()
+        };
+        item.media.url = Some(url.clone());
+        let wake: Waker = Arc::new(|| {});
+        let mut opener = YtDlpResolver::new(wake.clone());
+        opener.set_cookies(None, None);
+        let source = source_for(
+            &item,
+            &ServerEndpoint::default(),
+            false,
+            None,
+            None,
+            opener.page_config(),
+        )
+        .unwrap();
+        let want = Want {
+            id: item.id,
+            source,
+        };
+        let target = (320, 180);
+        let mut queue = QueuePreload::default();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            queue.poll_with(
+                Some(want.clone()),
+                target,
+                false,
+                wake.clone(),
+                Session::open_sw,
+            );
+            if let Some(p) = &queue.prepared {
+                if p.player.position().is_some() {
+                    assert!(p.player.is_paused());
+                    assert!(p.page.is_some());
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline && (queue.prepared.is_some() || queue.opening.is_some()),
+                "page failed to preload"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(opener.resolved().is_none());
+        assert!(
+            queue
+                .take_page("wrong", &opener.page_config().unwrap())
+                .is_none()
+        );
+        opener.set_cookies(Some("changed".into()), None);
+        assert!(
+            queue
+                .take_page(&url, &opener.page_config().unwrap())
+                .is_none()
+        );
+        opener.set_cookies(None, None);
+        let mut active = None;
+        let settings = Default::default();
+        let mut problem = None;
+        let mut sink = SessionSink::new(
+            RealBackend {
+                session: &mut active,
+                preload: &mut queue,
+                target,
+                waker: wake,
+                audio: false,
+                settings: &settings,
+                shader_open_problem: &mut problem,
+                live: false,
+                no_player: false,
+            },
+            &mut opener,
+            None,
+        );
+        sink.open(&url);
+        assert!(!sink.resolving() && sink.take_opened());
+        sink.play();
+        // Retain the page reader until the promoted player produces frames.
+        let _page = sink.page;
+        assert_eq!(queue.promotions, 1);
+        assert!(queue.prepared.is_none() && opener.resolved().is_some());
+        let mut player = active.unwrap();
+        while !player.has_frame() || player.position().unwrap_or_default() < 0.25 {
+            player.poll();
+            assert!(player.take_error().is_none() && Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

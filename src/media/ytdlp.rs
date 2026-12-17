@@ -122,6 +122,18 @@ impl YtDlpResolver {
 }
 
 impl MediaOpener for YtDlpResolver {
+    fn page_config(&self) -> Option<PageConfig> {
+        Some(PageConfig {
+            exe: self.exe.clone(),
+            cookies: self.cookies.clone(),
+            browser: self.cookies_browser.clone(),
+        })
+    }
+
+    fn remember_page(&mut self, media: &ResolvedMedia) {
+        self.resolved = Some(media.clone());
+    }
+
     fn invalidate_binary(&mut self) {
         self.exe = None;
     }
@@ -342,7 +354,21 @@ fn worker_loop(
     }
 }
 
-type Page = (ResolvedMedia, Option<Box<super::bili::Playback>>);
+#[derive(Clone, PartialEq)]
+pub struct PageConfig {
+    exe: Option<Option<PathBuf>>,
+    cookies: Option<PathBuf>,
+    browser: Option<String>,
+}
+
+impl PageConfig {
+    pub(crate) fn resolve(self, url: &str, cancel: &AtomicBool) -> Option<Page> {
+        let exe = self.exe.unwrap_or_else(locate_binary)?;
+        run_resolve(&exe, url, self.cookies.as_deref(), self.browser.as_deref(), cancel).ok()
+    }
+}
+
+pub(crate) type Page = (ResolvedMedia, Option<Box<super::bili::Playback>>);
 
 /// Run one resolve and map its failure to plain words for the sink:
 /// spawn failure and timeout keep yt-dlp's own texts (Dart
