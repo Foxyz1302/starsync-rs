@@ -1872,6 +1872,21 @@ pub(crate) fn demo_fake_library() -> LibraryFake {
     ep.index_number = Some(9);
     ep.run_time_ticks = Some(ticks(24));
     ep.user_data = JfUserData { playback_position_ticks: ticks(12), ..JfUserData::default() };
+    ep.overview = Some("The ninth crossing: fog, a delayed ferry, and a letter that arrives too late.".to_owned());
+    ep.genres = vec!["Drama".to_owned(), "Sci-Fi".to_owned()];
+    ep.premiere_date_ms = Some(1_733_011_200_000);
+    ep.official_rating = Some("TV-14".to_owned());
+    ep.community_rating = Some(8.4);
+    ep.media_sources = vec![starsync_core::MediaSource {
+        container: Some("mkv".to_owned()),
+        size: Some(2_147_483_648),
+        media_streams: vec![
+            starsync_core::MediaStream { stream_type: starsync_core::StreamType::Video, codec: Some("hevc".to_owned()), ..Default::default() },
+            starsync_core::MediaStream { stream_type: starsync_core::StreamType::Audio, display_title: Some("Japanese · E-AC3".to_owned()), ..Default::default() },
+            starsync_core::MediaStream { stream_type: starsync_core::StreamType::Subtitle, display_title: Some("English".to_owned()), ..Default::default() },
+        ],
+        ..Default::default()
+    }];
 
     let mut ep2 = ep.clone();
     ep2.id = "ep2".to_owned();

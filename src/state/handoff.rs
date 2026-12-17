@@ -1,0 +1,343 @@
+//! Paste/drop handoff (Dart `shell/handoff.dart` + the shell's
+//! Ctrl+V wiring in `app_shell.dart`): classify clipboard files/text
+//! and act on the card's choice. Invite text goes to the join offer
+//! first (GUIDE: Ctrl+V opens "a pasted link, file or invite").
+//! While the Up next panel is open, Ctrl+V adds straight to the
+//! queue instead (`queue_ui.dart` `_paste`).
+
+use rune::{TextEdit, Tx};
+use starsync_core::library::{FileKind, kind_of};
+
+use crate::state::{LibrarySource, ShellTab, State};
+
+/// What was pasted (`Handoff` in Dart; the image variant has no
+/// taker there either and is dropped here).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum HandoffItem {
+    Videos(Vec<String>),
+    Folder(String),
+    Link(String),
+}
+
+fn path_of(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix("file://") {
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        percent_decode(rest)
+    } else {
+        p.to_owned()
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_absolute(p: &str) -> bool {
+    if p.starts_with('/') || p.starts_with("\\\\") {
+        return true;
+    }
+    let b = p.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+fn is_link(t: &str) -> bool {
+    let lower = t.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        && !t.chars().any(char::is_whitespace)
+        && t.len() > lower.find("://").map(|i| i + 3).unwrap_or(usize::MAX)
+}
+
+/// Classify pasted [paths] (files first) or [text], mirroring Dart
+/// `classifyHandoff`: videos win over folders; nonexistent paths
+/// count for nothing.
+pub(crate) fn classify_handoff(paths: &[String], text: Option<&str>) -> Option<HandoffItem> {
+    let mut list: Vec<String> = paths
+        .iter()
+        .map(|p| path_of(p.trim()))
+        .filter(|p| !p.trim().is_empty())
+        .collect();
+    if list.is_empty() {
+        let t = text?.trim();
+        if is_link(t) {
+            return Some(HandoffItem::Link(t.to_owned()));
+        }
+        let lines: Vec<String> = t
+            .split(|c| c == '\r' || c == '\n')
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(path_of)
+            .collect();
+        if lines.is_empty() || !lines.iter().all(|l| is_absolute(l)) {
+            return None;
+        }
+        list = lines;
+    }
+    let videos: Vec<String> = list
+        .iter()
+        .filter(|p| {
+            std::path::Path::new(p.as_str()).is_file() && kind_of(p) == FileKind::Video
+        })
+        .cloned()
+        .collect();
+    if !videos.is_empty() {
+        return Some(HandoffItem::Videos(videos));
+    }
+    for p in &list {
+        if std::path::Path::new(p).is_dir() {
+            return Some(HandoffItem::Folder(p.clone()));
+        }
+    }
+    None
+}
+
+/// A short name for a pasted link (its site, without `www.`) or a
+/// file (Dart `handoffName`).
+pub(crate) fn handoff_name(link_or_path: &str) -> String {
+    let lower = link_or_path.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        if let Some(rest) = link_or_path.splitn(2, "://").nth(1) {
+            let host = rest.split('/').next().unwrap_or(rest);
+            if !host.is_empty() {
+                let host = host.rsplit('@').next().unwrap_or(host);
+                let host = host.split(':').next().unwrap_or(host);
+                return host.strip_prefix("www.").unwrap_or(host).to_owned();
+            }
+        }
+    }
+    std::path::Path::new(link_or_path)
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_else(|| link_or_path.to_owned())
+}
+
+impl State {
+    /// Ctrl+V outside a text field with nothing over the shell
+    /// (Dart `_paste`): read the clipboard, then invite-offer or
+    /// handoff card.
+    pub(crate) fn request_handoff_paste(&mut self, tx: &mut Tx) {
+        if self.handoff.is_some() || self.paste_read_inflight {
+            return;
+        }
+        self.paste_read_inflight = true;
+        tx.read_clipboard(|s: &mut State, content, _tx| {
+            s.paste_read_inflight = false;
+            let text = content.text().to_owned();
+            if s.offer_from_clipboard_text(&text) {
+                return;
+            }
+            let paths: Vec<String> = content
+                .files()
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            s.handoff = classify_handoff(&paths, Some(&text));
+        });
+    }
+
+    /// Ctrl+V while the Up next panel is open (Dart queue `_paste`):
+    /// the clipboard's video files and links are added at once.
+    pub(crate) fn request_queue_paste(&mut self, tx: &mut Tx) {
+        if self.paste_read_inflight {
+            return;
+        }
+        self.paste_read_inflight = true;
+        tx.read_clipboard(|s: &mut State, content, tx| {
+            s.paste_read_inflight = false;
+            let now = tx.clock();
+            let mut raw: Vec<String> =
+                content.files().iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            raw.extend(content.text().split_whitespace().map(str::to_owned));
+            let mut seen: Vec<String> = Vec::new();
+            let mut picks: Vec<String> = Vec::new();
+            for r in raw {
+                let p = r.trim().to_owned();
+                if p.is_empty() || seen.contains(&p) {
+                    continue;
+                }
+                seen.push(p.clone());
+                if is_link(&p) {
+                    picks.push(p);
+                } else if std::path::Path::new(&p).is_file() && kind_of(&p) == FileKind::Video {
+                    picks.push(p);
+                }
+            }
+            if picks.is_empty() {
+                s.queue_add_note =
+                    Some("Nothing to add: copy a link (http:// or https://) or a video file".to_owned());
+                return;
+            }
+            s.queue_add_note = None;
+            for pick in &picks {
+                let result = if is_link(pick) {
+                    s.add_link_to_queue(pick, now)
+                } else {
+                    s.add_file_to_queue(pick, false, now)
+                };
+                if let Err(e) = result {
+                    s.queue_add_note = Some(e);
+                    break;
+                }
+            }
+        });
+    }
+
+    pub(crate) fn close_handoff(&mut self) {
+        self.handoff = None;
+    }
+
+    /// The card's Put it up / Play (Dart `HandoffAction.putUp`).
+    pub(crate) fn handoff_put_up(&mut self) {
+        match self.handoff.take() {
+            Some(HandoffItem::Videos(paths)) => {
+                if let Some(first) = paths.first().cloned() {
+                    self.play_file_path(&first);
+                }
+            }
+            Some(HandoffItem::Folder(_)) => {}
+            Some(HandoffItem::Link(url)) => {
+                self.link_text = TextEdit::new(&url);
+                self.open_link_from_library();
+                if self.link_note.is_some() {
+                    // Nowhere to put it up (no server): show why on
+                    // the Link page.
+                    self.library_source = LibrarySource::Link;
+                    self.select_tab(ShellTab::Library);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// The card's Add to queue / Play next (in order; Play next
+    /// reverses, as Dart).
+    pub(crate) fn handoff_queue(&mut self, next: bool, now: f64) {
+        let Some(item) = self.handoff.take() else { return };
+        match item {
+            HandoffItem::Videos(paths) => {
+                let order: Vec<String> = if next {
+                    paths.iter().rev().cloned().collect()
+                } else {
+                    paths
+                };
+                for p in &order {
+                    if let Err(e) = self.add_file_to_queue(p, next, now) {
+                        self.show_toast_at(now, e);
+                        break;
+                    }
+                }
+            }
+            HandoffItem::Folder(_) => {}
+            HandoffItem::Link(url) => {
+                if let Err(e) = self.add_link_to_queue_at(&url, next, now) {
+                    self.show_toast_at(now, e);
+                }
+            }
+        }
+    }
+
+    /// The card's Add (its) folder to Files, opened there.
+    pub(crate) fn handoff_add_folder(&mut self) {
+        let Some(item) = self.handoff.take() else { return };
+        let dir = match item {
+            HandoffItem::Videos(paths) => paths
+                .first()
+                .and_then(|p| std::path::Path::new(p).parent().map(|d| d.to_string_lossy().into_owned())),
+            HandoffItem::Folder(path) => Some(path),
+            HandoffItem::Link(_) => None,
+        };
+        if let Some(dir) = dir {
+            self.add_files_folder(&dir);
+            self.library_source = LibrarySource::Files;
+            self.select_tab(ShellTab::Library);
+        }
+    }
+
+    /// The card's Other ways… / Open in Link: the Link page with
+    /// the URL filled.
+    pub(crate) fn handoff_open_link(&mut self) {
+        if let Some(HandoffItem::Link(url)) = self.handoff.take() {
+            self.link_text = TextEdit::new(&url);
+            self.library_source = LibrarySource::Link;
+            self.select_tab(ShellTab::Library);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join("starsync-handoff-classify");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn classify_matches_dart_handoff() {
+        let dir = fixture();
+        let video = dir.join("a.mkv");
+        std::fs::write(&video, b"x").unwrap();
+        let image = dir.join("b.png");
+        std::fs::write(&image, b"x").unwrap();
+        let vs = video.to_string_lossy().into_owned();
+
+        // Link text (trimmed, single token).
+        assert_eq!(
+            classify_handoff(&[], Some("  https://Example.org/watch  ")),
+            Some(HandoffItem::Link("https://Example.org/watch".to_owned()))
+        );
+        // Absolute path lines.
+        assert_eq!(
+            classify_handoff(&[], Some(&format!("{vs}\n"))),
+            Some(HandoffItem::Videos(vec![vs.clone()]))
+        );
+        // file:// URI line.
+        assert_eq!(
+            classify_handoff(&[], Some(&format!("file://{vs}"))),
+            Some(HandoffItem::Videos(vec![vs.clone()]))
+        );
+        // Folder path.
+        assert_eq!(
+            classify_handoff(&[], Some(&dir.to_string_lossy())),
+            Some(HandoffItem::Folder(dir.to_string_lossy().into_owned()))
+        );
+        // Files win over text; videos win over folders/images.
+        assert_eq!(
+            classify_handoff(&[dir.to_string_lossy().into_owned(), image.to_string_lossy().into_owned(), vs.clone()], Some("https://x.org/")),
+            Some(HandoffItem::Videos(vec![vs.clone()]))
+        );
+        // Images, relative paths, prose and invites classify to
+        // nothing (invites are offered before classification).
+        assert_eq!(classify_handoff(&[image.to_string_lossy().into_owned()], None), None);
+        assert_eq!(classify_handoff(&[], Some("relative/path.mkv")), None);
+        assert_eq!(classify_handoff(&[], Some("hello world")), None);
+        assert_eq!(classify_handoff(&[], Some("starsync://example.org:9000")), None);
+        assert_eq!(classify_handoff(&[], Some("/does/not/exist.mkv")), None);
+        // Names: site without www, file base name.
+        assert_eq!(handoff_name("https://www.youtube.com/watch?v=1"), "youtube.com");
+        assert_eq!(handoff_name(&vs), "a.mkv");
+    }
+}

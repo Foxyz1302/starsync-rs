@@ -346,6 +346,12 @@ impl State {
     /// a linked server goes up by ref at once; anything else is
     /// probed first (async; `poll_queue_probes` finishes it).
     pub(crate) fn add_link_to_queue(&mut self, url: &str, now_s: f64) -> Result<(), String> {
+        self.add_link_to_queue_at(url, false, now_s)
+    }
+
+    /// [add_link_to_queue] with Play-next placement (the handoff
+    /// card's Play next).
+    pub(crate) fn add_link_to_queue_at(&mut self, url: &str, next: bool, now_s: f64) -> Result<(), String> {
         self.queue_guard()?;
         let url = url.trim();
         if url.is_empty() {
@@ -353,12 +359,12 @@ impl State {
         }
         if let Some(link) = starsync_core::parse_jellyfin_link(url) {
             if let Some(ref_) = self.bare_jellyfin_ref(&link, url, now_s) {
-                return self.add_jellyfin_to_queue(&ref_, now_s);
+                return self.add_jellyfin_to_queue_at(&ref_, next, now_s);
             }
         }
         self.queue_add_seq += 1;
         let generation = self.queue_add_seq;
-        self.queue_add_pending = Some((generation, url.to_owned()));
+        self.queue_add_pending = Some((generation, url.to_owned(), next));
         self.queue_add_note = None;
         if let Some(side) = &mut self.sync {
             side.opener.start_probe(url, generation);
@@ -480,7 +486,7 @@ impl State {
 
     /// Land finished queue-add probes (called from poll).
     pub(crate) fn poll_queue_probes(&mut self, now_s: f64) -> bool {
-        let Some((generation, url)) = self.queue_add_pending.clone() else {
+        let Some((generation, url, next)) = self.queue_add_pending.clone() else {
             return false;
         };
         let mut outcomes = std::mem::take(&mut self.probe_stash);
@@ -504,7 +510,7 @@ impl State {
                     self.queue_add_note = Some(text);
                 }
                 crate::media::ProbeOutcome::Probed(link) => {
-                    match self.finish_link_add(&url, &link, now_s) {
+                    match self.finish_link_add(&url, &link, now_s, next) {
                         Ok(()) => {}
                         Err(e) => self.queue_add_note = Some(e),
                     }
@@ -519,6 +525,7 @@ impl State {
         url: &str,
         link: &crate::media::ProbedLink,
         now_s: f64,
+        next: bool,
     ) -> Result<(), String> {
         use starsync_core::QueueHow;
         let alone = self
@@ -559,7 +566,7 @@ impl State {
                 ..QueueItem::default()
             };
             if let Some(side) = &mut self.sync {
-                let msgs = side.coord.queue_add(item, false, "", None, now_ms);
+                let msgs = side.coord.queue_add(item, next, "", None, now_ms);
                 self.send_msgs(msgs);
             }
         } else {

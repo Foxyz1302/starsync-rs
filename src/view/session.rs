@@ -75,6 +75,17 @@ pub(crate) fn playback_preview(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bo
         s.close_quick_chat();
         return true;
     }
+    // Tab/Esc inside the chat field close the panel (Dart
+    // chat_panel.dart `_fieldKey`); focus returns to the strip
+    // chat button (Dart restores the pre-panel focus).
+    if s.chat_open
+        && tx.focused() == Some("chat-input")
+        && matches!(key.key, Key::Escape | Key::Tab)
+    {
+        s.close_chat();
+        tx.focus("strip-chat", false);
+        return true;
+    }
     if tx.text_focused() {
         return false;
     }

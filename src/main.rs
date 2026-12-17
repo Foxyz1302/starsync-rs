@@ -307,6 +307,15 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.poll_clipboard_offer_check(tx) {
         changed = true;
     }
+    // Chat field takes focus when the panel opens (Dart
+    // ChatPanel.initState requestFocus).
+    if s.chat_focus_pending {
+        s.chat_focus_pending = false;
+        if s.chat_open {
+            tx.focus("chat-input", false);
+            changed = true;
+        }
+    }
     if s.poll_health(now, tx) {
         changed = true;
     }
@@ -654,6 +663,19 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    // Library search Esc (browser.dart `_onKey`): clear the search
+    // first — even with the search field focused — then (next Esc)
+    // go back. The chat field's Esc is claimed earlier in preview.
+    if matches!(key.key, rune::Key::Escape)
+        && s.tab == state::ShellTab::Library
+        && s.library_source == state::LibrarySource::Jellyfin
+        && s.player_mode() != state::PlayerMode::Full
+        && tx.focused() != Some("chat-input")
+        && (s.library_search_term.is_some() || !s.library_search.text.is_empty())
+    {
+        s.clear_library_search();
+        return true;
+    }
     if tx.text_focused() {
         return false;
     }
@@ -688,6 +710,25 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         s.mark_problem("", tx.clock());
         return true;
     }
+    // Ctrl+V outside a text field (app_shell.dart `_onKey`): invite
+    // → join offer, link/file → handoff card; with the Up next
+    // panel open it adds straight to the queue (queue_ui `_paste`).
+    // A focused field pastes on its own (the gate above).
+    if (key.mods.ctrl || key.mods.cmd)
+        && !key.mods.shift
+        && !key.mods.alt
+        && matches!(&key.key, rune::Key::Text(text) if text.eq_ignore_ascii_case("v"))
+    {
+        if s.queue_panel_open && s.sync.is_some() {
+            s.request_queue_paste(tx);
+            return true;
+        }
+        if s.handoff.is_some() {
+            return false;
+        }
+        s.request_handoff_paste(tx);
+        return true;
+    }
     // Ctrl+F focuses library search too (GUIDE "Jellyfin library").
     if key.mods.ctrl
         && matches!(&key.key, rune::Key::Text(text) if text.eq_ignore_ascii_case("f"))
@@ -710,6 +751,10 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if matches!(key.key, rune::Key::Escape) {
         // Dart's chain (session_player.dart): menus/panel, chat,
         // fullscreen, shrink the player — then (mini) ask to leave.
+        if s.handoff.is_some() {
+            s.close_handoff();
+            return true;
+        }
         if s.leave_confirm_open {
             s.cancel_leave_confirm();
             return true;
@@ -909,6 +954,20 @@ fn scene_library_demo(s: &mut State) {
 fn scene_details_demo(s: &mut State) {
     scene_library_demo(s);
     s.open_details("demo-server", "ep1");
+}
+
+/// Demo seed for `--scene episode-page`: the episode details page
+/// over the series list (parity-1).
+fn scene_episode_page(s: &mut State) {
+    scene_details_demo(s);
+    s.tap_episode("ep1", 1.0);
+}
+
+/// Demo seed for `--scene player-panel`: the ⚙ panel open over the
+/// minimal player (parity-1).
+fn scene_player_panel(s: &mut State) {
+    scene_minimal_demo(s);
+    s.player_panel_open = true;
 }
 
 /// Demo seed for `--scene library-browse`: the library demo with the
@@ -1528,6 +1587,8 @@ fn main() {
             ("join-popover", scene_join_popover),
             ("library-demo", scene_library_demo),
             ("details-demo", scene_details_demo),
+            ("episode-page", scene_episode_page),
+            ("player-panel", scene_player_panel),
             ("offer", scene_offer),
             ("files-demo", scene_files_demo),
             ("minimal-demo", scene_minimal_demo),
@@ -2245,6 +2306,257 @@ mod tests {
         assert_eq!(rt.state.player_mode(), state::PlayerMode::Mini, "full shrinks to mini");
         assert!(rt.find("mini-player").is_some(), "mini over the settings body");
         assert!(rt.find("session-screen").is_none(), "full player gone");
+    }
+
+    /// Parity-1 chat toggle (owner: the strip button showed no
+    /// panel windowed): press the real strip button in full/mini/
+    /// library modes and with the details panel up — the chat rect
+    /// must sit inside the window, never under the details float/
+    /// dock (Dart positions details in the body-minus-chat area).
+    /// The field takes focus on open; Tab/Esc in it close (Dart
+    /// `_fieldKey`) with focus back on the strip button.
+    #[test]
+    fn strip_chat_panel_never_hides_under_details() {
+        // Full player at 960: panel flush right, field focused.
+        let mut rt = online_runtime(&RecordingLink::default());
+        tap(&mut rt, "strip-chat");
+        assert!(rt.state.chat_open);
+        let (r, _) = rt.presented("chat-panel").expect("chat presented");
+        assert!((r[0] + r[2] - 960.0).abs() <= 1.0, "chat flush right: {r:?}");
+        frames(&mut rt, 3);
+        assert_eq!(rt.presented_focus_key(), Some("chat-input"), "field takes focus on open");
+        // Tab in the field closes (Dart _fieldKey), focus returns.
+        rt.key(rune::KeyEvent::from(rune::Key::Tab));
+        frames(&mut rt, 2);
+        assert!(!rt.state.chat_open, "Tab in chat field closes");
+        assert_eq!(rt.presented_focus_key(), Some("strip-chat"), "focus returns to the button");
+        // Reopen; Esc in the field closes too.
+        tap(&mut rt, "strip-chat");
+        frames(&mut rt, 3);
+        assert_eq!(rt.presented_focus_key(), Some("chat-input"));
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        frames(&mut rt, 2);
+        assert!(!rt.state.chat_open, "Esc in chat field closes");
+
+        // 1280 with details docked in the body: details float/dock
+        // ends where chat begins — no overlap either way.
+        let mut rt = online_runtime_brb_w(&RecordingLink::default(), false, 1280.0, 720.0);
+        rt.update(|s, _tx| {
+            s.library_fake = Some(std::sync::Arc::new(fake_library()));
+        });
+        tap(&mut rt, "tab-library");
+        frames(&mut rt, 3);
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 10);
+        tap(&mut rt, "strip-chat");
+        frames(&mut rt, 40);
+        assert!(rt.state.chat_open);
+        let (chat, _) = rt.presented("chat-panel").expect("chat presented");
+        assert!((chat[0] + chat[2] - 1280.0).abs() <= 1.0, "chat flush right at 1280: {chat:?}");
+        // The dock (body ≥1000 without chat) gives way to the float
+        // in the body-minus-chat area (940 < 1000): no overlap.
+        assert!(rt.find("details-dock").is_none(), "dock unmounted once chat shrinks the body");
+        if let Some((d, _)) = rt.presented("details-float") {
+            assert!(
+                d[0] + d[2] <= chat[0] + 1.0,
+                "details-float must not cover chat: details {d:?} chat {chat:?}"
+            );
+        }
+    }
+
+    fn ctrl_v(rt: &mut Runtime<State>) {
+        let mut ev = rune::KeyEvent::from(rune::Key::Text("v".to_owned()));
+        ev.mods.ctrl = true;
+        rt.key(ev);
+        rt.frame(0.0);
+    }
+
+    fn answer_clipboard(rt: &mut Runtime<State>, content: rune::ClipboardContent) {
+        let reqs = rt.take_clipboard_read_requests();
+        assert_eq!(reqs.len(), 1, "one clipboard read queued");
+        assert!(rt.complete_clipboard_read(reqs[0].id, content));
+        rt.frame(0.0);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn ctrl_v_link_shows_handoff_card_and_other_ways_opens_link_page() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        ctrl_v(&mut rt);
+        answer_clipboard(&mut rt, rune::ClipboardContent::new("https://example.org/watch?v=1"));
+        assert!(rt.find("handoff-card").is_some(), "handoff card mounted");
+        assert!(rt.find("handoff-put-up").is_some());
+        assert!(rt.find("handoff-queue").is_some(), "queue offered in a server");
+        assert!(rt.find("handoff-open-link").is_some());
+        // Esc dismisses (Dart popover).
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        frames(&mut rt, 2);
+        assert!(rt.find("handoff-card").is_none(), "Esc closes the card");
+        // Again: Other ways… lands on the Link page filled.
+        ctrl_v(&mut rt);
+        answer_clipboard(&mut rt, rune::ClipboardContent::new("https://example.org/watch?v=1"));
+        tap(&mut rt, "handoff-open-link");
+        assert_eq!(rt.state.tab, state::ShellTab::Library);
+        assert_eq!(rt.state.library_source, state::LibrarySource::Link);
+        assert_eq!(rt.state.link_text.text, "https://example.org/watch?v=1");
+    }
+
+    #[test]
+    fn ctrl_v_video_file_card_queues_and_adds_folder() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let dir = std::env::temp_dir().join("starsync-parity-handoff");
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("clip.mkv");
+        std::fs::write(&video, b"fake video bytes").unwrap();
+        let content = rune::ClipboardContent::new("").with_files(vec![video.clone()]);
+        ctrl_v(&mut rt);
+        answer_clipboard(&mut rt, content);
+        assert!(rt.find("handoff-card").is_some(), "video handoff card");
+        assert!(rt.find("handoff-add-folder").is_some(), "add-its-folder offered");
+        // Queue it: a queue-add intent goes out.
+        tap(&mut rt, "handoff-queue");
+        frames(&mut rt, 3);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Queue(q) if q.op == "add")),
+            "queue add sent: {:?}",
+            rec.sent()
+        );
+        assert!(rt.find("handoff-card").is_none(), "card consumed");
+        // Paste again: Add its folder lands in Files on that folder.
+        let content = rune::ClipboardContent::new("").with_files(vec![video.clone()]);
+        ctrl_v(&mut rt);
+        answer_clipboard(&mut rt, content);
+        tap(&mut rt, "handoff-add-folder");
+        assert_eq!(rt.state.library_source, state::LibrarySource::Files);
+        assert!(
+            rt.state.settings.folders.iter().any(|f| f == &dir.to_string_lossy().into_owned()),
+            "folder added: {:?}",
+            rt.state.settings.folders
+        );
+    }
+
+    #[test]
+    fn ctrl_v_invite_offers_join_and_field_paste_stays_native() {
+        // Invite text → join offer, no handoff card.
+        let mut rt = runtime();
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        ctrl_v(&mut rt);
+        answer_clipboard(
+            &mut rt,
+            rune::ClipboardContent::new("starsync://example.org:9000/?name=Bob&pw=hunter2"),
+        );
+        assert!(rt.state.offer.is_some(), "invite offered");
+        assert!(rt.state.handoff.is_none(), "no media handoff card for an invite");
+        assert!(rt.find("join-offer").is_some());
+
+        // With a text field focused, Ctrl+V is the field's own
+        // paste: no clipboard read is queued by the shell handler.
+        let mut rt = library_runtime(fake_library());
+        rt.update(|s, tx| tx.focus("library-search", false));
+        frames(&mut rt, 2);
+        assert_eq!(rt.presented_focus_key(), Some("library-search"));
+        let _ = rt.take_clipboard_read_requests();
+        ctrl_v(&mut rt);
+        frames(&mut rt, 2);
+        assert!(rt.take_clipboard_read_requests().is_empty(), "field paste not hijacked");
+        assert!(rt.state.handoff.is_none());
+    }
+
+    #[test]
+    fn ctrl_v_with_queue_panel_open_adds_directly() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.update(|s, _tx| s.queue_panel_open = true);
+        rt.frame(0.0);
+        let dir = std::env::temp_dir().join("starsync-parity-handoff");
+        let video = dir.join("clip.mkv");
+        let content = rune::ClipboardContent::new("").with_files(vec![video]);
+        ctrl_v(&mut rt);
+        answer_clipboard(&mut rt, content);
+        frames(&mut rt, 3);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Queue(q) if q.op == "add")),
+            "queue paste added directly: {:?}",
+            rec.sent()
+        );
+        assert!(rt.state.handoff.is_none(), "no card while the queue panel owns paste");
+    }
+
+    /// GUIDE shortcut rows not covered elsewhere: Ctrl+, (Settings),
+    /// Ctrl+F (search), Backspace/Alt+← (browse back), Esc clears
+    /// search before going back, Shift+S (whole-frame screenshot).
+    #[test]
+    fn shortcut_rows_ctrl_comma_ctrl_f_backspace_altleft_esc_clears() {
+        // Ctrl+, opens Settings (last page); from the player it
+        // shrinks to mini first.
+        let mut rt = online_runtime(&RecordingLink::default());
+        let mut comma = rune::KeyEvent::from(rune::Key::Text(",".to_owned()));
+        comma.mods.ctrl = true;
+        rt.key(comma);
+        rt.frame(0.0);
+        assert_eq!(rt.state.tab, state::ShellTab::Settings, "Ctrl+, opens Settings");
+
+        // Library: Ctrl+F focuses search; Esc clears it (field
+        // focused) before any back navigation.
+        let mut rt = library_runtime(fake_library());
+        let mut ctrl_f = rune::KeyEvent::from(rune::Key::Text("f".to_owned()));
+        ctrl_f.mods.ctrl = true;
+        rt.key(ctrl_f);
+        rt.frame(0.0);
+        assert_eq!(rt.presented_focus_key(), Some("library-search"), "Ctrl+F focuses search");
+        rt.update(|s, _tx| {
+            s.library_search = rune::TextEdit::new("star");
+            s.submit_library_search();
+        });
+        frames(&mut rt, 3);
+        assert!(rt.state.library_search_term.is_some());
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        frames(&mut rt, 2);
+        assert!(rt.state.library_search_term.is_none(), "Esc clears the search first");
+        assert_eq!(rt.state.browse_stack.len(), 1, "Esc did not also pop a page");
+
+        // Backspace and Alt+Left go back a browse page.
+        tap(&mut rt, "library-view1");
+        assert_eq!(rt.state.browse_stack.len(), 2);
+        rt.key(rune::KeyEvent::from(rune::Key::Backspace));
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.browse_stack.len(), 1, "Backspace goes back");
+        tap(&mut rt, "library-view1");
+        assert_eq!(rt.state.browse_stack.len(), 2);
+        let mut alt_left = rune::KeyEvent::from(rune::Key::Left);
+        alt_left.mods.alt = true;
+        rt.key(alt_left);
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.browse_stack.len(), 1, "Alt+Left goes back");
+
+        // PgUp/PgDn step chapters (Dart: PgUp = next, PgDn = previous).
+        let mut rt = session_runtime();
+        rt.state.duration = 1400.0;
+        rt.state.position = 60.0;
+        rt.state.chapters = vec![
+            mpv_session::Chapter { title: "OP".to_owned(), time: 0.0 },
+            mpv_session::Chapter { title: "Main".to_owned(), time: 120.0 },
+            mpv_session::Chapter { title: "ED".to_owned(), time: 1300.0 },
+        ];
+        rt.key(rune::KeyEvent::from(rune::Key::PageUp));
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 120.0, "PgUp goes to the next chapter");
+        rt.key(rune::KeyEvent::from(rune::Key::PageDown));
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 0.0, "PgDn goes to the previous chapter");
+
+        // Shift+S: whole-frame screenshot (no session here: the
+        // honest no-picture answer, and never a panic).
+        let mut rt = session_runtime();
+        let mut shift_s = rune::KeyEvent::from(rune::Key::Text("S".to_owned()));
+        shift_s.mods.shift = true;
+        rt.key(shift_s);
+        rt.frame(0.0);
+        assert!(rt.state.shot.is_none(), "Shift+S does not open the area overlay");
     }
 
     #[test]

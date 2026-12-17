@@ -112,6 +112,7 @@ pub(crate) mod notify;
 pub(crate) mod screenshots;
 pub(crate) mod sfx;
 pub(crate) mod files;
+pub(crate) mod handoff;
 pub(crate) mod health;
 pub(crate) mod player;
 pub(crate) mod queue;
@@ -410,6 +411,13 @@ pub(crate) struct State {
     /// `Tx::clock` stamp of the current Space press (hold timing).
     pub(crate) space_down_clock: Option<f64>,
     pub(crate) chat_open: bool,
+    /// The chat field should take focus on the next poll (the
+    /// panel just opened; Dart `ChatPanel.initState` requests it).
+    pub(crate) chat_focus_pending: bool,
+    /// The Ctrl+V handoff card's item, while it is up.
+    pub(crate) handoff: Option<handoff::HandoffItem>,
+    /// A clipboard read for Ctrl+V is in flight.
+    pub(crate) paste_read_inflight: bool,
     /// The chat panel's Activity toggle (chat_panel.dart
     /// `showActivity`, default off): activity lines stay hidden
     /// until toggled on. Kept for the app's run, not persisted.
@@ -534,7 +542,7 @@ pub(crate) struct State {
     pub(crate) queue_add_text: TextEdit,
     /// Queue add-link probe in flight (generation counter + url).
     pub(crate) queue_add_seq: u64,
-    pub(crate) queue_add_pending: Option<(u64, String)>,
+    pub(crate) queue_add_pending: Option<(u64, String, bool)>,
     /// Plain-words note from the last queue add attempt.
     pub(crate) queue_add_note: Option<String>,
     /// Probe outcomes drained by the queue-add poll that belong to
@@ -913,6 +921,9 @@ impl Default for State {
             space: SpaceGesture::new(),
             space_down_clock: None,
             chat_open: false,
+            chat_focus_pending: false,
+            handoff: None,
+            paste_read_inflight: false,
             show_activity: false,
             chat_seen: 0,
             chat_draft: TextEdit::new(""),
@@ -2691,11 +2702,17 @@ impl State {
         self.chat_open = !self.chat_open;
         if self.chat_open {
             self.chat_seen = self.chat_count;
+            // The field takes focus on open (chat_panel.dart:44);
+            // poll applies it once the panel is mounted.
+            self.chat_focus_pending = true;
+        } else {
+            self.chat_focus_pending = false;
         }
     }
 
     pub(crate) fn close_chat(&mut self) {
         self.chat_open = false;
+        self.chat_focus_pending = false;
     }
 
     /// Enter in the full player opens the quick-chat box (Dart

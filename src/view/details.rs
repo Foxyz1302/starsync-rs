@@ -374,7 +374,7 @@ fn episode_page(
         );
     }
     banner = banner.child(
-        row().w_full().justify_between().padding(4.0)
+        row().w_full().h(38.0).items_start().justify_between().padding(4.0)
             .child(
                 el().key("episode-back")
                     .role("button")

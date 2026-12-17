@@ -163,6 +163,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let body_el = el()
         .key(format!("body-{body_key}"))
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .grow(1.0)
         .transition(
@@ -180,7 +181,11 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         && s.tab == ShellTab::Library
         && s.library_source == crate::state::LibrarySource::Jellyfin
         && mode != crate::state::PlayerMode::Full;
-    if details_showing && win_w >= 1000.0 {
+    // Dock/float decisions use the BODY width (window minus the
+    // chat dock, library_tab.dart's LayoutBuilder box): with chat
+    // open the details panel must never cover it (parity-1 owner
+    // finding: strip chat "doesn't show" under the float).
+    if details_showing && body_w >= 1000.0 {
         body_row = body_row.child(
             el().key("details-dock")
                 .w(400.0)
@@ -198,7 +203,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         && s.tab == ShellTab::Library
         && s.library_source == crate::state::LibrarySource::Files
         && mode != crate::state::PlayerMode::Full;
-    if file_details_showing && win_w >= 1000.0 {
+    if file_details_showing && body_w >= 1000.0 {
         body_row = body_row.child(
             el().key("file-details-dock")
                 .w(400.0)
@@ -353,21 +358,21 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         );
     }
-    if details_showing && win_w < 1000.0 {
+    if details_showing && body_w < 1000.0 {
         root = root.child(
             el().key("details-float")
                 .w(400.0)
                 .h((win_h - 76.0).max(200.0))
-                .absolute((win_w - 408.0).max(8.0), 68.0)
+                .absolute((body_w - 408.0).max(8.0), 68.0)
                 .child(details::details_panel(s, &t, dark, true)),
         );
     }
-    if file_details_showing && win_w < 1000.0 {
+    if file_details_showing && body_w < 1000.0 {
         root = root.child(
             el().key("file-details-float")
                 .w(400.0)
                 .h((win_h - 76.0).max(200.0))
-                .absolute((win_w - 408.0).max(8.0), 68.0)
+                .absolute((body_w - 408.0).max(8.0), 68.0)
                 .child(details::file_details_panel(s, &t, dark, true)),
         );
     }
@@ -375,6 +380,28 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(offer) = join::offer_card(s, &t, dark, win_w) {
         let card_w = 560.0f32.min((win_w - 32.0).max(240.0));
         root = root.child(offer.absolute(((win_w - card_w) / 2.0).max(8.0), 72.0));
+    }
+    // Ctrl+V handoff card (Dart HandoffCard): what to do with the
+    // pasted link/file; Esc or the scrim dismisses.
+    if s.handoff.is_some() {
+        root = root.child(
+            el().key("handoff-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .child(
+                    el().key("handoff-scrim")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .fill(rune::Color::BLACK.alpha(0.26))
+                        .on_press(|s: &mut State| s.close_handoff()),
+                )
+                .child(
+                    row().w_full().h_full().justify_center().items_center().padding(16.0)
+                        .child(handoff_card(s, &t, dark)),
+                ),
+        );
     }
     if let Some(toast) = s.toasts.current() {
         if toast.kind.is_none() {
@@ -392,4 +419,161 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
     }
     window_corners(root, cx)
+}
+
+/// The handoff card (Dart `HandoffCard`): icon + title/detail, then
+/// the actions — Put it up first, unless others are watching
+/// something, when Add to queue leads and Put it up says "now".
+fn handoff_card(s: &State, t: &Theme, dark: bool) -> El {
+    use crate::state::handoff::{HandoffItem, handoff_name};
+    use crate::view::icons::{glyphs, icon_text};
+
+    let prim = primary(dark);
+    let alone = s
+        .sync
+        .as_ref()
+        .map(|side| side.coord.member_count() <= 1)
+        .unwrap_or(true);
+    let queue = s.sync.is_some();
+    let replaces = !alone
+        && s.sync
+            .as_ref()
+            .and_then(|side| side.coord.last_state())
+            .is_some_and(|st| st.media.is_some());
+    let queue_first = queue && replaces && !alone;
+
+    let button = |key: &str, label: &str, primary_btn: bool, press: fn(&mut State, &mut rune::Tx)| {
+        el().key(key.to_owned())
+            .role("button")
+            .label(label.to_owned())
+            .focusable(true)
+            .px(12.0)
+            .py(8.0)
+            .radius(8.0)
+            .fill(if primary_btn { prim } else { t.control_track })
+            .cursor(rune::Cursor::Pointer)
+            .on_press(press)
+            .child(text(label.to_owned()).font(type_::LABEL).color(if primary_btn { rune::Color::WHITE } else { t.text }))
+    };
+    let put_up_label = if alone {
+        "Play"
+    } else if queue_first {
+        "Put it up now"
+    } else {
+        "Put it up"
+    };
+    let put_up = button("handoff-put-up", put_up_label, !queue_first, |s: &mut State, _tx: &mut rune::Tx| {
+        s.handoff_put_up();
+    });
+    let queue_btns: Vec<El> = if queue {
+        let many = matches!(&s.handoff, Some(HandoffItem::Videos(v)) if v.len() > 1);
+        vec![
+            button(
+                "handoff-queue",
+                if many { "Add all to queue" } else { "Add to queue" },
+                queue_first,
+                |s: &mut State, tx: &mut rune::Tx| {
+                    let now = tx.clock();
+                    s.handoff_queue(false, now);
+                },
+            ),
+            button(
+                "handoff-play-next",
+                if many { "Play all next" } else { "Play next" },
+                false,
+                |s: &mut State, tx: &mut rune::Tx| {
+                    let now = tx.clock();
+                    s.handoff_queue(true, now);
+                },
+            ),
+        ]
+    } else {
+        Vec::new()
+    };
+
+    let (glyph, title, detail, buttons): (&str, String, String, Vec<El>) = match &s.handoff {
+        Some(HandoffItem::Videos(paths)) => {
+            let mut b: Vec<El> = Vec::new();
+            if queue_first {
+                b.extend(queue_btns);
+                b.push(put_up);
+            } else {
+                b.push(put_up);
+                b.extend(queue_btns);
+            }
+            b.push(button("handoff-add-folder", "Add its folder to Files", false, |s: &mut State, _tx: &mut rune::Tx| {
+                s.handoff_add_folder();
+            }));
+            (
+                glyphs::FILM,
+                handoff_name(paths.first().map(|p| p.as_str()).unwrap_or("")),
+                if paths.len() > 1 {
+                    format!("and {} more · the first one goes up", paths.len() - 1)
+                } else {
+                    "A video on this computer".to_owned()
+                },
+                b,
+            )
+        }
+        Some(HandoffItem::Folder(path)) => (
+            glyphs::FOLDER,
+            handoff_name(path),
+            path.clone(),
+            vec![button("handoff-add-folder", "Add to Files", true, |s: &mut State, _tx: &mut rune::Tx| {
+                s.handoff_add_folder();
+            })],
+        ),
+        Some(HandoffItem::Link(url)) => {
+            let mut b: Vec<El> = Vec::new();
+            if queue_first {
+                b.extend(queue_btns);
+                b.push(put_up);
+            } else {
+                b.push(put_up);
+                b.extend(queue_btns);
+            }
+            b.push(button(
+                "handoff-open-link",
+                if alone { "Open in Link" } else { "Other ways…" },
+                false,
+                |s: &mut State, _tx: &mut rune::Tx| s.handoff_open_link(),
+            ));
+            (
+                glyphs::LINK,
+                url.clone(),
+                if alone {
+                    "Plays straight from the site".to_owned()
+                } else {
+                    "Through you · other ways on the Link page".to_owned()
+                },
+                b,
+            )
+        }
+        None => (glyphs::FILM, String::new(), String::new(), Vec::new()),
+    };
+
+    let mut actions = row().key("handoff-actions").w_full().flex_wrap().gap(8.0);
+    for b in buttons {
+        actions = actions.child(b);
+    }
+    col().key("handoff-card")
+        .w(380.0)
+        .padding(18.0)
+        .gap(14.0)
+        .radius(18.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(0.0, 8.0, rune::Color::BLACK.alpha(0.4))
+        .role("dialog")
+        .modal(true, |s: &mut State| s.close_handoff())
+        .child(
+            row().w_full().gap(10.0).items_start()
+                .child(icon_text(glyph, 20.0, prim))
+                .child(
+                    col().grow(1.0).min_w(0.0).gap(2.0)
+                        .child(text(title).key("handoff-title").w_full().wrap().max_lines(2).font(rune::TextStyle::new(14.0, 600.0)).color(t.text))
+                        .child(text(detail).key("handoff-detail").w_full().wrap().max_lines(2).font(rune::TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
+                ),
+        )
+        .child(actions)
 }
