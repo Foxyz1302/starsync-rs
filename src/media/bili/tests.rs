@@ -220,11 +220,23 @@ fn cached_translation_sends_only_after_opt_in_and_can_be_withdrawn() {
     assert!(room.label(Some(&cached)).is_none());
     room.event(&LinkEvent::Frame(
         serde_json::from_value(json!({
+            "t":"welcome","memberId":"m1","state":{"mediaId":8}
+        }))
+        .unwrap(),
+    ));
+    assert!(!room.enabled());
+    assert_eq!(room.label(None), None);
+    assert_eq!(room.label(Some(&cached)), Some("Server lacks subtitle sharing"));
+    room.toggle();
+    assert!(room.outgoing(Some(&cached)).is_none());
+    room.event(&LinkEvent::Frame(
+        serde_json::from_value(json!({
             "t":"welcome","memberId":"m1","liveCaptions":true,"state":{"mediaId":8}
         }))
         .unwrap(),
     ));
     assert!(room.outgoing(Some(&cached)).is_none());
+    assert_eq!(room.label(Some(&cached)), Some("Share translation with room"));
     room.toggle();
     let Some(ClientMsg::Captions(c)) = room.outgoing(Some(&cached)) else {
         panic!("expected cached translation");
