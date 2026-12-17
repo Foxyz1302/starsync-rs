@@ -15,6 +15,8 @@ use super::{
     *,
 };
 use crate::state::State;
+use crate::view::interaction as ix;
+use crate::view::interaction::PressFeedback;
 use crate::view::{
     argb,
     icons::{glyphs, icon_text},
@@ -279,6 +281,8 @@ fn filter_segment(
             Color::TRANSPARENT
         })
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
+        .pressable()
         .on_press(move |s: &mut State| {
             s.schedule.filter = filter;
             s.schedule.filter_picked = true;
@@ -340,6 +344,8 @@ fn filter_chip(
             },
         )
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
+        .pressable()
         .on_press(press)
         .child(inner)
 }
@@ -373,7 +379,7 @@ fn outlined_label(
             },
         );
     if enabled {
-        b = b.cursor(rune::Cursor::Pointer).on_press(press);
+        b = b.cursor(rune::Cursor::Pointer).hover(ix::HOVER).pressable().on_press(press);
     } else {
         b = b.disabled(true);
     }
@@ -465,6 +471,8 @@ fn header(s: &State, t: &tok::Theme, dark: bool) -> El {
             .radius(9.0)
             .fill(Color::TRANSPARENT)
             .cursor(rune::Cursor::Pointer)
+            .hover(ix::HOVER)
+            .pressable()
             .on_press(|s: &mut State, tx: &mut Tx| {
                 s.schedule.drag.cancel_momentum();
                 let x = s.schedule_today_x();
@@ -492,6 +500,8 @@ fn header(s: &State, t: &tok::Theme, dark: bool) -> El {
     if refresh_enabled {
         refresh = refresh
             .cursor(rune::Cursor::Pointer)
+            .hover(ix::HOVER)
+            .pressable()
             .on_press(|s: &mut State, _tx: &mut Tx| s.schedule.refresh());
     } else {
         refresh = refresh.disabled(true);
@@ -772,7 +782,7 @@ fn action_button_view(
             );
     }
     if active {
-        b = b.cursor(rune::Cursor::Pointer).on_press(press);
+        b = b.cursor(rune::Cursor::Pointer).hover(ix::HOVER).pressable().on_press(press);
     } else {
         b = b.disabled(true);
     }
@@ -838,9 +848,14 @@ fn card(
             DragOwner::Card,
         );
         if tap {
-            root = root.cursor(rune::Cursor::Pointer).on_press(move |s: &mut State, tx: &mut Tx| {
-                s.schedule_action(index, ActionMode::PlayOrPutUp, tx.clock());
-            });
+            root = root
+                .cursor(rune::Cursor::Pointer)
+                .press(ix::PRESS)
+                .press_brightness(0.88)
+                .press_motion(ix::press_down(), ix::press_up())
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.schedule_action(index, ActionMode::PlayOrPutUp, tx.clock());
+                });
         }
         if menu_ok {
             root = root.on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
@@ -892,11 +907,15 @@ fn card(
                 .center()
                 .help(help);
             if requestable {
-                btn = btn.cursor(rune::Cursor::Pointer).on_press(
-                    move |s: &mut State, tx: &mut Tx| {
-                        s.schedule_action(index, ActionMode::Request, tx.clock());
-                    },
-                );
+                btn = btn
+                    .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
+                    .pressable()
+                    .on_press(
+                        move |s: &mut State, tx: &mut Tx| {
+                            s.schedule_action(index, ActionMode::Request, tx.clock());
+                        },
+                    );
             } else {
                 btn = btn.disabled(true);
             }
@@ -934,9 +953,14 @@ fn card(
         DragOwner::Card,
     );
     if tap {
-        root = root.cursor(rune::Cursor::Pointer).on_press(move |s: &mut State, tx: &mut Tx| {
-            s.schedule_action(index, ActionMode::PlayOrPutUp, tx.clock());
-        });
+        root = root
+            .cursor(rune::Cursor::Pointer)
+            .press(ix::PRESS)
+            .press_brightness(0.88)
+            .press_motion(ix::press_down(), ix::press_up())
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.schedule_action(index, ActionMode::PlayOrPutUp, tx.clock());
+            });
     }
     if menu_ok {
         root = root.on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
@@ -1222,6 +1246,8 @@ fn error_panel(s: &State, _t: &tok::Theme, dark: bool) -> El {
                         .radius(18.0)
                         .fill(prim.alpha(0.22))
                         .cursor(rune::Cursor::Pointer)
+                        .hover(ix::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State, _tx: &mut Tx| s.schedule.refresh())
                         .child(
                             text("Try again".to_owned())
@@ -1334,6 +1360,7 @@ fn tile_row(
         .fill(Color::TRANSPARENT)
         .hover_fill(Color::srgba(0xFFFFFF14))
         .cursor(rune::Cursor::Pointer)
+        .press_fill(ix::PRESS).press_motion(ix::press_down(), ix::press_up())
         .on_press(press)
         .child(
             text(label)
@@ -1374,6 +1401,8 @@ fn requests_sheet(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .radius(16.0)
                     .center()
                     .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
+                    .pressable()
                     .help("Close")
                     .on_press(|s: &mut State, _tx: &mut Tx| s.schedule_toggle_requests())
                     .child(icon_text(glyphs::CLOSE, 18.0, t.text)),
@@ -1491,7 +1520,7 @@ fn requests_sheet(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .fill(prim.alpha(0.22))
                     .center();
                 if !busy {
-                    b_el = b_el.cursor(rune::Cursor::Pointer).on_press(
+                    b_el = b_el.cursor(rune::Cursor::Pointer).hover(ix::HOVER).pressable().on_press(
                         move |s: &mut State, tx: &mut Tx| {
                             s.schedule_decide_request(rid, true, tx.clock());
                         },
@@ -1517,7 +1546,7 @@ fn requests_sheet(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .fill(Color::TRANSPARENT)
                     .center();
                 if !busy {
-                    b_el = b_el.cursor(rune::Cursor::Pointer).on_press(
+                    b_el = b_el.cursor(rune::Cursor::Pointer).hover(ix::HOVER).pressable().on_press(
                         move |s: &mut State, tx: &mut Tx| {
                             s.schedule_decide_request(rid, false, tx.clock());
                         },
@@ -1637,6 +1666,7 @@ fn chooser_overlay(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
                     .radius(8.0)
                     .cursor(rune::Cursor::Pointer)
                     .hover_fill(Color::srgba(0xFFFFFF14))
+                    .press_fill(ix::PRESS).press_motion(ix::press_down(), ix::press_up())
                     .on_press(move |s: &mut State, _tx: &mut Tx| {
                         s.schedule_choose_hit(id, title.clone());
                     })
@@ -1671,6 +1701,8 @@ fn chooser_overlay(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
                 .radius(16.0)
                 .fill(prim.alpha(0.2))
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State, _tx: &mut Tx| s.schedule_dismiss_chooser())
                 .child(text("OK".to_owned()).font(TextStyle::new(13.0, 500.0)).color(prim)),
         );
@@ -1685,6 +1717,8 @@ fn chooser_overlay(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
                 .radius(16.0)
                 .fill(Color::TRANSPARENT)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State, _tx: &mut Tx| s.schedule_dismiss_chooser())
                 .child(
                     text("Cancel".to_owned())
@@ -1865,6 +1899,7 @@ pub(crate) fn animeflow_settings_card(s: &State, t: &tok::Theme, dark: bool) -> 
         check = check
             .cursor(rune::Cursor::Pointer)
             .hover(crate::view::interaction::HOVER)
+            .pressable()
             .on_press(|s: &mut State, _tx: &mut Tx| s.schedule_flow_card_recheck());
     }
     check = check.child(

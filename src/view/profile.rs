@@ -14,6 +14,7 @@ use starsync_core::{Member, Presence, StateBroadcast};
 use crate::state::{SettingsSection, State};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
+use crate::view::interaction::PressFeedback;
 use crate::view::party::{avatar_el, color_from_wire, member_color, name_color};
 use crate::view::profile_edit::{
     self as edit, AvatarSpec, NameClose,
@@ -298,6 +299,7 @@ where
         .border(0.5, argb(0x1FFFFFFF))
         .cursor(Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(press)
         .child(inner)
 }
@@ -487,6 +489,8 @@ fn card_view(
             .help_delay(0.5)
             .focusable(true)
             .cursor(Cursor::ZoomIn)
+            .press_brightness(0.86)
+            .press_motion(ix::press_down(), ix::press_up())
             .on_press(move |s: &mut State, _tx: &mut Tx| s.open_picture_view(name.clone(), img.clone()))
             .child(avatar)
     } else {
@@ -610,6 +614,7 @@ fn card_view(
                 .radius(8.0)
                 .cursor(Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State| s.remove_profile_picture())
                 .child(
                     text("Remove picture".to_owned())
@@ -738,6 +743,7 @@ fn card_view(
                         .radius(8.0)
                         .cursor(Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State| s.open_members_from_card())
                         .child(
                             row().items_center().gap(8.0)
@@ -787,6 +793,7 @@ where
         .items_center()
         .cursor(Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(press)
         .child(icon_text(glyph, 20.0, t.text_secondary))
         .child(
@@ -1043,6 +1050,8 @@ pub(crate) fn hover_card(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
                     s.hover_card_leave(now, tx);
                 }
             })
+            .press_brightness(0.94)
+            .press_motion(ix::press_down(), ix::press_up())
             .on_press(|s: &mut State| s.pin_hover_card())
             .transition(
                 Transition::opacity()
@@ -1260,6 +1269,7 @@ pub(crate) fn name_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .radius(8.0)
                         .cursor(Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State| s.name_prompt_cancel())
                         .child(text("Cancel".to_owned()).font(TextStyle::new(14.0, 500.0)).color(prim)),
                 )
@@ -1274,6 +1284,8 @@ pub(crate) fn name_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .fill(if ok { prim } else { t.control_track })
                         .cursor(if ok { Cursor::Pointer } else { Cursor::Default })
                         .hover(if ok { ix::HOVER } else { Color::TRANSPARENT })
+                        .press(if ok { ix::PRESS } else { Color::TRANSPARENT })
+                        .press_motion(ix::press_down(), ix::press_up())
                         .on_press(|s: &mut State| s.name_prompt_ok())
                         .child(
                             text("OK".to_owned())

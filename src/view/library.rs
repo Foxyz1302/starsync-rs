@@ -15,6 +15,7 @@ use crate::state::library as lib_vis;
 use crate::state::{LibrarySource, State};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
+use crate::view::interaction::PressFeedback;
 use crate::view::{primary, theme};
 
 /// An `on_scroll_offset` writer into the State scroll cell for
@@ -116,6 +117,7 @@ fn paged_horizontal_row(
                 .hover(ix::HOVER)
                 .group_opacity(0.0, 1.0)
                 .center()
+                .pressable()
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     let current = s.scroll_values(&key_owned)[0];
                     let target = if left {
@@ -221,6 +223,7 @@ fn way_card(
         .hover(ix::HOVER)
         .hover_motion(crate::view::ease_tween(0.32), crate::view::ease_tween(0.32))
         .hover_scale(1.015)
+        .pressable()
         .on_press(press)
         .child(
             row().w_full().gap(12.0).items_start()
@@ -273,6 +276,7 @@ fn welcome_band(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inset: f
                         .py(2.0)
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State| s.settings.dismiss_welcome())
                         .child(text("Don't show again").font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
                 ),
@@ -391,6 +395,7 @@ fn no_jellyfin_panel(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_ins
                     .radius(8.0)
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
+                    .pressable()
                     .on_press(|s: &mut State| {
                         s.library_jf_signin_open = true;
                         s.open_jf_add();
@@ -466,6 +471,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                             .fill(t.control_track)
                             .cursor(rune::Cursor::Pointer)
                             .hover(ix::HOVER)
+                            .pressable()
                             .on_press(move |s: &mut State| {
                                 if expired {
                                     s.reconnect_library_account();
@@ -521,6 +527,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                             .fill(t.control_track)
                             .cursor(rune::Cursor::Pointer)
                             .hover(ix::HOVER)
+                            .pressable()
                             .on_press(|s: &mut State| s.refresh_library())
                             .child(text("Retry").font(type_::LABEL).color(t.text)),
                     ),
@@ -646,6 +653,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(move |s: &mut State| s.push_library(view_item.clone(), Some("added")))
                         .child(text("Show all").font(type_::LABEL).color(primary(dark))),
                 );
@@ -663,6 +671,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                     .fill(if hide { primary(dark).alpha(0.22) } else { Color::TRANSPARENT })
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
+                    .pressable()
                     .on_press(|s: &mut State| {
                         let on = !s.settings.hide_re_releases;
                         s.settings.set_hide_re_releases(on);
@@ -726,6 +735,7 @@ fn browse_crumbs(s: &State, t: &tok::Theme) -> El {
                     .radius(6.0)
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
+                    .pressable()
                     .on_press(move |s: &mut State| s.browse_pop_to(i))
                     .child(text(label).font(TextStyle::new(13.0, 400.0)).color(prim_ok)),
             );
@@ -742,6 +752,7 @@ fn browse_crumbs(s: &State, t: &tok::Theme) -> El {
                 .radius(8.0)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State| {
                     s.browse_back();
                 })
@@ -790,6 +801,7 @@ fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State| s.cycle_browse_sort())
                 .child(row().gap(6.0).items_center()
                     .child(icon_text(glyphs::SORT, 15.0, t.text))
@@ -814,6 +826,7 @@ fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State| s.toggle_browse_direction())
                 .child(icon_text(dir_glyph, 16.0, t.text)),
         )
@@ -849,6 +862,7 @@ fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                         .fill(t.control_track)
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State| s.retry_browse_page())
                         .child(text("Retry").font(type_::LABEL).color(prim)),
                 ),
@@ -930,6 +944,7 @@ fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                         .fill(t.control_track)
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State| s.retry_browse_page())
                         .child(text("Retry").font(type_::LABEL).color(prim)),
                 ),
@@ -960,6 +975,7 @@ fn filter_chip(
         .fill(if selected { prim.alpha(0.25) } else { t.control_track })
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(on_press)
         .child(text(label.to_owned()).font(TextStyle::new(12.0, 400.0)).color(if selected { prim } else { t.text_secondary }))
 }
@@ -1011,6 +1027,7 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                         .fill(t.control_track)
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State| s.retry_series_page())
                         .child(text("Retry").font(type_::LABEL).color(t.text)),
                 ),
@@ -1113,7 +1130,9 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
         let overview_el = el().key("series-overview-item")
             .on_press(|s: &mut State| s.toggle_series_overview())
             .cursor(rune::Cursor::Pointer)
+            .radius(8.0)
             .hover(ix::HOVER)
+            .pressable()
             .child(
                 text(overview.clone())
                     .key("series-overview")
@@ -1138,6 +1157,7 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
             .fill(prim)
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(|s: &mut State| s.select_series_next())
             .child(
                 row().gap(7.0).items_center()
@@ -1166,6 +1186,7 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
             .fill(t.control_track)
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 let now = tx.clock();
                 if let Err(e) = s.series_add_to_queue(now) {
@@ -1190,6 +1211,7 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
             .fill(t.control_track)
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 let now = tx.clock();
                 s.run_jellyfin_action(&series_mark_server, &series_mark_item, mark_action, now, tx);
@@ -1210,6 +1232,7 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
             .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
+            .pressable()
             .on_press(move |s: &mut State, _tx: &mut Tx| {
                 s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
                     server_id: series_more_server.clone(),
@@ -1231,6 +1254,7 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State| s.series_remove_from_continue())
                 .child(icon_text(glyphs::CIRCLE_MINUS, 16.0, t.text)),
         );
@@ -1266,6 +1290,7 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
             .fill(if selected { prim.alpha(0.25) } else { t.control_track })
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(move |s: &mut State| s.select_series_season(&sid))
             .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
                 s.open_jellyfin_menu_at(p.x, p.y, &season_server, season_menu.clone());
@@ -1302,6 +1327,7 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     let now = tx.clock();
                     s.run_jellyfin_action(&season_mark_server, &season_mark_item, season_mark_action, now, tx);
@@ -1322,6 +1348,7 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
                 .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
+                .pressable()
                 .on_press(move |s: &mut State, _tx: &mut Tx| {
                     s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
                         server_id: season_more_server.clone(),
@@ -1357,6 +1384,7 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                         .fill(t.control_track)
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State| s.retry_series_episodes())
                         .child(text("Retry").font(type_::LABEL).color(t.text)),
                 ),
@@ -1508,6 +1536,8 @@ fn episode_tile(
         tile = tile.hover_fill(t.control_track);
     }
     tile
+        .press(ix::PRESS)
+        .press_motion(ix::press_down(), ix::press_up())
         .on_press(move |s: &mut State, tx: &mut Tx| {
             s.series_episode_tap(&ep_id, tx.clock());
         })
@@ -1557,6 +1587,7 @@ fn search_results(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inset:
                         .fill(t.control_track)
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State| s.retry_library_search())
                         .child(text("Retry").font(type_::LABEL).color(t.text)),
                 ),
@@ -1678,6 +1709,8 @@ fn card_el(
         .h(lib_vis::card_block_h(thumb))
         .cursor(rune::Cursor::Pointer)
         .hover_group()
+        .press_brightness(0.86)
+        .press_motion(ix::press_down(), ix::press_up())
         // Dart MediaCard._tap: single click activates (select/open),
         // a second click within 350 ms puts it up.
         .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -1720,6 +1753,7 @@ fn link_mode_card(s: &State, t: &tok::Theme, dark: bool, mode: starsync_core::Li
         .fill(if selected { prim.alpha(0.10) } else { t.control_track })
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(move |s: &mut State| {
             s.link_relay = mode;
         })
@@ -1804,6 +1838,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
         .center()
+        .pressable()
         .on_press(|s: &mut State, tx: &mut Tx| {
             s.diag("clipboard read requested (Link field Paste)");
             tx.read_clipboard(|s: &mut State, content, _tx| {
@@ -1834,6 +1869,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
         put_btn = put_btn
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(|s: &mut State, tx: &mut Tx| {
                 let now = tx.clock();
                 s.open_link_from_library_at(now);
@@ -1861,7 +1897,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
             .radius(16.0)
             .border(1.0, t.separator);
         if q_enabled {
-            q = q.cursor(rune::Cursor::Pointer).hover(ix::HOVER).on_press(|s: &mut State, tx: &mut Tx| {
+            q = q.cursor(rune::Cursor::Pointer).hover(ix::HOVER).pressable().on_press(|s: &mut State, tx: &mut Tx| {
                 let now = tx.clock();
                 s.queue_link_from_library(false, now);
             });
@@ -1936,6 +1972,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                     .fill(t.control_track)
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
+                    .pressable()
                     .on_press(|s: &mut State, tx: &mut Tx| {
                         let now = tx.clock();
                         s.open_link_from_library_at(now);
@@ -1955,6 +1992,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                 .radius(8.0);
             if !busy {
                 anyway = anyway.cursor(rune::Cursor::Pointer).hover(ix::HOVER)
+                    .pressable()
                     .on_press(|s: &mut State| s.open_link_from_library_anyway());
             }
             actions = actions.child(anyway.child(text(anyway_label).font(type_::LABEL).color(prim)));
@@ -2018,6 +2056,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                             .fill(t.control_track)
                             .cursor(rune::Cursor::Pointer)
                             .hover(ix::HOVER)
+                            .pressable()
                             .on_press(move |s: &mut State, tx: &mut Tx| {
                                 let now = tx.clock();
                                 let _ = &retry_url;
@@ -2065,6 +2104,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                 .py(4.0)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State| {
                     let was_open = s.link_other_ways || s.link_relay != starsync_core::LinkRelay::Me;
                     s.link_other_ways = !was_open;
@@ -2175,6 +2215,8 @@ fn recent_link_card(
         .radius(12.0)
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .press_brightness(0.86)
+        .pressable()
         .on_press(move |s: &mut State| s.reopen_recent_link(index))
         .on_secondary_press(move |s: &mut State, _p, _tx: &mut Tx| {
             s.link_menu_url = Some(menu_url.clone());
@@ -2194,6 +2236,7 @@ fn recent_link_card(
                             .center()
                             .cursor(rune::Cursor::Pointer)
                             .hover(ix::HOVER)
+                            .pressable()
                             .on_press(move |s: &mut State| s.settings.remove_recent_link(index))
                             .child(icon_text(glyphs::CLOSE, 13.0, Color::WHITE)),
                     ),
@@ -2225,6 +2268,7 @@ where
         .cursor(rune::Cursor::Pointer)
         .hover_fill(ix::MENU_HOVER)
         .press_fill(ix::MENU_FOCUS)
+        .press_motion(ix::press_down(), ix::press_up())
         .on_press(press)
         .child(text(label).font(type_::BODY).color(t.text))
 }
@@ -2500,6 +2544,7 @@ fn place_row(
         .fill(if selected { prim.alpha(0.16) } else { Color::TRANSPARENT })
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(move |s: &mut State| {
             let p = place.clone();
             s.select_files_place(p)
@@ -2549,6 +2594,7 @@ fn files_sidebar(s: &State, t: &tok::Theme, dark: bool) -> El {
             .py(4.0)
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(move |s: &mut State| s.remove_files_folder(&folder_owned))
             .child(icon_text(glyphs::CLOSE, 16.0, t.text_secondary));
         col_el = col_el.child(
@@ -2577,6 +2623,7 @@ fn files_sidebar(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .items_center()
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State, tx: &mut Tx| files_dialog_add_folder(s, tx))
                 .child(row().gap(8.0).items_center()
                     .child(icon_text(glyphs::PLUS, 18.0, prim))
@@ -2597,6 +2644,7 @@ fn files_sidebar(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .border(1.0, t.card_border)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State, tx: &mut Tx| files_browse_press(s, tx))
                 .child(row().gap(8.0).items_center()
                     .child(icon_text(glyphs::FOLDER, 18.0, t.text))
@@ -2635,6 +2683,7 @@ fn chip_el(
         .fill(if selected { prim.alpha(0.25) } else { t.control_track })
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(move |s: &mut State| {
             let p = place.clone();
             s.select_files_place(p)
@@ -2664,6 +2713,7 @@ fn files_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .py(4.0)
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(move |s: &mut State| s.remove_files_folder(&remove_owned))
                         .child(icon_text(glyphs::CLOSE, 14.0, t.text_secondary)),
                 ),
@@ -2682,6 +2732,7 @@ fn files_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State, tx: &mut Tx| files_dialog_add_folder(s, tx))
                 .child(row().gap(4.0).items_center()
                     .child(icon_text(glyphs::PLUS, 16.0, t.text))
@@ -2698,6 +2749,7 @@ fn files_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State, tx: &mut Tx| files_browse_press(s, tx))
                 .child(text("Browse…").font(type_::LABEL).color(t.text)),
         );
@@ -2745,6 +2797,7 @@ fn add_folder_button(_t: &tok::Theme, dark: bool) -> El {
         .fill(prim)
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(|s: &mut State, tx: &mut Tx| files_dialog_add_folder(s, tx))
         .child(row().gap(8.0).items_center()
             .child(icon_text(glyphs::PLUS, 16.0, Color::WHITE))
@@ -2795,6 +2848,7 @@ fn files_notices(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .py(4.0)
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State| s.files_error = None)
                         .child(icon_text(glyphs::CLOSE, 16.0, t.text)))),
         );
@@ -2982,6 +3036,7 @@ fn files_library_content(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibra
                 .py(4.0)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State| s.files_show_hidden = !s.files_show_hidden)
                 .child(text(if s.files_show_hidden { "Hide them" } else { "Show some" }).font(type_::LABEL).color(primary(dark))),
         );
@@ -3006,6 +3061,7 @@ fn files_library_content(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibra
             .fill(t.control_track)
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(|s: &mut State| s.rescan_files_place())
             .child(row().gap(6.0).items_center()
                 .child(icon_text(glyphs::REFRESH, 14.0, t.text))
@@ -3274,6 +3330,8 @@ fn show_card(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, show: &L
         .w(card_w)
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .press_brightness(0.86)
+        .pressable()
         .on_press(move |s: &mut State| s.open_files_show(&show_key))
         .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
             match &next_menu {
@@ -3345,6 +3403,8 @@ fn movie_card(s: &State, t: &tok::Theme, dark: bool, movie: &LocalEpisode, card_
         .w(card_w)
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .press_brightness(0.86)
+        .pressable()
         .on_press(move |s: &mut State| s.play_file_path(&path))
         .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
             s.open_files_menu_at(p.x, p.y, Some(path_menu.clone()), None, None);
@@ -3430,6 +3490,8 @@ fn video_card(s: &State, t: &tok::Theme, dark: bool, video: &LocalEpisode, card_
         .w(card_w)
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .press_brightness(0.86)
+        .pressable()
         .on_press(move |s: &mut State| s.play_file_path(&path))
         .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
             s.open_files_menu_at(p.x, p.y, Some(path_menu.clone()), None, None);
@@ -3481,6 +3543,7 @@ fn files_show_page(
             .radius(8.0)
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(|s: &mut State| s.close_files_show())
             .child(text(back_label).font(type_::LABEL).color(prim)),
     );
@@ -3619,6 +3682,7 @@ fn files_show_page(
             .fill(prim)
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(move |s: &mut State| s.play_file_path(&path))
             .child(row().gap(7.0).items_center()
                 .child(icon_text(glyphs::PLAY, 16.0, Color::WHITE))
@@ -3640,6 +3704,7 @@ fn files_show_page(
         .border(1.0, t.separator)
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(move |s: &mut State| s.open_wrong_show_dialog(&show_wrong))
         .child(row().gap(7.0).items_center()
             .child(icon_text(glyphs::SEARCH, 16.0, t.text))
@@ -3653,6 +3718,7 @@ fn files_show_page(
         .radius(8.0)
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(move |s: &mut State| s.open_episode_numbers_dialog(&show_numbers))
         .child(text("Episode numbers…").font(type_::LABEL).color(t.text));
     header_texts = header_texts
@@ -3719,6 +3785,7 @@ fn files_show_page(
                     .fill(if selected { prim.alpha(0.25) } else { t.control_track })
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
+                    .pressable()
                     .on_press(move |s: &mut State| s.files_season_pick = Some(number))
                     .child(text(season.title()).font(type_::LABEL).color(if selected { prim } else { t.text_secondary })),
             );
@@ -3899,6 +3966,7 @@ fn file_row(
         .fill(if playing { prim.alpha(0.08) } else { Color::TRANSPARENT })
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(move |s: &mut State| s.play_file_path(&path_press))
         .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
             s.open_files_menu_at(p.x, p.y, Some(path_menu.clone()), None, None);
@@ -3943,6 +4011,7 @@ fn file_row(
                 .py(4.0)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(move |s: &mut State| s.settings.remove_recent_file(&path_owned))
                 .child(icon_text(glyphs::CLOSE, 15.0, t.text_secondary)),
         );

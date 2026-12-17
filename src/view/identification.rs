@@ -5,6 +5,7 @@ use crate::{
     view::icons::{glyphs, icon_text},
     view::settings::action_button,
 };
+use crate::view::interaction::PressFeedback;
 use rune::{
     El, TextStyle, Tx, col, el, row, text, text_input,
     tok::{self, type_},
@@ -200,6 +201,7 @@ pub fn panel(s: &State, t: &tok::Theme, dark: bool, e: &LocalEpisode) -> El {
                 .label(label.clone())
                 .cursor(rune::Cursor::Pointer)
                 .hover(crate::view::interaction::HOVER)
+                .pressable()
                 .on_press(move |s: &mut State| {
                     let i = &mut s.identification;
                     if let Some(entry) = i.results.iter().find(|e| e.id == id).cloned() {
@@ -321,6 +323,7 @@ fn wrong_show_dialog(s: &State, t: &tok::Theme, dark: bool) -> El {
             .fill(t.control_track)
             .cursor(rune::Cursor::Pointer)
             .hover(crate::view::interaction::HOVER)
+            .pressable()
             .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| {
                 crate::view::menu::note_anchor(s, p)
             })
@@ -370,6 +373,7 @@ fn wrong_show_dialog(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .radius(8.0)
                 .cursor(rune::Cursor::Pointer)
                 .hover(crate::view::interaction::HOVER)
+                .pressable()
                 .on_press(move |s: &mut State| {
                     let entry = s
                         .identification

@@ -14,6 +14,7 @@ use crate::state::library as lib_vis;
 use crate::state::{LibrarySource, State};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
+use crate::view::interaction::PressFeedback;
 use crate::view::library::{jellyfin_server_info, scroll_writer, with_row_drag_public};
 use crate::view::primary;
 
@@ -82,6 +83,7 @@ fn segment(
     seg_el
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(move |s: &mut State| s.library_source = source)
         .child(inner)
 }
@@ -161,6 +163,7 @@ fn library_header_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .fill(if selected { prim.alpha(0.25) } else { t.control_track })
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(move |s: &mut State| {
                     if selected {
                         s.browse_pop_to(0);
@@ -220,6 +223,7 @@ fn library_server_button(s: &State, t: &tok::Theme) -> El {
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
         .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
+        .pressable()
         .on_press(|s: &mut State, _tx: &mut Tx| {
             let (x, y) = s.menu_anchor;
             s.open_context_menu(x, y, crate::state::menu::MenuKind::Servers);
@@ -274,6 +278,7 @@ fn library_search_pill(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
                 .center()
+                .pressable()
                 .on_press(|s: &mut State| s.clear_library_search())
                 .child(icon_text(glyphs::CLOSE, 15.0, t.text_secondary))
         })
@@ -291,6 +296,7 @@ fn library_refresh_button(t: &tok::Theme) -> El {
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
         .center()
+        .pressable()
         .on_press(|s: &mut State| s.refresh_library())
         .child(icon_text(glyphs::REFRESH, 16.0, t.text))
 }

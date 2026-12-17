@@ -12,6 +12,7 @@ use starsync_core::{FeedMessage, Presence};
 
 use crate::state::State;
 use crate::view::icons::{glyphs, icon_text};
+use crate::view::interaction::PressFeedback;
 use crate::view::party::{avatar_el, member_color, name_color};
 use crate::view::{argb, primary};
 
@@ -296,6 +297,7 @@ pub(crate) fn chat_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .fill(if show_activity { prim.alpha(0.25) } else { t.control_track })
                         .cursor(rune::Cursor::Pointer)
                         .hover(crate::view::interaction::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State| s.show_activity = !s.show_activity)
                         .child(text("Activity").font(TextStyle::new(12.0, 400.0)).color(if show_activity { prim } else { t.text_secondary })),
                 )
@@ -310,6 +312,7 @@ pub(crate) fn chat_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
                         .hover(crate::view::interaction::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State| s.close_chat())
                         .child(icon_text(glyphs::CLOSE, 16.0, t.text)),
                 ),
@@ -348,6 +351,7 @@ pub(crate) fn chat_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .fill(t.control_track)
                         .cursor(rune::Cursor::Pointer)
                         .hover(crate::view::interaction::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State| s.send_chat_draft())
                         .center()
                         .child(icon_text(glyphs::SEND, 16.0, t.text)),

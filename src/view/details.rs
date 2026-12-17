@@ -14,6 +14,7 @@ use crate::state::library::{DetailsState, format_runtime_secs, progress_of, time
 use crate::state::State;
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
+use crate::view::interaction::PressFeedback;
 use crate::view::primary;
 
 fn srgb_green() -> Color {
@@ -76,6 +77,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
                     .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
+                    .pressable()
                     .on_press(move |s: &mut State, _tx: &mut Tx| {
                         s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
                             server_id: server_menu.clone(),
@@ -96,6 +98,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                 .radius(8.0)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State| s.close_details())
                 .child(icon_text(glyphs::CLOSE, 18.0, Color::WHITE)),
         ),
@@ -151,7 +154,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
     if play_enabled {
         let item_play = action_target.clone();
         let server_play = d.server_id.clone();
-        play = play.cursor(rune::Cursor::Pointer).hover(ix::HOVER).on_press(move |s: &mut State, tx: &mut Tx| {
+        play = play.cursor(rune::Cursor::Pointer).hover(ix::HOVER).pressable().on_press(move |s: &mut State, tx: &mut Tx| {
             let now = tx.clock();
             s.run_details_action(&server_play, &item_play, JellyfinAction::PutUp, now, tx);
         });
@@ -188,6 +191,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         .fill(t.control_track);
     if !busy {
         add_btn = add_btn.cursor(rune::Cursor::Pointer).hover(ix::HOVER)
+            .pressable()
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 let now = tx.clock();
                 s.run_details_action(&add_server, &add_item, JellyfinAction::AddToQueue, now, tx);
@@ -225,6 +229,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         .fill(t.control_track);
     if !busy {
         mark_btn = mark_btn.cursor(rune::Cursor::Pointer).hover(ix::HOVER)
+            .pressable()
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 let now = tx.clock();
                 s.run_details_action(&mark_server, &mark_item_subject, mark_action, now, tx);
@@ -250,6 +255,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
             .fill(t.control_track);
         if !busy {
             open_show = open_show.cursor(rune::Cursor::Pointer).hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State| s.open_show_from_details());
         }
         buttons = buttons.child(open_show.child(icon_text(glyphs::TV, 16.0, if busy { t.text_secondary } else { t.text })));
@@ -267,6 +273,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
             .fill(t.control_track);
         if !busy {
             remove = remove.cursor(rune::Cursor::Pointer).hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State| s.remove_from_continue_details());
         }
         buttons = buttons.child(remove.child(icon_text(glyphs::CIRCLE_MINUS, 16.0, if busy { t.text_secondary } else { t.text })));
@@ -295,6 +302,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                 .fill(t.control_track);
             if retry_enabled {
                 retry = retry.cursor(rune::Cursor::Pointer).hover(ix::HOVER)
+                    .pressable()
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         if action_retry {
                             s.retry_details_action(tx);
@@ -407,6 +415,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                 .fill(t.control_track);
             if !busy {
                 season_mark = season_mark.cursor(rune::Cursor::Pointer).hover(ix::HOVER)
+                    .pressable()
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         let now = tx.clock();
                         s.run_details_action(&season_server, &season_item, season_action, now, tx);
@@ -433,6 +442,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
                     .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
+                    .pressable()
                     .on_press(move |s: &mut State, _tx: &mut Tx| {
                         s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
                             server_id: season_server_more.clone(),
@@ -461,6 +471,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                         .fill(if selected { prim.alpha(0.25) } else { t.control_track })
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(move |s: &mut State| s.select_season(&sid))
                         .child(text(season.name.clone()).font(type_::LABEL).color(if selected { prim } else { t.text_secondary })),
                     "details-seasons",
@@ -662,6 +673,7 @@ fn episode_row(s: &State, t: &tok::Theme, _dark: bool, d: &DetailsState, episode
         .fill(if is_target { prim.alpha(0.10) } else { Color::TRANSPARENT })
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(move |s: &mut State, tx: &mut Tx| {
             let id = episode_id.clone();
             s.tap_episode(&id, tx.clock());
@@ -736,6 +748,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
                 .radius(8.0)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State| s.close_file_details())
                 .child(icon_text(glyphs::CLOSE, 18.0, Color::WHITE)),
         ),
@@ -808,6 +821,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
                 .fill(prim)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(move |s: &mut State| s.play_file_path(&path_play))
                 .child(row().gap(7.0).items_center()
                     .child(icon_text(glyphs::PLAY, 16.0, Color::WHITE))
@@ -826,6 +840,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
             .fill(t.control_track)
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 let now = tx.clock();
                 if let Err(e) = s.add_file_to_queue(&path_queue, false, now) {
@@ -849,6 +864,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
             .fill(t.control_track)
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(move |s: &mut State| s.mark_file_watched(&path_mark, !played))
             .child(row().gap(7.0).items_center()
                 .child(icon_text(glyphs::CHECK, 15.0, t.text))
@@ -867,6 +883,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State| s.play_next_episode())
                 .child(row().gap(7.0).items_center()
                     .child(icon_text(glyphs::SKIP_FORWARD, 15.0, t.text))

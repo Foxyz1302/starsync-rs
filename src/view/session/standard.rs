@@ -1,6 +1,7 @@
 //! Standard skin, following Flutter's standard_controls.dart and the
 //! poland4000 player. The model and seek handlers are shared with Minimal.
 use super::*;
+use crate::view::interaction::PressFeedback;
 
 pub(super) fn clock(s: &State, scale: f32) -> El {
     let tip = if s.is_live() {
@@ -46,6 +47,7 @@ pub(super) fn clock(s: &State, scale: f32) -> El {
         .hover(crate::view::interaction::HOVER)
         .focusable(true)
         .keyboard_focus_only()
+        .pressable()
         .on_press(|s: &mut State| s.toggle_time_remaining())
         .child(text(label).font(font).color(WHITE))
 }

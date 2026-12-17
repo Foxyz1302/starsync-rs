@@ -16,6 +16,7 @@ use starsync_core::protocol::clean_member_color;
 use crate::state::{Place, ShellTab, State};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
+use crate::view::interaction::PressFeedback;
 use crate::view::{argb, primary};
 
 
@@ -161,7 +162,13 @@ pub(crate) fn avatar_el(
         .focusable(true)
         .size(size, size)
         .radius(radius)
-        .fill(color);
+        .fill(color)
+        // InkWell pressed feedback: the overlay shows on the letter tile,
+        // the brightness dim covers picture avatars where it would sit
+        // behind the image.
+        .press(ix::PRESS)
+        .press_brightness(0.86)
+        .press_motion(ix::press_down(), ix::press_up());
     if let Some(image) = image {
         av = av.clip_rounded(radius).child(
             el().w_full().h_full().pixels_fit(image.pixels(), rune::SurfaceFit::Fill).a11y_hidden(),
@@ -310,6 +317,7 @@ fn strip_tab(s: &State, t: &tok::Theme, dark: bool, tab: ShellTab, compact: bool
         .h_full()
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(move |s: &mut State| s.press_tab(tab));
     if tab == ShellTab::Settings {
         // Dart party_strip.dart:138 ($appName displayVersion(), 600 ms).
@@ -380,6 +388,7 @@ fn invite_button(t: &tok::Theme, dark: bool, compact: bool, enabled: bool, dimme
         button = button
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(|s: &mut State, tx: &mut Tx| s.invite_pressed(tx));
     } else {
         button = button.cursor(rune::Cursor::Default);
@@ -415,6 +424,7 @@ fn sharing_chip(t: &tok::Theme, dark: bool, compact: bool, port: u16) -> El {
         .fill(t.card)
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(|s: &mut State| {
             s.members_open = true;
             s.selected_member = None;
@@ -439,6 +449,7 @@ fn strip_button(key: &'static str, label: &str, t: &tok::Theme, filled: bool, da
         .fill(fill)
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(press)
         .child(text(label.to_owned()).font(type_::LABEL).color(fg))
 }
@@ -654,6 +665,7 @@ pub(crate) fn party_strip(
                     .radius(8.0)
                     .cursor(rune::Cursor::Pointer)
                     .hover_fill(ix::STRIP_LABEL_HOVER)
+                    .press_fill(ix::PRESS).press_motion(ix::press_down(), ix::press_up())
                     .on_press(|s: &mut State| {
                         s.members_open = !s.members_open;
                         if s.members_open {
@@ -692,6 +704,7 @@ pub(crate) fn party_strip(
             .radius(10.0)
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(|s: &mut State, _tx: &mut Tx| s.toggle_chat())
             .child(icon_text(
                 glyphs::MESSAGE,
@@ -727,6 +740,7 @@ pub(crate) fn party_strip(
                     .fill(t.control_track)
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
+                    .pressable()
                     .on_press(|s: &mut State| s.request_leave())
                     .child(text("Leave".to_owned()).font(type_::LABEL).color(t.text)),
             );
@@ -759,6 +773,7 @@ pub(crate) fn party_strip(
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State| s.open_join_popover())
                 .child(
                     row()
@@ -977,7 +992,10 @@ fn member_tile(
                         .role("button")
                         .label(member.name.clone())
                         .focusable(true)
+                        .radius(6.0)
                         .cursor(rune::Cursor::Pointer)
+                        .hover(ix::HOVER)
+                        .pressable()
                         .on_press(move |s: &mut State| s.select_member_in_members(&name_id)),
                     &member.id,
                     &member.name,
@@ -1061,6 +1079,7 @@ fn member_tile(
                 .radius(8.0)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(move |s: &mut State| s.select_member_in_members(&menu_id))
                 .child(icon_text(glyphs::MORE_VERTICAL, 18.0, t.text_secondary)),
         )
@@ -1106,6 +1125,7 @@ fn your_invite(s: &State, t: &tok::Theme, dark: bool) -> El {
             button = button
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State, tx: &mut Tx| s.invite_pressed(tx));
         }
         return col().key("your-invite")
@@ -1135,6 +1155,7 @@ fn your_invite(s: &State, t: &tok::Theme, dark: bool) -> El {
         .fill(prim)
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(|s: &mut State, tx: &mut Tx| s.copy_own_invite(tx))
         .child(
             row().gap(8.0).items_center()
@@ -1156,6 +1177,7 @@ fn your_invite(s: &State, t: &tok::Theme, dark: bool) -> El {
         stop = stop
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(|s: &mut State| s.stop_own_sharing());
     }
     let mut column = col().key("your-invite")
@@ -1205,6 +1227,7 @@ fn your_invite(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .radius(8.0)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State| s.toggle_invite_others())
                 .child(
                     row().gap(6.0).items_center()
@@ -1240,6 +1263,7 @@ fn your_invite(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(move |s: &mut State| s.select_invite_address(host.clone()))
                         .child(radio)
                         .child(
@@ -1399,6 +1423,7 @@ pub(crate) fn members_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .radius(8.0)
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
+                    .pressable()
                     .on_press(|s: &mut State, tx: &mut Tx| s.copy_friend_invite(tx))
                     .child(
                         row().gap(8.0).items_center()

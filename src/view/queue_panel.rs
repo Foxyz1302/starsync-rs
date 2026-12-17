@@ -19,6 +19,7 @@ use starsync_core::QueueItem;
 use crate::state::State;
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
+use crate::view::interaction::PressFeedback;
 use crate::view::session::{blank_thumb, meta_line};
 
 fn glass_card() -> El {
@@ -56,6 +57,8 @@ where
             rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
             rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
         )
+        .press(ix::PRESS)
+        .press_motion(ix::press_down(), ix::press_up())
         .cursor(rune::Cursor::Pointer)
         .center()
         .on_press(press)
@@ -100,6 +103,7 @@ fn queue_row(s: &State, item: &QueueItem, index: usize, count: usize, self_id: &
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
                 .center()
+                .pressable()
                 .on_press(move |s: &mut State| {
                     let to = (index.saturating_sub(1)) as i64;
                     s.move_queue_item(&id_up, to);
@@ -118,6 +122,7 @@ fn queue_row(s: &State, item: &QueueItem, index: usize, count: usize, self_id: &
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
                 .center()
+                .pressable()
                 .on_press(move |s: &mut State| {
                     let to = ((index + 1).min(count.saturating_sub(1))) as i64;
                     s.move_queue_item(&id_down, to);
@@ -238,6 +243,7 @@ fn suggestion(server: &str, episode: &starsync_core::JellyfinItem) -> El {
             .font(TextStyle::new(14.0, 500.0)).min_w(0.0).color(Color::WHITE)))
         .child(text(runtime).font(TextStyle::new(12.0, 400.0)).color(Color::srgba(0xFFFFFF99)))
         .child(icon_text(glyphs::PLUS, 16.0, Color::srgba(0xFFFFFFCC)))
+        .press_fill(ix::PRESS).press_motion(ix::press_down(), ix::press_up())
         .on_press(move |s: &mut State, tx: &mut Tx| {
             let Some(item) = s.continuation_choices().into_iter()
                 .find(|(sid, ep)| *sid == server && ep.id == id)
@@ -309,6 +315,8 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
                     rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
                     rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
                 )
+                .press(ix::PRESS)
+                .press_motion(ix::press_down(), ix::press_up())
                 .center()
                 .on_press(|s: &mut State| {
                     s.queue_panel_open = false;
@@ -389,6 +397,7 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
                                 .radius(8.0)
                                 .cursor(rune::Cursor::Pointer)
                                 .hover(ix::HOVER)
+                                .pressable()
                                 .on_press(|s: &mut State| {
                                     s.clear_queue_continuation();
                                 })
@@ -444,6 +453,8 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
                         rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
                         rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
                     )
+                    .press(ix::PRESS)
+                    .press_motion(ix::press_down(), ix::press_up())
                     .center()
                     .on_press(|s: &mut State| {
                         s.queue_add_typing = false;
@@ -463,6 +474,7 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
                     .radius(8.0)
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
+                    .pressable()
                     .on_press(|s: &mut State| {
                         s.queue_add_typing = true;
                         s.queue_add_note = None;

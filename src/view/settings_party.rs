@@ -10,6 +10,7 @@ use starsync_core::settings_schema::BadgeStyle;
 use crate::state::{State, host_port_valid, parse_address};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
+use crate::view::interaction::PressFeedback;
 
 use crate::view::settings::{action_button, cycle_select, muted_text, panel, setting_row, text_field};
 use crate::view::primary;
@@ -149,6 +150,7 @@ fn recent_servers(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .py(4.0)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(move |s: &mut State| s.forget_recent(i))
                 .child(icon_text(glyphs::CLOSE, 18.0, t.text_secondary)),
         );
@@ -282,6 +284,7 @@ pub(crate) fn notifications_page(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .py(4.0)
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
+                    .pressable()
                     .on_press(move |s: &mut State, _tx: &mut Tx| s.preview_sfx(kind))
                     .child(icon_text(glyphs::PLAY, 20.0, t.text)),
             )
@@ -422,6 +425,7 @@ fn jf_account_rows(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .py(6.0)
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
+                    .pressable()
                     .on_press(move |s: &mut State, _tx: &mut Tx| s.request_jf_signout(&sid))
                     .child(text("Sign out").font(type_::LABEL).color(t.text)),
             );
@@ -475,6 +479,7 @@ pub(crate) fn jf_flow_view(s: &State, t: &tok::Theme, dark: bool) -> El {
             .py(6.0)
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(|s: &mut State, _tx: &mut Tx| s.close_jf_add())
             .child(text(label.to_owned()).font(type_::LABEL).color(t.text))
     };
@@ -535,6 +540,7 @@ pub(crate) fn jf_flow_view(s: &State, t: &tok::Theme, dark: bool) -> El {
                             .py(6.0)
                             .cursor(rune::Cursor::Pointer)
                             .hover(ix::HOVER)
+                            .pressable()
                             .on_press(move |s: &mut State, tx: &mut Tx| {
                                 let code = code.clone();
                                 s.pasteboard.copy_text(tx, code, Box::new(|s: &mut State, res, tx| {
@@ -558,6 +564,7 @@ pub(crate) fn jf_flow_view(s: &State, t: &tok::Theme, dark: bool) -> El {
                             .py(6.0)
                             .cursor(rune::Cursor::Pointer)
                             .hover(ix::HOVER)
+                            .pressable()
                             .on_press(|s: &mut State, _tx: &mut Tx| s.cancel_qc())
                             .child(text("Cancel").font(type_::LABEL).color(t.text)),
                     ),
@@ -601,6 +608,7 @@ pub(crate) fn jf_flow_view(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .py(6.0)
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State, _tx: &mut Tx| s.cancel_qc())
                         .child(text("Back").font(type_::LABEL).color(t.text)),
                 );
@@ -688,6 +696,7 @@ fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.diag("file dialog request: Pick a cookies.txt or a JSON cookie export (file)");
                     let options = rune::FileDialogOptions {
@@ -969,6 +978,7 @@ fn about_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .py(6.0)
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
+                    .pressable()
                     .on_press(|s: &mut State, tx: &mut Tx| {
                         s.pasteboard.copy_text(tx, "https://github.com/Foxyz1302/starsync".to_owned(), Box::new(|s: &mut State, res, tx| {
                             let text = if res.is_ok() { "Link copied" } else { "Couldn't copy the link" };

@@ -8,6 +8,8 @@ use rune::{Color, El, TextStyle, Tx, col, el, row, text};
 use crate::state::menu::{ContextMenu, MenuKind};
 use crate::state::State;
 use crate::view::icons::{glyphs, icon_text};
+use crate::view::interaction as ix;
+use crate::view::interaction::PressFeedback;
 use crate::view::primary;
 
 const MENU_WIDTH: f32 = 280.0;
@@ -47,6 +49,7 @@ where
         .cursor(rune::Cursor::Pointer)
         .hover_fill(crate::view::interaction::MENU_HOVER)
         .press_fill(crate::view::interaction::MENU_FOCUS)
+        .press_motion(ix::press_down(), ix::press_up())
         .on_press(press)
         .child(inner)
 }
@@ -319,6 +322,7 @@ pub(crate) fn context_menu_layer(s: &State, t: &tok::Theme, dark: bool, win_w: f
                         .cursor(rune::Cursor::Pointer)
                         .hover_fill(crate::view::interaction::MENU_HOVER)
                         .press_fill(crate::view::interaction::MENU_FOCUS)
+                        .press_motion(ix::press_down(), ix::press_up())
                         .on_press(move |s: &mut State, _tx: &mut Tx| {
                             s.close_context_menu();
                             s.switch_library_account(&sid);
@@ -519,6 +523,7 @@ pub(crate) fn confirm_show_mark_layer(s: &State, t: &tok::Theme, dark: bool, win
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
                         .hover(crate::view::interaction::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State| s.confirm_show_mark_cancel())
                         .child(text("Cancel").font(type_::LABEL).color(prim)),
                 )
@@ -532,6 +537,7 @@ pub(crate) fn confirm_show_mark_layer(s: &State, t: &tok::Theme, dark: bool, win
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
                         .hover(crate::view::interaction::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State, tx: &mut Tx| s.confirm_show_mark_ok(tx.clock()))
                         .child(text(ok_label).font(type_::LABEL).color(prim)),
                 ),

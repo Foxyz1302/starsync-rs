@@ -15,6 +15,7 @@ use crate::state::settings::{self, PICTURE_EXTENSIONS};
 use crate::state::State;
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
+use crate::view::interaction::PressFeedback;
 use crate::view::party::{avatar_el, color_from_wire};
 use crate::view::primary;
 
@@ -88,9 +89,13 @@ pub(crate) fn profile_picture(
         .help(tip.to_owned())
         .focusable(true)
         .size(size, size)
+        .radius(radius)
         .cursor(Cursor::Pointer)
         .hover_group()
         .hover_motion(crate::view::ease_tween(0.32), crate::view::ease_tween(0.32))
+        .press(ix::PRESS)
+        .press_brightness(0.86)
+        .press_motion(ix::press_down(), ix::press_up())
         .on_press(|s: &mut State, _tx: &mut Tx| s.open_picture_picker())
         .child(avatar)
         .child(
@@ -239,6 +244,7 @@ fn swatch_el(key: String, wire: &str, label: String, selected: bool, t: &tok::Th
         .border(if selected { 2.0 } else { 1.0 }, if selected { t.text } else { Color::WHITE.alpha(0.16) })
         .cursor(Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(move |s: &mut State, _tx: &mut Tx| s.on_party_color_picked(&owned))
 }
 
@@ -288,6 +294,7 @@ pub(crate) fn profile_colors(
         .radius(8.0)
         .cursor(Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(|s: &mut State| s.toggle_party_color_custom())
         .child(
             row().items_center().gap(8.0)
@@ -707,6 +714,7 @@ pub(crate) fn crop_picker_card(s: &State, t: &tok::Theme, dark: bool) -> El {
         .radius(8.0)
         .cursor(Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(|s: &mut State| s.close_picture_picker())
         .child(text("Cancel".to_owned()).font(TextStyle::new(14.0, 500.0)).color(prim));
     let use_enabled = has_img;
@@ -721,6 +729,8 @@ pub(crate) fn crop_picker_card(s: &State, t: &tok::Theme, dark: bool) -> El {
         .fill(if use_enabled { prim } else { t.control_track })
         .cursor(if use_enabled { Cursor::Pointer } else { Cursor::Default })
         .hover(if use_enabled { ix::HOVER } else { Color::TRANSPARENT })
+        .press(if use_enabled { ix::PRESS } else { Color::TRANSPARENT })
+        .press_motion(ix::press_down(), ix::press_up())
         .on_press(move |s: &mut State, tx: &mut Tx| {
             if use_enabled {
                 let scale = tx.scale();
@@ -779,6 +789,7 @@ where
         .radius(8.0)
         .cursor(Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(press)
         .child(inner)
 }
