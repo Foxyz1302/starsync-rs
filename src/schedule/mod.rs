@@ -747,6 +747,7 @@ impl State {
         vals[0] = next.clamp(0.0, max);
         *cell.lock().unwrap_or_else(|e| e.into_inner()) = vals;
         tx.wake_after(Duration::from_millis(16));
+        tx.live_only();
         true
     }
 
