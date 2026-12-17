@@ -6983,6 +6983,142 @@ mod tests {
         );
     }
 
+    #[test]
+    fn link_mode_picker_and_swap_shapes_per_mode() {
+        use media::{ProbedLink, ProbedTrack};
+        use starsync_core::{ClientMsg, LinkRelay};
+        // Picker mounts in the Link tab with others present; Other
+        // ways reveals Direct/Server; picking Server selects it.
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        tap(&mut rt, "tab-library");
+        frames(&mut rt, 6);
+        tap(&mut rt, "source-link");
+        assert!(rt.find("link-mode-me").is_some(), "Through me card mounted");
+        assert!(rt.find("link-mode-direct").is_none(), "others folded away");
+        tap(&mut rt, "link-other-ways");
+        frames(&mut rt, 3);
+        assert!(rt.find("link-mode-direct").is_some(), "Everyone fetches it card");
+        assert!(rt.find("link-mode-server").is_some(), "Server fetches it card");
+        tap(&mut rt, "link-mode-direct");
+        assert_eq!(rt.state.link_relay, LinkRelay::Direct, "picker selects Direct");
+        tap(&mut rt, "link-mode-server");
+        assert_eq!(rt.state.link_relay, LinkRelay::Server, "picker selects Server");
+        assert!(rt.find("link-mode-help").is_some(), "mode help line mounted");
+
+        let probed = |rt: &mut Runtime<State>| {
+            rt.state.sync.as_mut().unwrap().opener = Box::new(media::FakeOpener::new().outcome_probed(
+                "https://example.org/clip.mkv",
+                ProbedLink {
+                    title: "clip.mkv".to_owned(),
+                    duration: None,
+                    is_live: false,
+                    thumbnail: None,
+                    tracks: vec![ProbedTrack {
+                        kind: "video".to_owned(),
+                        url: "https://example.org/clip.mkv".to_owned(),
+                        headers: vec![],
+                        chunk_size: None,
+                        size: Some(42),
+                        is_pieces: false,
+                    }],
+                },
+            ));
+        };
+        // Direct: the URL goes up as-is, no relay.
+        let mut rt = online_runtime(&rec);
+        probed(&mut rt);
+        rt.state.link_relay = LinkRelay::Direct;
+        rt.state.swap_url_text = rune::TextEdit::new("https://example.org/clip.mkv");
+        rt.state.submit_swap();
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Swap(s) if s.media.url.as_deref() == Some("https://example.org/clip.mkv") && s.media.relay.is_none()
+            )),
+            "direct swap shape: {:?}",
+            rec.sent()
+        );
+        // Server: url + relay:{fetch:true}, probed name/size.
+        let mut rt = online_runtime(&rec);
+        probed(&mut rt);
+        rt.state.link_relay = LinkRelay::Server;
+        rt.state.swap_url_text = rune::TextEdit::new("https://example.org/clip.mkv");
+        rt.state.submit_swap();
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Swap(s)
+                    if s.media.url.as_deref() == Some("https://example.org/clip.mkv")
+                        && s.media.relay.as_ref().is_some_and(|r| r.fetch && !r.live)
+                        && s.media.name == "clip.mkv"
+                        && s.media.size == 42
+            )),
+            "server-fetch swap shape: {:?}",
+            rec.sent()
+        );
+    }
+
+    #[test]
+    fn server_fetch_queue_add_refused_on_open_server() {
+        use media::{ProbedLink, ProbedTrack};
+        use starsync_core::{ClientMsg, LinkRelay};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        // Open server: no password on the dial.
+        rt.state.sync.as_mut().unwrap().conn.set_secret_for_test("");
+        assert!(!rt.state.server_has_password());
+        rt.state.sync.as_mut().unwrap().opener = Box::new(media::FakeOpener::new().outcome_probed(
+            "https://example.org/clip.mkv",
+            ProbedLink {
+                title: "clip.mkv".to_owned(),
+                duration: None,
+                is_live: false,
+                thumbnail: None,
+                tracks: vec![ProbedTrack {
+                    kind: "video".to_owned(),
+                    url: "https://example.org/clip.mkv".to_owned(),
+                    headers: vec![],
+                    chunk_size: None,
+                    size: Some(42),
+                    is_pieces: false,
+                }],
+            },
+        ));
+        let now = 100.0;
+        rt.state
+            .add_link_to_queue_mode("https://example.org/clip.mkv", false, now, LinkRelay::Server)
+            .unwrap();
+        frames(&mut rt, 4);
+        assert_eq!(
+            rt.state.queue_add_note.as_deref(),
+            Some("server fetch needs a server password"),
+            "plain-words refusal on the panel"
+        );
+        assert!(
+            !rec.sent().iter().any(|m| matches!(m, ClientMsg::Queue(_))),
+            "nothing queued to the open server: {:?}",
+            rec.sent()
+        );
+        // With a password the same add queues as Server-fetch.
+        rt.state.sync.as_mut().unwrap().conn.set_secret_for_test("pw");
+        rt.state
+            .add_link_to_queue_mode("https://example.org/clip.mkv", false, now, LinkRelay::Server)
+            .unwrap();
+        frames(&mut rt, 4);
+        assert!(rt.state.queue_add_note.is_none(), "no refusal with a password");
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Queue(q) if q.op == "add" && q.item.as_ref().is_some_and(|i| i.how == starsync_core::QueueHow::Server && i.media.url.as_deref() == Some("https://example.org/clip.mkv"))
+            )),
+            "server-fetch queue item sent: {:?}",
+            rec.sent()
+        );
+    }
+
     // -- Jellyfin link swaps + env-seeded auth ---------------------------
 
     const JF_SID: &str = "a3c3646f1fc722c7a34e0e47e5450b05";

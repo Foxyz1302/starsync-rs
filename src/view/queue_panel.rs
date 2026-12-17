@@ -288,7 +288,7 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
         for (i, item) in items.iter().enumerate() {
             list = list.child(queue_row(s, item, i, count, &self_id));
         }
-        if let Some((_, url, _)) = &s.queue_add_pending {
+        if let Some((_, url, _, _)) = &s.queue_add_pending {
             list = list.child(
                 row().key("queue-adding")
                     .w_full()

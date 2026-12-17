@@ -1413,6 +1413,7 @@ impl State {
         self.link_note = None;
         self.swap_url_text = TextEdit::new(&url);
         self.media_opened = true;
+        self.probe_from_library = true;
         self.submit_swap();
     }
 

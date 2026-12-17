@@ -91,6 +91,26 @@ pub(crate) mod glyphs {
     pub const LIST_MINUS: &str = "\u{e23d}";
     pub const CIRCLE_MINUS: &str = "\u{e083}";
     pub const SEND: &str = "\u{e155}";
+    // Parity-2 additions (subset-lucide.py PARITY2; lucide-static
+    // 0.469.0's own codepoints): link-mode cards + delivery line.
+    /// Lucide `radio-tower` (Dart `cell_tower`).
+    pub const RADIO_TOWER: &str = "\u{e408}";
+    /// Lucide `clipboard-paste` (Dart `content_paste`).
+    pub const CLIPBOARD_PASTE: &str = "\u{e3eb}";
+    /// Lucide `cloud-download` (Dart `cloud_download_outlined`).
+    pub const CLOUD_DOWNLOAD: &str = "\u{e08d}";
+    /// Lucide `unlink` (Dart `link_off_rounded`).
+    pub const UNLINK: &str = "\u{e19b}";
+    /// Lucide `hourglass` (Dart `hourglass_top_rounded`).
+    pub const HOURGLASS: &str = "\u{e295}";
+    /// Lucide `wifi-off` (Dart `wifi_off_rounded`).
+    pub const WIFI_OFF: &str = "\u{e1ae}";
+    /// Lucide `folder-git` (Dart `folder_shared_outlined` stand-in).
+    pub const FOLDER_GIT: &str = "\u{e40d}";
+    /// Lucide `star` (what's-new highlight bullet).
+    pub const STAR: &str = "\u{e179}";
+    /// Lucide `sparkles` (what's-new Added bullet).
+    pub const SPARKLES: &str = "\u{e416}";
 }
 
 /// One Lucide glyph as a text element in the bundled icon font.

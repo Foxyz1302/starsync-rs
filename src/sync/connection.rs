@@ -512,6 +512,14 @@ impl Connection {
         self.params.as_ref()
     }
 
+    /// Test seam: rewrite the dialled secret (open-server cases).
+    #[cfg(test)]
+    pub fn set_secret_for_test(&mut self, secret: &str) {
+        if let Some(params) = &mut self.params {
+            params.secret = secret.to_owned();
+        }
+    }
+
     /// Whether this install currently plays Jellyfin with its own
     /// account (the app refreshes it from its account store; Dart
     /// recomputes `caps.jellyfin` at every hello,

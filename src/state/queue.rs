@@ -342,16 +342,29 @@ impl State {
         Ok(())
     }
 
-    /// Add a link to Up next (the panel's field): a Jellyfin link to
-    /// a linked server goes up by ref at once; anything else is
+    /// Add a link to Up next (the panel's field, Dart `_picksFrom`:
+    /// links pass on "through me", alone direct): a Jellyfin link
+    /// to a linked server goes up by ref at once; anything else is
     /// probed first (async; `poll_queue_probes` finishes it).
     pub(crate) fn add_link_to_queue(&mut self, url: &str, now_s: f64) -> Result<(), String> {
-        self.add_link_to_queue_at(url, false, now_s)
+        self.add_link_to_queue_mode(url, false, now_s, starsync_core::LinkRelay::Me)
     }
 
     /// [add_link_to_queue] with Play-next placement (the handoff
-    /// card's Play next).
+    /// card's Play next; the card's mode is the picker's).
     pub(crate) fn add_link_to_queue_at(&mut self, url: &str, next: bool, now_s: f64) -> Result<(), String> {
+        let mode = self.link_relay;
+        self.add_link_to_queue_mode(url, next, now_s, mode)
+    }
+
+    /// [add_link_to_queue_at] with an explicit relay mode.
+    pub(crate) fn add_link_to_queue_mode(
+        &mut self,
+        url: &str,
+        next: bool,
+        now_s: f64,
+        mode: starsync_core::LinkRelay,
+    ) -> Result<(), String> {
         self.queue_guard()?;
         let url = url.trim();
         if url.is_empty() {
@@ -364,7 +377,7 @@ impl State {
         }
         self.queue_add_seq += 1;
         let generation = self.queue_add_seq;
-        self.queue_add_pending = Some((generation, url.to_owned(), next));
+        self.queue_add_pending = Some((generation, url.to_owned(), next, mode));
         self.queue_add_note = None;
         if let Some(side) = &mut self.sync {
             side.opener.start_probe(url, generation);
@@ -486,7 +499,7 @@ impl State {
 
     /// Land finished queue-add probes (called from poll).
     pub(crate) fn poll_queue_probes(&mut self, now_s: f64) -> bool {
-        let Some((generation, url, next)) = self.queue_add_pending.clone() else {
+        let Some((generation, url, next, mode)) = self.queue_add_pending.clone() else {
             return false;
         };
         let mut outcomes = std::mem::take(&mut self.probe_stash);
@@ -510,7 +523,7 @@ impl State {
                     self.queue_add_note = Some(text);
                 }
                 crate::media::ProbeOutcome::Probed(link) => {
-                    match self.finish_link_add(&url, &link, now_s, next) {
+                    match self.finish_link_add(&url, &link, now_s, next, mode) {
                         Ok(()) => {}
                         Err(e) => self.queue_add_note = Some(e),
                     }
@@ -526,12 +539,46 @@ impl State {
         link: &crate::media::ProbedLink,
         now_s: f64,
         next: bool,
+        mode: starsync_core::LinkRelay,
     ) -> Result<(), String> {
-        use starsync_core::QueueHow;
+        use starsync_core::{LinkRelay, QueueHow};
+        // Alone (or live) a link always goes direct (Dart
+        // queue_controller.dart:233); otherwise the picker's mode.
         let alone = self
             .sync
             .as_ref()
             .is_some_and(|side| side.coord.link_goes_direct(link.is_live));
+        let mode = if alone { LinkRelay::Direct } else { mode };
+        // Dart queue add order (:255-265): through-me relayProblem,
+        // then the server-password refusal, then the server-mode
+        // relayProblem.
+        if mode == LinkRelay::Me {
+            if link.tracks.is_empty() {
+                return Err(
+                    "cannot pass this link on: This page has no video a relay can \
+                     read. Choose 'Everyone fetches it' instead."
+                        .to_owned(),
+                );
+            }
+            if link.tracks.iter().any(|t| t.is_pieces) {
+                return Err("cannot pass this on: segmented streams cannot be relayed yet".to_owned());
+            }
+        }
+        if mode == LinkRelay::Server {
+            if !self.server_has_password() {
+                return Err("server fetch needs a server password".to_owned());
+            }
+            if link.tracks.is_empty() {
+                return Err(
+                    "cannot pass this link on: This page has no video a relay can \
+                     read. Choose 'Everyone fetches it' instead."
+                        .to_owned(),
+                );
+            }
+            if link.tracks.iter().any(|t| t.is_pieces) {
+                return Err("cannot pass this on: segmented streams cannot be relayed yet".to_owned());
+            }
+        }
         let title = if !link.title.is_empty() {
             link.title.clone()
         } else {
@@ -550,8 +597,29 @@ impl State {
             .to_owned();
         let duration = link.duration.unwrap_or(0.0);
         let now_ms = crate::sync::now_ms();
-        if alone {
-            // Alone (or live): a link everyone opens themselves.
+        if mode == LinkRelay::Server {
+            // The server downloads it once: the item carries the url
+            // (Dart queue_controller.dart:281-284); key stays empty.
+            let item = QueueItem {
+                media: Media {
+                    name: title.clone(),
+                    url: Some(url.to_owned()),
+                    ref_: Some(link_media_ref(&title)),
+                    ..Media::default()
+                },
+                how: QueueHow::Server,
+                title: clean_queue_text(&title),
+                sub: clean_queue_text(&host),
+                duration,
+                ..QueueItem::default()
+            };
+            if let Some(side) = &mut self.sync {
+                let msgs = side.coord.queue_add(item, next, "", None, now_ms);
+                self.send_msgs(msgs);
+            }
+        } else if mode == LinkRelay::Direct {
+            // Alone (or live), or Everyone fetches it: a link everyone
+            // opens themselves.
             let item = QueueItem {
                 media: Media {
                     name: title.clone(),
@@ -572,16 +640,6 @@ impl State {
         } else {
             // Through me (the panel's default): probed tracks ride
             // the local origin; the url never leaves this machine.
-            if link.tracks.is_empty() {
-                return Err(
-                    "cannot pass this link on: This page has no video a relay can \
-                     read. Choose 'Everyone fetches it' instead."
-                        .to_owned(),
-                );
-            }
-            if link.tracks.iter().any(|t| t.is_pieces) {
-                return Err("cannot pass this on: segmented streams cannot be relayed yet".to_owned());
-            }
             let size: i64 = link.tracks.iter().map(|t| t.size.unwrap_or(0) as i64).sum();
             let tracks: Vec<starsync_core::LinkTrackSource> = link
                 .tracks

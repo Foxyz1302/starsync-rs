@@ -52,11 +52,19 @@ arrow-down arrow-up shuffle arrow-up-down list-plus list-minus
 circle-minus send
 """.split()
 
+# Parity-2 (2026-12-17): link-mode cards (radio-tower = Dart
+# cell_tower), the Link field's paste button, the members card's
+# delivery line icons, and the what's-new highlight star.
+PARITY2 = """
+radio-tower clipboard-paste cloud-download unlink hourglass wifi-off
+folder-git star sparkles
+""".split()
+
 
 def main() -> None:
     src = sys.argv[1] if len(sys.argv) > 1 else "/tmp/lucide469/package/font/lucide.ttf"
     out = sys.argv[2] if len(sys.argv) > 2 else "src/assets/lucide.ttf"
-    names = OLD + NEW
+    names = OLD + NEW + PARITY2
     font = TTFont(src)
     order = set(font.getGlyphOrder())
     missing = [n for n in names if n not in order]

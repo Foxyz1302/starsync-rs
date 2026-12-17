@@ -2875,6 +2875,27 @@ fn swap_bar(s: &State, t: &tok::Theme, vw: f32) -> El {
                 .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_swap()),
         )
         .child(
+            // The link mode (Dart's picker, shared state): cycles
+            // Through me → Everyone fetches it → Server fetches it.
+            el().key("swap-link-mode")
+                .role("button")
+                .label(format!("Link way: {}", s.link_relay.handoff_way()))
+                .focusable(true)
+                .px(10.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State| {
+                    s.link_relay = match s.link_relay {
+                        starsync_core::LinkRelay::Me => starsync_core::LinkRelay::Direct,
+                        starsync_core::LinkRelay::Direct => starsync_core::LinkRelay::Server,
+                        starsync_core::LinkRelay::Server => starsync_core::LinkRelay::Me,
+                    };
+                })
+                .child(text(s.link_relay.handoff_way().to_owned()).font(type_::LABEL).color(t.text)),
+        )
+        .child(
             el().key("swap-open")
                 .role("button")
                 .label("Open")

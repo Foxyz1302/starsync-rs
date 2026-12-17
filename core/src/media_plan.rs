@@ -154,6 +154,66 @@ pub fn file_swap_decision() -> SwapDecision {
     SwapDecision::Relay
 }
 
+/// How a link goes up for the others (Dart `LinkRelay`,
+/// picked_media.dart:15; the Link page's picker,
+/// library_link.dart:333-360). `Through me` is the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinkRelay {
+    /// Everyone opens the link itself.
+    Direct,
+    /// The server downloads it once (`relay:{fetch:true}`).
+    Server,
+    /// This computer reads it and passes it on (the default).
+    #[default]
+    Me,
+}
+
+impl LinkRelay {
+    /// The picker card titles (library_link.dart:337-351).
+    pub fn label(self) -> &'static str {
+        match self {
+            LinkRelay::Me => "Through me",
+            LinkRelay::Direct => "Everyone fetches it",
+            LinkRelay::Server => "Server fetches it",
+        }
+    }
+
+    /// The picker card sub-lines (library_link.dart:337-351).
+    pub fn sub(self) -> &'static str {
+        match self {
+            LinkRelay::Me => {
+                "Your computer opens it and passes it on, so it plays for everyone whenever it plays for you."
+            }
+            LinkRelay::Direct => "Each app plays the link itself.",
+            LinkRelay::Server => "Downloaded once by the server. For links slow or blocked for some.",
+        }
+    }
+
+    /// The help line under the buttons (library_link.dart:353-360).
+    pub fn help(self) -> &'static str {
+        match self {
+            LinkRelay::Direct => {
+                "Everyone streams the link themselves. Jellyfin links are shared as the item, without your sign-in."
+            }
+            LinkRelay::Server => {
+                "The server downloads it once and streams it to everyone. It must be able to reach the link; the link is not shown to anyone."
+            }
+            LinkRelay::Me => {
+                "This computer downloads it and passes it on through the server. Keep the app open while it plays; the link is not shown to anyone."
+            }
+        }
+    }
+
+    /// The handoff card's wording (shell/handoff.dart:128-131).
+    pub fn handoff_way(self) -> &'static str {
+        match self {
+            LinkRelay::Me => "Through you",
+            LinkRelay::Direct => "Everyone fetches it",
+            LinkRelay::Server => "The server fetches it",
+        }
+    }
+}
+
 /// A link: through me when others are present, direct when alone
 /// (Dart's picker default is through-me — media_picker.dart:31 —
 /// with `alone` forcing direct: library_link.dart:518,

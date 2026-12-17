@@ -2123,6 +2123,40 @@ impl Coordinator {
         })]
     }
 
+    /// Put a link up for the server to fetch ("Server fetches it",
+    /// Dart `swapLink` server branch, session_coordinator.dart:
+    /// 1720-1733): the swap carries the URL with `relay:{fetch:true}`
+    /// — the server downloads it once with its own yt-dlp; this
+    /// member serves nothing. The caller checks the server-password
+    /// rule first (Dart `serverHasPassword`, queue_controller.dart:
+    /// 261): an open server refuses fetches.
+    pub fn swap_link_server_fetch(
+        &mut self,
+        url: &str,
+        name: &str,
+        size: i64,
+        queue_id: Option<&str>,
+    ) -> Vec<starsync_core::ClientMsg> {
+        use starsync_core::ClientMsg;
+        self.supersede_serving();
+        vec![ClientMsg::Swap(starsync_core::SwapIntent {
+            media: starsync_core::Media {
+                name: name.to_owned(),
+                size,
+                duration: 0.0,
+                url: Some(url.trim().to_owned()),
+                relay: Some(starsync_core::MediaRelay {
+                    fetch: true,
+                    ..starsync_core::MediaRelay::default()
+                }),
+                ..starsync_core::Media::default()
+            },
+            queue_id: queue_id.map(str::to_owned),
+            restore: None,
+            extra: Default::default(),
+        })]
+    }
+
     /// Put a Jellyfin item up by ref, relayed by this member (Dart
     /// `swapJellyfin` and the `swapLink` jellyfin branch,
     /// session_coordinator.dart:1647-1652,1747-1751): the swap
@@ -2623,20 +2657,10 @@ impl Coordinator {
                 Ok(self.swap_url_q(&url, Some(&item.id)))
             }
             QueueHow::Server => {
-                self.supersede_serving();
-                Ok(vec![ClientMsg::Swap(starsync_core::SwapIntent {
-                    media: starsync_core::Media {
-                        name: item.title.clone(),
-                        relay: Some(starsync_core::MediaRelay {
-                            fetch: true,
-                            ..starsync_core::MediaRelay::default()
-                        }),
-                        ..starsync_core::Media::default()
-                    },
-                    queue_id: Some(item.id.clone()),
-                    restore: None,
-                    extra: Default::default(),
-                })])
+                let Some(url) = item.media.url.clone().filter(|u| !u.is_empty()) else {
+                    return self.queue_perform_failed(item, "no link");
+                };
+                Ok(self.swap_link_server_fetch(&url, &item.media.name, item.media.size, Some(&item.id)))
             }
             QueueHow::Through | QueueHow::File => {
                 let Some(origin) = self.queue_local_origin(&item.key).cloned() else {

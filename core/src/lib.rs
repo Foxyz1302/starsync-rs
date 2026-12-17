@@ -76,8 +76,9 @@ pub use protocol::{
     valid_queue_key,
 };
 pub use media_plan::{
-    LinkTrackSource, MediaOrigin, ServerEndpoint, SwapDecision, ViewerPlanInput, ViewerSource,
-    alone_in, file_swap_decision, link_swap_decision, plan_viewer_media, relay_waits_for_source,
+    LinkTrackSource, LinkRelay, MediaOrigin, ServerEndpoint, SwapDecision, ViewerPlanInput,
+    ViewerSource, alone_in, file_swap_decision, link_swap_decision, plan_viewer_media,
+    relay_waits_for_source,
 };
 pub use relay::{
     DEFAULT_SID, RELAY_STOP_CODES, SourceFrame, SourceInfo, SourceTrackInfo, decode_binary_frame,

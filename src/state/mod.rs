@@ -440,6 +440,17 @@ pub(crate) struct State {
     /// alone, and `poll_link_probes` lands the relayed swap.
     pub(crate) probe_seq: u64,
     pub(crate) probe_url: Option<String>,
+    /// How links go up (Dart `MediaPickerController.linkRelay`,
+    /// media_picker.dart:31; default Through me). Alone forces
+    /// direct at the swap sites, as Dart does.
+    pub(crate) link_relay: starsync_core::LinkRelay,
+    /// The mode an in-flight through-mode probe was started under.
+    pub(crate) probe_mode: starsync_core::LinkRelay,
+    /// The in-flight swap probe came from the Library Link tab:
+    /// its refusal note shows there, not on the player.
+    pub(crate) probe_from_library: bool,
+    /// "Other ways" expanded on the Link tab (Dart `_otherWays`).
+    pub(crate) link_other_ways: bool,
     /// Member id whose person panel is open, if any.
     pub(crate) selected_member: Option<String>,
     /// Local scrub preview position while the seek bar is dragged.
@@ -542,7 +553,7 @@ pub(crate) struct State {
     pub(crate) queue_add_text: TextEdit,
     /// Queue add-link probe in flight (generation counter + url).
     pub(crate) queue_add_seq: u64,
-    pub(crate) queue_add_pending: Option<(u64, String, bool)>,
+    pub(crate) queue_add_pending: Option<(u64, String, bool, starsync_core::LinkRelay)>,
     /// Plain-words note from the last queue add attempt.
     pub(crate) queue_add_note: Option<String>,
     /// Probe outcomes drained by the queue-add poll that belong to
@@ -934,6 +945,10 @@ impl Default for State {
             put_up_pending: None,
             probe_seq: 0,
             probe_url: None,
+            link_relay: starsync_core::LinkRelay::Me,
+            probe_mode: starsync_core::LinkRelay::Me,
+            probe_from_library: false,
+            link_other_ways: false,
             selected_member: None,
             scrub_pos: None,
             live_scrub: None,
@@ -2829,32 +2844,41 @@ impl State {
         self.swap_url_text = TextEdit::new("");
     }
 
+    /// Whether the dialled server has a password (Dart
+    /// `serverHasPassword`, session_coordinator.dart:116): an open
+    /// server refuses server-fetch (`server_hub.dart:796-797`).
+    pub(crate) fn server_has_password(&self) -> bool {
+        self.sync
+            .as_ref()
+            .and_then(|side| side.conn.params())
+            .is_some_and(|p| !p.secret.is_empty())
+    }
+
     /// The plain link routing a non-Jellyfin (or unresolvable
-    /// Jellyfin) swap takes: through-me probe when others are
-    /// present, direct when alone.
+    /// Jellyfin) swap takes, by the picker's mode (`link_relay`):
+    /// alone always direct; with others present every mode probes
+    /// first (Dart `swapLink` probes before routing), and
+    /// `poll_link_probes` lands the mode's swap shape.
     fn fallthrough_link_swap(&mut self, url: &str) {
-        // Dart's picker default is through-me, alone forcing
-        // direct (library_link.dart:518): with others present
-        // the link is probed first and goes up relayed from
-        // there (poll_link_probes); alone it goes up direct.
-        // Live-ness is only known after the probe, which routes
-        // live links back to direct there.
-        let through_me = self
+        let alone = self
             .sync
             .as_ref()
-            .is_some_and(|side| !side.coord.link_goes_direct(false));
-        if through_me {
-            self.probe_seq += 1;
-            self.probe_url = Some(url.to_owned());
+            .is_none_or(|side| side.coord.link_goes_direct(false));
+        if alone {
             if let Some(side) = &mut self.sync {
-                side.opener.start_probe(url, self.probe_seq);
+                let msgs = side.coord.swap_url(url);
+                self.send_msgs(msgs);
+                // Send-side art: the resolved thumbnail once the
+                // opener lands it (Dart `_probeFor(link).thumbnail`).
+                self.note_pending_art(crate::state::art::ArtKind::LinkPage(url.to_owned()));
             }
-        } else if let Some(side) = &mut self.sync {
-            let msgs = side.coord.swap_url(url);
-            self.send_msgs(msgs);
-            // Send-side art: the resolved thumbnail once the
-            // opener lands it (Dart `_probeFor(link).thumbnail`).
-            self.note_pending_art(crate::state::art::ArtKind::LinkPage(url.to_owned()));
+            return;
+        }
+        self.probe_mode = self.link_relay;
+        self.probe_seq += 1;
+        self.probe_url = Some(url.to_owned());
+        if let Some(side) = &mut self.sync {
+            side.opener.start_probe(url, self.probe_seq);
         }
     }
 
@@ -4070,15 +4094,50 @@ impl State {
                     continue;
                 };
                 use crate::media::ProbeOutcome;
+                // The mode the probe was started under (Dart
+                // `swapLink`'s relay branches): live goes direct in
+                // every mode; a page this app knows it cannot relay
+                // is refused for Server too (relayProblem).
+                let mode = self.probe_mode;
                 match outcome {
                     ProbeOutcome::Failed(text) => {
-                        landed.push(Landed::Note(format!("cannot pass this on: {text}")));
+                        landed.push(Landed::Note(match mode {
+                            starsync_core::LinkRelay::Me => format!("cannot pass this on: {text}"),
+                            _ => text,
+                        }));
                     }
                     ProbeOutcome::Probed(link) => {
                         if link.is_live {
                             // A live stream is never passed on
                             // (session_coordinator.dart:1666-1672).
                             landed.push(Landed::Send(side.coord.swap_url(&url), link.thumbnail.clone()));
+                        } else if mode == starsync_core::LinkRelay::Direct {
+                            landed.push(Landed::Send(side.coord.swap_url(&url), link.thumbnail.clone()));
+                        } else if mode == starsync_core::LinkRelay::Server {
+                            if link.tracks.is_empty() {
+                                landed.push(Landed::Note(
+                                    "cannot pass this link on: This page has no video a relay can \
+                                     read. Choose 'Everyone fetches it' instead."
+                                        .to_owned(),
+                                ));
+                            } else if link.tracks.iter().any(|t| t.is_pieces) {
+                                landed.push(Landed::Note(
+                                    "cannot pass this on: segmented streams cannot be relayed yet"
+                                        .to_owned(),
+                                ));
+                            } else {
+                                let name = if !link.title.is_empty() {
+                                    link.title.clone()
+                                } else {
+                                    link_swap_name(&url)
+                                };
+                                let size: i64 =
+                                    link.tracks.iter().map(|t| t.size.unwrap_or(0) as i64).sum();
+                                landed.push(Landed::Send(
+                                    side.coord.swap_link_server_fetch(&url, &name, size, None),
+                                    link.thumbnail.clone(),
+                                ));
+                            }
                         } else if link.tracks.is_empty() {
                             landed.push(Landed::Note(
                                 "cannot pass this link on: This page has no video a relay can \
@@ -4124,6 +4183,7 @@ impl State {
         for item in landed {
             match item {
                 Landed::Send(msgs, thumb_url) => {
+                    self.probe_from_library = false;
                     self.send_msgs(msgs);
                     // Send-side art: the probe's thumbnail
                     // (Dart `_sendArt`'s web-link branch).
@@ -4133,7 +4193,12 @@ impl State {
                 }
                 Landed::Note(note) => {
                     self.diag(&format!("link probe: {note}"));
-                    self.source_note = Some(note);
+                    if self.probe_from_library {
+                        self.link_note = Some(note);
+                    } else {
+                        self.source_note = Some(note);
+                    }
+                    self.probe_from_library = false;
                 }
             }
         }

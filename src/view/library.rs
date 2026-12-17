@@ -793,6 +793,43 @@ fn card_el(
         )
 }
 
+/// One link-mode card (Dart `_ModeCard`, library_link.dart:894-955):
+/// icon + title + sub, selected with a primary border/fill.
+fn link_mode_card(s: &State, t: &tok::Theme, dark: bool, mode: starsync_core::LinkRelay, compact: bool) -> El {
+    use starsync_core::LinkRelay;
+    let prim = primary(dark);
+    let selected = s.link_relay == mode;
+    let (key, glyph) = match mode {
+        LinkRelay::Me => ("link-mode-me", glyphs::RADIO_TOWER),
+        LinkRelay::Direct => ("link-mode-direct", glyphs::USERS),
+        LinkRelay::Server => ("link-mode-server", glyphs::SERVER),
+    };
+    el().key(key)
+        .role("button")
+        .label(mode.label().to_owned())
+        .a11y_selected(selected)
+        .focusable(true)
+        .w_full()
+        .padding(if compact { 10.0 } else { 14.0 })
+        .radius(14.0)
+        .border(2.0, if selected { prim } else { Color::TRANSPARENT })
+        .fill(if selected { prim.alpha(0.10) } else { t.control_track })
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State| {
+            s.link_relay = mode;
+        })
+        .child(
+            row().w_full().gap(if compact { 10.0 } else { 14.0 })
+                .items_center()
+                .child(icon_text(glyph, if compact { 20.0 } else { 24.0 }, if selected { prim } else { t.text_secondary }))
+                .child(
+                    col().grow(1.0).gap(2.0)
+                        .child(text(mode.label().to_owned()).font(TextStyle::new(13.0, 600.0)).color(if selected { prim } else { t.text }))
+                        .child(text(mode.sub().to_owned()).w_full().wrap().max_lines(2).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
+                ),
+        )
+}
+
 fn link_body(s: &State, t: &tok::Theme, dark: bool) -> El {
     let prim = primary(dark);
     let mut body = col().key("library-link").w_full().min_h(0.0).grow(1.0).px(20.0).gap(12.0)
@@ -848,6 +885,59 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .fill(t.control_track)
                 .child(text(note.clone()).font(type_::LABEL).color(t.text)),
         );
+    }
+    // How the others get it (Dart library_link.dart:742-807): hidden
+    // when alone (the link plays direct). Through me is the main
+    // card; the other two sit behind "Other ways" (open while one is
+    // picked; closing with one picked returns to Through me).
+    let alone = s
+        .sync
+        .as_ref()
+        .is_none_or(|side| side.coord.is_alone());
+    if !alone {
+        let mut modes = col().key("link-modes").w_full().gap(6.0)
+            .child(text("How the others get it").key("link-modes-title").font(type_::LABEL).color(t.text))
+            .child(link_mode_card(s, t, dark, starsync_core::LinkRelay::Me, false));
+        let open = s.link_other_ways || s.link_relay != starsync_core::LinkRelay::Me;
+        modes = modes.child(
+            el().key("link-other-ways")
+                .role("button")
+                .label("Other ways".to_owned())
+                .focusable(true)
+                .px(8.0)
+                .py(4.0)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State| {
+                    let was_open = s.link_other_ways || s.link_relay != starsync_core::LinkRelay::Me;
+                    s.link_other_ways = !was_open;
+                    if was_open {
+                        s.link_relay = starsync_core::LinkRelay::Me;
+                    }
+                })
+                .child(
+                    row().gap(4.0).items_center()
+                        .child(text("Other ways").font(type_::LABEL).color(t.text_secondary))
+                        .child(icon_text(
+                            if open { glyphs::CHEVRON_DOWN } else { glyphs::CHEVRON_RIGHT },
+                            14.0,
+                            t.text_secondary,
+                        )),
+                ),
+        );
+        if open {
+            modes = modes
+                .child(link_mode_card(s, t, dark, starsync_core::LinkRelay::Direct, true))
+                .child(link_mode_card(s, t, dark, starsync_core::LinkRelay::Server, true));
+        }
+        modes = modes.child(
+            text(s.link_relay.help().to_owned())
+                .key("link-mode-help")
+                .w_full()
+                .wrap()
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+        body = body.child(modes);
     }
     if s.settings.recent_links.is_empty() {
         body = body.child(text("Links you open will show up here.").key("link-recents-empty").font(type_::BODY).color(t.text_secondary));
