@@ -2434,6 +2434,90 @@ mod tests {
         warm_guest_room(starsync_core::QueueHow::Through, "/race");
     }
 
+    #[test]
+    #[ignore = "uses ffmpeg, two mpv clients and a loopback Jellyfin server"]
+    fn local_late_jellyfin_guest() {
+        late_jellyfin_guest(false);
+        late_jellyfin_guest(true);
+    }
+
+    fn late_jellyfin_guest(stale_capability: bool) {
+        use crate::jellyfin::{AccountsStore, JellyfinAccount, JellyfinService};
+        let (dir, mut state, wake) = own_state("Owner");
+        let clip = dir.path().join("episode.mkv");
+        assert!(std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=440", "-t", "14", "-c:v", "mpeg4", "-c:a", "aac"])
+            .arg(&clip).status().unwrap().success());
+        let (port, stop, join) = spawn_origin(std::fs::read(clip).unwrap(), Arc::default());
+        let mut store = AccountsStore::ephemeral();
+        store.upsert(JellyfinAccount {
+            server_id: "abc123".into(), server_name: "Fixture".into(),
+            server_version: "10.11.11".into(), urls: vec![format!("http://127.0.0.1:{port}")],
+            user_id: "u".into(), user_name: "Test".into(), user_image_tag: None,
+            token: "test".into(), expired: false,
+        });
+        let linked = Arc::new(std::sync::Mutex::new(store));
+        state.jellyfin_accounts = Some(linked.clone());
+        state.jellyfin_service = Some(JellyfinService::new(wake));
+        state.no_player = false;
+        let mut owner = own_runtime(state);
+        wait_home_online(&mut owner);
+        let room_port = owner.state.your_server.port.unwrap();
+        owner.update(|s, _| {
+            let item = starsync_core::JellyfinRef {
+                item_id: "0123456789abcdef0123456789abcdef".into(),
+                server_id: "abc123".into(), title: "Episode".into(), ..Default::default()
+            };
+            let msgs = s.sync.as_mut().unwrap().coord.swap_jellyfin(&item, None);
+            s.send_msgs(msgs);
+        });
+        pump_until(&mut owner, 6000, "owner opens alone", |s| {
+            s.session.as_ref().is_some_and(|p| p.position().is_some())
+        });
+        assert!(owner.state.relay_source.is_none());
+        let (_dir, mut state, wake) = own_state("Guest");
+        state.no_player = false;
+        state.jellyfin_service = Some(JellyfinService::new(wake));
+        let mut viewer = own_runtime(state);
+        wait_home_online(&mut viewer);
+        viewer.update(|s, _| {
+            s.join_address = rune::TextEdit::new("127.0.0.1");
+            s.join_port = rune::TextEdit::new(room_port.to_string());
+            s.join_password = rune::TextEdit::new("");
+            s.join_open = true;
+            // Capability is advertised once at hello. A sign-out after
+            // dial must still request the member relay.
+            if stale_capability { s.jellyfin_accounts = Some(linked.clone()); }
+            s.connect_from_join();
+            s.jellyfin_accounts = Some(Arc::new(std::sync::Mutex::new(AccountsStore::ephemeral())));
+        });
+        pump_until(&mut viewer, 5000, "guest joins", |s| s.place == Place::Friend
+            && s.sync.as_ref().is_some_and(|side| !side.coord.is_alone()));
+        let deadline = Instant::now() + StdDuration::from_secs(8);
+        loop {
+            owner.frame(1. / 60.);
+            viewer.frame(1. / 60.);
+            let room = viewer.state.sync.as_ref().unwrap().coord.last_state().unwrap();
+            let live = room.media.as_ref().and_then(|m| m.relay.as_ref()).is_some_and(|r| r.live);
+            if live && viewer.state.session.as_ref().is_some_and(|p| p.position().is_some()) {
+                let player = viewer.state.session.as_mut().unwrap();
+                player.seek(6.);
+                player.play();
+                while !player.has_frame() || player.position().unwrap_or_default() < 6.5 {
+                    player.poll();
+                    assert!(Instant::now() < deadline && player.take_error().is_none());
+                    std::thread::sleep(StdDuration::from_millis(15));
+                }
+                break;
+            }
+            assert!(Instant::now() < deadline, "stale={stale_capability} live={live} source={:?}", owner.state.source_note);
+            std::thread::sleep(StdDuration::from_millis(15));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        join.join().unwrap();
+    }
+
     fn warm_guest_room(how: starsync_core::QueueHow, link: &str) {
         use starsync_core::QueueHow;
         use crate::jellyfin::{AccountsStore, JellyfinAccount, JellyfinService};
