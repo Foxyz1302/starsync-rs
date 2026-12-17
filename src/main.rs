@@ -749,6 +749,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
         s.drain_source_actions();
+        // Promote the old head before preparing the next guest feed.
+        s.poll_warm_guest();
         s.poll_source_events();
         tx.wake_after(Duration::from_millis(250));
         if drain_changed || !out_msgs.is_empty() {

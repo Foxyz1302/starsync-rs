@@ -96,6 +96,7 @@ pub struct ServeTrack {
 /// time from the swap's origin; this module never learns about
 /// swaps, states or files beyond the specs).
 pub struct ServeSpec {
+    pub queue_id: Option<String>,
     pub host: String,
     pub port: u16,
     pub token: String,
@@ -129,10 +130,15 @@ impl ServeSpec {
         } else {
             self.host.clone()
         };
-        format!(
+        let mut url = format!(
             "ws://{}:{}/r/{}/{}/source",
             host, self.port, DEFAULT_SID, self.token
-        )
+        );
+        if let Some(id) = &self.queue_id {
+            url.push_str("?q=");
+            url.push_str(&starsync_core::jellyfin::links::encode_query_component(id));
+        }
+        url
     }
 }
 
@@ -1029,6 +1035,7 @@ mod tests {
 
     fn file_spec(port: u16, path: &std::path::Path, name: &str) -> ServeSpec {
         ServeSpec {
+            queue_id: None,
             host: "127.0.0.1".to_owned(),
             port,
             token: "tok1".to_owned(),
@@ -1452,6 +1459,8 @@ mod tests {
         assert_eq!(spec.channel_url(), "ws://srv.example:9000/r/default/tok1/source");
         spec.host = "::1".to_owned();
         assert_eq!(spec.channel_url(), "ws://[::1]:9000/r/default/tok1/source");
+        spec.queue_id = Some("q&1".into());
+        assert_eq!(spec.channel_url(), "ws://[::1]:9000/r/default/tok1/source?q=q%261");
         assert!(stop_detail(4001).contains("not the source"));
         assert!(stop_detail(4002).contains("another media"));
         assert!(stop_detail(4003).contains("replaced"));
@@ -1531,6 +1540,7 @@ mod tests {
         let relay = fake_relay();
         let mut handle = RelaySourceHandle::new(waker());
         handle.start(ServeSpec {
+            queue_id: None,
             host: "127.0.0.1".into(),
             port: relay.port,
             token: "test".into(),
