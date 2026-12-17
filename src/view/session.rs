@@ -57,23 +57,39 @@ fn fmt_time(secs: f64) -> String {
     starsync_core::format_clock(secs)
 }
 
-/// Tab toggles chat anywhere in a server (GUIDE). Claimed in
-/// preview, before Rune's focus navigation can cycle behind it
-/// (runebooru `detail/input.rs` pattern); a focused text field keeps
-/// Tab native, and the nothing-focused case falls to `AppSpec::on_key`
-/// (same decision, no double fire: a claimed preview never reaches it).
-pub(crate) fn chat_tab_preview(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bool {
-    // Esc closes the quick-chat box even with its field focused
-    // (the preview runs before the field sees the key).
+/// Playback keys win over focused controls (Dart `AppKeys` +
+/// `session_player._globalKey`): claimed here in preview — outermost
+/// first, before default buttons, slider steps, `on_input_key`, focus
+/// navigation and text editing (pin `El::on_key_preview`) — by running
+/// the same `crate::on_key` decision the nothing-focused case reaches
+/// via `AppSpec::on_key`. A focused text field keeps every key
+/// (`tx.text_focused()`; the chat field handles Tab/Esc itself).
+/// Outside a server Space is still consumed (Dart's `DoNothingIntent`
+/// shortcut, `app_keys.dart:18`): it never presses the focused button.
+/// The full player also keeps arrows/PgUp/PgDn/Enter from the focus
+/// system even when unhandled (Dart `_playerOwns`, session_player
+/// .dart:340-349). Esc closes the quick-chat box even with its field
+/// focused (the preview runs before the field sees the key).
+pub(crate) fn playback_preview(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(key.key, Key::Escape) && s.quick_chat_open {
         s.close_quick_chat();
         return true;
     }
-    if matches!(key.key, Key::Tab) && !tx.text_focused() && s.in_session() {
-        s.toggle_chat();
+    if tx.text_focused() {
+        return false;
+    }
+    let is_space = matches!(&key.key, Key::Text(text) if text == " ");
+    if is_space && !s.in_session() {
         return true;
     }
-    false
+    if crate::on_key(s, key, tx) {
+        return true;
+    }
+    s.player_mode() == crate::state::PlayerMode::Full
+        && matches!(
+            key.key,
+            Key::Up | Key::Down | Key::Left | Key::Right | Key::PageUp | Key::PageDown | Key::Enter
+        )
 }
 
 /// `Space` key-up reaches the root handler (AppSpec has no key-up
@@ -95,9 +111,10 @@ fn glass(radius: f32) -> El {
 
 /// A Minimal button: 38 px, white icon (the play button accent-filled
 /// and round), optional count badge top-right. `press` closures get
-/// `&mut State` (+ `&mut Tx` on the louder variant below). Never
-/// takes focus in Dart; here it is focusable like the app's other
-/// buttons (keyboard traversal parity with the interim transport).
+/// `&mut State` (+ `&mut Tx` on the louder variant below). Pointer
+/// presses never focus it (Dart's player is a non-traversable
+/// `FocusTraversalGroup`, session_player.dart:485, and playback keys
+/// are claimed in preview); keyboard/AT focus still reaches it.
 #[allow(clippy::too_many_arguments)]
 fn min_button<F>(
     key: &'static str,
@@ -145,6 +162,7 @@ where
         .role("button")
         .label(a11y.to_owned())
         .focusable(true)
+        .keyboard_focus_only()
         .size(38.0, 38.0)
         .radius(if accent { 19.0 } else { 10.0 })
         .fill(fill)
@@ -2277,12 +2295,21 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         })
         // Right button on the video: the ⋯ menu (GUIDE; Dart's
         // video menu holds BRB/skip/Out — ours is the same menu).
-        .pointer_buttons([PointerButton::Secondary])
+        // Primary: the double-click-to-fullscreen detector (single
+        // presses do nothing, as in Dart). Wheel: volume steps.
+        .pointer_buttons([PointerButton::Primary, PointerButton::Secondary])
         .on_press(|s: &mut State, tx: &mut Tx| {
-            if tx.button() == PointerButton::Secondary && s.in_session() {
-                s.more_menu_open = true;
+            match tx.button() {
+                PointerButton::Secondary => {
+                    if s.in_session() {
+                        s.more_menu_open = true;
+                    }
+                }
+                PointerButton::Primary => s.video_primary_press(tx),
+                _ => {}
             }
         })
+        .on_wheel(|s: &mut State, ev: rune::WheelEvent, _tx: &mut Tx| s.video_wheel(&ev))
         .child(media);
 
     if let Some(card) = start_card(s) {

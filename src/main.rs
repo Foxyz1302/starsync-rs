@@ -604,7 +604,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 /// Shift+→ skips 1:30 (+90 s, no Shift+← binding in Dart), ↑/↓ volume,
 /// M mute, Tab chat, F fullscreen, Esc closes person panel, then
 /// fullscreen, then chat. PgUp/PgDn step chapters as mpv does.
-fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
+pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     // Any key is activity (auto sit-out, Dart `markInput`).
     s.mark_input_clock(tx.clock());
     // The screenshot selection claims every key while it is up
@@ -4034,6 +4034,115 @@ mod tests {
             rec.sent()
         );
         assert!(rt.key_up(space()));
+    }
+
+    /// Dart parity (app_keys.dart:10-19, session_player.dart:325-380):
+    /// playback keys are claimed ahead of the focused control, so a
+    /// focused button never re-presses on Space and a focused slider
+    /// never eats the arrows; Tab toggles chat with a button focused.
+    /// Typing in a field still blocks every playback key.
+    #[test]
+    fn playback_keys_win_over_focused_button_and_slider() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime_brb(&rec, false);
+        let space = || rune::KeyEvent::from(rune::Key::Text(" ".to_owned()));
+        // Clicking the mute button presses it once (and must not leave
+        // it holding Space focus): a Space tap then plays the group
+        // (paused-side tap) without un-muting.
+        tap(&mut rt, "volume-icon");
+        assert!(rt.state.muted, "button press muted");
+        rt.key(space());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.key_up(space()), "Space release reaches the gesture, not the button");
+        frames(&mut rt, 4);
+        assert!(rt.state.muted, "Space did not re-press the focused button");
+        assert!(
+            rec.sent().contains(&ClientMsg::Play),
+            "Space tap still played: {:?}",
+            rec.sent()
+        );
+        // Focus the volume slider: arrows seek, they do not step volume.
+        rt.state.position = 50.0;
+        let volume = rt.state.volume;
+        rt.update(|_s, tx| tx.focus("volume-bar", false));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent::from(rune::Key::Right));
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 60.0, "→ seeks 10 s past the focused slider");
+        assert_eq!(rt.state.volume, volume, "slider did not take the arrow");
+        // Tab with the slider focused toggles chat (no focus cycle).
+        rt.key(rune::KeyEvent::from(rune::Key::Tab));
+        rt.frame(0.0);
+        assert!(rt.state.chat_open, "Tab toggled chat past the focused slider");
+        // Typing in the chat field blocks playback keys: Space types,
+        // arrows move the caret (no seek).
+        tap(&mut rt, "chat-input");
+        rt.key(rune::KeyEvent::from(rune::Key::Text("x".to_owned())));
+        rt.frame(0.0);
+        rt.key(space());
+        rt.frame(0.0);
+        assert!(!rt.state.space.down(), "Space in a field starts no gesture");
+        assert!(
+            rt.state.chat_draft.text.contains('x'),
+            "field kept the typing: {:?}",
+            rt.state.chat_draft.text
+        );
+        rt.key(rune::KeyEvent::from(rune::Key::Right));
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 60.0, "arrows in a field do not seek");
+    }
+
+    /// Dart `DoubleClickListener` (frame.dart:228-248): two primary
+    /// presses on the picture <400 ms/<24 pt apart toggle fullscreen;
+    /// one press does nothing; presses in the bars do not count.
+    #[test]
+    fn double_click_video_toggles_fullscreen() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        let ([x, y, w, h], _) = rt.presented("video-area").expect("video area presented");
+        let press_at = |rt: &mut Runtime<State>, px: f32, py: f32| {
+            rt.pointer_down(px, py);
+            rt.pointer_up(px, py);
+            rt.frame(0.0);
+        };
+        press_at(&mut rt, x + w * 0.5, y + h * 0.5);
+        assert!(!rt.state.fullscreen, "single press on the picture does nothing");
+        press_at(&mut rt, x + w * 0.5 + 4.0, y + h * 0.5);
+        assert!(rt.state.fullscreen, "double press toggles fullscreen");
+        press_at(&mut rt, x + w * 0.5, y + h * 0.5);
+        press_at(&mut rt, x + w * 0.5, y + h * 0.5);
+        assert!(!rt.state.fullscreen, "another double press leaves fullscreen");
+        // In the bottom bar band a double press is the bars', not the
+        // picture's (the seek drag runs instead; no fullscreen).
+        press_at(&mut rt, x + w * 0.5, y + h - 10.0);
+        press_at(&mut rt, x + w * 0.5, y + h - 10.0);
+        assert!(!rt.state.fullscreen, "double press in the bottom bar does not toggle");
+    }
+
+    /// Dart `VolumeWheel` over the video (session_player.dart:514):
+    /// a wheel notch steps volume ±5; small deltas accumulate.
+    #[test]
+    fn wheel_over_video_steps_volume() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.state.volume = 80.0;
+        let ([x, y, w, _h], _) = rt.presented("video-area").expect("video area presented");
+        let (cx, cy) = (x + 60.0, y + 140.0);
+        let _ = w;
+        let wheel = |rt: &mut Runtime<State>, dy: f32| {
+            rt.wheel_event(rune::WheelEvent::new(0.0, dy).at(cx, cy));
+        };
+        wheel(&mut rt, -100.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, 85.0, "wheel up notch steps volume up 5");
+        wheel(&mut rt, 100.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, 80.0, "wheel down notch steps volume down 5");
+        wheel(&mut rt, 25.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, 80.0, "sub-notch delta accumulates");
+        wheel(&mut rt, 25.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, 75.0, "accumulated 50pt reaches the notch: one step");
     }
 
     #[test]

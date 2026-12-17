@@ -196,7 +196,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
             s.mark_input_clock(tx.clock());
         })
         .on_key_up(session::space_key_up)
-        .on_key_preview(session::chat_tab_preview)
+        .on_key_preview(session::playback_preview)
         .child(party::party_strip(s, &t, dark, compact, insets.leading, insets.trailing));
     root = root.child(body_row);
     // The pinned person card: anchored under the member's strip

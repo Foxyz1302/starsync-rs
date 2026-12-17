@@ -463,6 +463,15 @@ pub(crate) struct State {
     pub(crate) panel_folded: Vec<&'static str>,
     /// Timeline hover fraction (the hover tip), if the pointer is there.
     pub(crate) timeline_hover: Option<f32>,
+    /// Last primary press on the video picture (clock, x, y in the
+    /// video area): Dart's double-click detector (`frame.dart`:
+    /// <400 ms and <24 px apart, outside the bars) toggles fullscreen
+    /// on the second press.
+    pub(crate) video_click: Option<(f64, f32, f32)>,
+    /// Accumulated wheel delta toward the next volume step (Dart
+    /// `WheelSteps`, controls/volume.dart: a 50 px notch is one step;
+    /// small smooth-scroll deltas add up).
+    pub(crate) wheel_step_sum: f64,
     /// Seconds left of the advance countdown, refreshed in poll.
     pub(crate) countdown_secs: Option<i64>,
     /// Start-card state: media id + whether playback started on it.
@@ -885,6 +894,8 @@ impl Default for State {
             player_panel_open: false,
             panel_folded: vec!["troubleshooting"],
             timeline_hover: None,
+            video_click: None,
+            wheel_step_sum: 0.0,
             countdown_secs: None,
             start_media_id: None,
             start_started: false,
@@ -4105,6 +4116,77 @@ impl State {
 
     pub(crate) fn exit_fullscreen(&mut self) {
         self.fullscreen = false;
+    }
+
+    /// A primary press on the video picture. Dart's double-click
+    /// (`controls/frame.dart:228-248`): a second press <400 ms and
+    /// <24 pt from the first, outside the top/bottom bars while the
+    /// controls are up, toggles fullscreen; single presses do
+    /// nothing (app code defines no single-click-on-picture action).
+    pub(crate) fn video_primary_press(&mut self, tx: &rune::Tx) {
+        let Some(point) = tx.press_point() else {
+            return;
+        };
+        let (top, bottom) = if self.transport_visible {
+            (72.0, 90.0)
+        } else {
+            (0.0, 0.0)
+        };
+        if point.y < top || point.y > self.video_size.1 - bottom {
+            self.video_click = None;
+            return;
+        }
+        let now = tx.clock();
+        if let Some((at, x, y)) = self.video_click {
+            if now - at < 0.4 && (point.x - x).hypot(point.y - y) < 24.0 {
+                self.video_click = None;
+                self.toggle_fullscreen();
+                return;
+            }
+        }
+        self.video_click = Some((now, point.x, point.y));
+    }
+
+    /// Wheel over the video steps the volume (Dart `VolumeWheel`,
+    /// session_player.dart:514-518 + `WheelSteps` volume.dart:25-58:
+    /// vertical only, a ≥50 pt notch is one step, smaller deltas
+    /// accumulate same-sign). Overlays/menus claim their own wheel
+    /// first in Dart; here an open overlay's wheel never steps.
+    /// Returns whether the wheel was claimed.
+    pub(crate) fn video_wheel(&mut self, ev: &rune::WheelEvent) -> bool {
+        if self.player_mode() != PlayerMode::Full
+            || self.any_overlay_open()
+            || self.quick_chat_open
+            || self.shot.is_some()
+        {
+            return false;
+        }
+        let dy = f64::from(ev.dy);
+        if dy == 0.0 || dy.abs() <= f64::from(ev.dx).abs() {
+            return false;
+        }
+        const NOTCH: f64 = 50.0;
+        let step = if dy.abs() >= NOTCH {
+            self.wheel_step_sum = 0.0;
+            if dy < 0.0 { 1 } else { -1 }
+        } else {
+            if self.wheel_step_sum != 0.0 && self.wheel_step_sum.signum() != dy.signum() {
+                self.wheel_step_sum = 0.0;
+            }
+            self.wheel_step_sum += dy;
+            if self.wheel_step_sum.abs() < NOTCH {
+                0
+            } else {
+                let step = if self.wheel_step_sum < 0.0 { 1 } else { -1 };
+                self.wheel_step_sum = 0.0;
+                step
+            }
+        };
+        if step != 0 {
+            let next = (self.volume + f64::from(step) * 5.0).clamp(0.0, 150.0);
+            self.set_volume_to(next);
+        }
+        true
     }
 
     /// Pointer activity restarts the 3 s auto-hide clock — but
