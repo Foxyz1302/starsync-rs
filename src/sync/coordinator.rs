@@ -2750,8 +2750,9 @@ impl Coordinator {
 }
 
 /// Recording player for tests (also used by the app's runtime
-/// test and the headless snap scenes, hence debug builds too).
-#[cfg(any(test, debug_assertions))]
+/// test and the headless snap scenes, including release builds:
+/// `--scene` seeds are registered in release too, and gating this
+/// to debug broke the release compile — E0433 at the seed site).
 #[derive(Default)]
 pub struct FakePlayer {
         pub position_v: f64,
@@ -2793,7 +2794,6 @@ pub struct FakePlayer {
         pub live_hints: Vec<bool>,
     }
 
-#[cfg(any(test, debug_assertions))]
 impl PlayerSink for FakePlayer {
         fn position(&self) -> f64 {
             self.position_v
