@@ -142,6 +142,7 @@ where
     let has_label = glyph.is_some() && text_label.is_some();
     let icon_el = match (glyph, text_label) {
         (Some(g), Some(t)) => row()
+            .key(format!("{key}-icon"))
             .items_center()
             .child(icon_text(g, 22.0, fg))
             .child(el().w(6.0))
@@ -151,7 +152,7 @@ where
                     .color(fg)
                     .a11y_hidden(),
             ),
-        (Some(g), _) => icon_text(g, if accent { 26.0 } else { 22.0 }, fg),
+        (Some(g), _) => icon_text(g, if accent { 26.0 } else { 22.0 }, fg).key(format!("{key}-icon")),
         (_, Some(t)) => text(t)
             .font(TextStyle::new(20.0, 700.0))
             .color(fg)
@@ -181,12 +182,17 @@ where
         if let Some(count) = badge.filter(|n| *n > 0) {
             button = button.child(
                 el().absolute(25.0, 1.0)
+                    .key(format!("{key}-badge"))
                     .px(4.0)
+                    .py(1.0)
+                    .items_center()
+                    .justify_center()
                     .radius(999.0)
                     .fill(primary(dark))
                     .a11y_hidden()
                     .child(
                         text(count.to_string())
+                            .key(format!("{key}-badge-text"))
                             .font(TextStyle::new(9.0, 700.0))
                             .color(WHITE),
                     ),
@@ -1401,7 +1407,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             band = band.child(
                 el().absolute(12.0, 9.0)
                     .a11y_hidden()
-                    .child(text(fmt_time(shown)).font(TextStyle::new(15.0, 500.0)).color(WHITE)),
+                    .child(text(fmt_time(shown)).key("seek-elapsed").font(TextStyle::new(15.0, 500.0)).color(WHITE)),
             );
             let right = if s.settings.time_remaining {
                 format!("-{}", fmt_time((duration - shown).max(0.0)))
@@ -1410,7 +1416,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             };
             band = band.child(
                 row().absolute(0.0, 9.0).w_full().pr(12.0).justify_end().a11y_hidden()
-                    .child(text(right).font(TextStyle::new(15.0, 500.0)).color(WHITE)),
+                    .child(text(right).key("seek-total").font(TextStyle::new(15.0, 500.0)).color(WHITE)),
             );
         }
         // The cache label by the position while under a minute ahead

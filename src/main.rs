@@ -4774,6 +4774,45 @@ mod tests {
             let got = cy(&rt, key);
             assert!((got - play).abs() <= 0.6, "{key} cy {got} vs play-toggle cy {play}");
         }
+        // Parity-1 (owner crop): the GLYPH boxes themselves share
+        // the centre line — play/volume icons inside their buttons,
+        // the volume thumb inside its bar, and the band time labels
+        // centred in the 36pt band (the 9b box-centring), all ≤0.5pt.
+        for (key, anchor) in [
+            ("play-toggle-icon", "play-toggle"),
+            ("volume-icon-icon", "volume-icon"),
+            ("volume-bar-thumb", "volume-bar"),
+            ("seek-elapsed", "seek-bar"),
+            ("seek-total", "seek-bar"),
+        ] {
+            let got = cy(&rt, key);
+            let want = cy(&rt, anchor);
+            assert!((got - want).abs() <= 0.5, "{key} cy {got} vs {anchor} cy {want}");
+        }
+        // Every mounted Minimal capsule child shares the play cy.
+        for key in [
+            "control-subtitles",
+            "control-audio",
+            "control-settings",
+            "chat-toggle",
+            "fullscreen-toggle",
+            "control-subtitles-icon",
+            "control-settings-icon",
+        ] {
+            if rt.find(key).is_some() {
+                let got = cy(&rt, key);
+                assert!((got - play).abs() <= 0.5, "{key} cy {got} vs play-toggle cy {play}");
+            }
+        }
+        // A count badge's text centres in the badge (when shown).
+        for key in ["control-subtitles-badge", "control-audio-badge", "chat-toggle-badge"] {
+            if rt.find(key).is_some() {
+                let text_key = format!("{key}-text");
+                let got = cy(&rt, &text_key);
+                let want = cy(&rt, key);
+                assert!((got - want).abs() <= 0.5, "{text_key} cy {got} vs {key} cy {want}");
+            }
+        }
         // Mini: shrink, then the time label centres on the play button.
         let mut rt = online_runtime(&RecordingLink::default());
         rt.update(|s, _tx| s.collapse_player());
@@ -4782,6 +4821,12 @@ mod tests {
         let play = cy(&rt, "mini-play");
         let time = cy(&rt, "mini-time");
         assert!((time - play).abs() <= 0.6, "mini-time cy {time} vs mini-play cy {play}");
+        // The mini play GLYPH centres in its button (the crop defect:
+        // mini_button had no .center()).
+        let glyph = cy(&rt, "mini-play-icon");
+        assert!((glyph - play).abs() <= 0.5, "mini-play-icon cy {glyph} vs mini-play cy {play}");
+        let time = cy(&rt, "mini-time");
+        assert!((time - play).abs() <= 0.5, "mini-time cy {time} vs mini-play cy {play}");
     }
 
     /// Strip buttons icon-for-icon vs Dart party_strip.dart: chat is

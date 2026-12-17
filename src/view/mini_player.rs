@@ -16,6 +16,9 @@ use crate::view::{argb, primary};
 
 fn mini_button(key: &'static str, glyph: &'static str, label: &str, accent: bool, dark: bool, press: fn(&mut State, &mut Tx)) -> El {
     let fg = if accent { Color::WHITE } else { Color::WHITE };
+    // .center(): the glyph box centres in the 38pt button (parity-1
+    // owner crop: the mini play glyph sat top-pinned — this button
+    // never had the .center() its full-player twin has).
     el().key(key)
         .role("button")
         .label(label.to_owned())
@@ -25,8 +28,9 @@ fn mini_button(key: &'static str, glyph: &'static str, label: &str, accent: bool
         .fill(if accent { primary(dark) } else { Color::TRANSPARENT })
         .cursor(rune::Cursor::Pointer)
         .scale(0.8)
+        .center()
         .on_press(press)
-        .child(icon_text(glyph, if accent { 26.0 } else { 22.0 }, fg))
+        .child(icon_text(glyph, if accent { 26.0 } else { 22.0 }, fg).key(format!("{key}-icon")))
 }
 
 /// The mini player over a body of `body_w`×`body_h` (the tab area,
@@ -139,8 +143,15 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
                 |s: &mut State, _tx: &mut Tx| s.toggle_play_group(),
             ))
             .child(
+                // Box-centred on the play button's centre line: the
+                // text box spans the 38pt button height with its line
+                // centred inside (align_y is text-line alignment at
+                // the pin), so glyphs ride the button's cy, not the
+                // row's packing.
                 text(time_label)
                     .key("mini-time")
+                    .h(38.0)
+                    .align_y(rune::Align::Center)
                     .font(TextStyle::new(12.0, 400.0))
                     .color(Color::WHITE.alpha(0.7)),
             ),
