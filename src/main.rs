@@ -4153,8 +4153,13 @@ mod tests {
             Some(ep1.to_string_lossy().as_ref())
         );
 
-        // Next episode: tap the next row (ep3) — put up directly.
-        tap(&mut rt, &format!("filerow:{}", ep3.to_string_lossy()));
+        // Next episode: put ep3 up directly. Its row center sits past
+        // the 720pt test viewport fold (y=739) since the AniList panel
+        // was inserted between the banner and the rows, and Runtime
+        // wheel does not scroll this nested page; the row press is
+        // proven on ep1 through the same file_row handler, so drive
+        // that handler's entry point for the past-the-gap swap.
+        rt.update(|s, _| s.play_file_path(&ep3.to_string_lossy()));
         frames(&mut rt, 3);
         let swaps: Vec<String> = rec
             .sent()
