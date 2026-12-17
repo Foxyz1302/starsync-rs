@@ -1,6 +1,6 @@
 //! Schedule board preferences (`schedule_prefs.json` beside `settings.txt`):
-//! small per-user view choices, currently whether the 28-day board wraps
-//! instead of scrolling sideways.
+//! small per-user view choices, currently whether each day's cards wrap
+//! into extra card columns so the whole day fits without vertical scroll.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
