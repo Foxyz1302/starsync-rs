@@ -3542,27 +3542,35 @@ fn poster_image_el(s: &State, t: &tok::Theme, file: Option<&LocalEpisode>, w: f3
 /// thumb delay and cancel (Dart ThumbBuilder's visibility), plus the
 /// card's on-screen tag for lazy auto matching when given.
 fn observe_thumb_tag(el: El, path: &str, card_tag: Option<String>) -> El {
-    let shown_path = path.to_owned();
-    let hidden_path = path.to_owned();
-    let shown_tag = card_tag.clone();
-    let hidden_tag = card_tag;
+    let observed = path.to_owned();
+    let tag = card_tag.clone();
+    let unmounted = path.to_owned();
     el.on_intersection(
         rune::IntersectionSpec::default(),
         move |s: &mut State, entry: rune::IntersectionEntry, _tx: &mut Tx| {
             if entry.is_intersecting && entry.intersection_ratio > 0.0 {
                 let pos = entry.target_rect[1] * 10000.0 + entry.target_rect[0];
-                s.thumb_shown(&shown_path, s.ui_clock, pos);
-                if let Some(tag) = &shown_tag {
+                s.thumb_shown(&observed, s.ui_clock, pos);
+                if let Some(tag) = &tag {
                     s.files_visible_cards.insert(tag.clone());
                 }
             } else {
-                s.thumb_hidden(&hidden_path);
-                if let Some(tag) = &hidden_tag {
+                s.thumb_hidden(&observed);
+                if let Some(tag) = &tag {
                     s.files_visible_cards.remove(tag);
                 }
             }
         },
-    )
+    ).on_unmount(move |s: &mut State, _: &mut Tx| {
+        // A large scroll jump can remove a row before the intersection
+        // observer reports its exit. Release cache pins in that case.
+        if s.thumb_visible.contains(&unmounted) {
+            s.thumb_hidden(&unmounted);
+        }
+        if let Some(tag) = &card_tag {
+            s.files_visible_cards.remove(tag);
+        }
+    })
 }
 
 fn observe_thumb(el: El, path: &str) -> El {

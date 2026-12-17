@@ -4592,12 +4592,20 @@ mod tests {
             let height = key_rect(&rt, content)[3];
             assert!(height > 10000.0);
             key_rect(&rt, first);
+            let initial = rt.state.thumb_visible.clone();
+            if local {
+                assert!(!initial.is_empty());
+            }
             for delta in [-2500.0, 2500.0] {
                 rt.wheel(600.0, 410.0, delta);
                 frames(&mut rt, 10);
                 let y = rt.scroll_offset_f64(viewport).unwrap().1;
                 assert_eq!(y > 1000.0, delta < 0.0, "{viewport} offset {y}");
                 assert_eq!(element_rect(&rt, first).is_some(), delta > 0.0, "{viewport}");
+                if local {
+                    assert!(!rt.state.thumb_visible.is_empty());
+                    assert_eq!(initial.is_disjoint(&rt.state.thumb_visible), delta < 0.0);
+                }
                 let rows: Vec<_> = rt.elements().into_iter()
                     .filter(|e| e.key.as_ref().is_some_and(|k| k.starts_with(prefix))).collect();
                 assert!((1..10).contains(&rows.len()));
