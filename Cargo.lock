@@ -2824,6 +2824,7 @@ dependencies = [
  "mpv-session",
  "rune",
  "rune-notify",
+ "serde",
  "serde_json",
  "sha1",
  "sha2",

@@ -2198,6 +2198,9 @@ fn files_library_content(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibra
         return body;
     }
 
+    if !lib.shows.is_empty() || !lib.movies.is_empty() {
+        body = body.child(super::identification::batch(s, t, dark));
+    }
     // Shows (poster grid ~170 px cards).
     if !lib.shows.is_empty() {
         body = body.child(section_header(t, "Shows", Some(lib.shows.len()), "files-section-shows"));
@@ -2262,15 +2265,15 @@ fn poster_grid(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, inner_
     grid
 }
 
-fn poster_image_el(s: &State, t: &tok::Theme, frame_path: Option<&str>, w: f32, h: f32) -> El {
+fn poster_image_el(s: &State, t: &tok::Theme, file: Option<&LocalEpisode>, w: f32, h: f32) -> El {
     let mut poster = el()
         .w(w)
         .h(h)
         .radius(12.0)
         .clip_rounded(12.0)
         .fill(t.control_track);
-    if let Some(path) = frame_path {
-        if let Some(image) = s.thumb_image(path) {
+    if let Some(e) = file {
+        if let Some(image) = super::identification::image(s, e, false).or_else(|| s.thumb_image(e.path())) {
             poster = poster.child(
                 el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden(),
             );
@@ -2299,9 +2302,9 @@ fn show_card(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, show: &L
         .now_playing_file
         .as_ref()
         .is_some_and(|p| show.files().iter().any(|e| e.path() == p));
-    let frame_path = show.episodes().first().map(|e| e.path().to_owned());
+    let first = show.seasons.first().and_then(|season| season.episodes.first());
     let poster_h = card_w * 1.5;
-    let mut poster = poster_image_el(s, t, frame_path.as_deref(), card_w, poster_h);
+    let mut poster = poster_image_el(s, t, first, card_w, poster_h);
     if playing {
         poster = poster.border(2.0, prim);
     }
@@ -2318,7 +2321,7 @@ fn show_card(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, show: &L
         .child(poster)
         .child(
             col().w_full().gap(1.0).pt(6.0)
-                .child(text(show.title.clone()).key(format!("showcard-title-{}", show.key))
+                .child(text(first.and_then(|e| super::identification::matched(s, e)).map_or_else(|| show.title.clone(), |m| m.entry.title.clone())).key(format!("showcard-title-{}", show.key))
                     .font(TextStyle::new(13.0, 600.0))
                     .color(if playing { prim } else { t.text }))
                 .child(text(subtitle).key(format!("showcard-sub-{}", show.key))
@@ -2341,7 +2344,7 @@ fn movie_card(s: &State, t: &tok::Theme, dark: bool, movie: &LocalEpisode, card_
     sub_parts.push(format_size(movie.file.size));
     let subtitle = sub_parts.join(" · ");
     let poster_h = card_w * 1.5;
-    let mut poster = poster_image_el(s, t, Some(movie.path()), card_w, poster_h);
+    let mut poster = poster_image_el(s, t, Some(movie), card_w, poster_h);
     if playing {
         poster = poster.border(2.0, prim);
     }
@@ -2480,9 +2483,18 @@ fn files_show_page(
         body = body.child(files_chips(s, t, dark));
     }
 
-    // Header banner: frame image, overlay, title/meta/prompt/button.
+    // Season chips.
+    let chosen: Option<i32> = match s.files_season_pick {
+        Some(pick) => pick,
+        None => next
+            .as_ref()
+            .map(|n| n.episode.season)
+            .unwrap_or_else(|| show.seasons.first().and_then(|x| x.number)),
+    };
+    let first = show.season(chosen).or_else(|| show.seasons.first()).and_then(|season| season.episodes.first());
+    let matched = first.and_then(|e| super::identification::matched(s, e));
+    // Header banner: use a frame until artwork is decoded.
     let banner_h = (inner_w * 0.28).clamp(220.0, 340.0);
-    let frame_path = show.episodes().first().map(|e| e.path().to_owned());
     let mut meta_parts: Vec<String> = Vec::new();
     if show.seasons.len() > 1 {
         meta_parts.push(format!("{} seasons", show.seasons.len()));
@@ -2523,7 +2535,7 @@ fn files_show_page(
     };
 
     let mut header_texts = col().grow(1.0).min_w(0.0).gap(2.0)
-        .child(text(show.title.clone()).key("show-title").font(TextStyle::new(24.0, 600.0)).color(t.text))
+        .child(text(matched.map_or_else(|| show.title.clone(), |m| m.entry.title.clone())).key("show-title").font(TextStyle::new(24.0, 600.0)).color(t.text))
         .child(text(meta_line).key("show-meta").font(type_::BODY).color(t.text_secondary));
     if let Some(n) = &next {
         if let Some(gap) = &n.skipped {
@@ -2568,8 +2580,8 @@ fn files_show_page(
         .radius(12.0)
         .clip_rounded(12.0)
         .fill(t.control_track);
-    if let Some(fp) = &frame_path {
-        if let Some(image) = s.thumb_image(fp) {
+    if let Some(e) = first {
+        if let Some(image) = super::identification::image(s, e, true).or_else(|| s.thumb_image(e.path())) {
             banner = banner.child(
                 el().absolute(0.0, 0.0).w_full().h_full()
                     .pixels_fit(image.pixels(), SurfaceFit::Fill)
@@ -2584,15 +2596,10 @@ fn files_show_page(
                 .child(row().w_full().items_start().child(header_texts)),
         );
     body = body.child(banner);
+    if let Some(e) = first {
+        body = body.child(super::identification::panel(s, t, dark, e));
+    }
 
-    // Season chips.
-    let chosen: Option<i32> = match s.files_season_pick {
-        Some(pick) => pick,
-        None => next
-            .as_ref()
-            .map(|n| n.episode.season)
-            .unwrap_or_else(|| show.seasons.first().and_then(|x| x.number)),
-    };
     if show.seasons.len() > 1 {
         let mut chips = row().key("show-seasons").w_full().gap(8.0).pt(14.0);
         for season in &show.seasons {
@@ -2636,7 +2643,15 @@ fn files_show_page(
                 expect = n + 1;
             }
             // Dart with an L2 match: "12. Name"; without: "Episode 12".
-            let title = format!("Episode {n}");
+            let title = if let Some(m) = matched {
+                let number = n.saturating_add(m.offset);
+                match m.entry.titles.get(&number) {
+                    Some(name) => format!("{number}. {name}"),
+                    None => format!("Episode {number}"),
+                }
+            } else {
+                format!("Episode {n}")
+            };
             rows = rows.child(file_row(s, t, dark, e, &title, e.name(), true, None));
         }
         if let Some(gap) = season.gaps.iter().find(|g| g.first >= expect) {

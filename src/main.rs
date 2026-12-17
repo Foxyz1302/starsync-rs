@@ -177,6 +177,7 @@ fn setup(s: &mut State, waker: Waker) {
     // `cfg(test)` builds never open a device — sfx.rs).
     s.audio_flag = audio;
     s.settings = state::ConnectSettings::load_default();
+    s.identification.load(s.settings.dir());
     // What's new (Dart `WhatsNew`): a fresh install records the
     // version silently; a different seen version opens the card
     // once on this first start.
@@ -1803,6 +1804,10 @@ fn main() {
             ("out-card", scene_out_card),
             ("player-panel", scene_player_panel),
             ("offer", scene_offer),
+            ("anilist-demo", |s| {
+                scene_files_demo(s);
+                s.open_files_show("showa");
+            }),
             ("files-demo", scene_files_demo),
             ("minimal-demo", scene_minimal_demo),
             ("minimal-menu", scene_minimal_menu),
@@ -3874,6 +3879,31 @@ mod tests {
             rt.frame(1.0 / 60.0);
         }
         rt
+    }
+
+    #[test]
+    fn anilist_show_can_be_corrected_and_reset() {
+        let (root, fake) = files_fixture();
+        let mut rt = files_runtime(&root, fake);
+        assert!(!rt.state.identification.busy());
+        tap(&mut rt, "showcard:showa");
+        tap(&mut rt, "anilist-edit");
+        assert_eq!(rt.state.identification.query.text, "ShowA");
+        rt.update(|s, _| {
+            let entry = files::anilist::Entry::parse(&serde_json::json!({
+                "id":42, "format":"TV", "title":{"english":"Another title"}
+            })).unwrap();
+            s.identification.results.push(entry);
+        });
+        frames(&mut rt, 2);
+        tap(&mut rt, "anilist-pick-42");
+        tap(&mut rt, "offset-1");
+        let m = rt.state.identification.matches.values().next().unwrap();
+        assert_eq!((m.entry.id, m.offset), (42, 1));
+        tap(&mut rt, "anilist-edit");
+        tap(&mut rt, "anilist-clear");
+        assert!(rt.state.identification.matches.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1,0 +1,431 @@
+//! Device-owned AniList identities for Files. The query contains only a
+//! title. Paths, release groups, playback history and offsets stay local.
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use starsync_core::library::{
+    LocalEpisode, LocalKind, MatchCandidate, match_key, movie_match_key, normalize_series,
+    score_match, season_marker,
+};
+use std::{collections::BTreeMap, io::Read, path::Path, time::Duration};
+
+pub const ENDPOINT: &str = "https://graphql.anilist.co";
+const SEARCH: &str = r#"query($q:String!){Page(perPage:12){media(type:ANIME,search:$q,isAdult:false){
+ id format episodes seasonYear title{romaji english native} synonyms
+ coverImage{large} bannerImage streamingEpisodes{title}
+}}}"#;
+
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub key: String,
+    pub title: String,
+    season: Option<i32>,
+    name: Option<String>,
+    year: Option<i32>,
+    pub movie: bool,
+}
+impl Target {
+    pub fn for_file(e: &LocalEpisode) -> Option<Self> {
+        let movie = e.kind == LocalKind::Movie;
+        if !movie && e.kind != LocalKind::Episode {
+            return None;
+        }
+        let title = if movie && !e.parsed.series.is_empty() {
+            &e.parsed.series
+        } else {
+            &e.title
+        };
+        let normalized = normalize_series(title);
+        if normalized.is_empty() {
+            return None;
+        }
+        let key = if movie {
+            format!(
+                "{}|{:?}",
+                movie_match_key(&normalized, e.movie_number),
+                e.parsed.year
+            )
+        } else {
+            match_key(&e.show_key, e.season, e.season_name.as_deref())
+        };
+        Some(Self {
+            key: key.to_string(),
+            title: title.clone(),
+            season: e.season,
+            name: e.season_name.clone(),
+            year: e.parsed.year,
+            movie,
+        })
+    }
+    fn names(&self) -> Vec<String> {
+        let base = normalize_series(&self.title);
+        if let Some(name) = &self.name {
+            return vec![normalize_series(&format!("{base} {name}"))];
+        }
+        match self.season.filter(|n| *n > 1) {
+            Some(n) => {
+                let suffix = match n % 100 {
+                    11..=13 => "th",
+                    _ => match n % 10 {
+                        1 => "st",
+                        2 => "nd",
+                        3 => "rd",
+                        _ => "th",
+                    },
+                };
+                vec![
+                    format!("{base} season {n}"),
+                    format!("{base} {n}{suffix} season"),
+                    format!("{base} s{n}"),
+                    format!("{base} {n}"),
+                ]
+            }
+            None => vec![base],
+        }
+    }
+    pub fn query(&self) -> String {
+        if self.name.is_some() || self.season.is_some_and(|n| n > 1) {
+            self.names()[0].clone()
+        } else {
+            self.title.clone()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: u64,
+    pub title: String,
+    pub format: String,
+    pub year: Option<i32>,
+    pub episodes: Option<u32>,
+    pub cover: Option<String>,
+    pub banner: Option<String>,
+    pub titles: BTreeMap<i32, String>,
+    #[serde(skip)]
+    names: Vec<String>,
+}
+pub fn safe_art(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str() == Some("s4.anilist.co")
+            && u.port().is_none()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.path().starts_with("/file/")
+    })
+}
+impl Entry {
+    pub fn parse(m: &Value) -> Option<Self> {
+        let id = m["id"].as_u64().filter(|id| *id > 0)?;
+        let format = m["format"].as_str()?.to_owned();
+        if !matches!(
+            format.as_str(),
+            "TV" | "TV_SHORT" | "ONA" | "MOVIE" | "OVA" | "SPECIAL"
+        ) {
+            return None;
+        }
+        let names: Vec<_> = ["english", "romaji", "native"]
+            .into_iter()
+            .filter_map(|k| m["title"][k].as_str())
+            .chain(
+                m["synonyms"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            )
+            .filter(|n| !n.trim().is_empty())
+            .take(40)
+            .map(str::to_owned)
+            .collect();
+        let title = names.first()?.clone();
+        let art = |v: &Value| v.as_str().filter(|u| safe_art(u)).map(str::to_owned);
+        let titles = m["streamingEpisodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| {
+                let (n, t) = v["title"]
+                    .as_str()?
+                    .strip_prefix("Episode ")?
+                    .split_once(" - ")?;
+                Some((n.parse().ok()?, t.trim().to_owned()))
+            })
+            .take(1000)
+            .collect();
+        Some(Self {
+            id,
+            title,
+            format,
+            year: m["seasonYear"].as_i64().and_then(|v| v.try_into().ok()),
+            episodes: m["episodes"].as_u64().and_then(|v| v.try_into().ok()),
+            cover: art(&m["coverImage"]["large"]),
+            banner: art(&m["bannerImage"]),
+            titles,
+            names,
+        })
+    }
+    pub fn label(&self) -> String {
+        let mut parts = vec![self.title.clone(), self.format.clone()];
+        if let Some(year) = self.year {
+            parts.push(year.to_string())
+        }
+        if let Some(n) = self.episodes {
+            parts.push(format!("{n} ep"))
+        }
+        parts.push(format!("#{}", self.id));
+        parts.join(" · ")
+    }
+}
+/// Use the port's title and season hints for ordering. Only a unique
+/// exact alias with compatible type and year is safe to apply unattended.
+pub fn rank(target: &Target, mut entries: Vec<Entry>) -> (Vec<Entry>, Option<usize>) {
+    let names = target.names();
+    let mut ranked = entries
+        .drain(..)
+        .enumerate()
+        .map(|(rank, entry)| {
+            let candidate = MatchCandidate {
+                names: entry.names.clone(),
+                is_movie: entry.format == "MOVIE",
+                is_series: matches!(entry.format.as_str(), "TV" | "TV_SHORT" | "ONA"),
+            };
+            let year = target.year.is_none() || target.year == entry.year;
+            let compatible = if target.movie {
+                candidate.is_movie
+            } else {
+                candidate.is_series
+                    && season_marker(&candidate.names)
+                        .is_none_or(|n| n == target.season.unwrap_or(1))
+            };
+            let exact = year
+                && compatible
+                && candidate
+                    .names
+                    .iter()
+                    .any(|n| names.contains(&normalize_series(n)));
+            let score = score_match(
+                &candidate,
+                &target.title,
+                target.season,
+                target.name.as_deref(),
+                target.movie,
+                rank,
+            );
+            (exact, score + if year { 0.15 } else { 0. }, entry)
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
+    let mut exact = ranked.iter().enumerate().filter(|(_, e)| e.0);
+    let best = exact
+        .next()
+        .map(|(i, _)| i)
+        .filter(|_| exact.next().is_none());
+    (ranked.into_iter().map(|(_, _, e)| e).collect(), best)
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .max_redirects(0)
+        .user_agent("Starsync-RS/0.1")
+        .build()
+        .new_agent()
+}
+pub fn search(endpoint: &str, query: &str) -> Result<Vec<Entry>, &'static str> {
+    let payload = json!({"query":SEARCH,"variables":{"q":query}}).to_string();
+    let mut response = agent()
+        .post(endpoint)
+        .header("Content-Type", "application/json")
+        .send(payload.as_str())
+        .map_err(|e| match e {
+            ureq::Error::StatusCode(429) => "AniList rate limit reached. Try again later.",
+            _ => "AniList unavailable. Existing matches are unchanged.",
+        })?;
+    let data: Value = serde_json::from_reader(response.body_mut().as_reader().take(2 << 20))
+        .map_err(|_| "Invalid AniList response")?;
+    let rows = data
+        .pointer("/data/Page/media")
+        .and_then(Value::as_array)
+        .ok_or("No search results returned")?;
+    Ok(rows.iter().filter_map(Entry::parse).take(12).collect())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Match {
+    pub entry: Entry,
+    pub offset: i32,
+}
+pub type Matches = BTreeMap<String, Match>;
+pub fn load(file: &Path) -> Matches {
+    std::fs::File::open(file)
+        .ok()
+        .and_then(|f| serde_json::from_reader(f.take(8 << 20)).ok())
+        .unwrap_or_default()
+}
+pub fn save(file: &Path, data: &Matches) -> std::io::Result<()> {
+    let dir = file.parent().unwrap();
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(tmp.as_file_mut(), data)?;
+    if tmp.as_file().metadata()?.len() > 8 << 20 {
+        return Err(std::io::Error::other("match store full"));
+    }
+    tmp.persist(file)?;
+    Ok(())
+}
+
+/// Public CDN only. The disk key incorporates the URL so a changed cover
+/// cannot reuse old bytes. A cache miss never replaces a local thumbnail.
+pub fn artwork(url: &str, dir: &Path) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    if !safe_art(url) {
+        return None;
+    }
+    let path = dir.join(format!("{:x}", Sha256::digest(url.as_bytes())));
+    let read = |r: &mut dyn Read| {
+        let mut bytes = vec![];
+        r.take((4 << 20) + 1).read_to_end(&mut bytes).ok()?;
+        (!bytes.is_empty() && bytes.len() <= 4 << 20).then_some(bytes)
+    };
+    if let Ok(mut f) = std::fs::File::open(&path) {
+        return read(&mut f);
+    }
+    let mut response = agent().get(url).call().ok()?;
+    let bytes = read(&mut response.body_mut().as_reader())?;
+    if std::fs::create_dir_all(dir).is_ok() {
+        if let Ok(mut f) = tempfile::NamedTempFile::new_in(dir) {
+            use std::io::Write;
+            if f.write_all(&bytes).is_ok() {
+                let _ = f.persist(path);
+            }
+        }
+    }
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn show() -> Target {
+        Target {
+            key: "blue|2|".into(),
+            title: "Blue".into(),
+            season: Some(2),
+            name: None,
+            year: None,
+            movie: false,
+        }
+    }
+    fn entry(id: u64, alias: &str, format: &str) -> Entry {
+        Entry::parse(&json!({"id":id,"format":format,"title":{"english":"Sky"},"synonyms":[alias],
+       "seasonYear":2023,"streamingEpisodes":[{"title":"Episode 3 - Moonrise"}],
+       "coverImage":{"large":"https://s4.anilist.co/file/cover.png"},"bannerImage":"https://example.org/file/x"})).unwrap()
+    }
+    #[test]
+    fn exact_alias_has_to_be_unique_and_fit_season_and_type() {
+        let row = entry(2, "Blue 2nd Season", "TV");
+        let (hits, index) = rank(
+            &show(),
+            vec![
+                entry(1, "Blue", "TV"),
+                entry(3, "Blue 2nd Season", "MOVIE"),
+                row.clone(),
+            ],
+        );
+        assert_eq!(hits[index.unwrap()].id, 2);
+        assert_eq!(
+            rank(&show(), vec![row, entry(4, "Blue Season 2", "ONA")]).1,
+            None
+        );
+        assert_eq!(rank(&show(), vec![entry(1, "Blue", "TV")]).1, None);
+        let film = Target {
+            movie: true,
+            season: None,
+            year: Some(2023),
+            ..show()
+        };
+        assert_eq!(rank(&film, vec![entry(2, "Blue", "MOVIE")]).1, Some(0));
+        assert_eq!(
+            rank(
+                &Target {
+                    year: Some(2001),
+                    ..film
+                },
+                vec![entry(2, "Blue", "MOVIE")]
+            )
+            .1,
+            None
+        );
+    }
+    #[test]
+    fn persisted_identity_offset_and_episode_title_survive_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("matches");
+        let mut data = Matches::new();
+        data.insert(
+            show().key,
+            Match {
+                entry: entry(2, "Blue", "TV"),
+                offset: 2,
+            },
+        );
+        save(&path, &data).unwrap();
+        let m = load(&path).remove(&show().key).unwrap();
+        assert_eq!(m.entry.titles[&(1 + m.offset)], "Moonrise");
+        assert!(m.entry.cover.is_some() && m.entry.banner.is_none());
+        assert!(!safe_art("https://s4.anilist.co.attacker.test/file/x"));
+        assert!(!safe_art("http://s4.anilist.co/file/x"));
+    }
+    #[test]
+    fn lookup_sends_parsed_title_only() {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut input = BufReader::new(&stream);
+            let mut size = 0;
+            for line in input.by_ref().lines() {
+                let line = line.unwrap().to_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(n) = line.strip_prefix("content-length: ") {
+                    size = n.parse().unwrap()
+                }
+            }
+            let mut bytes = vec![0; size];
+            input.read_exact(&mut bytes).unwrap();
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            let body = r#"{"data":{"Page":{"media":[{"id":42,"format":"TV","title":{"english":"Blue"}}]}}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            request
+        });
+        use starsync_core::library::{LocalFile, read_local_file};
+        let file = read_local_file(&LocalFile::new("/private/[Grp] Blue - 03.mkv", 1, 0), &[]);
+        let target = Target::for_file(&file).unwrap();
+        assert_eq!(search(&address, &target.query()).unwrap()[0].id, 42);
+        assert_eq!(worker.join().unwrap()["variables"], json!({"q":"Blue"}));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cached_artwork_is_available_without_network() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let url = "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/demo.png";
+    let file = dir
+        .path()
+        .join(format!("{:x}", Sha256::digest(url.as_bytes())));
+    let png = crate::demo_art_png();
+    std::fs::write(&file, &png).unwrap();
+    assert_eq!(artwork(url, dir.path()).unwrap(), png);
+    assert!(artwork("file:///demo", dir.path()).is_none());
+}

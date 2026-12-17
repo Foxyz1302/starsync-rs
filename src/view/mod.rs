@@ -9,6 +9,7 @@
 pub(crate) mod chat;
 pub(crate) mod details;
 pub(crate) mod icons;
+pub(crate) mod identification;
 pub(crate) mod join;
 pub(crate) mod library;
 pub(crate) mod mini_player;
