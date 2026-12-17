@@ -50,9 +50,10 @@ being re-told.
 ## In flight
 
 - **Handover state: `docs/notes/2026-12-17-handover.md`** — read it
-  first in a fresh session. Summary: lib2 verification run in
-  flight, then merge it; friend PRs #8–#13 open (#9 rebasing by
-  friend); Android gated.
+  first in a fresh session. Summary: library-parity2 + friend PRs
+  #8–#15 merged and pushed; perf slice (paint-only hover/drag/
+  pointer-move) landed; owner release-FPS A/B + windowed gates
+  pending; Android gated.
 
 ## Queue (in order)
 
