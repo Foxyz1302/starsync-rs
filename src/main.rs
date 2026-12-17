@@ -2490,6 +2490,29 @@ mod tests {
     }
 
     #[test]
+    fn details_show_playable_title_resume_line_and_remove() {
+        let mut rt = library_runtime(fake_library());
+        // Series details (via the episode card, as the docked-panel
+        // test opens it): playable title ("S2E9 · The Ninth") and the
+        // resume line under the buttons (details_panel.dart:346-362).
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 60);
+        assert!(rt.find("jf-details").is_some(), "panel mounted");
+        assert!(rt.find("details-playable-title").is_some(), "playable title mounted");
+        assert!(rt.find("details-resume").is_some(), "resume bar mounted");
+        assert!(rt.find("details-time-left").is_some(), "time-left mounted");
+        let target = rt.state.details_target().expect("playable episode");
+        assert_eq!(state::library::time_left(&target).as_deref(), Some("12 min left"));
+        // In Continue (its episode is the resume point): the remove
+        // button is offered and clears that resume point.
+        assert!(rt.state.details_in_continue());
+        assert!(rt.find("details-remove-continue").is_some(), "remove button mounted");
+        tap(&mut rt, "details-remove-continue");
+        assert_eq!(rt.state.jf_cleared_resume, vec!["ep9".to_owned()]);
+        assert!(rt.find("details-resume").is_none(), "resume line gone after clearing");
+    }
+
+    #[test]
     fn hide_rereleases_toggle_filters_latest_row() {
         let mut fake = fake_library();
         // Added 2026, premiered 2020: a re-release (home_rows.dart).
