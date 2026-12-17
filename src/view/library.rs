@@ -994,34 +994,40 @@ fn files_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
     }
 }
 
-fn files_dialog_add_folder(_s: &mut State, tx: &mut Tx) {
+fn files_dialog_add_folder(s: &mut State, tx: &mut Tx) {
+    s.diag("file dialog request: Add folder (folder)");
     let options = rune::FileDialogOptions {
         title: "Add folder".to_owned(),
         ..Default::default()
     };
-    tx.open_folder(options, |s: &mut State, result, tx| {
-        match result {
-            Ok(Some(path)) => s.add_files_folder(&path.to_string_lossy()),
-            Ok(None) => {}
-            Err(e) => {
-                s.show_toast_at(tx.clock(), format!("Couldn't open the file picker: {e}"));
-            }
+    tx.open_folder(options, |s: &mut State, result, tx| match result {
+        Ok(Some(path)) => {
+            s.diag("file dialog result: Add folder picked");
+            s.add_files_folder(&path.to_string_lossy());
+        }
+        Ok(None) => s.diag("file dialog result: Add folder cancelled"),
+        Err(e) => {
+            s.diag(&format!("file dialog result: Add folder error: {e}"));
+            s.show_toast_at(tx.clock(), format!("Couldn't open the file picker: {e}"));
         }
     });
 }
 
-fn files_browse_press(_s: &mut State, tx: &mut Tx) {
+fn files_browse_press(s: &mut State, tx: &mut Tx) {
+    s.diag("file dialog request: Pick a video (file)");
     let options = rune::FileDialogOptions {
         title: "Pick a video".to_owned(),
         ..Default::default()
     };
-    tx.open_file(options, |s: &mut State, result, tx| {
-        match result {
-            Ok(Some(path)) => s.play_file_path(&path.to_string_lossy()),
-            Ok(None) => {}
-            Err(e) => {
-                s.show_toast_at(tx.clock(), format!("Couldn't open the file picker: {e}"));
-            }
+    tx.open_file(options, |s: &mut State, result, tx| match result {
+        Ok(Some(path)) => {
+            s.diag("file dialog result: Pick a video picked");
+            s.play_file_path(&path.to_string_lossy());
+        }
+        Ok(None) => s.diag("file dialog result: Pick a video cancelled"),
+        Err(e) => {
+            s.diag(&format!("file dialog result: Pick a video error: {e}"));
+            s.show_toast_at(tx.clock(), format!("Couldn't open the file picker: {e}"));
         }
     });
 }

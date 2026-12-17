@@ -1897,9 +1897,15 @@ impl State {
         }
         self.clip_check_queued = false;
         self.clip_read_inflight = true;
+        self.diag("clipboard read requested (offer check)");
         tx.read_clipboard(|s: &mut State, content, _tx| {
             s.clip_read_inflight = false;
             let text = content.text().to_owned();
+            s.diag(&format!(
+                "clipboard read result (offer check): {} chars, {} files",
+                text.chars().count(),
+                content.files().len()
+            ));
             s.offer_from_clipboard_text(&text);
         });
         true

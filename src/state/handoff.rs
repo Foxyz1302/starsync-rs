@@ -141,9 +141,15 @@ impl State {
             return;
         }
         self.paste_read_inflight = true;
+        self.diag("clipboard read requested (Ctrl+V handoff)");
         tx.read_clipboard(|s: &mut State, content, _tx| {
             s.paste_read_inflight = false;
             let text = content.text().to_owned();
+            s.diag(&format!(
+                "clipboard read result (Ctrl+V handoff): {} chars, {} files",
+                text.chars().count(),
+                content.files().len()
+            ));
             if s.offer_from_clipboard_text(&text) {
                 return;
             }
@@ -153,6 +159,15 @@ impl State {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect();
             s.handoff = classify_handoff(&paths, Some(&text));
+            if s.handoff.is_some() {
+                let kind = match &s.handoff {
+                    Some(HandoffItem::Videos(_)) => "videos",
+                    Some(HandoffItem::Folder(_)) => "folder",
+                    Some(HandoffItem::Link(_)) => "link",
+                    None => "none",
+                };
+                s.diag(&format!("handoff classified: {kind}"));
+            }
         });
     }
 
@@ -163,8 +178,14 @@ impl State {
             return;
         }
         self.paste_read_inflight = true;
+        self.diag("clipboard read requested (queue paste)");
         tx.read_clipboard(|s: &mut State, content, tx| {
             s.paste_read_inflight = false;
+            s.diag(&format!(
+                "clipboard read result (queue paste): {} chars, {} files",
+                content.text().chars().count(),
+                content.files().len()
+            ));
             let now = tx.clock();
             let mut raw: Vec<String> =
                 content.files().iter().map(|p| p.to_string_lossy().into_owned()).collect();

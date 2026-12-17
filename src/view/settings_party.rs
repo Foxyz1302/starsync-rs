@@ -14,20 +14,23 @@ use crate::view::party::{avatar_el, color_from_wire, standing_words};
 use crate::view::settings::{action_button, cycle_select, muted_text, panel, setting_row, text_field};
 use crate::view::primary;
 
-fn pick_avatar(_s: &mut State, tx: &mut Tx) {
+fn pick_avatar(s: &mut State, tx: &mut Tx) {
+    s.diag("file dialog request: Pick a picture (file)");
     let options = rune::FileDialogOptions {
         title: "Pick a picture".to_owned(),
         ..Default::default()
     }
     .filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif"]);
-    tx.open_file(options, |s: &mut State, result, tx| {
-        match result {
-            Ok(Some(path)) => s.on_avatar_file_picked(&path, tx.scale()),
-            Ok(None) => {}
-            Err(e) => {
-                let now = tx.clock();
-                s.show_toast_at(now, format!("Couldn't open the file picker: {e}"));
-            }
+    tx.open_file(options, |s: &mut State, result, tx| match result {
+        Ok(Some(path)) => {
+            s.diag("file dialog result: Pick a picture picked");
+            s.on_avatar_file_picked(&path, tx.scale());
+        }
+        Ok(None) => s.diag("file dialog result: Pick a picture cancelled"),
+        Err(e) => {
+            s.diag(&format!("file dialog result: Pick a picture error: {e}"));
+            let now = tx.clock();
+            s.show_toast_at(now, format!("Couldn't open the file picker: {e}"));
         }
     });
 }
@@ -815,20 +818,23 @@ fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .radius(8.0)
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
-                .on_press(|_s: &mut State, tx: &mut Tx| {
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.diag("file dialog request: Pick a cookies.txt or a JSON cookie export (file)");
                     let options = rune::FileDialogOptions {
                         title: "Pick a cookies.txt or a JSON cookie export".to_owned(),
                         ..Default::default()
                     }
                     .filter("Cookies", &["txt", "json"]);
-                    tx.open_file(options, |s: &mut State, result, tx| {
-                        match result {
-                            Ok(Some(path)) => s.on_cookies_file_picked(&path),
-                            Ok(None) => {}
-                            Err(e) => {
-                                let now = tx.clock();
-                                s.show_toast_at(now, format!("Couldn't open the file picker: {e}"));
-                            }
+                    tx.open_file(options, |s: &mut State, result, tx| match result {
+                        Ok(Some(path)) => {
+                            s.diag("file dialog result: cookies file picked");
+                            s.on_cookies_file_picked(&path);
+                        }
+                        Ok(None) => s.diag("file dialog result: cookies file cancelled"),
+                        Err(e) => {
+                            s.diag(&format!("file dialog result: cookies file error: {e}"));
+                            let now = tx.clock();
+                            s.show_toast_at(now, format!("Couldn't open the file picker: {e}"));
                         }
                     });
                 })

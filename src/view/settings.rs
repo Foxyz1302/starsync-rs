@@ -609,23 +609,24 @@ fn custom_shader_files(s: &State, t: &tok::Theme, _dark: bool) -> El {
         .py(6.0)
         .radius(8.0)
         .cursor(rune::Cursor::Pointer)
-        .on_press(|_s: &mut State, tx: &mut Tx| {
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.diag("file dialog request: Pick mpv GLSL shaders (files)");
             let options = rune::FileDialogOptions {
                 title: "Pick mpv GLSL shaders".to_owned(),
                 ..Default::default()
             }
             .filter("GLSL shaders", &["glsl", "hook"]);
-            tx.open_files(options, |s: &mut State, result, tx| {
-                match result {
-                    Ok(Some(paths)) => {
-                        let picked: Vec<String> =
-                            paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-                        s.add_custom_shader_files(picked, tx.clock());
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        s.show_toast_at(tx.clock(), format!("Couldn't open the file picker: {e}"));
-                    }
+            tx.open_files(options, |s: &mut State, result, tx| match result {
+                Ok(Some(paths)) => {
+                    s.diag("file dialog result: GLSL shaders picked");
+                    let picked: Vec<String> =
+                        paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                    s.add_custom_shader_files(picked, tx.clock());
+                }
+                Ok(None) => s.diag("file dialog result: GLSL shaders cancelled"),
+                Err(e) => {
+                    s.diag(&format!("file dialog result: GLSL shaders error: {e}"));
+                    s.show_toast_at(tx.clock(), format!("Couldn't open the file picker: {e}"));
                 }
             });
         })
