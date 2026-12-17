@@ -993,12 +993,15 @@ impl ConnectSettings {
 
     pub fn set_ytdlp_cookies_file(&mut self, path: &str) {
         self.ytdlp_cookies_file = path.trim().to_owned();
+        self.ytdlp_cookies_browser.clear();
+        self.ytdlp_cookies_profile.clear();
         self.persist();
     }
 
     pub fn set_ytdlp_cookies_browser(&mut self, browser: &str, profile: &str) {
         self.ytdlp_cookies_browser = browser.trim().to_owned();
         self.ytdlp_cookies_profile = profile.trim().to_owned();
+        self.ytdlp_cookies_file.clear();
         self.persist();
     }
 

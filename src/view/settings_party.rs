@@ -786,8 +786,7 @@ fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
         t,
     ));
     // Cookies box (Dart YtDlpCookieSettings).
-    let has_source = !s.settings.ytdlp_cookies_file.trim().is_empty()
-        || !s.settings.ytdlp_cookies_browser.trim().is_empty();
+    let has_source = s.cookies_has_source;
     let mut cookies = col().w_full().gap(8.0);
     cookies = cookies.child(
         row().w_full().gap(10.0).items_center()
@@ -798,6 +797,15 @@ fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .child(text(s.cookies_summary.clone()).key("ytdlp-cookies-summary").font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
             ),
     );
+    if let Some(error) = &s.cookies_error {
+        cookies = cookies.child(
+            text(error.clone())
+                .key("ytdlp-cookies-error")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(Color { r: 0.9, g: 0.45, b: 0.4, a: 1.0 })
+                .wrap(),
+        );
+    }
     let mut buttons = row().gap(8.0).items_center()
         .child(action_button("ytdlp-cookies-browser", "From a browser…", false, t, dark, |s: &mut State, _tx: &mut Tx| {
             s.cookies_browser_open = !s.cookies_browser_open;

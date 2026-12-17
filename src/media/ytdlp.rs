@@ -366,21 +366,26 @@ fn plain_outcome(raw: Result<ResolvedMedia, String>, cookies_note: &str) -> Reso
 
 /// Which cookies a run used, in Dart `cookieNoteText`'s with-count-
 /// unknown forms (cookies.dart:190-201): the file, or the browser's
-/// ("used Firefox's cookies").
+/// ("used Firefox (work)'s cookies"). Site counts are a follow-up.
 fn cookie_note(file: Option<&std::path::Path>, browser: Option<&str>) -> String {
-    if let Some(browser) = browser.filter(|b| !b.trim().is_empty()) {
-        let name = browser.split(':').next().unwrap_or(browser);
-        let mut chars = name.chars();
-        let capitalized = match chars.next() {
-            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-            None => String::new(),
+    use starsync_core::cookies::{CookieBrowser, CookieFile, CookieSource, cookie_note_text};
+    let source = if let Some(spec) = browser.filter(|b| !b.trim().is_empty()) {
+        let spec = spec.trim();
+        let parsed = match spec.find(':') {
+            None => CookieBrowser::new(spec),
+            Some(i) => CookieBrowser::with_profile(&spec[..i], &spec[i + 1..]),
         };
-        format!("used {capitalized}'s cookies")
-    } else if file.is_some() {
-        "used the cookies file".to_owned()
+        Some(CookieSource::Browser(parsed))
+    } else if let Some(path) = file {
+        Some(CookieSource::File(CookieFile::new(
+            path.to_string_lossy().into_owned(),
+            -1,
+            Vec::new(),
+        )))
     } else {
-        "no cookies were used".to_owned()
-    }
+        None
+    };
+    cookie_note_text(source.as_ref(), "", -1, None)
 }
 
 fn run_resolve(
@@ -603,6 +608,25 @@ mod tests {
         assert_eq!(err, "yt-dlp failed");
         let outcome = plain_outcome(Err(err), "no cookies were used");
         assert!(matches!(outcome, ResolveOutcome::Failed(t) if t == "yt-dlp failed"));
+    }
+
+    #[test]
+    fn cookie_note_uses_core_texts_including_browser_profile() {
+        assert_eq!(cookie_note(None, None), "no cookies were used");
+        assert_eq!(
+            cookie_note(Some(std::path::Path::new("/tmp/c.txt")), None),
+            "used the cookies file"
+        );
+        assert_eq!(cookie_note(None, Some("firefox")), "used Firefox's cookies");
+        assert_eq!(
+            cookie_note(None, Some("firefox:work")),
+            "used Firefox (work)'s cookies"
+        );
+        assert_eq!(
+            cookie_note(Some(std::path::Path::new("/tmp/c.txt")), Some("chrome")),
+            "used Chrome's cookies",
+            "the browser wins over the file"
+        );
     }
 
     #[test]

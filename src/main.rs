@@ -211,6 +211,8 @@ fn setup(s: &mut State, waker: Waker) {
     s.host_secret_text = rune::TextEdit::new(&s.settings.host_secret.clone());
     s.avatar_fetcher = Some(state::avatars::AvatarFetcher::start(waker.clone()));
     s.art_fetcher = Some(state::avatars::AvatarFetcher::start(waker.clone()));
+    s.cookies_dir = Some(platform::paths::data_dir_current().join("yt-dlp"));
+    s.migrate_legacy_cookies();
     s.refresh_cookies_summary();
     // Web links: which yt-dlp this build will run (path + version).
     s.refresh_ytdlp_probe();
@@ -7328,16 +7330,42 @@ mod tests {
             assert!(rt.find("profile-remove-picture").is_some(), "picture row now offers Remove");
         }
 
-        // Settings → Library & accounts → cookies From a file… sets it.
+        // Settings → Library & accounts → cookies From a file… imports
+        // into the private store and shows the site-grouped summary.
+        rt.state.cookies_dir = Some(dir.join("data").join("yt-dlp"));
         tap(&mut rt, "settings-library");
         tap(&mut rt, "ytdlp-cookies-file");
         let (_, options) = rt.file_dialog().expect("cookies press asked for a dialog");
         assert!(options.title.contains("cookies"), "cookies dialog: {}", options.title);
         let cookies = dir.join("cookies.txt");
-        std::fs::write(&cookies, "# Netscape\n").unwrap();
+        std::fs::write(
+            &cookies,
+            "# Netscape HTTP Cookie File\n.bilibili.com\tTRUE\t/\tTRUE\t1893456000\tSESSDATA\ts\n.accounts.google.com\tTRUE\t/\tFALSE\t1893456000\tSID\tg\n",
+        )
+        .unwrap();
         rt.resolve_file_dialog(Some(cookies.clone())).unwrap();
         frames(&mut rt, 4);
-        assert_eq!(rt.state.settings.ytdlp_cookies_file, cookies.to_string_lossy().into_owned());
+        let private = dir.join("data").join("yt-dlp").join("cookies.txt");
+        assert_eq!(rt.state.settings.ytdlp_cookies_file, private.to_string_lossy().into_owned());
+        assert_eq!(
+            rt.state.cookies_summary,
+            "2 cookies for bilibili.com, youtube.com",
+            "site-grouped summary from the private copy"
+        );
+        assert!(private.exists(), "picked file converted to private copy");
+        assert!(rt.state.cookies_error.is_none());
+        // A bad export shows Dart's error line and keeps the old source.
+        let bad = dir.join("bad-cookies.json");
+        std::fs::write(&bad, "[{").unwrap();
+        tap(&mut rt, "ytdlp-cookies-file");
+        rt.resolve_file_dialog(Some(bad)).unwrap();
+        frames(&mut rt, 4);
+        assert_eq!(
+            rt.state.cookies_error.as_deref(),
+            Some("Can't read that file: not valid JSON")
+        );
+        assert!(rt.find("ytdlp-cookies-error").is_some(), "error row rendered");
+        assert_eq!(rt.state.cookies_summary, "2 cookies for bilibili.com, youtube.com");
 
         // Settings → Player → Picture → More → Add .glsl files.
         // (Rebuild taller: the page scroll offset carried from the
