@@ -594,6 +594,11 @@ pub(crate) struct State {
     pub(crate) jf_search_gen: u64,
     pub(crate) jf_details_gen: u64,
     pub(crate) jf_episodes_gen: u64,
+    pub(crate) jf_browse_gen: u64,
+    /// The Jellyfin browser's back stack (browse_scope.dart):
+    /// `[Home, Library…]` — the top route is what the Library tab
+    /// shows. Pages below the top keep their loaded state.
+    pub(crate) browse_stack: Vec<library::BrowseRoute>,
     pub(crate) jf_image_gen: u64,
     /// Poster bytes cache by image URL (bounded, FIFO-evicting).
     pub(crate) images: library::ImageMap,
@@ -986,6 +991,8 @@ impl Default for State {
             jf_search_gen: 0,
             jf_details_gen: 0,
             jf_episodes_gen: 0,
+            jf_browse_gen: 0,
+            browse_stack: vec![library::BrowseRoute::Home],
             jf_image_gen: 0,
             images: std::collections::HashMap::new(),
             image_order: std::collections::VecDeque::new(),

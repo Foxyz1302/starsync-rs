@@ -972,6 +972,11 @@ pub enum BrowseEvent {
         generation: u64,
         result: Result<AdjacentData, JellyfinError>,
     },
+    /// One browse-library page (`client.items`, library_page.dart).
+    Library {
+        generation: u64,
+        result: Result<ItemPage, JellyfinError>,
+    },
 }
 
 pub enum ReportEvent {
@@ -1044,6 +1049,11 @@ enum Job {
         generation: u64,
         account: AccountSnap,
         item_id: String,
+    },
+    BrowseLibrary {
+        generation: u64,
+        account: AccountSnap,
+        query: ItemQuery,
     },
     BrowseImage {
         generation: u64,
@@ -1340,6 +1350,11 @@ impl JellyfinService {
             account,
             item_id: item_id.to_owned(),
         });
+    }
+
+    /// One browse-library page (library_page.dart's paged `items`).
+    pub fn start_browse_library(&self, generation: u64, account: AccountSnap, query: ItemQuery) {
+        let _ = self.send(Job::BrowseLibrary { generation, account, query });
     }
 
     pub fn start_image(&self, generation: u64, url: &str) {
@@ -1648,6 +1663,15 @@ fn run_job(job: Job, out: &JobOut) {
         } => {
             let result = run_adjacent(&account, &item_id);
             let _ = out.browse_tx.send(BrowseEvent::Adjacent { generation, result });
+        }
+        Job::BrowseLibrary {
+            generation,
+            account,
+            query,
+        } => {
+            let client = browse_client(&account);
+            let result = client.items(&query);
+            let _ = out.browse_tx.send(BrowseEvent::Library { generation, result });
         }
         Job::BrowseImage { generation, url } => {
             let result = fetch_image(&url);

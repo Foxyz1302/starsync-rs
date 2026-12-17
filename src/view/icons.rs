@@ -63,6 +63,34 @@ pub(crate) mod glyphs {
     pub const USERS: &str = "\u{e1a3}";
     pub const USER: &str = "\u{e19e}";
     pub const LIST: &str = "\u{e10b}";
+    // Added 2026-12-17 (Jellyfin completeness: library chips, browse
+    // toolbar, activity-feed styles) via src/assets/subset-lucide.py
+    // — see src/assets/README.md. Codepoints are lucide-static
+    // 0.469.0's own.
+    pub const LOG_OUT: &str = "\u{e111}";
+    /// Lucide `hand` (Dart feed `back` uses Material waving_hand).
+    pub const HAND: &str = "\u{e1d6}";
+    pub const FAST_FORWARD: &str = "\u{e0c1}";
+    /// Lucide `arrow-right-left` (Dart feed `swap`).
+    pub const SWAP_HORIZ: &str = "\u{e41b}";
+    pub const CLOUD_OFF: &str = "\u{e091}";
+    /// Lucide `redo-2` (Dart feed `queue-skip`).
+    pub const REDO: &str = "\u{e29f}";
+    /// Lucide `circle-x` (Dart feed `advance-cancel`).
+    pub const CANCEL: &str = "\u{e088}";
+    /// Lucide `circle-stop` (Dart server feed `finished`).
+    pub const STOP_CIRCLE: &str = "\u{e087}";
+    pub const TV: &str = "\u{e194}";
+    pub const ARROW_DOWN: &str = "\u{e046}";
+    pub const ARROW_UP: &str = "\u{e04e}";
+    pub const ARROW_LEFT: &str = "\u{e04c}";
+    pub const SHUFFLE: &str = "\u{e161}";
+    /// Lucide `arrow-up-down` (the browse page's sort button).
+    pub const SORT: &str = "\u{e380}";
+    pub const LIST_PLUS: &str = "\u{e23e}";
+    pub const LIST_MINUS: &str = "\u{e23d}";
+    pub const CIRCLE_MINUS: &str = "\u{e083}";
+    pub const SEND: &str = "\u{e155}";
 }
 
 /// One Lucide glyph as a text element in the bundled icon font.

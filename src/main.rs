@@ -720,6 +720,15 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.close_chat();
             return true;
         }
+        // Library browser back (browser.dart `_onKey`): Esc goes back
+        // a page when nothing above claimed it.
+        if s.tab == state::ShellTab::Library
+            && s.library_source == state::LibrarySource::Jellyfin
+            && s.player_mode() != state::PlayerMode::Full
+            && s.browse_back()
+        {
+            return true;
+        }
         if s.fullscreen {
             s.exit_fullscreen();
             return true;
@@ -735,6 +744,19 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             }
             state::PlayerMode::None => false,
         };
+    }
+    // Library browser back keys (browser.dart:180-184): Backspace,
+    // Alt+Left, browser Back. Text fields returned above already.
+    if matches!(key.key, rune::Key::Backspace | rune::Key::BrowserBack)
+        || (key.mods.alt && matches!(key.key, rune::Key::Left))
+    {
+        if s.tab == state::ShellTab::Library
+            && s.library_source == state::LibrarySource::Jellyfin
+            && s.player_mode() != state::PlayerMode::Full
+            && s.browse_back()
+        {
+            return true;
+        }
     }
     if !s.in_session() {
         return false;

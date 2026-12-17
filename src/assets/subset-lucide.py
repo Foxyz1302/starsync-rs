@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Regenerate src/assets/lucide.ttf (the bundled icon subset).
+
+Source (pinned): lucide-static 0.469.0 from npm —
+  https://registry.npmjs.org/lucide-static/-/lucide-static-0.469.0.tgz
+  sha256 c4d7d11a4c5ebd5e6dcb21c50f7fb65aeda9a48e97827d1eb4d7638fd1ec694b
+  (inside it, font/lucide.ttf sha256
+   b2fe660e3490519f9095abcbd3e3f1b0de4cf7e1139072b25eeaf4648ee8f073)
+
+Fetch + extract, then run:
+  curl -sL https://registry.npmjs.org/lucide-static/-/lucide-static-0.469.0.tgz | tar xz -C /tmp/lucide469 package/font/lucide.ttf
+  python3 src/assets/subset-lucide.py /tmp/lucide469/package/font/lucide.ttf
+
+Glyph codepoints are the font's own private-use codepoints, unchanged,
+so src/view/icons.rs constants stay valid. Requires fonttools
+(pyftsubset; verified with 4.69.1).
+"""
+
+import sys
+
+from fontTools import subset
+from fontTools.ttLib import TTFont
+
+# Glyphs present in the pre-2026-12-17 subset (src/view/icons.rs
+# constants plus glyphs the shipped font already carried).
+OLD = """
+lock history log-in x link message-circle search check play pause
+user-plus settings folder refresh-ccw chevron-down chevron-left
+chevron-right clock-4 eye-off coffee crown volume-2 volume-x maximize
+minimize captions skip-forward skip-back film clapperboard eye moon
+hard-drive globe server copy external-link plus house arrow-right
+list-video monitor-play loader-circle circle-alert info image
+file-video trash-2 pencil audio-lines languages library book-open
+video users user list arrow-left arrow-up-right bell bell-off bookmark
+circle-play delete fast-forward repeat rewind rotate-ccw tv wrench
+gauge circle-check clock-3 check-check monitor-smartphone popcorn
+bookmark-check lock-keyhole
+""".split()
+
+# Added for Jellyfin completeness (library chips, browse toolbar,
+# activity feed styles, remove-from-Continue, chat send):
+# log-out (feed leave), hand (feed back; Material waving_hand),
+# arrow-right-left (feed swap), cloud-off (gone/fetch-fail),
+# redo-2 (queue-skip), circle-x (advance-cancel), circle-stop
+# (server finished), arrow-down/arrow-up (browse direction toggle),
+# shuffle (browse random), arrow-up-down (browse sort button),
+# list-plus/list-minus (queue-add/remove), circle-minus (remove from
+# Continue), send (chat send button).
+NEW = """
+log-out hand arrow-right-left cloud-off redo-2 circle-x circle-stop
+arrow-down arrow-up shuffle arrow-up-down list-plus list-minus
+circle-minus send
+""".split()
+
+
+def main() -> None:
+    src = sys.argv[1] if len(sys.argv) > 1 else "/tmp/lucide469/package/font/lucide.ttf"
+    out = sys.argv[2] if len(sys.argv) > 2 else "src/assets/lucide.ttf"
+    names = OLD + NEW
+    font = TTFont(src)
+    order = set(font.getGlyphOrder())
+    missing = [n for n in names if n not in order]
+    if missing:
+        raise SystemExit(f"glyphs missing from source font: {missing}")
+    ss = subset.Subsetter(options=subset.Options())
+    ss.populate(glyphs=names)
+    ss.subset(font)
+    font.save(out)
+    print(f"wrote {out}: {len(font.getGlyphOrder())} glyphs")
+
+
+if __name__ == "__main__":
+    main()
