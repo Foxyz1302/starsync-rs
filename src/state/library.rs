@@ -744,6 +744,12 @@ impl State {
             let msgs = side.coord.swap_jellyfin(&ref_, None);
             self.send_msgs(msgs);
         }
+        // Send-side art (Dart `_sendArt` jellyfin branch).
+        if let Some((poster, banner)) = self.jellyfin_art_urls(&server_id, item) {
+            if poster.is_some() || banner.is_some() {
+                self.note_pending_art(crate::state::art::ArtKind::Urls { poster, banner });
+            }
+        }
         self.media_opened = true;
         self.details = None;
     }

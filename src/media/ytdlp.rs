@@ -393,6 +393,7 @@ fn run_probe(
             title: String::new(),
             duration: None,
             is_live: false,
+            thumbnail: None,
             tracks: vec![ProbedTrack {
                 kind: String::new(),
                 url: url.to_owned(),
@@ -445,6 +446,7 @@ fn run_probe(
         title: info.title.clone(),
         duration: info.duration,
         is_live: info.is_live,
+        thumbnail: info.thumbnail.clone(),
         tracks,
     })
 }

@@ -280,6 +280,7 @@ impl State {
                 continue;
             }
             self.thumbs.remove(&path);
+            self.thumb_bytes.remove(&path);
             self.thumbs_inflight.insert(path.clone());
             svc.request(&path, size, modified_ms, generation);
         }
@@ -304,6 +305,9 @@ impl State {
                 let image = cache.load_scaled(result.bytes.clone(), 480.0, scale);
                 self.insert_image(format!("thumb:{path}"), image);
             }
+            // Raw jpeg bytes kept for the file-art send path
+            // (state/art.rs FilePath), same lifecycle as `thumbs`.
+            self.thumb_bytes.insert(path.clone(), result.bytes.clone());
             self.thumbs.insert(
                 path,
                 ThumbEntry {

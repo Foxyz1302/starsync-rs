@@ -57,23 +57,39 @@ fn fmt_time(secs: f64) -> String {
     starsync_core::format_clock(secs)
 }
 
-/// Tab toggles chat anywhere in a server (GUIDE). Claimed in
-/// preview, before Rune's focus navigation can cycle behind it
-/// (runebooru `detail/input.rs` pattern); a focused text field keeps
-/// Tab native, and the nothing-focused case falls to `AppSpec::on_key`
-/// (same decision, no double fire: a claimed preview never reaches it).
-pub(crate) fn chat_tab_preview(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bool {
-    // Esc closes the quick-chat box even with its field focused
-    // (the preview runs before the field sees the key).
+/// Playback keys win over focused controls (Dart `AppKeys` +
+/// `session_player._globalKey`): claimed here in preview — outermost
+/// first, before default buttons, slider steps, `on_input_key`, focus
+/// navigation and text editing (pin `El::on_key_preview`) — by running
+/// the same `crate::on_key` decision the nothing-focused case reaches
+/// via `AppSpec::on_key`. A focused text field keeps every key
+/// (`tx.text_focused()`; the chat field handles Tab/Esc itself).
+/// Outside a server Space is still consumed (Dart's `DoNothingIntent`
+/// shortcut, `app_keys.dart:18`): it never presses the focused button.
+/// The full player also keeps arrows/PgUp/PgDn/Enter from the focus
+/// system even when unhandled (Dart `_playerOwns`, session_player
+/// .dart:340-349). Esc closes the quick-chat box even with its field
+/// focused (the preview runs before the field sees the key).
+pub(crate) fn playback_preview(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(key.key, Key::Escape) && s.quick_chat_open {
         s.close_quick_chat();
         return true;
     }
-    if matches!(key.key, Key::Tab) && !tx.text_focused() && s.in_session() {
-        s.toggle_chat();
+    if tx.text_focused() {
+        return false;
+    }
+    let is_space = matches!(&key.key, Key::Text(text) if text == " ");
+    if is_space && !s.in_session() {
         return true;
     }
-    false
+    if crate::on_key(s, key, tx) {
+        return true;
+    }
+    s.player_mode() == crate::state::PlayerMode::Full
+        && matches!(
+            key.key,
+            Key::Up | Key::Down | Key::Left | Key::Right | Key::PageUp | Key::PageDown | Key::Enter
+        )
 }
 
 /// `Space` key-up reaches the root handler (AppSpec has no key-up
@@ -95,9 +111,10 @@ fn glass(radius: f32) -> El {
 
 /// A Minimal button: 38 px, white icon (the play button accent-filled
 /// and round), optional count badge top-right. `press` closures get
-/// `&mut State` (+ `&mut Tx` on the louder variant below). Never
-/// takes focus in Dart; here it is focusable like the app's other
-/// buttons (keyboard traversal parity with the interim transport).
+/// `&mut State` (+ `&mut Tx` on the louder variant below). Pointer
+/// presses never focus it (Dart's player is a non-traversable
+/// `FocusTraversalGroup`, session_player.dart:485, and playback keys
+/// are claimed in preview); keyboard/AT focus still reaches it.
 #[allow(clippy::too_many_arguments)]
 fn min_button<F>(
     key: &'static str,
@@ -145,6 +162,7 @@ where
         .role("button")
         .label(a11y.to_owned())
         .focusable(true)
+        .keyboard_focus_only()
         .size(38.0, 38.0)
         .radius(if accent { 19.0 } else { 10.0 })
         .fill(fill)
@@ -411,9 +429,21 @@ pub(crate) fn queue_clock(secs: f64) -> String {
     }
 }
 
-/// The blank thumb + how icon (Dart `_blank`/`howIcon`); item art
-/// from `/i/` is not fetched yet (flagged in the slice report).
-pub(crate) fn blank_thumb(item: &QueueItem, width: f32, radius: f32) -> El {
+/// The queue item thumb: its `/i/` art by hash when landed
+/// (wide 16:9, cover-fit), else the blank thumb + how icon
+/// (Dart `_blank`/`howIcon`, queue_ui.dart).
+pub(crate) fn blank_thumb(s: &State, item: &QueueItem, width: f32, radius: f32) -> El {
+    if !item.thumb.is_empty() {
+        if let Some(image) = s.art_image(&item.thumb) {
+            return el().key(format!("queue-thumb-{}", item.id))
+                .size(width, width * 9.0 / 16.0)
+                .radius(radius)
+                .clip_rounded(radius)
+                .fill(Color::srgba(0xFFFFFF1F))
+                .a11y_hidden()
+                .child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden());
+        }
+    }
     let glyph = match item.how {
         QueueHow::Through => glyphs::LINK,
         QueueHow::Server => glyphs::SERVER,
@@ -462,23 +492,57 @@ pub(crate) fn meta_line(item: &QueueItem, self_id: &str, font_size: f32) -> El {
         .a11y_hidden()
 }
 
-/// The now-playing cover (Dart `ArtCover`): a local file's thumb, a
-/// fetched Jellyfin poster, else the placeholder box.
-fn cover_el(s: &State, w: f32, h: f32, radius: f32) -> El {
-    let image = if let Some(local) = &s.local_play {
-        s.thumb_image(&local.path).cloned()
-    } else {
-        s.jf_poster.clone()
-    };
-    let mut cover = el().size(w, h).radius(radius).clip_rounded(radius).center();
+/// The cover image by priority (Dart `ArtCover` + the contexts
+/// this app reaches): the media's art hash from `/i/` (poster),
+/// a local file's cached thumbnail (local-only playback), then
+/// our own Jellyfin poster's adjacent fetch for this media id.
+/// None → the film-icon placeholder.
+fn cover_image(s: &State) -> Option<rune::Image> {
+    if let Some(now) = s.now_playing() {
+        if !now.poster_hash.is_empty() {
+            if let Some(image) = s.art_image(&now.poster_hash) {
+                return Some(image.clone());
+            }
+        }
+    }
+    if let Some(local) = &s.local_play {
+        if let Some(image) = s.thumb_image(&local.path) {
+            return Some(image.clone());
+        }
+    }
+    let current = s
+        .sync
+        .as_ref()
+        .and_then(|side| side.coord.last_state())
+        .map(|state| state.media_id);
+    if s.jf_poster_for.is_some() && s.jf_poster_for == current {
+        return s.jf_poster.clone();
+    }
+    None
+}
+
+/// The now-playing cover (Dart `ArtCover`): art when it has
+/// arrived, else the quiet placeholder tile with a film icon.
+fn cover_el(s: &State, w: f32, h: f32, radius: f32, key_base: &str) -> El {
+    let image = cover_image(s);
+    let mut cover = el().key(key_base.to_owned()).size(w, h).radius(radius).clip_rounded(radius).center();
     match image {
         Some(image) => {
-            cover = cover.child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden());
+            cover = cover.child(
+                el().key(format!("{key_base}-img"))
+                    .w_full()
+                    .h_full()
+                    .pixels_fit(image.pixels(), SurfaceFit::Fill)
+                    .a11y_hidden(),
+            );
         }
         None => {
             cover = cover
                 .fill(Color::srgba(0x2A2D35FF))
-                .child(icon_text(glyphs::FILM, w * 0.45, Color::srgba(0xFFFFFF61)));
+                .child(
+                    icon_text(glyphs::FILM, w * 0.45, Color::srgba(0xFFFFFF61))
+                        .key(format!("{key_base}-placeholder")),
+                );
         }
     }
     cover.border(0.5, Color::srgba(0xFFFFFF1F))
@@ -500,13 +564,17 @@ fn top_bar(s: &State, dark: bool, vw: f32) -> El {
     let now = s.now_playing();
     let mut left = row().grow(1.0).min_w(0.0).items_center();
     if let Some(now) = &now {
+        // Dart `ArtCover(..., wide: thumbnail)`: a web thumbnail
+        // shows wide (16:9) at the same height.
+        let cover_w = if now.thumbnail { 48.0 * 16.0 / 9.0 } else { 32.0 };
         left = left
-            .child(cover_el(s, 32.0, 48.0, 4.0))
+            .child(cover_el(s, cover_w, 48.0, 4.0, "now-playing-cover"))
             .child(el().w(12.0));
         let mut texts = col().min_w(0.0).gap(1.0);
         texts = texts.child(
             text(now.title.clone())
                 .key("now-playing-title")
+                .truncate()
                 .font(TextStyle::new(16.0, 700.0))
                 .color(WHITE)
                 .min_w(0.0),
@@ -515,6 +583,7 @@ fn top_bar(s: &State, dark: bool, vw: f32) -> El {
             texts = texts.child(
                 text(ep.clone())
                     .key("now-playing-episode")
+                    .truncate()
                     .font(TextStyle::new(13.0, 400.0))
                     .color(dim())
                     .min_w(0.0),
@@ -631,7 +700,7 @@ fn up_next_chip(s: &State, dark: bool) -> El {
         })
         .child(row()
             .items_center()
-            .child(blank_thumb(head, 56.9, 6.0))
+            .child(blank_thumb(s, head, 56.9, 6.0))
             .child(el().w(10.0))
             .child(col()
                 .min_w(0.0)
@@ -1146,6 +1215,15 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
     // collapse, minimal_controls): same key, height/y change.
     let mut band = el().key(band_key)
         .transition_motion(ease_tween(0.12), ease_tween(0.12))
+        // Dart timeline.dart:352: click cursor when there is a
+        // duration to seek in; the frame's `none` when collapsed.
+        .cursor(if !expanded {
+            rune::Cursor::Hidden
+        } else if duration > 0.0 {
+            rune::Cursor::Pointer
+        } else {
+            rune::Cursor::Default
+        })
         .role("slider")
         .label("Seek")
         .range_value(position, 0.0, duration.max(1e-6))
@@ -1175,6 +1253,14 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             if s.seek_width > 0.0 {
                 s.timeline_hover = Some((p.x / s.seek_width).clamp(0.0, 1.0));
                 tx.instant();
+            }
+        })
+        // Dart timeline.dart:355-357: onExit clears the hover (unless
+        // dragging) — without this the tip sticks after the pointer
+        // leaves the band (hover state only updated on moves inside).
+        .on_hover_change(|s: &mut State, inside: bool, _tx: &mut Tx| {
+            if !inside && s.scrub_pos.is_none() && s.live_scrub.is_none() {
+                s.timeline_hover = None;
             }
         })
         .on_drag(|s: &mut State, drag: &mut Drag, tx: &mut Tx| {
@@ -1253,6 +1339,11 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                     } else {
                         Some(to_time(drag.x))
                     };
+                    // Dart timeline.dart:394-395: releasing outside
+                    // the band clears the hover tip.
+                    if drag.x < 0.0 || drag.x > w {
+                        s.timeline_hover = None;
+                    }
                     s.scrub_pos = None;
                     if let Some(target) = target {
                         s.user_seek_to(target, tx.scale());
@@ -1279,7 +1370,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             // 0xFFE53935). No elapsed left, no cache label.
             let behind = s.live_behind_cached;
             let mut right_row = row()
-                .absolute(0.0, 10.0)
+                .absolute(0.0, 9.0)
                 .w_full()
                 .pr(12.0)
                 .justify_end()
@@ -1304,8 +1395,11 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             // Elapsed left, total/remaining right (15 px, white,
             // shadowed in Dart — Rune text has no shadow here,
             // flagged).
+            // Band labels box-centred in the 36 pt band (Dart draws
+            // them centred, height/2 − fs/2 at line-height 1; Rune's
+            // 15 px line box is ~17.9 pt, so y=9 centres it).
             band = band.child(
-                el().absolute(12.0, 10.0)
+                el().absolute(12.0, 9.0)
                     .a11y_hidden()
                     .child(text(fmt_time(shown)).font(TextStyle::new(15.0, 500.0)).color(WHITE)),
             );
@@ -1315,7 +1409,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                 fmt_time(duration)
             };
             band = band.child(
-                row().absolute(0.0, 10.0).w_full().pr(12.0).justify_end().a11y_hidden()
+                row().absolute(0.0, 9.0).w_full().pr(12.0).justify_end().a11y_hidden()
                     .child(text(right).font(TextStyle::new(15.0, 500.0)).color(WHITE)),
             );
         }
@@ -1332,7 +1426,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             let max_x = w - 12.0 - 6.0 - text_w;
             let x = (w * frac + 6.0).clamp(min_x, max_x.max(min_x));
             band = band.child(
-                el().absolute(x, 13.0)
+                el().absolute(x, 10.8)
                     .a11y_hidden()
                     .child(
                         text(label)
@@ -1552,7 +1646,7 @@ fn end_card(s: &State, dark: bool) -> Option<El> {
     }
     texts = texts.child(el().h(4.0)).child(meta_line(&item, &self_id, 11.0));
     let head_row = row().items_start().gap(12.0)
-        .child(blank_thumb(&item, 132.0, 6.0))
+        .child(blank_thumb(s, &item, 132.0, 6.0))
         .child(texts);
     card = card.child(head_row);
     if let Some(left) = secs {
@@ -1639,9 +1733,11 @@ fn start_card(s: &State) -> Option<El> {
     };
     let cover_w = (vh * 0.26).clamp(84.0, 240.0) / 1.5;
     let mut bottom_row = row().items_end();
-    if !small {
+    // Dart: a thumbnail already fills the card as the banner —
+    // no separate cover then (start_banner.dart:87).
+    if !small && !now.thumbnail {
         bottom_row = bottom_row
-            .child(cover_el(s, cover_w, cover_w * 1.5, 8.0))
+            .child(cover_el(s, cover_w, cover_w * 1.5, 8.0, "start-card-cover"))
             .child(el().w(24.0));
     }
     let mut texts = col().min_w(0.0);
@@ -1658,14 +1754,40 @@ fn start_card(s: &State) -> Option<El> {
             .child(el().h(6.0))
             .child(
                 text(ep.clone())
+                    .truncate()
                     .font(TextStyle::new(title_size * 0.42, 400.0))
                     .color(dim())
                     .min_w(0.0),
             );
     }
     bottom_row = bottom_row.child(texts);
-    Some(
-        el().key("start-banner")
+    // Backdrop (Dart start_banner.dart: its banner cover-fit,
+    // else a blurred cover at half opacity — pin has no image
+    // blur, so the cover shows flat at 0.5 opacity: flagged).
+    let backdrop = if !now.banner_hash.is_empty() {
+        s.art_image(&now.banner_hash).cloned().map(|img| (img, 1.0f32))
+    } else if !now.poster_hash.is_empty() {
+        s.art_image(&now.poster_hash).cloned().map(|img| (img, 0.5f32))
+    } else {
+        None
+    };
+    let mut card = el().key("start-banner")
+        .w_full()
+        .h_full()
+        .fill(Color::srgba(0x0C0D11FF));
+    if let Some((image, opacity)) = backdrop {
+        card = card.child(
+            el().key("start-card-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .opacity(opacity)
+                .child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden())
+                .a11y_hidden(),
+        );
+    }
+    card = card.child(
+        el().absolute(0.0, 0.0)
             .w_full()
             .h_full()
             .linear_gradient(
@@ -1676,7 +1798,10 @@ fn start_card(s: &State) -> Option<El> {
                     (1.0, Color::BLACK.alpha(0.9)),
                 ],
             )
-            .child(
+            .a11y_hidden(),
+    );
+    Some(
+        card.child(
                 col().w_full().h_full()
                     .child(el().grow(1.0))
                     .child(
@@ -2268,21 +2393,35 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         ),
     };
 
+    // Dart frame.dart:179: the player MouseRegion cursor is
+    // `basic` when the controls show, `none` when they hide —
+    // the cursor hides with the chrome (pin Cursor::Hidden).
+    // Buttons/timeline keep their own Pointer on top.
     let mut stack = el().key("video-area")
         .w_full()
         .grow(1.0)
+        .cursor(if visible { rune::Cursor::Default } else { rune::Cursor::Hidden })
         .fill(Color::BLACK)
         .on_layout(|s: &mut State, r: [f32; 4]| {
             s.video_size = (r[2], r[3]);
         })
         // Right button on the video: the ⋯ menu (GUIDE; Dart's
         // video menu holds BRB/skip/Out — ours is the same menu).
-        .pointer_buttons([PointerButton::Secondary])
+        // Primary: the double-click-to-fullscreen detector (single
+        // presses do nothing, as in Dart). Wheel: volume steps.
+        .pointer_buttons([PointerButton::Primary, PointerButton::Secondary])
         .on_press(|s: &mut State, tx: &mut Tx| {
-            if tx.button() == PointerButton::Secondary && s.in_session() {
-                s.more_menu_open = true;
+            match tx.button() {
+                PointerButton::Secondary => {
+                    if s.in_session() {
+                        s.more_menu_open = true;
+                    }
+                }
+                PointerButton::Primary => s.video_primary_press(tx),
+                _ => {}
             }
         })
+        .on_wheel(|s: &mut State, ev: rune::WheelEvent, _tx: &mut Tx| s.video_wheel(&ev))
         .child(media);
 
     if let Some(card) = start_card(s) {

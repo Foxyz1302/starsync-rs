@@ -187,6 +187,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.host_port_text = rune::TextEdit::new(&s.settings.host_port.clone());
     s.host_secret_text = rune::TextEdit::new(&s.settings.host_secret.clone());
     s.avatar_fetcher = Some(state::avatars::AvatarFetcher::start(waker.clone()));
+    s.art_fetcher = Some(state::avatars::AvatarFetcher::start(waker.clone()));
     s.refresh_cookies_summary();
     // Web links: which yt-dlp this build will run (path + version).
     s.refresh_ytdlp_probe();
@@ -278,7 +279,8 @@ fn setup(s: &mut State, waker: Waker) {
 }
 
 /// Per-frame: take new frames, resize the render target to the video area,
-/// and sample position/duration/buffered/hwdec at ~4 Hz while session exists.
+/// sample position/duration every poll while playing (the ~4 Hz meter
+/// below paces buffered/hwdec/chapters/status).
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.ui_clock = now;
     // Fold height glides are state-driven: keep frames coming
@@ -320,6 +322,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.poll_avatars(tx) {
         changed = true;
     }
+    if s.poll_art(tx.scale()) {
+        changed = true;
+    }
     if s.poll_ytdlp_probe(now) {
         changed = true;
     }
@@ -327,10 +332,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     // Space hold: tick the gesture on the frame clock so a hold fires
-    // BRB / continue-without without waiting for a key event.
+    // BRB / continue-without without waiting for a key event. At
+    // vsync pace (Dart ticks the hold from a per-frame Ticker,
+    // app_keys.dart:48-51; a 50 ms wake stepped the hold pill).
     if s.space.down() {
         s.space_tick(now);
-        tx.wake_after(Duration::from_millis(50));
+        tx.wake_after(Duration::from_millis(16));
         changed = true;
     }
     // AFK watch: visibility safety net + the 1 s tick (Dart's
@@ -424,8 +431,17 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             status_dirty = true;
         }
+        // Playing fast path (after the meter gate, when the session
+        // borrow ends): sample position/duration every poll and keep
+        // vsync-paced wakes so the seek bar glides (Dart's position
+        // signal is continuous). The old unconditional 250 ms wake
+        // quantized the bar to 4 Hz. Paused keeps the slow cadence.
         if !s.paused {
-            tx.wake_after(Duration::from_millis(250));
+            let sampled = (session.position(), session.duration());
+            if s.note_position_sample(sampled.0, sampled.1) {
+                changed = true;
+            }
+            tx.wake_after(Duration::from_millis(16));
         }
     }
     if let Some(line) = player_error_diag {
@@ -604,7 +620,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 /// Shift+→ skips 1:30 (+90 s, no Shift+← binding in Dart), ↑/↓ volume,
 /// M mute, Tab chat, F fullscreen, Esc closes person panel, then
 /// fullscreen, then chat. PgUp/PgDn step chapters as mpv does.
-fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
+pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     // Any key is activity (auto sit-out, Dart `markInput`).
     s.mark_input_clock(tx.clock());
     // The screenshot selection claims every key while it is up
@@ -729,7 +745,7 @@ fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     match &key.key {
         rune::Key::Text(text) if text == " " => {
             s.space_down(tx.clock());
-            tx.wake_after(Duration::from_millis(50));
+            tx.wake_after(Duration::from_millis(16));
             true
         }
         rune::Key::Right if key.mods.shift && full => {
@@ -1004,6 +1020,25 @@ impl sync::coordinator::PlayerSink for DemoSink {
     fn cached_ranges(&self) -> starsync_core::CachedRanges { self.cached_v.clone() }
 }
 
+/// A generated two-tone "poster" for snap scenes (no network, no
+/// fixture files): orange left, blue right, so a rendered cover
+/// is unmistakable next to the placeholder icon.
+fn demo_art_png() -> Vec<u8> {
+    use image::ImageEncoder as _;
+    let img = image::RgbaImage::from_fn(120, 180, |x, _y| {
+        if x < 60 {
+            image::Rgba([215, 110, 30, 255])
+        } else {
+            image::Rgba([35, 80, 190, 255])
+        }
+    });
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(img.as_raw(), 120, 180, image::ExtendedColorType::Rgba8)
+        .expect("demo art encodes");
+    out
+}
+
 /// Demo seed for `--scene minimal-queue`: a welcomed demo room
 /// whose state carries two queued items + a continuation, panel open.
 fn scene_minimal_queue(s: &mut State) {
@@ -1065,6 +1100,7 @@ fn scene_minimal_queue(s: &mut State) {
         title: "ShowA".to_owned(),
         sub: "S1E7".to_owned(),
         duration: 1420.0,
+        thumb: "demoartposter".to_owned(),
         by: "m1".to_owned(),
         by_name: "Me".to_owned(),
         key: "keyfile12345".to_owned(),
@@ -1094,6 +1130,7 @@ fn scene_minimal_queue(s: &mut State) {
             name: "Ep 06.mkv".to_owned(),
             url: Some("https://example.org/ep06.mkv".to_owned()),
             swap_by: Some("m1".to_owned()),
+            art: Some(serde_json::json!({ "poster": "demoartposter" })),
             ..Media::default()
         }),
         members: vec![member("m1", "Me"), member("m2", "Bob")],
@@ -1111,6 +1148,11 @@ fn scene_minimal_queue(s: &mut State) {
     side.conn.on_event(&sync::link::LinkEvent::Frame(pong.clone()), now_ms);
     side.coord.on_server_msg(&pong, now_ms, &mut sink);
     s.sync = Some(side);
+    // Seeded art for the chip cover + queue thumb (hash match).
+    if let Some(cache) = &s.image_cache {
+        let image = cache.load_scaled(demo_art_png(), 320.0, 2.0);
+        s.art_images.insert("demoartposter".to_owned(), image);
+    }
     s.media_opened = true;
     s.queue_panel_open = true;
     s.video_size = (1280.0, 660.0);
@@ -3540,6 +3582,20 @@ mod tests {
         rt
     }
 
+    /// `online_runtime_brb` rebuilt at a custom window size (the
+    /// 1280-wide docked-details cases).
+    fn online_runtime_brb_w(rec: &RecordingLink, bob_brb: bool, w: f32, h: f32) -> Runtime<State> {
+        let mut rt = online_runtime_brb(rec, bob_brb);
+        // Rebuild at the requested size with the same seeded state.
+        let state = std::mem::replace(&mut rt.state, State::default());
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt2 = Runtime::new(state, view::view, (w, h), env);
+        rt2.poll = Some(poll);
+        rt2.on_key = Some(on_key);
+        rt2.frame(0.0);
+        rt2
+    }
+
     /// A welcomed room watching a live stream: the coordinator
     /// seeded through a scripted fake player (stream start 42000,
     /// player at 550), the clock ponged so the server clock reads
@@ -3830,6 +3886,46 @@ mod tests {
     }
 
     #[test]
+    fn cursor_follows_visibility_and_region() {
+        // Dart: player frame cursor basic/none with the controls
+        // (frame.dart:179), click over the timeline with a
+        // duration (timeline.dart:352) and over buttons
+        // (minimal/style.dart:106). Pin Cursor::Hidden is the
+        // `none`; Runtime::cursor() reads the resolved shape.
+        let mut rt = session_runtime();
+        rt.state.duration = 1200.0;
+        rt.state.position = 100.0;
+        frames(&mut rt, 2);
+        assert!(rt.state.transport_visible);
+        let (vx, vy) = rt.find("video-area").expect("video area");
+        rt.pointer_move(vx, vy - 80.0);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), rune::Cursor::Default, "basic arrow over the picture");
+        let (sx, sy) = rt.find("seek-bar").expect("seek bar");
+        rt.pointer_move(sx, sy);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), rune::Cursor::Pointer, "click over the timeline");
+        let (px, py) = rt.find("play-toggle").expect("play toggle");
+        rt.pointer_move(px, py);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), rune::Cursor::Pointer, "click over a button");
+        // Still pointer: chrome hides and the cursor with it —
+        // no stuck pointer hand left over the picture.
+        rt.pointer_move(vx, vy - 80.0);
+        rt.frame(0.0);
+        for _ in 0..40 {
+            rt.frame(0.1);
+        }
+        assert!(!rt.state.transport_visible, "chrome auto-hid");
+        assert_eq!(rt.cursor(), rune::Cursor::Hidden, "cursor hidden with the controls");
+        // A real move brings both back (basic over the picture).
+        rt.pointer_move(vx + 30.0, vy - 80.0);
+        rt.frame(0.0);
+        assert!(rt.state.transport_visible);
+        assert_eq!(rt.cursor(), rune::Cursor::Default);
+    }
+
+    #[test]
     fn session_screen_shows_party_chips_and_transport() {
         let rec = RecordingLink::default();
         let rt = online_runtime(&rec);
@@ -4034,6 +4130,747 @@ mod tests {
             rec.sent()
         );
         assert!(rt.key_up(space()));
+    }
+
+    /// Dart parity (app_keys.dart:10-19, session_player.dart:325-380):
+    /// playback keys are claimed ahead of the focused control, so a
+    /// focused button never re-presses on Space and a focused slider
+    /// never eats the arrows; Tab toggles chat with a button focused.
+    /// Typing in a field still blocks every playback key.
+    #[test]
+    fn playback_keys_win_over_focused_button_and_slider() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime_brb(&rec, false);
+        let space = || rune::KeyEvent::from(rune::Key::Text(" ".to_owned()));
+        // Clicking the mute button presses it once (and must not leave
+        // it holding Space focus): a Space tap then plays the group
+        // (paused-side tap) without un-muting.
+        tap(&mut rt, "volume-icon");
+        assert!(rt.state.muted, "button press muted");
+        rt.key(space());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.key_up(space()), "Space release reaches the gesture, not the button");
+        frames(&mut rt, 4);
+        assert!(rt.state.muted, "Space did not re-press the focused button");
+        assert!(
+            rec.sent().contains(&ClientMsg::Play),
+            "Space tap still played: {:?}",
+            rec.sent()
+        );
+        // Focus the volume slider: arrows seek, they do not step volume.
+        rt.state.position = 50.0;
+        let volume = rt.state.volume;
+        rt.update(|_s, tx| tx.focus("volume-bar", false));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent::from(rune::Key::Right));
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 60.0, "→ seeks 10 s past the focused slider");
+        assert_eq!(rt.state.volume, volume, "slider did not take the arrow");
+        // Tab with the slider focused toggles chat (no focus cycle).
+        rt.key(rune::KeyEvent::from(rune::Key::Tab));
+        rt.frame(0.0);
+        assert!(rt.state.chat_open, "Tab toggled chat past the focused slider");
+        // Typing in the chat field blocks playback keys: Space types,
+        // arrows move the caret (no seek).
+        tap(&mut rt, "chat-input");
+        rt.key(rune::KeyEvent::from(rune::Key::Text("x".to_owned())));
+        rt.frame(0.0);
+        rt.key(space());
+        rt.frame(0.0);
+        assert!(!rt.state.space.down(), "Space in a field starts no gesture");
+        assert!(
+            rt.state.chat_draft.text.contains('x'),
+            "field kept the typing: {:?}",
+            rt.state.chat_draft.text
+        );
+        rt.key(rune::KeyEvent::from(rune::Key::Right));
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 60.0, "arrows in a field do not seek");
+    }
+
+    /// Dart `DoubleClickListener` (frame.dart:228-248): two primary
+    /// presses on the picture <400 ms/<24 pt apart toggle fullscreen;
+    /// one press does nothing; presses in the bars do not count.
+    #[test]
+    fn double_click_video_toggles_fullscreen() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        let ([x, y, w, h], _) = rt.presented("video-area").expect("video area presented");
+        let press_at = |rt: &mut Runtime<State>, px: f32, py: f32| {
+            rt.pointer_down(px, py);
+            rt.pointer_up(px, py);
+            rt.frame(0.0);
+        };
+        press_at(&mut rt, x + w * 0.5, y + h * 0.5);
+        assert!(!rt.state.fullscreen, "single press on the picture does nothing");
+        press_at(&mut rt, x + w * 0.5 + 4.0, y + h * 0.5);
+        assert!(rt.state.fullscreen, "double press toggles fullscreen");
+        press_at(&mut rt, x + w * 0.5, y + h * 0.5);
+        press_at(&mut rt, x + w * 0.5, y + h * 0.5);
+        assert!(!rt.state.fullscreen, "another double press leaves fullscreen");
+        // In the bottom bar band a double press is the bars', not the
+        // picture's (the seek drag runs instead; no fullscreen).
+        press_at(&mut rt, x + w * 0.5, y + h - 10.0);
+        press_at(&mut rt, x + w * 0.5, y + h - 10.0);
+        assert!(!rt.state.fullscreen, "double press in the bottom bar does not toggle");
+    }
+
+    /// Dart `VolumeWheel` over the video (session_player.dart:514):
+    /// a wheel notch steps volume ±5; small deltas accumulate.
+    #[test]
+    fn wheel_over_video_steps_volume() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.state.volume = 80.0;
+        let ([x, y, w, _h], _) = rt.presented("video-area").expect("video area presented");
+        let (cx, cy) = (x + 60.0, y + 140.0);
+        let _ = w;
+        let wheel = |rt: &mut Runtime<State>, dy: f32| {
+            rt.wheel_event(rune::WheelEvent::new(0.0, dy).at(cx, cy));
+        };
+        wheel(&mut rt, -100.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, 85.0, "wheel up notch steps volume up 5");
+        wheel(&mut rt, 100.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, 80.0, "wheel down notch steps volume down 5");
+        wheel(&mut rt, 25.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, 80.0, "sub-notch delta accumulates");
+        wheel(&mut rt, 25.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, 75.0, "accumulated 50pt reaches the notch: one step");
+    }
+
+    /// Dart timeline.dart:351-357: the hover tip follows the pointer
+    /// over the band and clears on exit (it stuck because our hover
+    /// only updated on moves inside the band).
+    #[test]
+    fn seek_hover_tip_clears_when_pointer_leaves() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.state.duration = 1200.0;
+        rt.state.position = 100.0;
+        let ([x, y, w, h], _) = rt.presented("seek-bar").expect("seek bar presented");
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        rt.frame(0.0);
+        assert!(rt.state.timeline_hover.is_some(), "hover over the band");
+        assert!(rt.find("minimal-hover-tip").is_some(), "tip up over the band");
+        // Leave the band upward, over the picture.
+        rt.pointer_move(x + w * 0.5, y - 60.0);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.timeline_hover, None, "hover cleared on exit");
+        assert!(rt.find("minimal-hover-tip").is_none(), "tip gone after exit");
+    }
+
+    /// Long URL-shaped strings (relay error, chapter title, toast
+    /// label) stay inside their Dart bounds instead of overflowing
+    /// the window at the bottom edge: tip ≤360 (timeline.dart:414),
+    /// status pill ≤560 text (player_status.dart:198), toast label
+    /// elides inside its pill (toasts.dart:299).
+    #[test]
+    fn long_url_texts_stay_bounded() {
+        let long_url = "http://192.168.1.50:8080/r/default/abcdef0123456789token/%E5%90%8D%E5%89%8D%E3%81%AF%E3%83%86%E3%82%B9%E3%83%88%E3%81%A7%E3%81%99/segment-000123-deadbeefcafe.ts".to_owned();
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.state.duration = 1200.0;
+        rt.state.position = 100.0;
+        rt.state.chapters = vec![mpv_session::Chapter {
+            title: long_url.clone(),
+            time: 90.0,
+        }];
+        rt.state.timeline_hover = Some(0.5);
+        rt.state.error = Some(long_url.clone());
+        rt.update(|s, _tx| s.toasts.show_text(long_url.clone(), 0.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let (tip, _) = rt.presented("minimal-hover-tip").expect("hover tip presented");
+        assert!(tip[2] <= 360.0, "tip capped at Dart's 360: w={}", tip[2]);
+        assert!(tip[0] >= 0.0 && tip[0] + tip[2] <= 960.0, "tip inside the window: {tip:?}");
+        let (pill, _) = rt.presented("player-status-pill").expect("status pill presented");
+        assert!(pill[0] >= 0.0 && pill[0] + pill[2] <= 960.0, "status pill inside the window: {pill:?}");
+        assert!(pill[2] <= 600.0, "status pill near Dart's 560 cap + padding: w={}", pill[2]);
+        let seq = rt.state.toasts.seq();
+        let (toast, _) = rt
+            .presented(&format!("toast-{seq}"))
+            .expect("toast presented");
+        assert!(toast[0] >= 0.0 && toast[0] + toast[2] <= 960.0, "toast inside the window: {toast:?}");
+        assert!(toast[2] <= 370.0, "toast pill bounded by its 360 row: w={}", toast[2]);
+    }
+
+    /// FPS evidence (windowed findings addendum #2): declarative
+    /// transitions and scroll glides are engine-driven — `frame()`
+    /// keeps reporting animating with no further input, so the host
+    /// ticks them at vsync without poll wakes. What poll pacing DID
+    /// quantize was poll-driven state (position sampling, the Space
+    /// hold tick); those now run at vsync pace while active.
+    #[test]
+    fn transitions_and_glides_self_drive_frames() {
+        // Tab switch: the body fade-through (360 ms) is declarative.
+        let mut rt = library_runtime(fake_library());
+        frames(&mut rt, 10);
+        tap(&mut rt, "tab-settings");
+        let mut animating_frames = 0;
+        for _ in 0..40 {
+            if rt.frame(1.0 / 60.0) {
+                animating_frames += 1;
+            }
+        }
+        assert!(
+            animating_frames > 3,
+            "declarative transition self-drives frames: {animating_frames}/40 animating"
+        );
+        // Wheel glide in the library scroll (engine-driven glide).
+        tap(&mut rt, "tab-library");
+        frames(&mut rt, 10);
+        rt.wheel(200.0, 300.0, -300.0);
+        let mut glide_frames = 0;
+        let mut last_off = 0.0f64;
+        for _ in 0..40 {
+            if rt.frame(1.0 / 60.0) {
+                glide_frames += 1;
+            }
+            let (_, off_y) = rt.scroll_offset_f64("library-rows").unwrap_or((0.0, 0.0));
+            last_off = off_y;
+        }
+        assert!(glide_frames > 3, "scroll glide self-drives frames: {glide_frames}/40");
+        assert!(last_off > 0.0, "glide moved the offset: {last_off}");
+    }
+
+    #[test]
+    fn playing_position_sampling_reports_each_move() {
+        let mut s = State::default();
+        assert!(s.note_position_sample(Some(10.0), Some(100.0)), "first sample lands");
+        assert!(!s.note_position_sample(Some(10.0), Some(100.0)), "unchanged sample: no repaint");
+        assert!(s.note_position_sample(Some(10.5), None), "playing move reports");
+        assert_eq!(s.position, 10.5);
+        assert!(!s.note_position_sample(None, Some(100.0)), "duration steady");
+    }
+
+    #[test]
+    fn space_hold_wakes_at_vsync_pace() {
+        let mut rt = online_runtime_brb(&RecordingLink::default(), false);
+        let space = rune::KeyEvent::from(rune::Key::Text(" ".to_owned()));
+        rt.key(space);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.space.down(), "gesture is down");
+        let now = rt.state.ui_clock;
+        let deadline = rt.wake_deadline().expect("hold arms a wake");
+        assert!(
+            deadline - now <= 0.02,
+            "hold wake at vsync pace (was 50 ms): deadline-now={:.3}s",
+            deadline - now
+        );
+        // Idle (paused, nothing held) must not busy-loop at vsync:
+        // a fresh settled runtime's poll commits nothing over 2 s of
+        // frames (the engine's animating flag may stay set in the
+        // harness for an unsettled layout track — pin behavior, not
+        // poll cadence; commits are the poll-driven signal).
+        let mut rt = online_runtime_brb(&RecordingLink::default(), false);
+        frames(&mut rt, 30);
+        let commits = rt.stats.commits;
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.stats.commits - commits <= 1,
+            "settled idle runtime commits ~nothing (delta {})",
+            rt.stats.commits - commits
+        );
+    }
+
+    /// Manual frame-cost probe (ignored; runebooru `profile_harness`
+    /// pattern): wall time of headless frames on the session screen,
+    /// debug vs release. Run:
+    /// `scripts/cargo.sh test --release -p starsync -- --ignored frame_time_probe --nocapture`
+    #[test]
+    #[ignore]
+    fn frame_time_probe() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        frames(&mut rt, 10);
+        let start = std::time::Instant::now();
+        let n = 120;
+        for _ in 0..n {
+            rt.frame(1.0 / 60.0);
+        }
+        let per = start.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
+        eprintln!("frame_time_probe: {per:.2} ms/frame (headless, debug_assertions={})", cfg!(debug_assertions));
+    }
+
+    /// Centering victim #3 (rect-measured): every Minimal capsule
+    /// child shares one centre line (the per-container items_center
+    /// rule), and the mini time label centres on its play button.
+    /// Layout boxes measure exact; residual ink-vs-line-box offset
+    /// at fractional scales is the known tree blind spot.
+    #[test]
+    fn minimal_capsule_children_share_centre_line() {
+        let cy = |rt: &Runtime<State>, key: &str| {
+            let (r, _) = rt.presented(key).unwrap_or_else(|| panic!("{key} presented"));
+            r[1] + r[3] / 2.0
+        };
+        let rt = online_runtime(&RecordingLink::default());
+        let play = cy(&rt, "play-toggle");
+        for key in ["volume-icon", "volume-bar"] {
+            let got = cy(&rt, key);
+            assert!((got - play).abs() <= 0.6, "{key} cy {got} vs play-toggle cy {play}");
+        }
+        // Mini: shrink, then the time label centres on the play button.
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.update(|s, _tx| s.collapse_player());
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let play = cy(&rt, "mini-play");
+        let time = cy(&rt, "mini-time");
+        assert!((time - play).abs() <= 0.6, "mini-time cy {time} vs mini-play cy {play}");
+    }
+
+    /// Strip buttons icon-for-icon vs Dart party_strip.dart: chat is
+    /// icon-only (38 pt box, not the old text pill); non-compact
+    /// Join/Invite carry their icons (rect widens past the text).
+    #[test]
+    fn strip_buttons_match_dart_icons() {
+        // In-session (chat icon-only at any width).
+        let rt = online_runtime(&RecordingLink::default());
+        let (r, _) = rt.presented("strip-chat").expect("chat button presented");
+        assert!(r[2] <= 44.0, "icon-only chat box, not a text pill: w={}", r[2]);
+        assert!(rt.find("leave").is_some(), "Leave text pill stays (friend server)");
+        // Non-compact alone branch at 1280: Join a friend + Invite icons.
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(State::default(), view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        let (join, _) = rt.presented("strip-join").expect("join presented");
+        let (invite, _) = rt.presented("strip-invite").expect("invite presented");
+        assert!(join[2] > 110.0, "Join a friend carries its login icon: w={}", join[2]);
+        assert!(invite[2] > 72.0, "Invite carries its user-plus icon: w={}", invite[2]);
+        // Compact (960): text-only, narrower.
+        let mut rt = Runtime::new(State::default(), view::view, (960.0, 600.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        let (join, _) = rt.presented("strip-join").expect("join presented");
+        let (invite, _) = rt.presented("strip-invite").expect("invite presented");
+        assert!(join[2] < 100.0, "compact Join is text-only: w={}", join[2]);
+        assert!(invite[2] < 72.0, "compact Invite is text-only: w={}", invite[2]);
+    }
+
+    fn solid_png(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(px));
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut out)
+            .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn now_playing_cover_shows_relayed_art_and_queue_thumb() {
+        // Owner finding: the Minimal chip showed the generic film
+        // placeholder while Flutter shows the media art. Dart:
+        // state.media.art hashes -> /i/ bytes -> ArtCover
+        // (now_playing_title.dart:123); queue thumbs ride the
+        // same cache by hash.
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let png = solid_png(120, 180, [200, 90, 40, 255]);
+        rt.update(|s, _tx| {
+            let img = s
+                .image_cache
+                .as_ref()
+                .expect("image cache")
+                .load_scaled(png.clone(), 320.0, 1.0);
+            s.art_images.insert("posterhash".to_owned(), img);
+            s.art_bytes.insert("posterhash".to_owned(), png);
+        });
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().expect("state");
+        st.event_id += 1;
+        st.media.as_mut().expect("media").art = Some(serde_json::json!({
+            "poster": "posterhash",
+            "banner": "bannerhash",
+        }));
+        let mut qitem = starsync_core::QueueItem::default();
+        qitem.id = "qart".to_owned();
+        qitem.title = "Queued art".to_owned();
+        qitem.thumb = "posterhash".to_owned();
+        st.queue = vec![qitem];
+        rec.push(sync::link::LinkEvent::Frame(starsync_core::ServerMsg::State(st)));
+        frames(&mut rt, 3);
+        let now = rt.state.now_playing().expect("now playing");
+        assert_eq!(now.poster_hash, "posterhash");
+        assert_eq!(now.banner_hash, "bannerhash");
+        assert!(!now.thumbnail);
+        // Decode is on the cache worker: wait (bounded) for ready.
+        let mut shown = false;
+        for _ in 0..100 {
+            rt.frame(1.0 / 60.0);
+            if rt.find("now-playing-cover-img").is_some() {
+                shown = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(shown, "cover shows the relayed art image");
+        assert!(rt.find("now-playing-cover-placeholder").is_none(), "no placeholder icon");
+        // Queue thumb rides the same cache.
+        rt.update(|s, _tx| s.queue_panel_open = true);
+        frames(&mut rt, 3);
+        assert!(rt.find("queue-thumb-qart").is_some(), "queue thumb shows the art");
+    }
+
+    #[test]
+    fn own_swap_sends_art_when_our_state_lands() {
+        // Dart `_maybeSendArt`: pending art goes out only when the
+        // state shows OUR swap (mediaId advanced, swapBy == us).
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let png = solid_png(8, 8, [255, 0, 0, 255]);
+        let server_png = png.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_png.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&server_png);
+                let _ = stream.flush();
+            }
+        });
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.update(|s, _tx| {
+            s.art_fetcher = Some(state::avatars::AvatarFetcher::start(std::sync::Arc::new(|| {})));
+            s.note_pending_art(state::art::ArtKind::Urls {
+                poster: Some(format!("http://127.0.0.1:{port}/poster.png")),
+                banner: Some(format!("http://127.0.0.1:{port}/banner.png")),
+            });
+        });
+        rec.clear_sent();
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().expect("state");
+        st.event_id += 1;
+        st.media_id = 2;
+        st.media.as_mut().unwrap().swap_by = Some("m1".to_owned());
+        rec.push(sync::link::LinkEvent::Frame(starsync_core::ServerMsg::State(st)));
+        let mut art: Option<starsync_core::ArtMessage> = None;
+        for _ in 0..100 {
+            frames(&mut rt, 4);
+            if let Some(starsync_core::ClientMsg::Art(msg)) =
+                rec.sent().into_iter().find(|m| matches!(m, starsync_core::ClientMsg::Art(_)))
+            {
+                art = Some(msg);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let art = art.expect("Art sent after our swap landed");
+        assert_eq!(art.media_id, 2);
+        let poster = state::settings::base64_decode(art.poster.as_deref().unwrap_or_default())
+            .expect("poster b64");
+        assert_eq!(poster, png, "poster bytes are the fetched art");
+        assert!(art.banner.is_some(), "banner slot sent too");
+        server.join().unwrap();
+        // Guard: someone else's swap sends nothing.
+        rt.update(|s, _tx| {
+            s.note_pending_art(state::art::ArtKind::Given(vec![1, 2, 3]));
+        });
+        rec.clear_sent();
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().expect("state");
+        st.event_id += 1;
+        st.media_id = 3;
+        st.media.as_mut().unwrap().swap_by = Some("m2".to_owned());
+        rec.push(sync::link::LinkEvent::Frame(starsync_core::ServerMsg::State(st)));
+        frames(&mut rt, 10);
+        assert!(
+            !rec.sent().iter().any(|m| matches!(m, starsync_core::ClientMsg::Art(_))),
+            "no Art for another member's swap"
+        );
+    }
+
+    /// Mini placement matrix vs Dart `_playerLayer`/`_cornerPos`
+    /// (app_shell.dart): the mini snaps in the body-minus-chat area
+    /// (margin 16) and overlays a docked details panel; only an
+    /// actually-open chat reserves its 300. A stored drag position
+    /// never freezes it against an old body width.
+    #[test]
+    fn mini_positions_by_chat_and_details_matrix() {
+        let right_edge = |rt: &Runtime<State>| {
+            let (r, _) = rt.presented("mini-player").expect("mini presented");
+            r[0] + r[2]
+        };
+        let mut rt = online_runtime_brb_w(&RecordingLink::default(), false, 1280.0, 720.0);
+        rt.state.library_fake = Some(std::sync::Arc::new(fake_library()));
+        rt.state.library_source = state::LibrarySource::Jellyfin;
+        frames(&mut rt, 10);
+        // Tab to Library: full player shrinks to the mini.
+        tap(&mut rt, "tab-library");
+        frames(&mut rt, 40);
+        let edge = right_edge(&rt);
+        assert!((edge - (1280.0 - 16.0)).abs() <= 2.0, "chat closed: mini at body right corner, edge={edge}");
+        // Details dock opens: the mini overlays it (no reserve).
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 40);
+        assert!(rt.find("details-dock").is_some(), "details docked at 1280");
+        let edge = right_edge(&rt);
+        assert!((edge - (1280.0 - 16.0)).abs() <= 2.0, "details docked: mini still at window corner, edge={edge}");
+        // Chat actually open: reserve 300.
+        rt.update(|s, _tx| s.toggle_chat());
+        frames(&mut rt, 40);
+        assert!(rt.find("chat-panel").is_some(), "chat panel open");
+        let edge = right_edge(&rt);
+        assert!(
+            (edge - (1280.0 - 300.0 - 16.0)).abs() <= 2.0,
+            "chat open: mini avoids the chat dock, edge={edge}"
+        );
+        // Chat closed again: back to the window corner.
+        rt.update(|s, _tx| s.toggle_chat());
+        frames(&mut rt, 40);
+        let edge = right_edge(&rt);
+        assert!((edge - (1280.0 - 16.0)).abs() <= 2.0, "chat closed again: mini back at corner, edge={edge}");
+    }
+
+    /// Multi-track lavfi fixture: video + jpn/eng audio + embedded
+    /// eng subs + external sidecar .srt (spa). None when ffmpeg
+    /// or the software backend is unavailable (smoke pattern).
+    fn multi_track_fixture() -> Option<std::path::PathBuf> {
+        let dir = std::env::temp_dir().join(format!("starsync-tracks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).ok()?;
+        let srt = dir.join("fixture.srt");
+        std::fs::write(
+            &srt,
+            "1\n00:00:00,500 --> 00:00:02,500\nExternal subtitle line\n\n2\n00:00:02,600 --> 00:00:03,000\nSecond line\n",
+        )
+        .ok()?;
+        let clip = dir.join("fixture.mkv");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc=size=640x360:rate=12:duration=3",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                "-f", "lavfi", "-i", "sine=frequency=220:duration=3",
+                "-i",
+            ])
+            .arg(&srt)
+            .args([
+                "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:s",
+                "-metadata:s:a:0", "language=jpn",
+                "-metadata:s:a:1", "language=eng",
+                "-metadata:s:s:0", "language=eng",
+                "-c:v", "libx264", "-preset", "ultrafast",
+                "-c:a", "aac", "-c:s", "srt", "-shortest",
+            ])
+            .arg(&clip)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        Some(clip)
+    }
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static TRACK_FIXTURE_SKIP: AtomicBool = AtomicBool::new(false);
+
+    #[test]
+    fn track_switching_end_to_end_with_prefs_and_pending_reapply() {
+        // Owner-flagged track switching, verified headlessly end to
+        // end: real silent mpv session on a multi-track fixture,
+        // Minimal subs/audio menus drive pick_track into mpv
+        // (aid/sid read back), the waitForTracks pending pick
+        // re-applies after open, and the choice persists global +
+        // per-series. Skips (not fails) when ffmpeg/mpv absent.
+        if TRACK_FIXTURE_SKIP.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(clip) = multi_track_fixture() else {
+            eprintln!("skipping: ffmpeg fixture unavailable");
+            TRACK_FIXTURE_SKIP.store(true, Ordering::SeqCst);
+            return;
+        };
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        let session = match mpv_session::Session::open_sw(
+            clip.to_string_lossy().into_owned(),
+            Vec::new(),
+            (640, 360),
+            waker,
+            mpv_session::SessionOptions { audio: false, live: false },
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("skipping: software mpv session unavailable: {e}");
+                TRACK_FIXTURE_SKIP.store(true, Ordering::SeqCst);
+                let _ = std::fs::remove_dir_all(clip.parent().unwrap());
+                return;
+            }
+        };
+        let mut rt = session_runtime();
+        // Per-series save wiring: session_runtime has no sync
+        // side; attach a minimal one whose JellyfinPlayback
+        // claims series s1 (the prefs path only needs it).
+        if rt.state.sync.is_none() {
+            let waker2: rune::Waker = std::sync::Arc::new(|| {});
+            let service = crate::jellyfin::JellyfinService::new(waker2);
+            let accounts = std::sync::Arc::new(std::sync::Mutex::new(crate::jellyfin::AccountsStore::ephemeral()));
+            let prefs = rt.state.jellyfin_prefs.clone().expect("prefs store");
+            let mut playback = sync::session_sink::JellyfinPlayback::new(service, accounts, prefs);
+            playback.set_series_for_test(Some("s1".to_owned()));
+            let side = SyncSide {
+                link: Box::new(sync::link::FakeLink::new()),
+                conn: sync::Connection::new(
+                    sync::ConnectParams { host: "127.0.0.1".into(), port: 9, secret: String::new(), name: "T".into() },
+                    sync::IdentityStore::ephemeral(),
+                ),
+                coord: sync::coordinator::Coordinator::new(),
+                waker: std::sync::Arc::new(|| {}),
+                audio: false,
+                opener: Box::new(media::FakeOpener::new()),
+                jellyfin: Some(playback),
+            };
+            rt.state.sync = Some(side);
+        }
+        rt.update(|s, _tx| s.session = Some(session));
+        // Immediate pending pick (the open-time waitForTracks path):
+        // applied by poll once tracks settle, cleared after.
+        rt.update(|s, _tx| {
+            let eng_audio = s
+                .session
+                .as_ref()
+                .map(|se| se.tracks())
+                .unwrap_or_default()
+                .into_iter()
+                .find(|t| t.ty == mpv_session::TrackKind::Audio && t.lang == "eng")
+                .map(|t| t.id);
+            if let Some(aid) = eng_audio {
+                s.pending_track_pick = Some((Some(aid), None, false));
+            }
+        });
+        // Wait (real demux on mpv's thread) for the sampler to
+        // land >=2 audio + >=2 subs (embedded + external sidecar).
+        let mut tracks_ok = false;
+        for _ in 0..300 {
+            rt.frame(1.0 / 60.0);
+            let audios = rt.state.tracks.iter().filter(|t| t.ty == mpv_session::TrackKind::Audio).count();
+            let subs = rt.state.tracks.iter().filter(|t| t.ty == mpv_session::TrackKind::Sub).count();
+            if audios >= 2 && subs >= 2 {
+                tracks_ok = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(tracks_ok, "multi-track fixture demuxed: {:?}", rt.state.tracks);
+        let find_track = |rt: &Runtime<State>, ty: mpv_session::TrackKind, lang: &str| {
+            rt.state
+                .tracks
+                .iter()
+                .find(|t| t.ty == ty && t.lang == lang)
+                .map(|t| t.id)
+                .unwrap_or_else(|| panic!("{lang:?} {:?} track present", ty))
+        };
+        let jpn_a = find_track(&rt, mpv_session::TrackKind::Audio, "jpn");
+        let eng_a = find_track(&rt, mpv_session::TrackKind::Audio, "eng");
+        let eng_s = find_track(&rt, mpv_session::TrackKind::Sub, "eng");
+        let spa_s = rt
+            .state
+            .tracks
+            .iter()
+            .find(|t| t.ty == mpv_session::TrackKind::Sub && t.external)
+            .map(|t| t.id)
+            .expect("external sidecar sub");
+        let track_ids = |rt: &Runtime<State>| rt.state.session.as_ref().map(|s| s.current_track_ids());
+        // The pending open-time pick landed (aid == eng) and cleared.
+        assert_eq!(track_ids(&rt).map(|(a, _)| a), Some(Some(eng_a)), "pending pick applied after ready");
+        assert!(rt.state.pending_track_pick.is_none(), "pending cleared after apply");
+        let _ = jpn_a;
+        // Subtitle switch to the external track via the menu.
+        tap(&mut rt, "control-subtitles");
+        assert!(rt.find("subtitles-menu").is_some());
+        tap(&mut rt, &format!("track-sub-{spa_s}"));
+        for _ in 0..100 {
+            rt.frame(1.0 / 60.0);
+            if track_ids(&rt).map(|(_, s)| s) == Some(Some(spa_s)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(track_ids(&rt).map(|(_, s)| s), Some(Some(spa_s)), "sid switched to external sub");
+        // Audio switch via the menu.
+        tap(&mut rt, "control-audio");
+        assert!(rt.find("audio-menu").is_some());
+        tap(&mut rt, &format!("track-audio-{jpn_a}"));
+        for _ in 0..100 {
+            rt.frame(1.0 / 60.0);
+            if track_ids(&rt).map(|(a, _)| a) == Some(Some(jpn_a)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(track_ids(&rt).map(|(a, _)| a), Some(Some(jpn_a)), "aid switched to jpn");
+        // Subtitles off.
+        tap(&mut rt, "control-subtitles");
+        tap(&mut rt, "track-off");
+        for _ in 0..100 {
+            rt.frame(1.0 / 60.0);
+            if track_ids(&rt).map(|(_, s)| s) == Some(None) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(track_ids(&rt).map(|(_, s)| s), Some(None), "subs off");
+        // Subtitle render diff: at a cue moment, sid=eng paints
+        // text pixels the sid=off frame lacks (lower band).
+        {
+            let session = rt.state.session.as_mut().expect("session");
+            session.seek(1.2);
+            session.set_subtitle_track(None);
+            let mut off_rgba: Vec<u8> = Vec::new();
+            for _ in 0..100 {
+                session.poll();
+                if let Some(p) = session.pixels() {
+                    let rgba = p.rgba();
+                    if !rgba.is_empty() {
+                        off_rgba = rgba;
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            session.set_subtitle_track(Some(eng_s));
+            session.seek(1.2);
+            let mut on_rgba: Vec<u8> = Vec::new();
+            for _ in 0..100 {
+                session.poll();
+                if let Some(p) = session.pixels() {
+                    let rgba = p.rgba();
+                    if !rgba.is_empty() && rgba != off_rgba {
+                        on_rgba = rgba;
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(!on_rgba.is_empty(), "a frame painted with subs on");
+            let w = 640usize;
+            let diff = on_rgba
+                .chunks_exact(4)
+                .zip(off_rgba.chunks_exact(4))
+                .enumerate()
+                .filter(|(i, (a, b))| a != b && (*i / w) >= 300)
+                .count();
+            assert!(diff > 20, "subtitle text pixels differ in the lower band: {diff}");
+        }
+        // Prefs: the last picks saved global + per-series.
+        let store = rt.state.jellyfin_prefs.clone().expect("prefs");
+        let saved = store.lock().unwrap_or_else(|e| e.into_inner()).choice_for(Some("s1")).expect("per-series choice saved");
+        assert_eq!(saved.audio.as_ref().map(|a| a.language.as_deref()), Some(Some("jpn")));
+        assert!(saved.subtitles_off, "subs-off choice saved");
+        assert!(store.lock().unwrap_or_else(|e| e.into_inner()).choice_for(None).is_some(), "global choice saved too");
+        let _ = std::fs::remove_dir_all(clip.parent().unwrap());
     }
 
     #[test]
@@ -4761,6 +5598,7 @@ mod tests {
                 title: "new-ep.mkv".to_owned(),
                 duration: None,
                 is_live: false,
+                thumbnail: None,
                 tracks: vec![ProbedTrack {
                     kind: String::new(),
                     url: "https://example.org/new-ep.mkv".to_owned(),
@@ -4828,6 +5666,7 @@ mod tests {
                 title: "Live".to_owned(),
                 duration: None,
                 is_live: true,
+                thumbnail: None,
                 tracks: vec![ProbedTrack {
                     kind: "video".to_owned(),
                     url: "https://cdn/live".to_owned(),

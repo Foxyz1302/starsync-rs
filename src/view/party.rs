@@ -359,7 +359,19 @@ fn strip_tab(s: &State, t: &tok::Theme, dark: bool, tab: ShellTab, compact: bool
 /// `State::invite_pressed`. Dart shows Invite on your own server;
 /// ours has none, so online it copies the joined server's link and
 /// sits beside Leave (flagged deviation).
-fn invite_button(_t: &tok::Theme, dark: bool) -> El {
+fn invite_button(_t: &tok::Theme, dark: bool, compact: bool) -> El {
+    // Dart `_InviteButton` (party_strip.dart:334-347): compact is
+    // text-only; otherwise a FilledButton.icon (group_add_outlined
+    // 18 + "Invite") — Lucide user-plus is the subset's closest.
+    let label = if compact {
+        text("Invite".to_owned()).font(type_::LABEL).color(Color::WHITE)
+    } else {
+        row()
+            .items_center()
+            .gap(6.0)
+            .child(icon_text(glyphs::USER_PLUS, 18.0, Color::WHITE))
+            .child(text("Invite".to_owned()).font(type_::LABEL).color(Color::WHITE))
+    };
     el().key("strip-invite")
         .role("button")
         .label("Invite".to_owned())
@@ -370,7 +382,7 @@ fn invite_button(_t: &tok::Theme, dark: bool) -> El {
         .fill(primary(dark))
         .cursor(rune::Cursor::Pointer)
         .on_press(|s: &mut State, tx: &mut Tx| s.invite_pressed(tx))
-        .child(text("Invite".to_owned()).font(type_::LABEL).color(Color::WHITE))
+        .child(label)
 }
 
 fn strip_button(key: &'static str, label: &str, t: &tok::Theme, filled: bool, dark: bool, press: fn(&mut State)) -> El {
@@ -580,23 +592,35 @@ pub(crate) fn party_strip(
             ).child(el().w(6.0).h_full().a11y_hidden());
         }
         let unread = s.unread_chat();
+        // Dart: icon-only IconButton (chat_bubble_outline 20; the
+        // selected state colours it primary) with a Badge count
+        // overlapping the top-right corner (party_strip.dart:174-186).
+        // The Lucide subset's message-circle is the closest glyph;
+        // its filled selected variant does not exist in the stroke
+        // set, so selection is colour-only (flagged).
         let mut chat = el().key("strip-chat")
             .role("button")
-            .label("Chat".to_owned())
+            .label("Chat & activity (Tab)".to_owned())
             .focusable(true)
-            .px(10.0)
-            .py(6.0)
-            .radius(8.0)
-            .fill(if s.chat_open { prim.alpha(0.25) } else { t.control_track })
+            .size(38.0, 38.0)
+            .center()
+            .radius(10.0)
             .cursor(rune::Cursor::Pointer)
             .on_press(|s: &mut State, _tx: &mut Tx| s.toggle_chat())
-            .child(text("Chat".to_owned()).font(type_::LABEL).color(t.text));
+            .child(icon_text(
+                glyphs::MESSAGE,
+                20.0,
+                if s.chat_open { prim } else { t.text },
+            ));
         if unread > 0 {
             chat = chat.child(
                 el().key("strip-chat-badge")
-                    .px(5.0)
+                    .absolute(24.0, -4.0)
+                    .min_w(16.0)
+                    .px(4.0)
                     .py(1.0)
-                    .radius(7.0)
+                    .center()
+                    .radius(8.0)
                     .fill(prim)
                     .child(text(format!("{unread}")).font(TextStyle::new(10.0, 700.0)).color(Color::WHITE)),
             );
@@ -604,17 +628,39 @@ pub(crate) fn party_strip(
         strip = strip
             .child(chat)
             .child(el().w(4.0).h_full().a11y_hidden())
-            .child(invite_button(t, dark))
+            .child(invite_button(t, dark, compact))
             .child(el().w(4.0).h_full().a11y_hidden())
             .child(strip_button("leave", "Leave", t, false, dark, State::leave_session));
     } else {
-        let join_label = if compact { "Join" } else { "Join a friend" };
-        strip = strip
-            .child(strip_button("strip-join", join_label, t, false, dark, |s: &mut State| {
+        // Dart (party_strip.dart:203-211): compact "Join" text-only;
+        // otherwise tonalIcon login_rounded 18 + "Join a friend".
+        let join = if compact {
+            strip_button("strip-join", "Join", t, false, dark, |s: &mut State| {
                 s.open_join_popover();
-            }))
+            })
+        } else {
+            el().key("strip-join")
+                .role("button")
+                .label("Join a friend".to_owned())
+                .focusable(true)
+                .px(14.0)
+                .py(7.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State| s.open_join_popover())
+                .child(
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(icon_text(glyphs::LOG_IN, 18.0, t.text))
+                        .child(text("Join a friend".to_owned()).font(type_::LABEL).color(t.text)),
+                )
+        };
+        strip = strip
+            .child(join)
             .child(el().w(8.0).h_full().a11y_hidden())
-            .child(invite_button(t, dark));
+            .child(invite_button(t, dark, compact));
     }
     if trailing > 0.0 {
         strip = strip.child(el().w(trailing).h_full().a11y_hidden());

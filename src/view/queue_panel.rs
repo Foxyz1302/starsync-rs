@@ -148,13 +148,13 @@ fn queue_row(s: &State, item: &QueueItem, index: usize, count: usize, self_id: &
         .pr(8.0)
         .items_center()
         .child(grip_col)
-        .child(blank_thumb(item, 80.0, 6.0))
+        .child(blank_thumb(s, item, 80.0, 6.0))
         .child(el().w(12.0))
         .child(texts)
         .child(actions)
 }
 
-fn continues_row(item: &QueueItem) -> El {
+fn continues_row(s: &State, item: &QueueItem) -> El {
     let id_play = item.id.clone();
     let mut texts = col().grow(1.0).min_w(0.0).justify_center()
         .child(
@@ -183,7 +183,7 @@ fn continues_row(item: &QueueItem) -> El {
         .pr(8.0)
         .items_center()
         .opacity(0.7)
-        .child(blank_thumb(item, 80.0, 6.0))
+        .child(blank_thumb(s, item, 80.0, 6.0))
         .child(el().w(12.0))
         .child(texts)
         .child(round_icon(
@@ -335,7 +335,7 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
                                 .child(text("Clear").font(TextStyle::new(12.0, 400.0)).color(Color::srgba(0xFFFFFF8C))),
                         ),
                 )
-                .child(continues_row(auto));
+                .child(continues_row(s, auto));
         }
     }
 

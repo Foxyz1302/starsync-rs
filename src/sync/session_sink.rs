@@ -325,6 +325,10 @@ pub struct JellyfinPlayback {
     /// to re-apply once mpv's track list settles (Dart's
     /// `waitForTracks` gate — an id set before demux may not stick).
     pending_tracks: Option<(Option<i64>, Option<i64>, bool)>,
+    /// Series of the item resolved through our own account (the
+    /// per-series track-choice save key; Dart `selectTrack` saves
+    /// under `own.item.seriesId`).
+    current_series: Option<String>,
 }
 
 impl JellyfinPlayback {
@@ -343,7 +347,19 @@ impl JellyfinPlayback {
             reporter: None,
             started_at: Instant::now(),
             pending_tracks: None,
+            current_series: None,
         }
+    }
+
+    /// The series of the currently playing own-account item, if
+    /// any (the per-series track-choice key).
+    pub fn series_id(&self) -> Option<&str> {
+        self.current_series.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_series_for_test(&mut self, series_id: Option<String>) {
+        self.current_series = series_id;
     }
 
     /// Take the last applied carry-over pick, if any (the app
@@ -399,6 +415,7 @@ impl JellyfinPlayback {
     pub fn supersede<B: SessionBackend>(&mut self, backend: &B) {
         self.generation += 1;
         self.pending = None;
+        self.current_series = None;
         let snapshot = self.snapshot(backend);
         self.stop_reporter_now(snapshot);
         self.plan = JfPlan::None;
@@ -537,6 +554,7 @@ impl JellyfinPlayback {
                         // The viewer's audio/subtitle carry-over,
                         // applied at open (Dart `_applyTrackChoice`).
                         let series_id = resolved.item.as_ref().and_then(|i| i.series_id.clone());
+                        self.current_series = series_id.clone();
                         let choice = lock(&self.track_prefs).choice_for(series_id.as_deref());
                         if let Some(choice) = choice {
                             let (aid, sid, off) = choose_tracks(&choice, Some(&resolved.source));
@@ -654,6 +672,7 @@ impl JellyfinPlayback {
     pub fn stop_for_leave(&mut self, snapshot: PlayerSnapshot) {
         self.generation += 1;
         self.pending = None;
+        self.current_series = None;
         self.plan = JfPlan::None;
         self.stop_reporter_now(snapshot);
     }
@@ -1706,5 +1725,7 @@ mod tests {
             "carry-over applied at open"
         );
         assert_eq!(sink.backend.tracks, (Some(1), None));
+        drop(sink);
+        assert_eq!(playback.series_id(), Some("s1"), "own item's series recorded for the per-series save");
     }
 }

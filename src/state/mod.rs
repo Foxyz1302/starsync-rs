@@ -92,6 +92,7 @@ fn short_error(message: &str) -> String {
     }
 }
 
+pub(crate) mod art;
 pub(crate) mod avatars;
 pub(crate) mod diag;
 pub(crate) mod notify;
@@ -449,6 +450,30 @@ pub(crate) struct State {
     /// Poster image of the current Jellyfin item, when fetched.
     pub(crate) jf_poster: Option<rune::Image>,
     pub(crate) jf_poster_for: Option<i64>,
+    // -- media art (state/art.rs) -------------------------------------
+    /// The art fetch worker (same shape as the avatar fetcher;
+    /// a second thread so generations never collide).
+    pub(crate) art_fetcher: Option<avatars::AvatarFetcher>,
+    /// Decoded art by content hash (Dart `ArtCache`, keep 8).
+    pub(crate) art_images: std::collections::HashMap<String, rune::Image>,
+    /// Raw art bytes by hash (the send side's queue-thumb reuse).
+    pub(crate) art_bytes: std::collections::HashMap<String, Vec<u8>>,
+    pub(crate) art_order: std::collections::VecDeque<String>,
+    /// In-flight receive fetches: generation -> hash.
+    pub(crate) art_recv_inflight: std::collections::HashMap<u64, String>,
+    /// Failed receive fetches by hash (10 s retry, Dart `_retryAfter`).
+    pub(crate) art_failed_at: std::collections::HashMap<String, i64>,
+    pub(crate) art_gen: u64,
+    /// Our last swap's art job, awaiting its state landing
+    /// (Dart `_pendingArt`/`_maybeSendArt`).
+    pub(crate) pending_art: Option<art::PendingArt>,
+    /// In-flight send fetches: generation -> (media_id, slot).
+    pub(crate) art_send_jobs: std::collections::HashMap<u64, (i64, art::ArtSlot)>,
+    /// Send accumulation per media id until both slots resolve.
+    pub(crate) art_send_accum: std::collections::HashMap<i64, art::ArtSendAccum>,
+    /// Raw thumbnail jpeg bytes by path (landed via poll_thumbs;
+    /// the file-art send source).
+    pub(crate) thumb_bytes: std::collections::HashMap<String, Vec<u8>>,
     /// A track pick applied at open that may not have stuck yet:
     /// re-applied once the track list settles (the
     /// `waitForTracks` gate; see session_sink).
@@ -463,6 +488,15 @@ pub(crate) struct State {
     pub(crate) panel_folded: Vec<&'static str>,
     /// Timeline hover fraction (the hover tip), if the pointer is there.
     pub(crate) timeline_hover: Option<f32>,
+    /// Last primary press on the video picture (clock, x, y in the
+    /// video area): Dart's double-click detector (`frame.dart`:
+    /// <400 ms and <24 px apart, outside the bars) toggles fullscreen
+    /// on the second press.
+    pub(crate) video_click: Option<(f64, f32, f32)>,
+    /// Accumulated wheel delta toward the next volume step (Dart
+    /// `WheelSteps`, controls/volume.dart: a 50 px notch is one step;
+    /// small smooth-scroll deltas add up).
+    pub(crate) wheel_step_sum: f64,
     /// Seconds left of the advance countdown, refreshed in poll.
     pub(crate) countdown_secs: Option<i64>,
     /// Start-card state: media id + whether playback started on it.
@@ -797,6 +831,9 @@ pub(crate) struct State {
     pub(crate) mini_corner: (bool, bool),
     /// Grab offset inside the mini while dragging (set on Down).
     pub(crate) mini_grab: (f32, f32),
+    /// A mini drag is live (Down seen, Up not yet): `mini_pos` only
+    /// positions the mini while this holds (Dart `_drag` scope).
+    pub(crate) mini_dragging: bool,
     /// The leave-server confirm (mini Esc, Dart `_confirmLeave`).
     pub(crate) leave_confirm_open: bool,
     /// The player's quick-chat box (Enter; Dart `_quickChatBox`).
@@ -877,6 +914,17 @@ impl Default for State {
             jf_adjacent_gen: 0,
             jf_adjacent_loading: false,
             jf_poster: None,
+            art_fetcher: None,
+            art_images: std::collections::HashMap::new(),
+            art_bytes: std::collections::HashMap::new(),
+            art_order: std::collections::VecDeque::new(),
+            art_recv_inflight: std::collections::HashMap::new(),
+            art_failed_at: std::collections::HashMap::new(),
+            art_gen: 0,
+            pending_art: None,
+            art_send_jobs: std::collections::HashMap::new(),
+            art_send_accum: std::collections::HashMap::new(),
+            thumb_bytes: std::collections::HashMap::new(),
             jf_poster_for: None,
             pending_track_pick: None,
             more_menu_open: false,
@@ -885,6 +933,8 @@ impl Default for State {
             player_panel_open: false,
             panel_folded: vec!["troubleshooting"],
             timeline_hover: None,
+            video_click: None,
+            wheel_step_sum: 0.0,
             countdown_secs: None,
             start_media_id: None,
             start_started: false,
@@ -1046,6 +1096,7 @@ impl Default for State {
             mini_pos: None,
             mini_corner: (true, true),
             mini_grab: (0.0, 0.0),
+            mini_dragging: false,
             leave_confirm_open: false,
             quick_chat_open: false,
         }
@@ -1351,12 +1402,20 @@ impl State {
     }
 
     /// Mini drag: pointer down inside the mini (element-local).
+    /// Dart's `_drag` lives only between pan start and end; the
+    /// resting position always derives from the snapped corner, so
+    /// chat/details changes re-snap it (a stored drag position used
+    /// to freeze the mini against the old body width).
     pub(crate) fn mini_drag_down(&mut self, x: f32, y: f32) {
         self.mini_grab = (x, y);
+        self.mini_dragging = true;
     }
 
     /// Mini drag move (window coords), clamped to the body.
     pub(crate) fn mini_drag_move(&mut self, window_x: f32, window_y: f32, body_w: f32, body_h: f32) {
+        if !self.mini_dragging {
+            return;
+        }
         let w = MINI_W.min(body_w.max(0.0));
         let h = MINI_H.min(body_h.max(0.0));
         let x = (window_x - self.mini_grab.0).clamp(0.0, (body_w - w).max(0.0));
@@ -1367,6 +1426,7 @@ impl State {
     /// Mini drag end (Dart `onPanEnd`): snap to the corner nearest
     /// the mini's centre.
     pub(crate) fn mini_drag_end(&mut self, body_w: f32, body_h: f32) {
+        self.mini_dragging = false;
         if let Some((x, y)) = self.mini_pos.take() {
             let w = MINI_W.min(body_w.max(0.0));
             let h = MINI_H.min(body_h.max(0.0));
@@ -2323,6 +2383,28 @@ impl State {
         self.scrub_pos.unwrap_or(self.position)
     }
 
+    /// The playing fast path: fold a fresh position/duration sample
+    /// in and report whether either moved (the seek bar and time
+    /// labels repaint). Dart's position signal updates continuously
+    /// while playing; the pre-fix 250 ms sampler made the bar step
+    /// at 4 Hz (owner's "capped/steppy" feel).
+    pub(crate) fn note_position_sample(&mut self, position: Option<f64>, duration: Option<f64>) -> bool {
+        let mut changed = false;
+        if let Some(p) = position {
+            if (p - self.position).abs() > 0.001 {
+                self.position = p;
+                changed = true;
+            }
+        }
+        if let Some(d) = duration {
+            if (d - self.duration).abs() > 0.001 {
+                self.duration = d;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// The play/pause button: group intent through the coordinator
     /// when syncing, the local toggle in local-clip mode.
     pub(crate) fn toggle_play_group(&mut self) {
@@ -2714,6 +2796,9 @@ impl State {
         } else if let Some(side) = &mut self.sync {
             let msgs = side.coord.swap_url(url);
             self.send_msgs(msgs);
+            // Send-side art: the resolved thumbnail once the
+            // opener lands it (Dart `_probeFor(link).thumbnail`).
+            self.note_pending_art(crate::state::art::ArtKind::LinkPage(url.to_owned()));
         }
     }
 
@@ -2778,7 +2863,7 @@ impl State {
             _ => {
                 let ref_ = self.bare_link_ref(generation);
                 if let Some(ref_) = ref_ {
-                    self.finish_jellyfin_link_swap(generation, ref_);
+                    self.finish_jellyfin_link_swap(generation, ref_, None);
                 }
             }
         }
@@ -2818,7 +2903,12 @@ impl State {
     /// Put the ref up (Dart `mediaForLink`'s result into
     /// `swapLink`'s jellyfin branch): the coordinator's
     /// `swap_jellyfin`, keyed by the pasted link.
-    fn finish_jellyfin_link_swap(&mut self, generation: u64, ref_: starsync_core::JellyfinRef) {
+    fn finish_jellyfin_link_swap(
+        &mut self,
+        generation: u64,
+        ref_: starsync_core::JellyfinRef,
+        item: Option<&starsync_core::JellyfinItem>,
+    ) {
         let pending = self.jf_link_pending.take();
         let Some(pending) = pending.filter(|p| p.generation == generation) else {
             return;
@@ -2826,6 +2916,14 @@ impl State {
         if let Some(side) = &mut self.sync {
             let msgs = side.coord.swap_jellyfin(&ref_, Some(&pending.url));
             self.send_msgs(msgs);
+        }
+        // Send-side art when the item fetch gave us its refs.
+        if let Some(item) = item {
+            if let Some((poster, banner)) = self.jellyfin_art_urls(&ref_.server_id, item) {
+                if poster.is_some() || banner.is_some() {
+                    self.note_pending_art(crate::state::art::ArtKind::Urls { poster, banner });
+                }
+            }
         }
     }
 
@@ -2858,7 +2956,7 @@ impl State {
             match result {
                 Ok(item) => {
                     let ref_ = starsync_core::JellyfinRef::from_item(&item, server_id.as_deref().unwrap_or_default());
-                    self.finish_jellyfin_link_swap(generation, ref_);
+                    self.finish_jellyfin_link_swap(generation, ref_, Some(&item));
                 }
                 Err(e) => {
                     if e.is_unauthorized() {
@@ -2869,7 +2967,7 @@ impl State {
                     // The bare ref still goes up (Dart keeps it;
                     // only a 401 additionally marks expired).
                     if let Some(ref_) = self.bare_link_ref(generation) {
-                        self.finish_jellyfin_link_swap(generation, ref_);
+                        self.finish_jellyfin_link_swap(generation, ref_, None);
                     }
                 }
             }
@@ -3898,7 +3996,7 @@ impl State {
     /// session_coordinator.dart:1709-1711).
     pub(crate) fn poll_link_probes(&mut self) {
         enum Landed {
-            Send(Vec<ClientMsg>),
+            Send(Vec<ClientMsg>, Option<String>),
             Note(String),
         }
         let mut landed: Vec<Landed> = Vec::new();
@@ -3924,7 +4022,7 @@ impl State {
                         if link.is_live {
                             // A live stream is never passed on
                             // (session_coordinator.dart:1666-1672).
-                            landed.push(Landed::Send(side.coord.swap_url(&url)));
+                            landed.push(Landed::Send(side.coord.swap_url(&url), link.thumbnail.clone()));
                         } else if link.tracks.is_empty() {
                             landed.push(Landed::Note(
                                 "cannot pass this link on: This page has no video a relay can \
@@ -3960,6 +4058,7 @@ impl State {
                                 .collect();
                             landed.push(Landed::Send(
                                 side.coord.swap_link_relayed(&url, &name, size, &tracks),
+                                link.thumbnail.clone(),
                             ));
                         }
                     }
@@ -3968,7 +4067,14 @@ impl State {
         }
         for item in landed {
             match item {
-                Landed::Send(msgs) => self.send_msgs(msgs),
+                Landed::Send(msgs, thumb_url) => {
+                    self.send_msgs(msgs);
+                    // Send-side art: the probe's thumbnail
+                    // (Dart `_sendArt`'s web-link branch).
+                    if let Some(thumb) = thumb_url.filter(|u| !u.is_empty()) {
+                        self.note_pending_art(crate::state::art::ArtKind::ThumbUrl(thumb));
+                    }
+                }
                 Landed::Note(note) => {
                     self.diag(&format!("link probe: {note}"));
                     self.source_note = Some(note);
@@ -4060,6 +4166,9 @@ impl State {
                 if let Some(side) = &mut self.sync {
                     let msgs = side.coord.swap_file(&path_text, &name, meta.len() as i64);
                     self.send_msgs(msgs);
+                    // Send-side art: the cached thumbnail bytes
+                    // (Dart's `given` art for a file swap).
+                    self.note_pending_art(crate::state::art::ArtKind::FilePath(path_text.clone()));
                 }
             }
             _ => {
@@ -4105,6 +4214,77 @@ impl State {
 
     pub(crate) fn exit_fullscreen(&mut self) {
         self.fullscreen = false;
+    }
+
+    /// A primary press on the video picture. Dart's double-click
+    /// (`controls/frame.dart:228-248`): a second press <400 ms and
+    /// <24 pt from the first, outside the top/bottom bars while the
+    /// controls are up, toggles fullscreen; single presses do
+    /// nothing (app code defines no single-click-on-picture action).
+    pub(crate) fn video_primary_press(&mut self, tx: &rune::Tx) {
+        let Some(point) = tx.press_point() else {
+            return;
+        };
+        let (top, bottom) = if self.transport_visible {
+            (72.0, 90.0)
+        } else {
+            (0.0, 0.0)
+        };
+        if point.y < top || point.y > self.video_size.1 - bottom {
+            self.video_click = None;
+            return;
+        }
+        let now = tx.clock();
+        if let Some((at, x, y)) = self.video_click {
+            if now - at < 0.4 && (point.x - x).hypot(point.y - y) < 24.0 {
+                self.video_click = None;
+                self.toggle_fullscreen();
+                return;
+            }
+        }
+        self.video_click = Some((now, point.x, point.y));
+    }
+
+    /// Wheel over the video steps the volume (Dart `VolumeWheel`,
+    /// session_player.dart:514-518 + `WheelSteps` volume.dart:25-58:
+    /// vertical only, a ≥50 pt notch is one step, smaller deltas
+    /// accumulate same-sign). Overlays/menus claim their own wheel
+    /// first in Dart; here an open overlay's wheel never steps.
+    /// Returns whether the wheel was claimed.
+    pub(crate) fn video_wheel(&mut self, ev: &rune::WheelEvent) -> bool {
+        if self.player_mode() != PlayerMode::Full
+            || self.any_overlay_open()
+            || self.quick_chat_open
+            || self.shot.is_some()
+        {
+            return false;
+        }
+        let dy = f64::from(ev.dy);
+        if dy == 0.0 || dy.abs() <= f64::from(ev.dx).abs() {
+            return false;
+        }
+        const NOTCH: f64 = 50.0;
+        let step = if dy.abs() >= NOTCH {
+            self.wheel_step_sum = 0.0;
+            if dy < 0.0 { 1 } else { -1 }
+        } else {
+            if self.wheel_step_sum != 0.0 && self.wheel_step_sum.signum() != dy.signum() {
+                self.wheel_step_sum = 0.0;
+            }
+            self.wheel_step_sum += dy;
+            if self.wheel_step_sum.abs() < NOTCH {
+                0
+            } else {
+                let step = if self.wheel_step_sum < 0.0 { 1 } else { -1 };
+                self.wheel_step_sum = 0.0;
+                step
+            }
+        };
+        if step != 0 {
+            let next = (self.volume + f64::from(step) * 5.0).clamp(0.0, 150.0);
+            self.set_volume_to(next);
+        }
+        true
     }
 
     /// Pointer activity restarts the 3 s auto-hide clock — but
