@@ -258,9 +258,12 @@ fn setup(s: &mut State, waker: Waker) {
     )));
     let jellyfin_service = jellyfin::JellyfinService::new(waker.clone());
     s.jellyfin_service = Some(jellyfin_service.clone());
-    s.thumb_service = Some(files::ThumbService::new(
+    s.thumb_service = Some(files::ThumbService::new_with_grabbers(
         files::thumbnails::default_cache_dir(),
-        Box::new(files::thumbnails::MpvGrabber),
+        vec![
+            Box::new(files::thumbnails::MpvGrabber),
+            Box::new(files::thumbnails::MpvGrabber),
+        ],
         waker.clone(),
     ));
     s.seed_jellyfin_env(&jellyfin_service);
@@ -354,6 +357,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= s.poll_schedule(now, tx);
+    if s.poll_link_preview(now) {
+        changed = true;
+    }
     if s.poll_library(now, tx) {
         changed = true;
     }
@@ -705,9 +711,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // coordinator's serve/stop actions drive the source
         // channel; its events ride the status note.
         s.put_up_file_if_ready();
-        if s.poll_link_preview(clock_now) {
-            changed = true;
-        }
         s.poll_link_probes();
         s.poll_jellyfin_link();
         if s.poll_queue_probes(clock_now) {
@@ -793,6 +796,10 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.context_menu.is_some() {
             s.close_context_menu();
+            return true;
+        }
+        if s.identification.wrong_show.is_some() || s.identification.episode_numbers.is_some() {
+            s.identification.close_dialogs();
             return true;
         }
         if s.jf_adding
@@ -1206,6 +1213,107 @@ fn scene_link_demo(s: &mut State) {
             at_ms: now - 86_400_000,
         },
     ];
+}
+
+/// Snap seed: Jellyfin server switcher dropdown over the library demo
+/// (linked accounts come from the private XDG_DATA_HOME's store).
+fn scene_library_servers_menu(s: &mut State) {
+    scene_library_demo(s);
+    s.open_context_menu(96.0, 166.0, state::menu::MenuKind::Servers);
+}
+
+/// Snap seed: library search results grouped Shows/Movies/Episodes/Other.
+fn scene_library_search(s: &mut State) {
+    scene_library_demo(s);
+    let mut item = |id: &str, name: &str, kind: &str| {
+        let mut i = starsync_core::JellyfinItem::default();
+        i.id = id.to_owned();
+        i.name = name.to_owned();
+        i.item_type = kind.to_owned();
+        i
+    };
+    let mut show = item("sr-show", "Star Show", "Series");
+    show.recursive_item_count = Some(21);
+    show.production_year = Some(2024);
+    let mut movie = item("sr-movie", "Star Film", "Movie");
+    movie.run_time_ticks = Some(105 * 60 * 10_000_000);
+    let mut ep = item("sr-ep", "The Ninth", "Episode");
+    ep.series_id = Some("sr-show".to_owned());
+    ep.series_name = Some("Star Show".to_owned());
+    ep.index_number = Some(9);
+    ep.parent_index_number = Some(2);
+    let season = item("sr-season", "Specials", "Season");
+    s.library_search = rune::TextEdit::new("star");
+    s.library_search_typed = "star".to_owned();
+    s.library_search_term = Some("star".to_owned());
+    s.search_loading = false;
+    s.search_error = None;
+    s.search_results = vec![show, movie, ep, season];
+    if let Some(fake) = &s.library_fake {
+        let mut copy = (**fake).clone();
+        copy.search = s.search_results.clone();
+        s.library_fake = Some(std::sync::Arc::new(copy));
+    }
+}
+
+/// Snap seed: Link tab with a refused preview (error/Retry + anyway).
+fn scene_link_problem(s: &mut State) {
+    scene_link_demo(s);
+    if let Some(p) = &mut s.link_preview {
+        p.problem = Some("Sign-in required to watch this".to_owned());
+        p.subtitle = "youtube.com · Sign-in required to watch this".to_owned();
+    }
+    s.link_note = Some("Sign-in required to watch this".to_owned());
+    s.link_can_force = true;
+}
+
+/// Snap seed: Link tab busy while the preview probe/Open runs.
+fn scene_link_busy(s: &mut State) {
+    scene_link_demo(s);
+    s.link_preview = None;
+    s.link_preview_loading = true;
+    s.link_preview_url = "https://www.youtube.com/watch?v=demo".to_owned();
+    s.link_busy = true;
+    s.link_open_pending = Some("https://www.youtube.com/watch?v=demo".to_owned());
+}
+
+/// Snap seed: details panel with a failed action and Retry.
+fn scene_details_action_error(s: &mut State) {
+    scene_details_demo(s);
+    s.details_action_error = Some("Connect to a server first — then Play puts this up for everyone there.".to_owned());
+    s.details_action_retry = Some((
+        state::menu::JellyfinAction::PutUp,
+        s.details_target().unwrap_or_default(),
+    ));
+}
+
+/// Snap seed: Files "Wrong show?" dialog with hits and the folder picker.
+fn scene_files_wrong_show(s: &mut State) {
+    scene_files_demo(s);
+    let entry = |id: u64, title: &str, romaji: &str| {
+        files::anilist::Entry::parse(&serde_json::json!({
+            "id": id, "format": "TV", "episodes": 12, "seasonYear": 2023,
+            "title": {"english": title, "romaji": romaji},
+            "coverImage": {"large": "https://s4.anilist.co/file/cover.png"}
+        })).unwrap()
+    };
+    s.identification.search_override = Some(vec![
+        entry(42, "Show A", "Shou A"),
+        entry(43, "Show A: Second Season", "Shou A 2"),
+    ]);
+    s.open_files_show("showa");
+    if let Some(show) = s.files_library().and_then(|l| l.show("showa")).cloned() {
+        s.open_wrong_show_dialog(&show);
+    }
+}
+
+/// Snap seed: Files "Episode numbers…" dialog.
+fn scene_files_episode_numbers(s: &mut State) {
+    scene_files_demo(s);
+    s.open_files_show("showa");
+    if let Some(show) = s.files_library().and_then(|l| l.show("showa")).cloned() {
+        s.open_episode_numbers_dialog(&show);
+    }
 }
 
 fn scene_details_demo(s: &mut State) {
@@ -2043,12 +2151,15 @@ fn main() {
             ("library-demo", scene_library_demo),
             ("library-chat", scene_library_chat),
             ("details-demo", scene_details_demo),
+            ("details-action-error", scene_details_action_error),
             ("episode-page", scene_episode_page),
             ("episode-target", scene_episode_page),
             ("series-page", scene_series_page),
             ("context-menu-demo", scene_context_menu),
             ("files-menu-demo", scene_files_menu),
             ("link-demo", scene_link_demo),
+            ("link-problem-demo", scene_link_problem),
+            ("link-busy-demo", scene_link_busy),
             ("welcome-demo", scene_welcome_demo),
             ("members-card", scene_members_card),
             ("out-card", scene_out_card),
@@ -2058,6 +2169,10 @@ fn main() {
                 scene_files_demo(s);
                 s.open_files_show("showa");
             }),
+            ("files-wrong-show", scene_files_wrong_show),
+            ("files-episode-numbers", scene_files_episode_numbers),
+            ("library-servers-menu", scene_library_servers_menu),
+            ("library-search", scene_library_search),
             ("files-demo", scene_files_demo),
             ("minimal-demo", scene_minimal_demo),
             ("danmaku-demo", danmaku::demo),
@@ -4093,6 +4208,715 @@ mod tests {
         assert!(rt.find("jf-card-old1").is_some(), "toggle off shows re-releases");
         tap(&mut rt, "hide-rereleases-view1");
         assert!(rt.find("jf-card-old1").is_none(), "toggle on hides them again");
+    }
+
+    #[test]
+    fn library_server_switcher_menu_switches_and_manages() {
+        let account = |id: &str, name: &str, user: &str, expired: bool| {
+            crate::jellyfin::JellyfinAccount {
+                server_id: id.to_owned(),
+                server_name: name.to_owned(),
+                server_version: "10.11.11".to_owned(),
+                urls: vec![format!("http://{id}.local:8096")],
+                user_id: format!("u-{id}"),
+                user_name: user.to_owned(),
+                user_image_tag: None,
+                token: "tok".to_owned(),
+                expired,
+            }
+        };
+        let mut store = jellyfin::AccountsStore::ephemeral();
+        store.upsert(account("s1", "Home", "alice", false));
+        store.upsert(account("s2", "Anime", "bob", false));
+        store.upsert(account("s3", "Old", "carol", true));
+        let mut state = State::default();
+        state.jellyfin_accounts = Some(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        state.library_account = Some("s1".to_owned());
+        state.library_fake = Some(std::sync::Arc::new(fake_library()));
+        let mut rt = seeded_library_runtime(state, 1280.0, 720.0);
+        assert_eq!(rt.state.library_account_id().as_deref(), Some("s1"));
+        tap(&mut rt, "library-server");
+        assert!(rt.find("servers-menu").is_some(), "server dropdown menu mounted");
+        for key in ["server-s1", "server-s2", "server-s3", "server-manage"] {
+            assert!(rt.find(key).is_some(), "{key} row mounted");
+        }
+        let s1 = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("server-s1"))
+            .expect("s1 row");
+        assert!(s1.label.as_deref().unwrap_or("").contains("Home"), "row label has server + user: {:?}", s1.label);
+        tap(&mut rt, "server-s2");
+        assert_eq!(rt.state.library_account_id().as_deref(), Some("s2"), "menu pick switches server");
+        assert!(rt.find("servers-menu").is_none(), "menu closes on pick");
+        assert_eq!(
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("library-server-name"))
+                .and_then(|e| e.text.clone())
+                .as_deref(),
+            Some("Anime"),
+            "header shows the new server"
+        );
+        // Manage servers… opens Settings → Library & accounts.
+        tap(&mut rt, "library-server");
+        tap(&mut rt, "server-manage");
+        frames(&mut rt, 6);
+        assert_eq!(rt.state.tab, state::ShellTab::Settings);
+        assert_eq!(rt.state.settings_section, state::SettingsSection::Library);
+        assert!(rt.find("settings-library-page").is_some(), "library settings page mounted");
+    }
+
+    #[test]
+    fn library_search_type_ahead_groups_errors_and_retry() {
+        let mut fake = fake_library();
+        let mut show = jf_item("hitS", "Found Show", "Series");
+        show.recursive_item_count = Some(12);
+        let mut movie = jf_item("hitM", "Found Movie", "Movie");
+        movie.run_time_ticks = Some(90 * 60 * 10_000_000);
+        let mut ep = jf_item("hitE", "Found Episode", "Episode");
+        ep.series_id = Some("hitS".to_owned());
+        ep.series_name = Some("Found Show".to_owned());
+        ep.index_number = Some(2);
+        let season = jf_item("hitO", "Found Season", "Season");
+        fake.search = vec![show, movie, ep, season];
+        let mut rt = library_runtime(fake);
+        assert!(rt.state.library_search_term.is_none());
+        rt.update(|s, _| {
+            s.library_search = rune::TextEdit::new("found");
+        });
+        frames(&mut rt, 16);
+        assert!(rt.state.library_search_term.is_none(), "debounce holds before 300 ms");
+        assert!(rt.find("search-results").is_none());
+        frames(&mut rt, 4);
+        assert_eq!(rt.state.library_search_term.as_deref(), Some("found"), "type-ahead fired after 300 ms");
+        assert!(rt.find("search-results").is_some());
+        for (slug, title) in [
+            ("shows", "Shows"),
+            ("movies", "Movies"),
+            ("episodes", "Episodes"),
+            ("other", "Other"),
+        ] {
+            let info = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(&format!("search-section-title-{slug}")))
+                .unwrap_or_else(|| panic!("{slug} section mounted"));
+            assert_eq!(info.text.as_deref(), Some(title));
+            assert!(rt.find(&format!("search-count-{slug}")).is_some(), "{slug} count");
+        }
+        assert!(rt.find("jf-card-hitS").is_some());
+        assert!(rt.find("jf-card-hitM").is_some());
+        assert!(rt.find("jf-card-hitE").is_some());
+        assert!(rt.find("jf-card-hitO").is_some(), "Other group card");
+        // Clear suffix button returns to home rows.
+        tap(&mut rt, "search-clear");
+        assert!(rt.state.library_search_term.is_none());
+        assert!(rt.state.library_search.text.is_empty());
+        assert!(rt.find("row-continue-title").is_some());
+        // Submit bypasses the debounce.
+        rt.update(|s, _| {
+            s.library_search = rune::TextEdit::new("found");
+            s.submit_library_search();
+        });
+        assert_eq!(rt.state.library_search_term.as_deref(), Some("found"));
+        frames(&mut rt, 2);
+        assert!(rt.find("jf-card-hitS").is_some());
+        // Empty results state (a server with no hits).
+        let mut rt_empty = library_runtime(fake_library());
+        rt_empty.update(|s, _| {
+            s.library_search = rune::TextEdit::new("zzz");
+            s.submit_library_search();
+        });
+        frames(&mut rt_empty, 2);
+        assert!(rt_empty.find("search-empty").is_some(), "empty state mounted");
+        assert_eq!(
+            rt_empty.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("search-empty"))
+                .and_then(|e| e.text.clone())
+                .as_deref(),
+            Some("Nothing found for \"zzz\"")
+        );
+        // Error + Retry: failed results show the error and retry re-runs.
+        rt.update(|s, _| {
+            s.library_search = rune::TextEdit::new("found");
+            s.library_search_typed = "found".to_owned();
+            s.library_search_term = Some("found".to_owned());
+            s.library_search_debounce = None;
+            s.search_results.clear();
+            s.search_loading = false;
+            s.search_error = Some("Jellyfin offline".to_owned());
+        });
+        rt.frame(0.0);
+        assert!(rt.find("search-error").is_some(), "error row mounted");
+        assert!(rt.find("search-retry").is_some(), "Retry button mounted");
+        tap(&mut rt, "search-retry");
+        frames(&mut rt, 3);
+        assert!(rt.state.search_error.is_none());
+        assert!(rt.find("jf-card-hitS").is_some(), "retry loaded results");
+    }
+
+    #[test]
+    fn details_actions_busy_error_retry_and_selectable_title() {
+        use crate::state::menu::JellyfinAction;
+        let mut rt = library_runtime(fake_library());
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 20);
+        assert!(rt.find("jf-details").is_some());
+        // Play with no server: error + Retry under the buttons.
+        tap(&mut rt, "details-play");
+        frames(&mut rt, 2);
+        assert!(rt.state.details_action_error.is_some());
+        assert!(rt.state.details_action_retry.is_some());
+        assert!(rt.find("details-hint").is_some());
+        assert!(rt.find("details-retry").is_some(), "Retry offered for failed play");
+        // Queue with unlinked server: error shown in the panel and Retry.
+        rt.update(|s, _| {
+            s.details_action_error = None;
+            s.details_action_retry = None;
+        });
+        tap(&mut rt, "details-add-queue");
+        frames(&mut rt, 2);
+        assert!(
+            rt.state.details_action_error.as_deref().is_some_and(|e| !e.is_empty()),
+            "queue error surfaced: {:?}",
+            rt.state.details_action_error
+        );
+        assert!(rt.find("details-retry").is_some());
+        // Busy: spinner on the action's button, buttons disabled.
+        rt.update(|s, _| {
+            s.details_action_busy = Some(JellyfinAction::MarkWatched);
+            s.details_action_error = None;
+            s.details_action_retry = None;
+        });
+        frames(&mut rt, 1);
+        assert!(rt.find("details-mark-busy").is_some(), "mark spinner mounted");
+        let play = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("details-play"))
+            .expect("play button");
+        assert!(play.disabled, "play disabled while an action runs");
+        assert!(rt.find("details-add-queue-busy").is_none(), "spinner is per action");
+        rt.update(|s, _| s.details_action_busy = None);
+        frames(&mut rt, 1);
+        // Selectable title: drag across it selects the title text.
+        let title_rect = element_rect(&rt, "details-title").expect("details title");
+        let y = title_rect[1] + title_rect[3] * 0.5;
+        rt.pointer_move(title_rect[0] + 2.0, y);
+        rt.pointer_down(title_rect[0] + 2.0, y);
+        rt.pointer_move(title_rect[0] + title_rect[2] - 2.0, y);
+        rt.pointer_up(title_rect[0] + title_rect[2] - 2.0, y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.selected_text().as_deref(),
+            Some("Star Show"),
+            "details title is selectable/copyable"
+        );
+        // A failed mark rolls the optimistic update back and offers Retry.
+        rt.update(|s, _| {
+            let subject = s.details_subject().expect("details subject");
+            let prev = subject.user_data.clone();
+            s.details_mark_pending = Some((subject.clone(), prev));
+            s.details_action_busy = Some(JellyfinAction::MarkWatched);
+            s.mark_item("srv", &subject, true);
+        });
+        frames(&mut rt, 1);
+        assert!(rt.state.details.as_ref().unwrap().item.user_data.played || rt.state.details_target().unwrap().user_data.played);
+        rt.update(|s, _| {
+            let changed = s.apply_mark_result("ep9", true, Err(crate::jellyfin::client::JellyfinError::new("server said no", None)));
+            assert!(changed);
+        });
+        frames(&mut rt, 1);
+        assert!(!rt.state.details_target().expect("target").user_data.played, "optimistic mark rolled back");
+        assert_eq!(rt.state.details_action_error.as_deref(), Some("server said no"));
+        assert!(rt.state.details_action_retry.is_some());
+        assert!(rt.find("details-hint").is_some());
+        assert!(rt.find("details-retry").is_some());
+        // Load error offers Retry too (reloads the selected item).
+        rt.update(|s, _| {
+            s.details_action_error = None;
+            s.details_action_retry = None;
+            if let Some(d) = &mut s.details {
+                d.error = Some("Jellyfin offline".to_owned());
+            }
+        });
+        frames(&mut rt, 1);
+        assert!(rt.find("details-retry").is_some(), "load error Retry mounted");
+        tap(&mut rt, "details-retry");
+        frames(&mut rt, 2);
+        assert!(rt.state.details.as_ref().is_some_and(|d| d.error.is_none()), "Retry reloaded details");
+    }
+
+    #[test]
+    fn link_tab_busy_probe_gate_retry_and_thumbnails() {
+        use media::{ProbedLink, ProbedTrack};
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_idle_runtime(&rec);
+        tap(&mut rt, "source-link");
+        let url = "https://site/watch";
+        rt.update(|s, _| {
+            s.link_text = rune::TextEdit::new(url);
+            s.preview_opener = Some(Box::new(
+                media::FakeOpener::new().outcome_probe_failed(url, "Sign-in required to watch this"),
+            ));
+        });
+        // Open before the debounce finished: busy while the probe runs.
+        rt.update(|s, _| {
+            let now = s.ui_clock;
+            s.open_link_from_library_at(now);
+        });
+        assert!(rt.state.link_busy, "Open waits for the preview probe");
+        assert_eq!(rt.state.link_open_pending.as_deref(), Some(url));
+        assert!(
+            !rec.sent().iter().any(|m| matches!(m, ClientMsg::Swap(_))),
+            "no swap before the probe answered"
+        );
+        // Render the busy state without polling (the probe is scripted to fail).
+        let poll_fn = rt.poll.take();
+        rt.frame(0.0);
+        assert!(rt.find("link-open-busy").is_some(), "Open button spinner mounted");
+        let open_btn = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("link-open"))
+            .expect("open button");
+        assert!(open_btn.disabled, "Open disabled while busy");
+        assert!(rt.find("link-add-queue").is_some());
+        rt.poll = poll_fn;
+        frames(&mut rt, 3);
+        assert!(!rt.state.link_busy, "busy clears when the probe answers");
+        assert_eq!(rt.state.link_note.as_deref(), Some("Sign-in required to watch this"));
+        assert!(rt.state.link_can_force, "anyway is offered after a refused probe");
+        assert!(
+            !rec.sent().iter().any(|m| matches!(m, ClientMsg::Swap(_))),
+            "problem still refuses the put-up"
+        );
+        assert!(rt.find("link-put-up-anyway").is_some());
+        assert!(rt.find("link-retry").is_some(), "Retry offered for the error");
+        assert!(rt.find("link-preview-retry").is_some(), "preview problem offers Retry");
+        // Retry the preview: it goes loading again.
+        rt.update(|s, _| {
+            let now = s.ui_clock;
+            s.retry_link_preview(now);
+        });
+        assert!(rt.state.link_preview.is_none());
+        assert!(rt.state.link_preview_loading);
+        assert!(rt.state.link_preview_inflight);
+        // Offline (no session) preview probes now run too (poll outside sync).
+        let mut state = State::default();
+        state.library_source = state::LibrarySource::Link;
+        state.library_fake = Some(std::sync::Arc::new(fake_library()));
+        state.preview_opener = Some(Box::new(
+            media::FakeOpener::new().outcome_probed(
+                "https://www.youtube.com/watch?v=off",
+                ProbedLink {
+                    title: "Offline Preview".to_owned(),
+                    uploader: "Channel".to_owned(),
+                    duration: Some(65.0),
+                    is_live: false,
+                    is_page: true,
+                    thumbnail: None,
+                    tracks: vec![ProbedTrack {
+                        kind: "video".to_owned(),
+                        url: "https://cdn.example/v.mp4".to_owned(),
+                        headers: vec![],
+                        chunk_size: None,
+                        size: Some(10),
+                        pieces: None,
+                    }],
+                },
+            ),
+        ));
+        state.link_text = rune::TextEdit::new("https://www.youtube.com/watch?v=off");
+        let mut rt = seeded_library_runtime(state, 1280.0, 720.0);
+        frames(&mut rt, 30);
+        assert_eq!(
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("link-preview-title"))
+                .and_then(|e| e.text.clone())
+                .as_deref(),
+            Some("Offline Preview"),
+            "preview probes without a session"
+        );
+        // Preview and recent thumbnails go through the image pipeline.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("image server");
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_thread = std::sync::Arc::clone(&hits);
+        let png = demo_art_png();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = std::sync::Arc::clone(&stop);
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            while !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        use std::io::{Read, Write};
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.read(&mut buf);
+                        hits_thread.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&png);
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+        });
+        let thumb_url = format!("http://{addr}/thumb.png");
+        let mut state = State::default();
+        state.library_source = state::LibrarySource::Link;
+        state.library_fake = Some(std::sync::Arc::new(fake_library()));
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        state.jellyfin_service = Some(crate::jellyfin::JellyfinService::new(waker.clone()));
+        state.preview_opener = Some(Box::new(
+            media::FakeOpener::new().outcome_probed(
+                "https://www.youtube.com/watch?v=thumb",
+                ProbedLink {
+                    title: "Thumb Video".to_owned(),
+                    uploader: "Channel".to_owned(),
+                    duration: Some(65.0),
+                    is_live: false,
+                    is_page: true,
+                    thumbnail: Some(thumb_url.clone()),
+                    tracks: vec![ProbedTrack {
+                        kind: "video".to_owned(),
+                        url: "https://cdn.example/v.mp4".to_owned(),
+                        headers: vec![],
+                        chunk_size: None,
+                        size: Some(10),
+                        pieces: None,
+                    }],
+                },
+            ),
+        ));
+        state.link_text = rune::TextEdit::new("https://www.youtube.com/watch?v=thumb");
+        state.settings.recent_links.push(crate::state::settings::RecentLink {
+            url: "https://other.example/one".to_owned(),
+            title: "Recent One".to_owned(),
+            thumb: Some(thumb_url.clone()),
+            subtitle: None,
+            at_ms: crate::sync::now_ms(),
+        });
+        let mut rt = seeded_library_runtime(state, 1280.0, 720.0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            frames(&mut rt, 2);
+            if rt.state.poster(&thumb_url).is_some() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "link thumbnails fetched through image pool");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1, "thumbnail HTTP fetch happened");
+        frames(&mut rt, 4);
+        assert_eq!(rt.state.image_inflight.len(), 0, "no repeated requests once cached");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn files_wrong_show_episode_numbers_and_folder_pin() {
+        let root = std::env::temp_dir().join(format!(
+            "starsync-files-dialogs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for rel in [
+            "ShowA/[Grp] ShowA - 01.mkv",
+            "ShowA/[Grp] ShowA - 03.mkv",
+            "Alt/[Grp] ShowA - 02.mkv",
+        ] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![0u8; 10]).unwrap();
+        }
+        let scan = files::scan_folder_sync(&root.to_string_lossy());
+        let mut fake = std::collections::HashMap::new();
+        fake.insert(root.to_string_lossy().into_owned(), scan);
+        let mut rt = files_runtime(&root, fake);
+        let entry = |id: u64, title: &str, alias: &str| {
+            files::anilist::Entry::parse(&serde_json::json!({
+                "id": id,
+                "format": "TV",
+                "title": {"english": title, "romaji": format!("{title} Romaji")},
+                "synonyms": [alias],
+                "seasonYear": 2023,
+                "episodes": 12,
+                "streamingEpisodes": [{"title": "Episode 2 - Second"}]
+            }))
+            .unwrap()
+        };
+        rt.update(|s, _| {
+            s.identification.search_override = Some(vec![
+                entry(42, "Pinned One", "ShowA"),
+                entry(43, "Pinned Two", "ShowA"),
+            ]);
+        });
+        tap(&mut rt, "showcard:showa");
+        for key in ["show-wrong-show", "show-episode-numbers", "show-match-line"] {
+            assert!(rt.find(key).is_some(), "{key} mounted on the show page");
+        }
+        assert_eq!(
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("show-match-line"))
+                .and_then(|e| e.text.clone())
+                .as_deref(),
+            Some("Not matched on AniList")
+        );
+        tap(&mut rt, "show-wrong-show");
+        frames(&mut rt, 2);
+        assert!(rt.find("wrong-show-dialog").is_some(), "Wrong show? dialog mounted");
+        assert!(rt.find("wrong-show-query").is_some());
+        assert_eq!(rt.state.identification.wrong_show.as_ref().unwrap().query.text, "ShowA");
+        assert!(rt.find("hit:42").is_some() && rt.find("hit:43").is_some(), "search hits mounted");
+        assert!(rt.find("wrong-show-folder").is_some(), "folder selector shown for 2 folders");
+        assert!(rt.find("wrong-show-cancel").is_some());
+        // Pick a folder-scoped pin.
+        let first_folder = rt.state.identification.wrong_show.as_ref().unwrap().folders[0].clone();
+        tap(&mut rt, "wrong-show-folder");
+        assert!(rt.find("wrong-show-folders-menu").is_some(), "folder dropdown opens anchored menu");
+        assert!(rt.find("wrong-show-folder-show").is_some(), "show-wide choice present");
+        tap(&mut rt, "wrong-show-folder-0");
+        assert_eq!(rt.state.identification.wrong_show.as_ref().unwrap().folder.as_deref(), Some(first_folder.as_str()));
+        tap(&mut rt, "hit:42");
+        frames(&mut rt, 2);
+        assert!(rt.find("wrong-show-dialog").is_none(), "dialog closes on pick");
+        let pinned = rt.state.identification.folder_pins.get(&first_folder).expect("folder pin stored");
+        assert_eq!(pinned.id, 42);
+        // Reopen: folder pin offers Unpin; pick a show-wide pin.
+        tap(&mut rt, "show-wrong-show");
+        frames(&mut rt, 2);
+        assert!(rt.find("wrong-show-unpin-0").is_some(), "folder unpin offered");
+        tap(&mut rt, "hit:43");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.identification.show_pins.get("showa").map(|e| e.id), Some(43));
+        frames(&mut rt, 2);
+        assert_eq!(
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("show-title"))
+                .and_then(|e| e.text.clone())
+                .as_deref(),
+            Some("Pinned Two")
+        );
+        let pill = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("show-pin-pill-text"))
+            .expect("pin pill");
+        assert_eq!(pill.text.as_deref(), Some("pinned"));
+        let match_line = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("show-match-line"))
+            .and_then(|e| e.text.clone())
+            .unwrap_or_default();
+        assert!(match_line.starts_with("AniList: Pinned Two"), "match line: {match_line}");
+        // Remove the show pin from the dialog.
+        tap(&mut rt, "show-wrong-show");
+        frames(&mut rt, 2);
+        assert!(rt.find("wrong-show-remove-pin").is_some());
+        tap(&mut rt, "wrong-show-remove-pin");
+        frames(&mut rt, 2);
+        assert!(rt.state.identification.show_pins.is_empty());
+        // Unpin the folder pin too.
+        tap(&mut rt, "show-wrong-show");
+        frames(&mut rt, 2);
+        tap(&mut rt, "wrong-show-unpin-0");
+        frames(&mut rt, 2);
+        assert!(rt.state.identification.folder_pins.is_empty());
+        // Esc closes an open Files dialog (after any anchored menu).
+        tap(&mut rt, "show-wrong-show");
+        frames(&mut rt, 2);
+        assert!(rt.find("wrong-show-dialog").is_some());
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        frames(&mut rt, 2);
+        assert!(rt.find("wrong-show-dialog").is_none(), "Esc closes Wrong show?");
+        // Episode numbers dialog: set the first file to episode 5.
+        tap(&mut rt, "show-episode-numbers");
+        frames(&mut rt, 2);
+        assert!(rt.find("episode-numbers-dialog").is_some());
+        let rows = &rt.state.identification.episode_numbers.as_ref().unwrap().rows;
+        assert!(!rows.is_empty());
+        let season = rows[0].season;
+        let key = format!("offset:{}", season.map(|n| n.to_string()).unwrap_or_else(|| "null".to_owned()));
+        assert!(rt.find(&key).is_some(), "season field {key} mounted");
+        rt.update(|s, _| {
+            let d = s.identification.episode_numbers.as_mut().unwrap();
+            d.rows[0].field = rune::TextEdit::new("5");
+        });
+        tap(&mut rt, "episode-numbers-save");
+        frames(&mut rt, 2);
+        assert!(rt.find("episode-numbers-dialog").is_none());
+        let first_ep = rt.state.files_library().unwrap().show("showa").unwrap().seasons[0].distinct()[0].clone();
+        assert_eq!(rt.state.identification.offset_of(&first_ep), 4, "offset = 5 - 1");
+        assert!(
+            rt.elements().into_iter().any(|e| e.text.as_deref() == Some("Episode 5")),
+            "show rows show the shifted episode number"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn files_auto_matching_waits_for_visible_show() {
+        let (root, fake) = files_fixture();
+        let mut state = State::default();
+        state.settings.folders = vec![root.to_string_lossy().into_owned()];
+        state.files_scan_fake = Some(std::sync::Arc::new(std::sync::Mutex::new(fake)));
+        state.library_source = state::LibrarySource::Files;
+        state.tab = state::ShellTab::Schedule;
+        let alias = files::anilist::Entry::parse(&serde_json::json!({
+            "id": 99,
+            "format": "TV",
+            "title": {"english": "Auto Title"},
+            "synonyms": ["ShowA"]
+        }))
+        .unwrap();
+        state.identification.search_override = Some(vec![alias]);
+        let mut rt = seeded_library_runtime(state, 1280.0, 720.0);
+        frames(&mut rt, 6);
+        assert!(rt.state.identification.matches.is_empty(), "off the Files tab nothing is looked up");
+        tap(&mut rt, "tab-library");
+        frames(&mut rt, 8);
+        assert!(
+            rt.state.identification.matches.values().any(|m| m.entry.id == 99),
+            "shown show card auto-matches: {:?}",
+            rt.state.identification.matches
+        );
+        assert!(
+            rt.elements()
+                .into_iter()
+                .any(|e| e.key.as_deref() == Some("showcard-title-showa") && e.text.as_deref() == Some("Auto Title")),
+            "show card title shows the match"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn files_recent_meta_async_and_starting_visuals() {
+        let (root, fake) = files_fixture();
+        let ep1 = root.join("ShowA/[Grp] ShowA - 01.mkv").to_string_lossy().into_owned();
+        let missing = root.join("Gone - 01.mkv").to_string_lossy().into_owned();
+        let clip = root.join("clip.mp4").to_string_lossy().into_owned();
+        let mut state = State::default();
+        state.settings.folders = vec![root.to_string_lossy().into_owned()];
+        state.settings.recent_files = vec![ep1.clone(), missing.clone()];
+        state.files_scan_fake = Some(std::sync::Arc::new(std::sync::Mutex::new(fake)));
+        state.library_source = state::LibrarySource::Files;
+        state.files_place = state::FilesPlace::Recent;
+        let mut rt = seeded_library_runtime(state, 1280.0, 720.0);
+        frames(&mut rt, 3);
+        assert!(!rt.state.files_recent_meta(&missing).exists, "missing recent file marked");
+        assert!(rt.state.files_recent_meta(&ep1).exists);
+        assert!(rt.state.files_recent_meta(&ep1).size > 0, "recent size cached from state poll");
+        assert!(rt.find("files-recent").is_some());
+        assert!(
+            rt.elements().into_iter().any(|e| e.text.as_deref() == Some("File not found")),
+            "missing recent row shows File not found"
+        );
+        // Tile states: starting spinner, then playing.
+        rt.update(|s, _| s.select_files_place(state::FilesPlace::Library));
+        frames(&mut rt, 3);
+        tap(&mut rt, "showcard:showa");
+        frames(&mut rt, 2);
+        rt.update(|s, _| s.files_starting = Some(ep1.clone()));
+        frames(&mut rt, 1);
+        assert!(rt.find(&format!("row-starting:{ep1}")).is_some(), "row starting spinner");
+        assert!(rt.find(&format!("row-play:{ep1}")).is_none());
+        rt.update(|s, _| {
+            s.files_starting = None;
+            s.now_playing_file = Some(ep1.clone());
+        });
+        frames(&mut rt, 1);
+        assert!(rt.find(&format!("row-play:{ep1}")).is_some(), "row playing glyph");
+        // Video card overlays: starting then playing.
+        rt.update(|s, _| s.close_files_show());
+        frames(&mut rt, 2);
+        rt.update(|s, _| {
+            s.now_playing_file = None;
+            s.files_starting = Some(clip.clone());
+        });
+        frames(&mut rt, 1);
+        assert!(rt.find("video-starting-0").is_some(), "video tile starting overlay");
+        rt.update(|s, _| {
+            s.files_starting = None;
+            s.now_playing_file = Some(clip.clone());
+        });
+        frames(&mut rt, 1);
+        assert!(rt.find("video-playing-0").is_some(), "video tile playing overlay");
+        // Missing folder state comes from the scan result, not a view stat.
+        let scan = files::scan_folder_sync(&root.join("no-such-folder").to_string_lossy());
+        assert!(scan.root_missing);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn files_thumbnails_visible_delay_in_runtime() {
+        struct CountGrabber(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl files::thumbnails::ThumbGrabber for CountGrabber {
+            fn grab(&mut self, _path: &str) -> Option<files::thumbnails::GrabbedPoster> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                None
+            }
+        }
+        let (root, fake) = files_fixture();
+        let dir = std::env::temp_dir().join(format!(
+            "starsync-thumb-delay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = State::default();
+        state.settings.folders = vec![root.to_string_lossy().into_owned()];
+        state.files_scan_fake = Some(std::sync::Arc::new(std::sync::Mutex::new(fake)));
+        state.library_source = state::LibrarySource::Files;
+        state.waker = Some(std::sync::Arc::new(|| {}));
+        state.identification.search_override = Some(Vec::new());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        state.thumb_service = Some(files::ThumbService::new(
+            dir.clone(),
+            Box::new(CountGrabber(std::sync::Arc::clone(&calls))),
+            std::sync::Arc::new(|| {}),
+        ));
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(state, view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        frames(&mut rt, 2);
+        assert!(rt.state.thumb_observer_seen, "tile visibility observers fired");
+        frames(&mut rt, 4);
+        assert_eq!(
+            rt.state.thumb_service.as_ref().unwrap().request_count(),
+            0,
+            "fast pass holds under 120 ms"
+        );
+        frames(&mut rt, 6);
+        assert!(
+            rt.state.thumb_service.as_ref().unwrap().request_count() >= 1,
+            "visible tile requests after the 120 ms on-screen delay"
+        );
+        let requested = rt.state.thumb_service.as_ref().unwrap().request_count();
+        frames(&mut rt, 6);
+        assert_eq!(
+            rt.state.thumb_service.as_ref().unwrap().request_count(),
+            requested,
+            "no re-request loop after the request"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn element_rect(rt: &Runtime<State>, key: &str) -> Option<[f32; 4]> {

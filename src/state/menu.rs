@@ -24,6 +24,9 @@ pub(crate) enum MenuKind {
     Jellyfin {
         server_id: String,
         item: JellyfinItem,
+        /// Opened from the details panel's ⋮/season ⋮: actions ride
+        /// the panel's busy/error/Retry path (Dart `_run`).
+        details: bool,
     },
     Files {
         /// Empty: only "Open the show page" (a fully watched show card).
@@ -40,6 +43,13 @@ pub(crate) enum MenuKind {
         text: String,
         link: Option<String>,
     },
+    /// Jellyfin server switcher dropdown (Dart browser.dart
+    /// `_ServerSwitcher`): linked servers with status/check, plus
+    /// "Manage servers…" opening Settings → Library & accounts.
+    Servers,
+    /// "Wrong show?" folder scope dropdown (Dart WrongShowDialog's
+    /// DropdownButton): "For this show everywhere" or one folder.
+    WrongShowFolders,
     NowPlaying {
         title: String,
         link: Option<String>,
@@ -148,7 +158,7 @@ impl State {
         self.open_context_menu(
             x,
             y,
-            MenuKind::Jellyfin { server_id: server_id.to_owned(), item },
+            MenuKind::Jellyfin { server_id: server_id.to_owned(), item, details: false },
         );
     }
 

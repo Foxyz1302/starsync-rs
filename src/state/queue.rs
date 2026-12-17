@@ -517,6 +517,10 @@ impl State {
                 continue;
             }
             self.queue_add_pending = None;
+            if self.link_queue_pending {
+                self.link_queue_pending = false;
+                self.link_busy = false;
+            }
             changed = true;
             match outcome {
                 crate::media::ProbeOutcome::Failed(text) => {

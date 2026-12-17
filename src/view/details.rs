@@ -39,6 +39,9 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         None
     };
     let subject_played = subject.user_data.played;
+    use crate::state::menu::JellyfinAction;
+    let action_busy = s.details_action_busy;
+    let busy = action_busy.is_some();
 
     // Banner (h180) with the close button over its top-right
     // (details_panel.dart:289-319; shown = series ?? item).
@@ -76,6 +79,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                         s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
                             server_id: server_menu.clone(),
                             item: subject_menu.clone(),
+                            details: true,
                         });
                     })
                     .child(icon_text(glyphs::MORE_VERTICAL, 18.0, Color::WHITE)),
@@ -112,29 +116,52 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
     };
 
     let mut head = col().w_full().padding(16.0).gap(12.0)
-        .child(text(shown.name.clone()).key("details-title").font(TextStyle::new(20.0, 600.0)).color(t.text));
+        .child(
+            text(shown.name.clone())
+                .key("details-title")
+                .selectable(true)
+                .font(TextStyle::new(20.0, 600.0))
+                .color(t.text),
+        );
     if !meta.is_empty() {
         head = head.child(text(meta).key("details-meta").font(type_::LABEL).color(t.text_secondary));
     } else {
         head = head.child(text(meta).key("details-meta").font(type_::LABEL).color(t.text_secondary));
     }
     let mut buttons = row().w_full().gap(4.0).items_center().flex_wrap();
-    // Primary: Put it up / Play (disabled without a playable target).
+    // Primary: Put it up / Play (disabled while an action runs or
+    // without a playable target); busy spinner replaces the icon.
+    let play_busy = action_busy == Some(JellyfinAction::PutUp);
+    let play_enabled = playable.is_some() && !busy;
     let mut play = el().key("details-play")
         .role("button")
         .label(play_label.clone())
         .focusable(true)
+        .disabled(!play_enabled)
         .px(14.0)
         .py(8.0)
         .radius(8.0)
-        .fill(if playable.is_some() { prim } else { t.control_track });
-    if playable.is_some() {
-        play = play.cursor(rune::Cursor::Pointer).hover(ix::HOVER).on_press(|s: &mut State| s.play_details());
+        .fill(if play_enabled || playable.is_some() { prim } else { t.control_track });
+    if play_busy {
+        play = play.fill(prim).opacity(0.8);
     }
+    if play_enabled {
+        let item_play = action_target.clone();
+        let server_play = d.server_id.clone();
+        play = play.cursor(rune::Cursor::Pointer).hover(ix::HOVER).on_press(move |s: &mut State, tx: &mut Tx| {
+            let now = tx.clock();
+            s.run_details_action(&server_play, &item_play, JellyfinAction::PutUp, now, tx);
+        });
+    }
+    let play_icon = if play_busy {
+        icon_text(glyphs::LOADER, 15.0, Color::WHITE).key("details-play-busy")
+    } else {
+        icon_text(glyphs::PLAY, 15.0, if playable.is_some() { Color::WHITE } else { t.text_secondary })
+    };
     buttons = buttons.child(
         play.child(
             row().gap(7.0).items_center()
-                .child(icon_text(glyphs::PLAY, 15.0, if playable.is_some() { Color::WHITE } else { t.text_secondary }))
+                .child(play_icon)
                 .child(text(play_label).font(type_::LABEL).color(if playable.is_some() { Color::WHITE } else { t.text_secondary })),
         ),
     );
@@ -144,93 +171,133 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
     let add_next_item = action_target.clone();
     let add_server = d.server_id.clone();
     let add_next_server = d.server_id.clone();
-    let add_btn = el().key("details-add-queue")
+    let queue_busy = matches!(action_busy, Some(JellyfinAction::AddToQueue | JellyfinAction::PlayNext));
+    let mut add_btn = el().key("details-add-queue")
         .role("button")
         .label("Add to queue (right-click: play next)".to_owned())
         .focusable(true)
+        .disabled(busy)
         .px(9.0)
         .py(8.0)
         .radius(8.0)
-        .fill(t.control_track)
-        .cursor(rune::Cursor::Pointer)
-        .hover(ix::HOVER)
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            let ref_ = starsync_core::JellyfinRef::from_item(&add_item, &add_server);
-            let now = tx.clock();
-            if let Err(e) = s.add_jellyfin_to_queue(&ref_, now) {
-                s.show_toast_at(now, e);
-            }
-        })
-        .on_secondary_press(move |s: &mut State, _p, tx: &mut Tx| {
-            let ref_ = starsync_core::JellyfinRef::from_item(&add_next_item, &add_next_server);
-            let now = tx.clock();
-            if let Err(e) = s.add_jellyfin_to_queue_at(&ref_, true, now) {
-                s.show_toast_at(now, e);
-            }
-        })
-        .child(icon_text(glyphs::LIST_VIDEO, 16.0, t.text));
+        .fill(t.control_track);
+    if !busy {
+        add_btn = add_btn.cursor(rune::Cursor::Pointer).hover(ix::HOVER)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                let now = tx.clock();
+                s.run_details_action(&add_server, &add_item, JellyfinAction::AddToQueue, now, tx);
+            })
+            .on_secondary_press(move |s: &mut State, _p, tx: &mut Tx| {
+                let now = tx.clock();
+                s.run_details_action(&add_next_server, &add_next_item, JellyfinAction::PlayNext, now, tx);
+            });
+    }
+    let add_icon = if queue_busy {
+        icon_text(glyphs::LOADER, 16.0, t.text).key("details-add-queue-busy")
+    } else {
+        icon_text(glyphs::LIST_VIDEO, 16.0, if busy { t.text_secondary } else { t.text })
+    };
+    add_btn = add_btn.child(add_icon);
     buttons = buttons.child(add_btn);
     let mark_item_subject = subject.clone();
     let mark_server = d.server_id.clone();
     let mark_action = if subject_played {
-        crate::state::menu::JellyfinAction::MarkUnwatched
+        JellyfinAction::MarkUnwatched
     } else {
-        crate::state::menu::JellyfinAction::MarkWatched
+        JellyfinAction::MarkWatched
     };
-    let mark_btn = el().key(if subject_played { "details-mark-unplayed" } else { "details-mark-played" })
+    let mark_busy = matches!(action_busy, Some(JellyfinAction::MarkWatched | JellyfinAction::MarkUnwatched));
+    let mut mark_btn = el().key(if subject_played { "details-mark-unplayed" } else { "details-mark-played" })
         .role("button")
         .label(mark_label(subject_played))
         .focusable(true)
+        .disabled(busy)
         .px(9.0)
         .py(8.0)
         .radius(8.0)
-        .fill(t.control_track)
-        .cursor(rune::Cursor::Pointer)
-        .hover(ix::HOVER)
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            let now = tx.clock();
-            s.run_jellyfin_action(&mark_server, &mark_item_subject, mark_action, now, tx);
-        })
-        .child(icon_text(glyphs::CHECK, 16.0, t.text));
+        .fill(t.control_track);
+    if !busy {
+        mark_btn = mark_btn.cursor(rune::Cursor::Pointer).hover(ix::HOVER)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                let now = tx.clock();
+                s.run_details_action(&mark_server, &mark_item_subject, mark_action, now, tx);
+            });
+    }
+    let mark_icon = if mark_busy {
+        icon_text(glyphs::LOADER, 16.0, t.text).key("details-mark-busy")
+    } else {
+        icon_text(glyphs::CHECK, 16.0, if busy { t.text_secondary } else { t.text })
+    };
+    mark_btn = mark_btn.child(mark_icon);
     buttons = buttons.child(mark_btn);
     if s.details_on_show_page() == false && s.details_show_id().is_some() {
-        buttons = buttons.child(
-            el().key("details-open-show")
-                .role("button")
-                .label("Open the show page".to_owned())
-                .focusable(true)
-                .px(9.0)
-                .py(8.0)
-                .radius(8.0)
-                .fill(t.control_track)
-                .cursor(rune::Cursor::Pointer)
-                .hover(ix::HOVER)
-                .on_press(|s: &mut State| s.open_show_from_details())
-                .child(icon_text(glyphs::TV, 16.0, t.text)),
-        );
+        let mut open_show = el().key("details-open-show")
+            .role("button")
+            .label("Open the show page".to_owned())
+            .focusable(true)
+            .disabled(busy)
+            .px(9.0)
+            .py(8.0)
+            .radius(8.0)
+            .fill(t.control_track);
+        if !busy {
+            open_show = open_show.cursor(rune::Cursor::Pointer).hover(ix::HOVER)
+                .on_press(|s: &mut State| s.open_show_from_details());
+        }
+        buttons = buttons.child(open_show.child(icon_text(glyphs::TV, 16.0, if busy { t.text_secondary } else { t.text })));
     }
     if s.details_in_continue() {
-        buttons = buttons.child(
-            el().key("details-remove-continue")
-                .role("button")
-                .label("Remove from Continue".to_owned())
-                .focusable(true)
-                .px(9.0)
-                .py(8.0)
-                .radius(8.0)
-                .fill(t.control_track)
-                .cursor(rune::Cursor::Pointer)
-                .hover(ix::HOVER)
-                .on_press(|s: &mut State| s.remove_from_continue_details())
-                .child(icon_text(glyphs::CIRCLE_MINUS, 16.0, t.text)),
-        );
+        let mut remove = el().key("details-remove-continue")
+            .role("button")
+            .label("Remove from Continue".to_owned())
+            .focusable(true)
+            .disabled(busy)
+            .px(9.0)
+            .py(8.0)
+            .radius(8.0)
+            .fill(t.control_track);
+        if !busy {
+            remove = remove.cursor(rune::Cursor::Pointer).hover(ix::HOVER)
+                .on_press(|s: &mut State| s.remove_from_continue_details());
+        }
+        buttons = buttons.child(remove.child(icon_text(glyphs::CIRCLE_MINUS, 16.0, if busy { t.text_secondary } else { t.text })));
     }
     head = head.child(buttons);
-    if let Some(error) = &d.error {
-        head = head.child(
-            text(error.clone()).key("details-hint").w_full().wrap().font(type_::LABEL)
-                .color(Color { r: 0.95, g: 0.45, b: 0.45, a: 1.0 }),
-        );
+    let shown_error = s.details_action_error.as_ref().or(d.error.as_ref());
+    if let Some(error) = shown_error {
+        let mut error_col = col().key("details-action-error").w_full().gap(4.0)
+            .child(
+                text(error.clone()).key("details-hint").w_full().wrap().font(type_::LABEL)
+                    .color(Color { r: 0.95, g: 0.45, b: 0.45, a: 1.0 }),
+            );
+        let action_retry = s.details_action_retry.is_some() && s.details_action_error.is_some();
+        let load_retry = d.error.is_some() && s.details_action_error.is_none();
+        if action_retry || load_retry {
+            let retry_enabled = !busy;
+            let mut retry = el().key("details-retry")
+                .role("button")
+                .label("Retry".to_owned())
+                .focusable(true)
+                .disabled(!retry_enabled)
+                .px(10.0)
+                .py(5.0)
+                .radius(8.0)
+                .fill(t.control_track);
+            if retry_enabled {
+                retry = retry.cursor(rune::Cursor::Pointer).hover(ix::HOVER)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if action_retry {
+                            s.retry_details_action(tx);
+                        } else {
+                            s.retry_details_load();
+                        }
+                    });
+            }
+            error_col = error_col.child(
+                row().w_full().child(retry.child(text("Retry").font(type_::LABEL).color(t.text))),
+            );
+        }
+        head = head.child(error_col);
     }
     // The series' playable episode ("S1E3 · Title", details_panel.dart:346-354).
     if is_series {
@@ -312,32 +379,40 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
             } else {
                 crate::state::menu::JellyfinAction::MarkWatched
             };
-            header = header.child(
-                el().key(if season_played { "details-season-mark-unwatched" } else { "details-season-mark-watched" })
-                    .role("button")
-                    .label(if season_played { "Mark season unwatched".to_owned() } else { "Mark season watched".to_owned() })
-                    .focusable(true)
-                    .px(7.0)
-                    .py(5.0)
-                    .radius(8.0)
-                    .fill(t.control_track)
-                    .cursor(rune::Cursor::Pointer)
-                    .hover(ix::HOVER)
+            let season_mark_busy = matches!(action_busy, Some(JellyfinAction::MarkWatched | JellyfinAction::MarkUnwatched));
+            let mut season_mark = el().key(if season_played { "details-season-mark-unwatched" } else { "details-season-mark-watched" })
+                .role("button")
+                .label(if season_played { "Mark season unwatched".to_owned() } else { "Mark season watched".to_owned() })
+                .focusable(true)
+                .disabled(busy)
+                .px(7.0)
+                .py(5.0)
+                .radius(8.0)
+                .fill(t.control_track);
+            if !busy {
+                season_mark = season_mark.cursor(rune::Cursor::Pointer).hover(ix::HOVER)
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         let now = tx.clock();
-                        s.run_jellyfin_action(&season_server, &season_item, season_action, now, tx);
-                    })
-                    .child(icon_text(glyphs::CHECK, 15.0, t.text)),
-            );
-            header = header.child(
-                el().key("details-season-more")
+                        s.run_details_action(&season_server, &season_item, season_action, now, tx);
+                    });
+            }
+            let season_icon = if season_mark_busy {
+                icon_text(glyphs::LOADER, 15.0, t.text).key("details-season-mark-busy")
+            } else {
+                icon_text(glyphs::CHECK, 15.0, t.text)
+            };
+            header = header.child(season_mark.child(season_icon));
+            let mut season_more = el().key("details-season-more")
                     .role("button")
                     .label("More".to_owned())
                     .focusable(true)
+                    .disabled(busy)
                     .px(7.0)
                     .py(5.0)
                     .radius(8.0)
-                    .fill(t.control_track)
+                    .fill(t.control_track);
+            if !busy {
+                season_more = season_more
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
                     .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
@@ -345,10 +420,11 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                         s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
                             server_id: season_server_more.clone(),
                             item: season_item_more.clone(),
+                            details: true,
                         });
-                    })
-                    .child(icon_text(glyphs::MORE_VERTICAL, 15.0, t.text)),
-            );
+                    });
+            }
+            header = header.child(season_more.child(icon_text(glyphs::MORE_VERTICAL, 15.0, t.text)));
         }
         section = section.child(header);
         if d.seasons.len() > 1 {

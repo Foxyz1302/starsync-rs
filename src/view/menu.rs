@@ -76,10 +76,11 @@ pub(crate) fn context_menu_layer(s: &State, t: &tok::Theme, dark: bool, win_w: f
     let menu: ContextMenu = s.context_menu.clone()?;
     let _ = primary(dark);
     let rows: Vec<El> = match &menu.kind {
-        MenuKind::Jellyfin { server_id, item } => {
+        MenuKind::Jellyfin { server_id, item, details } => {
             let server = server_id.clone();
             let actions = s.jellyfin_actions_for(server_id, item);
             let item = item.clone();
+            let from_details = *details;
             actions
                 .into_iter()
                 .map(|entry| {
@@ -93,11 +94,62 @@ pub(crate) fn context_menu_layer(s: &State, t: &tok::Theme, dark: bool, win_w: f
                         t,
                         move |s: &mut State, tx: &mut Tx| {
                             let now = tx.clock();
-                            s.run_jellyfin_action(&server, &item, action, now, tx);
+                            if from_details {
+                                let target = match action {
+                                    crate::state::menu::JellyfinAction::PutUp
+                                    | crate::state::menu::JellyfinAction::AddToQueue
+                                    | crate::state::menu::JellyfinAction::PlayNext => {
+                                        s.details_action_target().unwrap_or_else(|| item.clone())
+                                    }
+                                    _ => item.clone(),
+                                };
+                                s.run_details_action(&server, &target, action, now, tx);
+                            } else {
+                                s.run_jellyfin_action(&server, &item, action, now, tx);
+                            }
                         },
                     )
                 })
                 .collect()
+        }
+        MenuKind::WrongShowFolders => {
+            let Some(dialog) = s.identification.wrong_show.as_ref() else {
+                return None;
+            };
+            let folders = dialog.folders.clone();
+            let current = dialog.folder.clone();
+            let mut rows = Vec::new();
+            rows.push(menu_row(
+                "wrong-show-folder-show".to_owned(),
+                "For this show everywhere".to_owned(),
+                if current.is_none() { Some(glyphs::CHECK) } else { None },
+                t,
+                |s: &mut State, _tx: &mut Tx| {
+                    s.identification.set_wrong_show_folder(None);
+                    s.close_context_menu();
+                },
+            ));
+            for (idx, folder) in folders.into_iter().enumerate() {
+                let selected = current.as_deref() == Some(folder.as_str());
+                let name = folder
+                    .split(['/', '\\'])
+                    .filter(|p| !p.is_empty())
+                    .last()
+                    .unwrap_or(folder.as_str())
+                    .to_owned();
+                let f = folder.clone();
+                rows.push(menu_row(
+                    format!("wrong-show-folder-{idx}"),
+                    format!("Only the folder \"{name}\""),
+                    if selected { Some(glyphs::CHECK) } else { None },
+                    t,
+                    move |s: &mut State, _tx: &mut Tx| {
+                        s.identification.set_wrong_show_folder(Some(f.clone()));
+                        s.close_context_menu();
+                    },
+                ));
+            }
+            rows
         }
         MenuKind::Files { path, what, show_page_key } => {
             let alone = s.sync.as_ref().map(|side| side.coord.member_count() <= 1).unwrap_or(true);
@@ -218,6 +270,83 @@ pub(crate) fn context_menu_layer(s: &State, t: &tok::Theme, dark: bool, win_w: f
             }
             rows
         }
+        MenuKind::Servers => {
+            let accounts: Vec<(String, String, String, bool)> = match &s.jellyfin_accounts {
+                Some(store) => {
+                    let store = store.lock().unwrap_or_else(|e| e.into_inner());
+                    store
+                        .accounts()
+                        .iter()
+                        .map(|a| {
+                            (
+                                a.server_id.clone(),
+                                a.display_name(),
+                                a.user_name.clone(),
+                                a.expired,
+                            )
+                        })
+                        .collect()
+                }
+                None => Vec::new(),
+            };
+            let current = s.library_account_id();
+            let offline = s.library_offline_error.is_some();
+            let mut rows = Vec::new();
+            for (server_id, display, user, expired) in accounts {
+                let is_current = current.as_deref() == Some(server_id.as_str());
+                let dot = if expired {
+                    Color { r: 0.95, g: 0.4, b: 0.4, a: 1.0 }
+                } else if is_current && offline {
+                    Color { r: 0.95, g: 0.55, b: 0.15, a: 1.0 }
+                } else {
+                    Color { r: 0.3, g: 0.85, b: 0.5, a: 1.0 }
+                };
+                let label = format!("{display}  ·  {user}");
+                let key = format!("server-{server_id}");
+                let sid = server_id.clone();
+                let prim = primary(dark);
+                rows.push(
+                    el().key(key)
+                        .role("button")
+                        .label(label.clone())
+                        .focusable(true)
+                        .a11y_selected(is_current)
+                        .w_full()
+                        .h(ROW_HEIGHT)
+                        .px(10.0)
+                        .gap(8.0)
+                        .radius(8.0)
+                        .cursor(rune::Cursor::Pointer)
+                        .hover_fill(crate::view::interaction::MENU_HOVER)
+                        .press_fill(crate::view::interaction::MENU_FOCUS)
+                        .on_press(move |s: &mut State, _tx: &mut Tx| {
+                            s.close_context_menu();
+                            s.switch_library_account(&sid);
+                        })
+                        .child(
+                            row().w_full().gap(8.0).items_center()
+                                .child(el().size(8.0, 8.0).radius(4.0).fill(dot).a11y_hidden())
+                                .child(text(label).grow(1.0).min_w(0.0).truncate().font(TextStyle::new(13.0, 400.0)).color(t.text))
+                                .child(if is_current {
+                                    icon_text(glyphs::CHECK, 16.0, prim)
+                                } else {
+                                    el().a11y_hidden()
+                                }),
+                        ),
+                );
+            }
+            rows.push(menu_row(
+                "server-manage".to_owned(),
+                "Manage servers…".to_owned(),
+                Some(glyphs::PLUS),
+                t,
+                |s: &mut State, _tx: &mut Tx| {
+                    s.close_context_menu();
+                    s.open_manage_servers();
+                },
+            ));
+            rows
+        }
         MenuKind::Chat { text, link } => {
             let mut rows = Vec::new();
             for (action, key, label) in [("copy-message", "chat-menu-copy-message", "Copy message")] {
@@ -320,6 +449,8 @@ pub(crate) fn context_menu_layer(s: &State, t: &tok::Theme, dark: bool, win_w: f
         MenuKind::Files { .. } => "files-menu",
         MenuKind::Queue { .. } => "queue-menu",
         MenuKind::Chat { .. } => "chat-menu",
+        MenuKind::Servers => "servers-menu",
+        MenuKind::WrongShowFolders => "wrong-show-folders-menu",
         MenuKind::NowPlaying { .. } => "now-playing-menu",
     };
     Some(

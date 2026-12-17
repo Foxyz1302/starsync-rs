@@ -44,6 +44,10 @@ pub struct FolderScan {
     pub subtitles: HashMap<String, Vec<String>>,
     /// Stopped after the file limit.
     pub truncated: bool,
+    /// The folder itself could not be opened (missing/unreadable):
+    /// the Files page's "Folder not found" state without a view-time
+    /// stat.
+    pub root_missing: bool,
 }
 
 impl FolderScan {
@@ -74,11 +78,18 @@ pub fn scan_folder_sync_capped(dir: &str, max_files: usize) -> FolderScan {
     let mut hidden = 0usize;
     let mut seen = 0usize;
     let mut truncated = false;
-    let mut pending: Vec<std::path::PathBuf> = vec![Path::new(dir).to_path_buf()];
+    let root = Path::new(dir).to_path_buf();
+    let mut root_missing = false;
+    let mut pending: Vec<std::path::PathBuf> = vec![root.clone()];
     'walk: while let Some(current) = pending.pop() {
         let entries = match std::fs::read_dir(&current) {
             Ok(rd) => rd,
-            Err(_) => continue,
+            Err(_) => {
+                if current == root {
+                    root_missing = true;
+                }
+                continue;
+            }
         };
         let mut paths: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
         paths.sort();
@@ -140,6 +151,7 @@ pub fn scan_folder_sync_capped(dir: &str, max_files: usize) -> FolderScan {
         hidden_examples: examples,
         subtitles,
         truncated,
+        root_missing,
     }
 }
 

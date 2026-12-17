@@ -758,6 +758,18 @@ pub(crate) struct State {
     pub(crate) link_preview_at_ms: i64,
     pub(crate) link_preview_loading: bool,
     pub(crate) link_preview_inflight: bool,
+    /// Link tab Open/Queue action waiting for a preview probe or a
+    /// swap/queue probe (Dart `_busy`): disables the buttons and
+    /// shows the spinner.
+    pub(crate) link_busy: bool,
+    /// Open clicked before the preview was known: url waiting for
+    /// `poll_link_preview` to decide whether it can go up.
+    pub(crate) link_open_pending: Option<String>,
+    /// "Put it up anyway" was earned by a refused probe (Dart
+    /// `_canForce`).
+    pub(crate) link_can_force: bool,
+    /// A queue add started from the Link tab is waiting for its probe.
+    pub(crate) link_queue_pending: bool,
     pub(crate) preview_opener: Option<Box<dyn crate::media::MediaOpener>>,
     /// Recent-link context menu open for this URL (the menu layer).
     pub(crate) link_menu_url: Option<String>,
@@ -838,6 +850,13 @@ pub(crate) struct State {
     pub(crate) library_search_term: Option<String>,
     pub(crate) search_results: Vec<starsync_core::JellyfinItem>,
     pub(crate) search_loading: bool,
+    /// Search failure shown in place of results (Dart `LoadError`):
+    /// message plus Retry in `search_results` view.
+    pub(crate) search_error: Option<String>,
+    /// Last trimmed search text seen by the debounce poll, and the
+    /// 300 ms deadline (`None` = no debounce armed).
+    pub(crate) library_search_typed: String,
+    pub(crate) library_search_debounce: Option<f64>,
     pub(crate) home: Option<crate::jellyfin::HomeData>,
     pub(crate) home_loading: bool,
     pub(crate) home_error: Option<String>,
@@ -854,6 +873,15 @@ pub(crate) struct State {
     pub(crate) jf_playable_gen: u64,
     /// Server id of an in-flight playable-target resolve.
     pub(crate) jf_playable_server: Option<String>,
+    /// Details panel per-action busy/error/Retry state (Dart
+    /// `_run`'s `_busy`/`_error`, extended with Retry): the action
+    /// waiting, its plain-words error, and how to retry it.
+    pub(crate) details_action_busy: Option<menu::JellyfinAction>,
+    pub(crate) details_action_error: Option<String>,
+    pub(crate) details_action_retry: Option<(menu::JellyfinAction, starsync_core::JellyfinItem)>,
+    /// Mark waiting for its worker answer: item as it was before the
+    /// optimistic update (for rollback/retry).
+    pub(crate) details_mark_pending: Option<(starsync_core::JellyfinItem, starsync_core::jellyfin::UserData)>,
     /// Last episode-card tap (double-click-to-put-up window, Dart
     /// MediaCard `_lastTap`): (item id, clock secs).
     pub(crate) card_last_tap: Option<(String, f64)>,
@@ -948,6 +976,19 @@ pub(crate) struct State {
     pub(crate) thumbs: std::collections::HashMap<String, files::ThumbEntry>,
     /// Poster requests queued/running (per path).
     pub(crate) thumbs_inflight: std::collections::HashSet<String>,
+    /// Viewport visibility reported by tile `on_intersection`
+    /// callbacks (Dart ThumbBuilder's on-screen 120 ms delay and
+    /// cancel): whether any observer has reported yet, the visible
+    /// tiles, when each appeared (frame clock) and its screen order.
+    pub(crate) thumb_observer_seen: bool,
+    pub(crate) thumb_visible: std::collections::HashSet<String>,
+    pub(crate) thumb_visible_at: std::collections::HashMap<String, f64>,
+    pub(crate) thumb_visible_pos: std::collections::HashMap<String, f32>,
+    /// Frame clock at which the next on-screen thumb delay expires.
+    pub(crate) thumb_wake_at: Option<f64>,
+    /// Show/movie cards currently on screen (`show:<key>` /
+    /// `movie:<path>`), for Dart's lazy `onShown` auto matching.
+    pub(crate) files_visible_cards: std::collections::HashSet<String>,
     /// The file-details subject's path (its poster is requested too).
     pub(crate) file_details_path: Option<String>,
     /// Local-only playback in flight (no room).
@@ -958,6 +999,18 @@ pub(crate) struct State {
     pub(crate) local_open_fake: Option<Arc<std::sync::Mutex<Vec<String>>>>,
     /// This install's own file currently put up (tile playing state).
     pub(crate) now_playing_file: Option<String>,
+    /// File whose play request is in flight (tile starting spinner,
+    /// Dart `_starting`), and the frame clock it started at.
+    pub(crate) files_starting: Option<String>,
+    pub(crate) files_starting_at: f64,
+    /// Async recent-file metadata (exists + size) so `files_recent`
+    /// never stats on the UI thread.
+    pub(crate) files_recent_meta: std::collections::HashMap<String, files::RecentMeta>,
+    pub(crate) files_recent_meta_inflight: std::collections::HashSet<String>,
+    pub(crate) files_recent_meta_tx:
+        Option<std::sync::mpsc::Sender<(String, files::RecentMeta)>>,
+    pub(crate) files_recent_meta_rx:
+        Option<std::sync::mpsc::Receiver<(String, files::RecentMeta)>>,
     /// Show page season pick: None = unpicked (next's season);
     /// Some(None) = the absolute run; Some(Some(n)) = season n.
     pub(crate) files_season_pick: Option<Option<i32>>,
@@ -1328,6 +1381,10 @@ impl Default for State {
             link_preview_at_ms: 0,
             link_preview_loading: false,
             link_preview_inflight: false,
+            link_busy: false,
+            link_open_pending: None,
+            link_can_force: false,
+            link_queue_pending: false,
             preview_opener: None,
             link_menu_url: None,
             fullscreen: false,
@@ -1360,6 +1417,9 @@ impl Default for State {
             library_search_term: None,
             search_results: Vec::new(),
             search_loading: false,
+            search_error: None,
+            library_search_typed: String::new(),
+            library_search_debounce: None,
             home: None,
             home_loading: false,
             home_error: None,
@@ -1374,6 +1434,10 @@ impl Default for State {
             jf_series_episodes_gen: 0,
             jf_playable_gen: 0,
             jf_playable_server: None,
+            details_action_busy: None,
+            details_action_error: None,
+            details_action_retry: None,
+            details_mark_pending: None,
             card_last_tap: None,
             menu_anchor: (200.0, 120.0),
             context_menu: None,
@@ -1415,11 +1479,23 @@ impl Default for State {
             thumb_service: None,
             thumbs: std::collections::HashMap::new(),
             thumbs_inflight: std::collections::HashSet::new(),
+            thumb_observer_seen: false,
+            thumb_visible: std::collections::HashSet::new(),
+            thumb_visible_at: std::collections::HashMap::new(),
+            thumb_visible_pos: std::collections::HashMap::new(),
+            thumb_wake_at: None,
+            files_visible_cards: std::collections::HashSet::new(),
             file_details_path: None,
             local_play: None,
             pending_local_open: None,
             local_open_fake: None,
             now_playing_file: None,
+            files_starting: None,
+            files_starting_at: 0.0,
+            files_recent_meta: std::collections::HashMap::new(),
+            files_recent_meta_inflight: std::collections::HashSet::new(),
+            files_recent_meta_tx: None,
+            files_recent_meta_rx: None,
             files_season_pick: None,
             settings_jf_url: TextEdit::new(""),
             settings_jf_username: TextEdit::new(""),
@@ -3887,6 +3963,11 @@ impl State {
         let Some(pending) = pending.filter(|p| p.generation == generation) else {
             return;
         };
+        if self.probe_from_library {
+            self.probe_from_library = false;
+            self.link_busy = false;
+            self.link_open_pending = None;
+        }
         if let Some(side) = &mut self.sync {
             let msgs = side.coord.swap_jellyfin(&ref_, Some(&pending.url));
             self.send_msgs(msgs);
@@ -3920,6 +4001,11 @@ impl State {
                 _ => {
                     self.jf_link_pending = None;
                     self.fallthrough_link_swap(&pending.url.clone());
+                    if self.probe_url.is_none() {
+                        self.probe_from_library = false;
+                        self.link_busy = false;
+                        self.link_open_pending = None;
+                    }
                 }
             }
         }
@@ -5386,6 +5472,11 @@ impl State {
         for item in landed {
             match item {
                 Landed::Send(msgs, thumb_url, sent_url) => {
+                    if self.probe_from_library || self.link_busy {
+                        self.probe_from_library = false;
+                        self.link_busy = false;
+                        self.link_open_pending = None;
+                    }
                     self.probe_from_library = false;
                     self.remember_put_up_link(&sent_url);
                     self.send_msgs(msgs);
@@ -5399,8 +5490,11 @@ impl State {
                     self.diag(&format!("link probe: {note}"));
                     if self.probe_from_library {
                         self.link_note = Some(note);
+                        self.link_busy = false;
+                        self.link_open_pending = None;
                     } else {
                         self.source_note = Some(note);
+                        self.link_busy = false;
                     }
                     self.probe_from_library = false;
                 }
