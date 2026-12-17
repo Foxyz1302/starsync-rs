@@ -2592,8 +2592,17 @@ fn player_panel(s: &State, dark: bool) -> El {
             );
         }
 
-        let mut body = col().w_full()
-            .child(shader_col)
+        let mut body = col().w_full().child(shader_col);
+        // Troubleshooting fold (Dart player_panel.dart:107-110: the
+        // fold holds Sharp video + Hwdec; the decoder/render
+        // readouts and Reload ride along here too).
+        let hwdec_now = if s.hwdec.is_empty() { "—" } else { s.hwdec.as_str() };
+        let render_mode = match &s.session {
+            Some(ses) if ses.surface().is_some() => "GPU (zero-copy)",
+            Some(ses) if ses.pixels().is_some() => "Software",
+            _ => "—",
+        };
+        let trouble = col().w_full()
             .child(toggle_switch(
                 "panel-sharp-video",
                 s.settings.screen_res_video,
@@ -2603,17 +2612,7 @@ fn player_panel(s: &State, dark: bool) -> El {
                     s.set_screen_res_video(on);
                 },
             ))
-            .child(hwdec_col);
-        // Troubleshooting fold (brief: hwdec-current + render mode
-        // readouts + Reload; Dart folds sharp/hwdec here — ours
-        // keeps the live controls visible above, readouts here).
-        let hwdec_now = if s.hwdec.is_empty() { "—" } else { s.hwdec.as_str() };
-        let render_mode = match &s.session {
-            Some(ses) if ses.surface().is_some() => "GPU (zero-copy)",
-            Some(ses) if ses.pixels().is_some() => "Software",
-            _ => "—",
-        };
-        let trouble = col().w_full()
+            .child(hwdec_col)
             .child(panel_readout_row("Decoder in use", hwdec_now))
             .child(panel_readout_row("Render mode", render_mode))
             .child(
@@ -2898,18 +2897,21 @@ fn swap_bar(s: &State, t: &tok::Theme, vw: f32) -> El {
                 .radius(8.0)
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
-                .on_press(|_s: &mut State, tx: &mut Tx| {
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.diag("file dialog request: Open file (file)");
                     let options = rune::FileDialogOptions {
                         title: "Open file".to_owned(),
                         ..Default::default()
                     };
-                    tx.open_file(options, |s: &mut State, result, tx| {
-                        match result {
-                            Ok(Some(path)) => s.swap_file_path(&path),
-                            Ok(None) => {}
-                            Err(e) => {
-                                s.show_toast_at(tx.clock(), format!("Couldn't open the file picker: {e}"));
-                            }
+                    tx.open_file(options, |s: &mut State, result, tx| match result {
+                        Ok(Some(path)) => {
+                            s.diag("file dialog result: Open file picked");
+                            s.swap_file_path(&path);
+                        }
+                        Ok(None) => s.diag("file dialog result: Open file cancelled"),
+                        Err(e) => {
+                            s.diag(&format!("file dialog result: Open file error: {e}"));
+                            s.show_toast_at(tx.clock(), format!("Couldn't open the file picker: {e}"));
                         }
                     });
                 })

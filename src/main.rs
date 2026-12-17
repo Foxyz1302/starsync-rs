@@ -1566,9 +1566,13 @@ fn main() {
     // before any window exists. `STARSYNC_NO_SINGLE_INSTANCE=1`
     // opts out (headless tooling).
     let forward_line = platform::forward_line_from_args(std::env::args().skip(1));
-    match platform::claim_default(&forward_line) {
-        platform::Claim::HandedOff => return,
-        platform::Claim::Primary(guard) => platform::stash(guard),
+    // Headless tooling never claims the lock (documented above): a
+    // `--snap` must not hand off to (and focus) the running app.
+    if !headless_tooling_requested() {
+        match platform::claim_default(&forward_line) {
+            platform::Claim::HandedOff => return,
+            platform::Claim::Primary(guard) => platform::stash(guard),
+        }
     }
     // Windows: claim the `starsync://` handler for this install
     // (Dart `registerWindowsScheme()` at startup; release builds
@@ -1789,6 +1793,16 @@ mod tests {
         let mut rt = online_runtime(&RecordingLink::default());
         tap(&mut rt, "control-settings");
         assert!(rt.find("player-panel").is_some());
+        // Dart fold defaults pinned (player_panel.dart:37 + SettingFold
+        // initiallyOpen=false): Sound/Subtitles/Picture open,
+        // Over the video + Controls + Troubleshooting closed.
+        assert_eq!(
+            rt.state.panel_folded,
+            vec!["troubleshooting", "over-video", "controls"],
+            "panel fold defaults match Dart"
+        );
+        assert!(rt.find("notify-style").is_none(), "over-video body folded by default");
+        assert!(rt.find("controls-size").is_none(), "controls body folded by default");
         for key in [
             "panel-title",
             "player-panel-close",
@@ -1801,8 +1815,6 @@ mod tests {
             "panel-lift-subtitles",
             "panel-fold-picture",
             "shader-preset",
-            "panel-sharp-video",
-            "hwdec",
             "panel-fold-troubleshooting",
             "panel-fold-over-video",
             "panel-fold-controls",
@@ -1833,6 +1845,15 @@ mod tests {
         assert_eq!(rt.state.settings.shader_preset, ShaderPreset::A, "preset cycles to Mode A");
         tap(&mut rt, "shader-quality-fast");
         assert_eq!(rt.state.settings.shader_quality, ShaderQuality::Fast);
+        // Sharp video + Hwdec live in the (default-closed) Troubleshooting
+        // fold, as in Dart (player_panel.dart:107-110).
+        assert!(rt.find("panel-sharp-video").is_none(), "sharp video folded away by default");
+        assert!(rt.find("hwdec").is_none(), "hwdec folded away by default");
+        scroll_panel_to(&mut rt, "panel-fold-troubleshooting");
+        tap(&mut rt, "panel-fold-troubleshooting");
+        frames(&mut rt, 30);
+        assert!(rt.find("panel-reload").is_some(), "reload row in troubleshooting");
+        assert!(rt.find("panel-sharp-video").is_some(), "sharp video in troubleshooting");
         // Hwdec cycles Auto -> Off -> Custom (field appears).
         scroll_panel_to(&mut rt, "hwdec");
         tap(&mut rt, "hwdec");
@@ -1840,11 +1861,6 @@ mod tests {
         tap(&mut rt, "hwdec");
         assert_eq!(rt.state.settings.hwdec_mode, HwdecMode::Custom);
         assert!(rt.find("hwdec-custom").is_some(), "custom hwdec field under Custom");
-        // Troubleshooting fold: readouts + Reload.
-        scroll_panel_to(&mut rt, "panel-fold-troubleshooting");
-        tap(&mut rt, "panel-fold-troubleshooting");
-        frames(&mut rt, 30);
-        assert!(rt.find("panel-reload").is_some(), "reload row in troubleshooting");
         scroll_panel_to(&mut rt, "panel-reload");
         tap(&mut rt, "panel-reload");
         // Over the video: style + popups cycle and store.
@@ -3762,6 +3778,118 @@ mod tests {
             "episode Play swaps ep9: {:?}",
             rec.sent()
         );
+    }
+
+    #[test]
+    fn episode_row_pointer_taps_open_page_at_every_hit_shape() {
+        // P0 regression: windowed clicks are pointer down/up at real
+        // coordinates (thumb, jittered, slow), in docked and floating
+        // panels — every shape must open the episode page, and the
+        // handler must leave a diag line (owner retest evidence).
+        use starsync_core::ClientMsg;
+        for variant in ["center", "thumb", "jitter8", "slow"] {
+            let rec = RecordingLink::default();
+            let mut rt = online_idle_runtime(&rec);
+            tap(&mut rt, "jf-card-ep9");
+            frames(&mut rt, 60);
+            assert!(rt.find("details-episode-ep9").is_some(), "row mounted ({variant})");
+            let (x, y) = match variant {
+                "thumb" => {
+                    let r = element_rect(&rt, "details-thumb-ep9").expect("thumb rect");
+                    (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+                }
+                _ => rt.find("details-episode-ep9").unwrap(),
+            };
+            match variant {
+                "jitter8" => {
+                    rt.pointer_down(x, y);
+                    rt.pointer_move(x, y + 8.0);
+                    rt.pointer_up(x, y + 8.0);
+                }
+                "slow" => {
+                    rt.pointer_down(x, y);
+                    frames(&mut rt, 8);
+                    rt.pointer_move(x + 3.0, y + 3.0);
+                    rt.pointer_up(x + 3.0, y + 3.0);
+                }
+                _ => {
+                    rt.pointer_down(x, y);
+                    rt.pointer_up(x, y);
+                }
+            }
+            frames(&mut rt, 6);
+            assert!(rt.find("episode-details-page").is_some(), "{variant} tap opens the episode page");
+            assert_eq!(
+                rt.state.details.as_ref().and_then(|d| d.target_id.as_deref()),
+                Some("ep9"),
+                "{variant} tap picks ep9"
+            );
+            assert!(
+                rt.state.diagnostics_text().contains("episode tap ep9"),
+                "{variant} tap leaves a diag line"
+            );
+            // The release of the opening click (or a stray up with no
+            // fresh down) must not play the episode: no swap sent.
+            let (px, py) = rt.find("episode-details-page").unwrap();
+            rt.pointer_up(px, py);
+            frames(&mut rt, 3);
+            assert!(
+                !rec.sent().iter().any(|m| matches!(m, ClientMsg::Swap(_))),
+                "{variant}: stray release on the page does not put ep9 up"
+            );
+            assert!(rt.find("episode-details-page").is_some(), "{variant}: page still up");
+        }
+        // Floating panel (<1000pt body) at windowed-like sizes/scales.
+        for (w, h, scale) in [(900.0f32, 720.0f32, 2.0f32), (900.0, 720.0, 1.0), (720.0, 600.0, 1.0)] {
+            let mut state = State::default();
+            state.library_fake = Some(std::sync::Arc::new(fake_library()));
+            let env = Env { system_dark: true, scale };
+            let mut rt = Runtime::new(state, view::view, (w, h), env);
+            rt.poll = Some(poll);
+            rt.on_key = Some(on_key);
+            rt.frame(0.0);
+            frames(&mut rt, 6);
+            tap(&mut rt, "jf-card-ep9");
+            frames(&mut rt, 60);
+            assert!(rt.find("details-float").is_some(), "floating panel at {w}x{h}");
+            tap(&mut rt, "details-episode-ep9");
+            assert!(rt.find("episode-details-page").is_some(), "float tap opens the page at {w}x{h}@{scale}");
+        }
+    }
+
+    #[test]
+    fn p0_chat_visible_beside_floating_details_at_small_widths() {
+        // P0-6: at 960 and 720 the floating details card must never
+        // cover the chat dock (its right edge stays inside the body
+        // box, Dart `Positioned(right: 0)`), and the chat panel must
+        // be mounted inside the window.
+        for (w, h) in [(960.0f32, 720.0f32), (720.0, 600.0)] {
+            let rec = RecordingLink::default();
+            let mut seed = online_idle_runtime(&rec);
+            let state = std::mem::replace(&mut seed.state, State::default());
+            let env = Env { system_dark: true, scale: 1.0 };
+            let mut rt = Runtime::new(state, view::view, (w, h), env);
+            rt.poll = Some(poll);
+            rt.on_key = Some(on_key);
+            rt.frame(0.0);
+            rt.update(|s, _tx| {
+                s.chat_open = true;
+            });
+            frames(&mut rt, 6);
+            tap(&mut rt, "jf-card-ep9");
+            frames(&mut rt, 60);
+            assert!(rt.find("details-float").is_some(), "floating details at {w}x{h}");
+            let chat = element_rect(&rt, "chat-panel").expect("chat panel mounted");
+            assert!(
+                chat[0] >= 0.0 && chat[0] + chat[2] <= w + 1.0,
+                "chat inside the window at {w}x{h}: {chat:?}"
+            );
+            let float = element_rect(&rt, "details-float").expect("float rect");
+            assert!(
+                float[0] + float[2] <= chat[0] + 1.0,
+                "details float left of the chat dock at {w}x{h}: float={float:?} chat={chat:?}"
+            );
+        }
     }
 
     #[test]
@@ -6552,6 +6680,10 @@ mod tests {
         let mut rt = library_runtime(fake_library());
         tap(&mut rt, "source-files");
         tap(&mut rt, "files-browse");
+        assert!(
+            rt.state.diagnostics_text().contains("file dialog request: Pick a video"),
+            "dialog request leaves a diag line (P0-2)"
+        );
         let (kind, options) = rt.file_dialog().expect("Browse asked for a file dialog");
         assert_eq!(format!("{kind:?}"), "Open");
         assert_eq!(options.title, "Pick a video");

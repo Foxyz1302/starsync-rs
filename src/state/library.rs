@@ -46,6 +46,13 @@ pub(crate) struct DetailsState {
     /// slice 1: a click on an episode row opens its page; Back
     /// returns to the series list). `None` = the series/item view.
     pub viewing_episode: Option<String>,
+    /// A fresh pointer-down landed on the episode page since it
+    /// mounted (P0 windowed fix): the native press path fires the
+    /// row's press on button-down and the same click's release on
+    /// the just-mounted page, which must not count as the
+    /// double-click's second tap. Set by the page's `on_any_press`
+    /// (a button-down observer), consumed by the page-root press.
+    pub page_fresh_down: bool,
 }
 
 /// Synchronous fake browse answers (tests + `--snap` seeding):
@@ -1040,6 +1047,7 @@ impl State {
             error: None,
             last_tap: None,
             viewing_episode: None,
+            page_fresh_down: false,
         });
         if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(server_id)) {
             service.start_details(generation, snap, item_id);
@@ -1119,6 +1127,7 @@ impl State {
             error: None,
             last_tap: None,
             viewing_episode,
+            page_fresh_down: false,
         });
         if let (Some(season_id), Some(series_id)) = (season_id, series_id) {
             self.start_episodes(&series_id, &season_id);
@@ -1165,6 +1174,10 @@ impl State {
     /// selects, second click soon after puts up), since the row
     /// itself unmounts under the page. [now] is `Tx::clock` seconds.
     pub(crate) fn tap_episode(&mut self, episode_id: &str, now: f64) {
+        self.diag(&format!(
+            "episode tap {episode_id} viewing={:?}",
+            self.details.as_ref().and_then(|d| d.viewing_episode.as_deref())
+        ));
         let again = self.details.as_ref().is_some_and(|d| {
             d.viewing_episode.as_deref() == Some(episode_id)
                 && d.last_tap
@@ -1182,7 +1195,34 @@ impl State {
             d.target_id = Some(episode_id.to_owned());
             d.viewing_episode = Some(episode_id.to_owned());
             d.last_tap = Some((episode_id.to_owned(), now));
+            d.page_fresh_down = false;
         }
+    }
+
+    /// A pointer-down landed on the episode page (its `on_any_press`
+    /// observer): the next press on the page may be the genuine
+    /// second tap of a double-click (P0 windowed fix — see
+    /// `DetailsState::page_fresh_down`).
+    pub(crate) fn note_episode_page_down(&mut self) {
+        if let Some(d) = &mut self.details {
+            d.page_fresh_down = true;
+        }
+    }
+
+    /// The episode page root's press: the double-click transplant's
+    /// second tap. Ignored when no fresh pointer-down preceded it
+    /// (the same physical click whose down opened the page — the
+    /// native press path fires down on the row, then up here).
+    pub(crate) fn tap_episode_page(&mut self, episode_id: &str, now: f64) {
+        let fresh = self.details.as_ref().is_some_and(|d| d.page_fresh_down);
+        if !fresh {
+            self.diag("episode page press ignored (no fresh down; same-click release)");
+            return;
+        }
+        if let Some(d) = &mut self.details {
+            d.page_fresh_down = false;
+        }
+        self.tap_episode(episode_id, now);
     }
 
     /// The episode the panel's page shows, if any (list, next-up,
@@ -1205,6 +1245,7 @@ impl State {
             Some(d) if d.viewing_episode.is_some() => {
                 d.viewing_episode = None;
                 d.last_tap = None;
+                d.page_fresh_down = false;
                 true
             }
             _ => false,

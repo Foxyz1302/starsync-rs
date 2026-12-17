@@ -583,9 +583,16 @@ fn episode_page(
         .w(400.0)
         .h_full()
         .fill(t.card)
+        // Fresh-down observer (P0): the second tap of a double-click
+        // must start with its own button-down on this page; the
+        // release of the click that opened the page (native path:
+        // down on the row, up here) is ignored by `tap_episode_page`.
+        .on_any_press(|s: &mut State, _b, _e, _tx: &mut Tx| {
+            s.note_episode_page_down();
+        })
         .on_press(move |s: &mut State, tx: &mut Tx| {
             let id = ep_id.clone();
-            s.tap_episode(&id, tx.clock());
+            s.tap_episode_page(&id, tx.clock());
         })
         .child(banner)
         .child(content);
