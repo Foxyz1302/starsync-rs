@@ -616,8 +616,7 @@ mod tests {
             panic!("expected primary");
         };
         assert!(guard.listening(), "loopback listener bound + port file written");
-        let written = std::fs::read_to_string(&port_file).expect("port file");
-        assert!(parse_port_file(&written).is_some(), "port file parses: {written:?}");
+        assert!(read_port_file(&port_file).is_some(), "port file parses");
         let url = "starsync://127.0.0.1:18099/?name=Probe&pw=s3cret";
         assert!(forward_once(&port_file, url), "forward connect+write");
         let mut got = Vec::new();
@@ -653,7 +652,7 @@ mod tests {
         };
         assert!(guard.listening(), "rebound on a fresh ephemeral port");
         assert_ne!(
-            parse_port_file(&std::fs::read_to_string(&port_file).unwrap()),
+            read_port_file(&port_file),
             Some(stale_port),
             "port file overwritten with our port"
         );

@@ -611,6 +611,10 @@ mod tests {
         assert!(resolver.resolved().is_none());
     }
 
+    // Unix-only: the fake binary is a /bin/sh script made
+    // executable via PermissionsExt (a Windows test would need a
+    // real .exe stub instead).
+    #[cfg(unix)]
     #[test]
     fn abort_kills_a_silent_binary() {
         // A script that never answers (ignoring its yt-dlp args):
