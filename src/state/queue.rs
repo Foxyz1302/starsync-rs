@@ -21,7 +21,7 @@ use super::{State, file_name_of, lock};
 
 /// A 24-hex adder-only key (Dart `_newKey`, queue_controller.dart:299;
 /// the server accepts `^[A-Za-z0-9_-]{8,64}$`).
-fn new_queue_key() -> String {
+pub(super) fn new_queue_key() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()

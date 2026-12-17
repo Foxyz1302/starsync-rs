@@ -659,6 +659,8 @@ pub struct ServerHub {
     stat_ticks: u64,
     events: Arc<HubEvents>,
     source_state: Arc<Mutex<ItemSourceGoneState>>,
+    pub(crate) queue_simultaneous: bool,
+    pub(crate) last_manual_swap: Option<(i64, std::time::Instant)>,
     draining: bool,
 }
 
@@ -743,6 +745,8 @@ impl ServerHub {
             stat_ticks: 0,
             events,
             source_state,
+            queue_simultaneous: false,
+            last_manual_swap: None,
             draining: false,
         }
     }

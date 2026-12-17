@@ -509,6 +509,15 @@ fn player_page(s: &State, t: &tok::Theme, dark: bool) -> El {
             s.settings.set_auto_advance(on);
         },
     ));
+    playback = playback.child(switch_row(
+        "queue-simultaneous",
+        "Queue simultaneous picks",
+        "On your server, when two people press Play within 3 seconds, the first video plays and the second goes to Up next.",
+        s.settings.queue_simultaneous,
+        t,
+        dark,
+        |s: &mut State, _tx: &mut Tx| s.set_queue_simultaneous(!s.settings.queue_simultaneous),
+    ));
     let holds = col().w_full()
         .child(slider_row(
             "brb-hold",

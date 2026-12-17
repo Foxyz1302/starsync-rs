@@ -128,6 +128,7 @@ impl std::error::Error for ServeError {}
 /// Dart's control messages.
 enum ServeCommand {
     Stop,
+    QueueSimultaneous(bool),
     SetFile {
         path: String,
         reply: oneshot::Sender<Option<ServerFile>>,
@@ -171,6 +172,10 @@ impl ServeControl {
     pub fn send(&self, _signal: ()) -> std::future::Ready<Result<(), ()>> {
         self.stop();
         std::future::ready(Ok(()))
+    }
+
+    pub fn set_queue_simultaneous(&self, on: bool) {
+        let _ = self.commands.send(ServeCommand::QueueSimultaneous(on));
     }
 
     /// Makes `path` the hosted file (`{'t': 'file', ...}`) and answers its
@@ -415,6 +420,11 @@ async fn serve_options_inner(
     while let Some(command) = command_rx.recv().await {
         match command {
             ServeCommand::Stop => break,
+            ServeCommand::QueueSimultaneous(on) => {
+                let mut hub = server.hub.lock();
+                hub.queue_simultaneous = on;
+                hub.last_manual_swap = None;
+            }
             ServeCommand::SetFile { path, reply } => {
                 let ok = server.set_local_file(path).await;
                 let file = if ok {

@@ -2157,7 +2157,18 @@ impl State {
     }
 
     /// Queue outbound frames from a handler; `poll` flushes them.
-    pub(crate) fn send_msgs(&mut self, msgs: Vec<ClientMsg>) {
+    pub(crate) fn send_msgs(&mut self, mut msgs: Vec<ClientMsg>) {
+        if let Some(side) = &mut self.sync {
+            for msg in &mut msgs {
+                if let ClientMsg::Swap(swap) = msg
+                    && swap.queue_id.is_none() && swap.restore.is_none()
+                    && swap.media.jellyfin.is_none()
+                    && swap.media.relay.as_ref().is_some_and(|r| !r.fetch)
+                {
+                    side.coord.stage_queue_fallback(swap, queue::new_queue_key(), crate::sync::now_ms());
+                }
+            }
+        }
         self.pending_out.extend(msgs);
     }
 
@@ -5661,7 +5672,11 @@ impl State {
         let name = file_name_of(&path_text);
         match std::fs::metadata(path) {
             Ok(meta) if meta.is_file() => {
-                if self.place == Place::Home {
+                // SetFile changes the hosted file before the server can
+                // arbitrate. Use a queueable member relay in protected rooms.
+                let protected = self.settings.queue_simultaneous
+                    && self.sync.as_ref().is_some_and(|side| !side.coord.is_alone());
+                if self.place == Place::Home && !protected {
                     self.request_hosted_swap(&path_text);
                 } else {
                     let ref_ = self.matched_file_ref(&path_text);

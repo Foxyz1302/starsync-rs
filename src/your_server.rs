@@ -533,6 +533,7 @@ pub(crate) struct ServerConfig {
 }
 
 enum ControlCommand {
+    QueueSimultaneous(bool),
     SetFile { id: u64, path: String },
     Share {
         id: u64,
@@ -588,6 +589,10 @@ impl EmbeddedServer {
             notices: notice_rx,
             join: Some(join),
         })
+    }
+
+    pub(crate) fn set_queue_simultaneous(&self, on: bool) {
+        let _ = self.cmd_tx.send(ControlCommand::QueueSimultaneous(on));
     }
 
     pub(crate) fn set_file(&self, id: u64, path: String) {
@@ -727,6 +732,11 @@ async fn run_server(
                             control.stop();
                         } else {
                             break;
+                        }
+                    }
+                    Some(ControlCommand::QueueSimultaneous(on)) => {
+                        if let Some(control) = &control {
+                            control.set_queue_simultaneous(on);
                         }
                     }
                     Some(ControlCommand::SetFile { id, path }) => {
