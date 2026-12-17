@@ -2624,6 +2624,21 @@ impl Coordinator {
         }
     }
 
+    /// A manual relay may become a queue item on the server. Keep
+    /// its private source locally until normal queue pruning runs.
+    pub(crate) fn stage_queue_fallback(
+        &mut self, swap: &mut starsync_core::SwapIntent, key: String, now_ms: i64,
+    ) {
+        let Some(origin) = self.pending_origin.clone() else { return };
+        let key = match &origin {
+            MediaOrigin::File { .. } => format!("f_{key}"),
+            MediaOrigin::Link { .. } => format!("l_{key}"),
+            _ => return,
+        };
+        self.register_queue_local(&key, origin, now_ms);
+        swap.extra.insert("queueKey".into(), key.into());
+    }
+
     /// Remember what an adder-only item stands for on this machine
     /// (Dart `_local`, queue_controller.dart:98-100): the app calls
     /// this when it builds a through/file add (and `queue_add` too).

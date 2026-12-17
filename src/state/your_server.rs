@@ -213,6 +213,13 @@ impl OwnServer {
 }
 
 impl State {
+    pub(crate) fn set_queue_simultaneous(&mut self, on: bool) {
+        self.settings.set_queue_simultaneous(on);
+        if let Some(runner) = &self.your_server.runner {
+            runner.set_queue_simultaneous(on);
+        }
+    }
+
     /// Boots the embedded own server (Dart `YourServer.start`): loopback
     /// only on a free port, config name from the profile, persisted host
     /// key under the app data dir. A no-op when one is already running.
@@ -830,6 +837,9 @@ impl State {
         for notice in notices {
             match notice {
                 ServerNotice::Ready { port } => {
+                    if let Some(runner) = &self.your_server.runner {
+                        runner.set_queue_simultaneous(self.settings.queue_simultaneous);
+                    }
                     self.your_server.port = Some(port);
                     self.your_server.starting = false;
                     self.your_server.start_error = None;
@@ -1318,7 +1328,7 @@ mod tests {
                 "secret": secret,
                 "user": {"name": name, "avatar": ""},
                 "media": {},
-                "client": "AbCdEfGhIjKlMnOpQrStUv",
+                "client": format!("{:0>22}", name),
                 "seq": 1,
                 "app": crate::sync::APP_VERSION,
                 "platform": "linux",
@@ -2193,6 +2203,54 @@ mod tests {
         warm_guest_room(starsync_core::QueueHow::File, "/history");
     }
 
+    #[test]
+    fn simultaneous_picks_preserve_order_and_allow_replacements() {
+        let (_dir, mut state, _) = own_state("Owner");
+        state.set_queue_simultaneous(true);
+        let mut rt = own_runtime(state);
+        wait_home_online(&mut rt);
+        let port = rt.state.your_server.port.unwrap();
+        let mut first = RawClient::connect(port, "First", "");
+        let mut second = RawClient::connect(port, "Second", "");
+        let pick = |name: &str| serde_json::json!({
+            "t": "swap", "media": {
+                "name": name, "url": format!("http://127.0.0.1:1/{name}"), "size": 0
+            }
+        });
+        let timeout = StdDuration::from_secs(3);
+        first.send(pick("one"));
+        first.wait_state(timeout, |v| v["media"]["name"] == "one");
+        first.send(pick("replacement"));
+        first.wait_state(timeout, |v| v["media"]["name"] == "replacement");
+        second.send(pick("two"));
+        let room = first.wait_state(timeout, |v| v["queue"][0]["title"] == "two");
+        assert_eq!(room["media"]["name"], "replacement");
+        assert_eq!(room["queue"][0]["by"], second.member_id);
+        std::thread::sleep(StdDuration::from_millis(3050));
+        second.send(pick("later"));
+        second.wait_state(timeout, |v| v["media"]["name"] == "later");
+        rt.update(|s, _| s.set_queue_simultaneous(false));
+        pump_until(&mut rt, 3000, "replacement arrived", |s| {
+            s.sync.as_ref().unwrap().coord.last_state().and_then(|v| v.media.as_ref())
+                .is_some_and(|m| m.name == "later")
+        });
+        first.send(pick("off"));
+        let room = first.wait_state(timeout, |v| v["media"]["name"] == "off");
+        assert_eq!(room["queue"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    #[ignore = "uses ffmpeg and two mpv sessions"]
+    fn local_simultaneous_file_plays_from_queue() {
+        warm_guest_room(starsync_core::QueueHow::File, "/race");
+    }
+
+    #[test]
+    #[ignore = "uses ffmpeg and two mpv sessions"]
+    fn local_simultaneous_private_link_plays_from_queue() {
+        warm_guest_room(starsync_core::QueueHow::Through, "/race");
+    }
+
     fn warm_guest_room(how: starsync_core::QueueHow, link: &str) {
         use starsync_core::QueueHow;
         use crate::jellyfin::{AccountsStore, JellyfinAccount, JellyfinService};
@@ -2268,16 +2326,17 @@ mod tests {
                 && !s.join_open
                 && s.sync.as_ref().is_some_and(|side| !side.coord.is_alone())
         });
-        host.update(|s, _| {
-            let msgs = s
-                .sync
-                .as_mut()
-                .unwrap()
-                .coord
-                .swap_url(&format!("{base}/movie.mkv"));
+        let first = if link == "/race" {
+            guest.update(|s, _| s.set_queue_simultaneous(true));
+            &mut guest
+        } else {
+            &mut host
+        };
+        first.update(|s, _| {
+            let msgs = s.sync.as_mut().unwrap().coord.swap_url(&format!("{base}/movie.mkv"));
             s.send_msgs(msgs);
         });
-        pump_until(&mut host, 6000, "initial clip", |s| {
+        pump_until(first, 6000, "initial clip", |s| {
             s.session.as_ref().is_some_and(|p| p.position().is_some())
         });
         let item = starsync_core::JellyfinRef {
@@ -2287,6 +2346,11 @@ mod tests {
             ..Default::default()
         };
         host.update(|s, _| match how {
+            QueueHow::Through if link == "/race" => {
+                s.link_relay = starsync_core::LinkRelay::Me;
+                s.fallthrough_link_swap(&format!("{base}/next.mkv"));
+            }
+            QueueHow::File if link == "/race" => s.swap_file_path(&clip),
             QueueHow::File => s.add_file_to_queue(clip.to_str().unwrap(), false, 0.).unwrap(),
             QueueHow::Through => s.add_link_to_queue_mode(
                 &format!("{base}{link}"), false, 0., starsync_core::LinkRelay::Me,
@@ -2325,6 +2389,12 @@ mod tests {
                     assert!(guest.find(&key).is_some(), "guest queue should render the page thumbnail");
                 }
                 assert_eq!(room.queue[0].how, how);
+                if link == "/race" {
+                    assert_eq!(room.media.as_ref().unwrap().url.as_deref(), Some(format!("{base}/movie.mkv").as_str()));
+                    assert_eq!(room.queue.len(), 1);
+                    let other = g.sync.as_ref().unwrap().coord.last_state().unwrap();
+                    assert_eq!(other.queue[0].id, room.queue[0].id);
+                }
                 assert!(room.queue[0].media.url.is_none());
                 assert!(room.queue[0].media.relay.as_ref().unwrap().live);
                 if link == "/details" {

@@ -476,7 +476,27 @@ fn dispatch_frame(
             let Some(token) = token else {
                 return;
             };
+            // Decide under the hub lock. Only accepted manual picks open a
+            // window. A queued collision never extends it or changes playback.
+            let manual = intent.queue_id.is_none() && intent.restore.is_none();
+            let before = hub.engine.media_id;
+            if manual && hub.queue_simultaneous
+                && hub.engine.media.is_some()
+                && hub.engine.swap_by.as_deref().is_some_and(|by| by != token)
+                && hub.last_manual_swap.is_some_and(|(id, at)| {
+                    id == before && at.elapsed() < std::time::Duration::from_secs(3)
+                })
+            {
+                if let Err(error) = queue_simultaneous_pick(hub, token, ws, intent) {
+                    ws_err(ws, ErrCode::Bad, &error.message, Some("queue"));
+                }
+                return;
+            }
             apply_swap_intent(hub, token, ws, intent);
+            if hub.engine.media_id != before {
+                hub.last_manual_swap = (manual && hub.queue_simultaneous)
+                    .then(|| (hub.engine.media_id, std::time::Instant::now()));
+            }
         }
         ClientFrame::Profile(intent) => {
             let (Some(token), true) = (token, viewer_present) else {
@@ -634,11 +654,47 @@ fn dispatch_frame(
     }
 }
 
+fn queue_simultaneous_pick(
+    hub: &mut ServerHub,
+    token: &str,
+    ws: &SocketHandle,
+    swap: SwapIntent,
+) -> Result<(), ProtocolException> {
+    let media = swap.media;
+    let key = swap.queue_key.unwrap_or_default();
+    let how = if media.jellyfin.is_some() {
+        QueueHow::Jellyfin
+    } else if media.relay.as_ref().is_some_and(|r| r.fetch) {
+        QueueHow::Server
+    } else if media.relay.is_none() && media.url.is_some() {
+        QueueHow::Direct
+    } else if key.starts_with("f_") {
+        QueueHow::File
+    } else if key.starts_with("l_") {
+        QueueHow::Through
+    } else {
+        // Older relay senders cannot recover the source by key.
+        return Err(ProtocolException::new(
+            "Someone just started a video. Add yours to Up next.",
+        ));
+    };
+    let mut item = QueueItem::new(media, how, "");
+    item.key = key;
+    item.duration = item.media.duration;
+    if let Some(reference) = &item.media.jellyfin {
+        item.title = reference.title.clone();
+        item.sub = reference.subtitle.clone().unwrap_or_default();
+        item.duration = reference.runtime_secs.unwrap_or(item.duration);
+    }
+    handle_queue_intent(hub, token, ws, &QueueIntent::add(item))
+}
+
 fn apply_swap_intent(hub: &mut ServerHub, token: &str, ws: &SocketHandle, swap: SwapIntent) {
     let SwapIntent {
         media: mut parsed,
         queue_id,
         restore,
+        ..
     } = swap;
     if restore.is_some() && hub.engine.media.is_some() {
         create_logger("server_hub").info(format!(

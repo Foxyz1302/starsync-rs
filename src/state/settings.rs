@@ -124,6 +124,7 @@ pub struct ConnectSettings {
     /// An episode this install puts up is continued by the next one
     /// (Dart `autoAdvance`, settings.dart:159; default on).
     pub auto_advance: bool,
+    pub queue_simultaneous: bool,
     /// Prepare a complete Matroska file before guests start playing.
     pub guest_subtitles: bool,
     /// The timeline's right-hand time counts down instead of
@@ -272,6 +273,7 @@ impl ConnectSettings {
             recent_files: Vec::new(),
             recent_links: Vec::new(),
             link_previews: Vec::new(),
+            queue_simultaneous: false,
             auto_advance: true,
             guest_subtitles: false,
             time_remaining: false,
@@ -419,6 +421,7 @@ impl ConnectSettings {
                         }
                     }
                     "guestSubtitles" => settings.guest_subtitles = parse_bool(&value),
+                    "queueSimultaneous" => settings.queue_simultaneous = value == "1",
                     "auto-advance" | "autoAdvance" => settings.auto_advance = value != "0",
                     "sharp-video" => legacy_sharp = Some(parse_bool(&value)),
                     "screenResVideo" => screen_res = Some(parse_bool(&value)),
@@ -737,6 +740,11 @@ impl ConnectSettings {
 
     pub fn set_guest_subtitles(&mut self, on: bool) {
         self.guest_subtitles = on;
+        self.persist();
+    }
+
+    pub fn set_queue_simultaneous(&mut self, on: bool) {
+        self.queue_simultaneous = on;
         self.persist();
     }
 
@@ -1216,6 +1224,7 @@ impl ConnectSettings {
             ));
         }
         let flag = |on: bool| if on { 1 } else { 0 };
+        body.push_str(&format!("queueSimultaneous={}\n", flag(self.queue_simultaneous)));
         body.push_str(&format!("guestSubtitles={}\n", flag(self.guest_subtitles)));
         body.push_str(&format!(
             "auto-advance={}\nsharp-video={}\ntime-remaining={}\n",
@@ -1961,6 +1970,18 @@ mod tests {
         assert_eq!(ConnectSettings::load(path.clone()).controls_skin, ControlsSkin::Standard);
         std::fs::write(&path, "mpvControls=0\n").unwrap();
         assert_eq!(ConnectSettings::load(path).controls_skin, ControlsSkin::Standard);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn simultaneous_picks_are_opt_in_and_persist() {
+        let dir = test_dir("simultaneous");
+        let path = dir.join("settings.txt");
+        let mut settings = ConnectSettings::load(path.clone());
+        assert!(!settings.queue_simultaneous);
+        settings.set_queue_simultaneous(true);
+        flush_persist_worker();
+        assert!(ConnectSettings::load(path).queue_simultaneous);
         let _ = std::fs::remove_dir_all(dir);
     }
 

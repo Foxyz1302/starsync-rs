@@ -2030,6 +2030,8 @@ impl SwapRestore {
 pub struct SwapIntent {
     pub media: HelloMedia,
     pub queue_id: Option<String>,
+    /// Opaque fallback for a simultaneous member relay (f_ file or l_ link).
+    pub queue_key: Option<String>,
     pub restore: Option<SwapRestore>,
 }
 
@@ -2038,6 +2040,7 @@ impl SwapIntent {
         SwapIntent {
             media,
             queue_id: None,
+            queue_key: None,
             restore: None,
         }
     }
@@ -2048,6 +2051,9 @@ impl SwapIntent {
         map.insert("media".into(), self.media.to_json());
         if let Some(queue_id) = &self.queue_id {
             map.insert("queueId".into(), queue_id.clone().into());
+        }
+        if let Some(key) = &self.queue_key {
+            map.insert("queueKey".into(), key.clone().into());
         }
         if let Some(restore) = &self.restore {
             map.insert("restore".into(), restore.to_json());
@@ -2076,6 +2082,7 @@ impl SwapIntent {
         let restore = SwapRestore::from_json(get(obj, "restore"))?;
         Ok(SwapIntent {
             media,
+            queue_key: string_value(get(obj, "queueKey")).map(str::to_owned),
             queue_id,
             restore,
         })
@@ -5017,6 +5024,7 @@ mod tests {
         let full = SwapIntent {
             media: HelloMedia::new("x", 123, 0.0),
             queue_id: Some("q3".into()),
+            queue_key: None,
             restore: Some(SwapRestore::new(512.3, "playing")),
         };
         let json = full.to_json();
