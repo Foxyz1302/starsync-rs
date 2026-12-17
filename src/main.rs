@@ -278,7 +278,8 @@ fn setup(s: &mut State, waker: Waker) {
 }
 
 /// Per-frame: take new frames, resize the render target to the video area,
-/// and sample position/duration/buffered/hwdec at ~4 Hz while session exists.
+/// sample position/duration every poll while playing (the ~4 Hz meter
+/// below paces buffered/hwdec/chapters/status).
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.ui_clock = now;
     // Fold height glides are state-driven: keep frames coming
@@ -327,10 +328,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     // Space hold: tick the gesture on the frame clock so a hold fires
-    // BRB / continue-without without waiting for a key event.
+    // BRB / continue-without without waiting for a key event. At
+    // vsync pace (Dart ticks the hold from a per-frame Ticker,
+    // app_keys.dart:48-51; a 50 ms wake stepped the hold pill).
     if s.space.down() {
         s.space_tick(now);
-        tx.wake_after(Duration::from_millis(50));
+        tx.wake_after(Duration::from_millis(16));
         changed = true;
     }
     // AFK watch: visibility safety net + the 1 s tick (Dart's
@@ -424,8 +427,17 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             status_dirty = true;
         }
+        // Playing fast path (after the meter gate, when the session
+        // borrow ends): sample position/duration every poll and keep
+        // vsync-paced wakes so the seek bar glides (Dart's position
+        // signal is continuous). The old unconditional 250 ms wake
+        // quantized the bar to 4 Hz. Paused keeps the slow cadence.
         if !s.paused {
-            tx.wake_after(Duration::from_millis(250));
+            let sampled = (session.position(), session.duration());
+            if s.note_position_sample(sampled.0, sampled.1) {
+                changed = true;
+            }
+            tx.wake_after(Duration::from_millis(16));
         }
     }
     if let Some(line) = player_error_diag {
@@ -729,7 +741,7 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     match &key.key {
         rune::Key::Text(text) if text == " " => {
             s.space_down(tx.clock());
-            tx.wake_after(Duration::from_millis(50));
+            tx.wake_after(Duration::from_millis(16));
             true
         }
         rune::Key::Right if key.mods.shift && full => {
@@ -4198,6 +4210,105 @@ mod tests {
             .expect("toast presented");
         assert!(toast[0] >= 0.0 && toast[0] + toast[2] <= 960.0, "toast inside the window: {toast:?}");
         assert!(toast[2] <= 370.0, "toast pill bounded by its 360 row: w={}", toast[2]);
+    }
+
+    /// FPS evidence (windowed findings addendum #2): declarative
+    /// transitions and scroll glides are engine-driven — `frame()`
+    /// keeps reporting animating with no further input, so the host
+    /// ticks them at vsync without poll wakes. What poll pacing DID
+    /// quantize was poll-driven state (position sampling, the Space
+    /// hold tick); those now run at vsync pace while active.
+    #[test]
+    fn transitions_and_glides_self_drive_frames() {
+        // Tab switch: the body fade-through (360 ms) is declarative.
+        let mut rt = library_runtime(fake_library());
+        frames(&mut rt, 10);
+        tap(&mut rt, "tab-settings");
+        let mut animating_frames = 0;
+        for _ in 0..40 {
+            if rt.frame(1.0 / 60.0) {
+                animating_frames += 1;
+            }
+        }
+        assert!(
+            animating_frames > 3,
+            "declarative transition self-drives frames: {animating_frames}/40 animating"
+        );
+        // Wheel glide in the library scroll (engine-driven glide).
+        tap(&mut rt, "tab-library");
+        frames(&mut rt, 10);
+        rt.wheel(200.0, 300.0, -300.0);
+        let mut glide_frames = 0;
+        let mut last_off = 0.0f64;
+        for _ in 0..40 {
+            if rt.frame(1.0 / 60.0) {
+                glide_frames += 1;
+            }
+            let (_, off_y) = rt.scroll_offset_f64("library-rows").unwrap_or((0.0, 0.0));
+            last_off = off_y;
+        }
+        assert!(glide_frames > 3, "scroll glide self-drives frames: {glide_frames}/40");
+        assert!(last_off > 0.0, "glide moved the offset: {last_off}");
+    }
+
+    #[test]
+    fn playing_position_sampling_reports_each_move() {
+        let mut s = State::default();
+        assert!(s.note_position_sample(Some(10.0), Some(100.0)), "first sample lands");
+        assert!(!s.note_position_sample(Some(10.0), Some(100.0)), "unchanged sample: no repaint");
+        assert!(s.note_position_sample(Some(10.5), None), "playing move reports");
+        assert_eq!(s.position, 10.5);
+        assert!(!s.note_position_sample(None, Some(100.0)), "duration steady");
+    }
+
+    #[test]
+    fn space_hold_wakes_at_vsync_pace() {
+        let mut rt = online_runtime_brb(&RecordingLink::default(), false);
+        let space = rune::KeyEvent::from(rune::Key::Text(" ".to_owned()));
+        rt.key(space);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.space.down(), "gesture is down");
+        let now = rt.state.ui_clock;
+        let deadline = rt.wake_deadline().expect("hold arms a wake");
+        assert!(
+            deadline - now <= 0.02,
+            "hold wake at vsync pace (was 50 ms): deadline-now={:.3}s",
+            deadline - now
+        );
+        // Idle (paused, nothing held) must not busy-loop at vsync:
+        // a fresh settled runtime's poll commits nothing over 2 s of
+        // frames (the engine's animating flag may stay set in the
+        // harness for an unsettled layout track — pin behavior, not
+        // poll cadence; commits are the poll-driven signal).
+        let mut rt = online_runtime_brb(&RecordingLink::default(), false);
+        frames(&mut rt, 30);
+        let commits = rt.stats.commits;
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.stats.commits - commits <= 1,
+            "settled idle runtime commits ~nothing (delta {})",
+            rt.stats.commits - commits
+        );
+    }
+
+    /// Manual frame-cost probe (ignored; runebooru `profile_harness`
+    /// pattern): wall time of headless frames on the session screen,
+    /// debug vs release. Run:
+    /// `scripts/cargo.sh test --release -p starsync -- --ignored frame_time_probe --nocapture`
+    #[test]
+    #[ignore]
+    fn frame_time_probe() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        frames(&mut rt, 10);
+        let start = std::time::Instant::now();
+        let n = 120;
+        for _ in 0..n {
+            rt.frame(1.0 / 60.0);
+        }
+        let per = start.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
+        eprintln!("frame_time_probe: {per:.2} ms/frame (headless, debug_assertions={})", cfg!(debug_assertions));
     }
 
     #[test]

@@ -2334,6 +2334,28 @@ impl State {
         self.scrub_pos.unwrap_or(self.position)
     }
 
+    /// The playing fast path: fold a fresh position/duration sample
+    /// in and report whether either moved (the seek bar and time
+    /// labels repaint). Dart's position signal updates continuously
+    /// while playing; the pre-fix 250 ms sampler made the bar step
+    /// at 4 Hz (owner's "capped/steppy" feel).
+    pub(crate) fn note_position_sample(&mut self, position: Option<f64>, duration: Option<f64>) -> bool {
+        let mut changed = false;
+        if let Some(p) = position {
+            if (p - self.position).abs() > 0.001 {
+                self.position = p;
+                changed = true;
+            }
+        }
+        if let Some(d) = duration {
+            if (d - self.duration).abs() > 0.001 {
+                self.duration = d;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// The play/pause button: group intent through the coordinator
     /// when syncing, the local toggle in local-clip mode.
     pub(crate) fn toggle_play_group(&mut self) {
