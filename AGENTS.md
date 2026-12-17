@@ -144,9 +144,14 @@ as "complete" when handlers/rows/pages of that surface are absent.
   from `docs/ROADMAP.md`. Stop only for owner decisions/verification,
   repeated infra failure, or queue exhaustion. Commit early/often
   (OOM safety); agents commit on their slice branch, never push.
-  Subagents default to `opencode-go/deepseek-v4.1-flash#max`
-  (owner preference, 2026-12-17) unless a task specifically needs
-  the default model — say so in the brief when overriding.
+  Model choice by task nature (owner, 2026-12-17): Muse Ember is
+  fast but skips things; DeepSeek V4.1 Flash #max
+  (`opencode-go/deepseek-v4.1-flash#max`) is thorough but slow.
+  We're at the completeness stage — audits, parity searches, and
+  feature work touching many surfaces go to DeepSeek #max.
+  Reserve the fast/default model for narrow mechanical tasks
+  (docs, renames, single-file fixes) with fully specified scope.
+  When in doubt, choose thorough.
 - Run (desktop): `cargo run`
 - Windows type-check (Linux host): `scripts/cargo.sh check --target
   x86_64-pc-windows-gnu -p starsync -p mpv-session -p starsync-core`
