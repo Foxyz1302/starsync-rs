@@ -31,6 +31,15 @@ scratch worktree.
   machinery by extracting it into this repo's `shared/` crates (owner
   decision, 2026-12-16 — supersedes "wait for a second consumer");
   don't copy-paste app code wholesale, and don't modify the sibling.
+- Friend's parallel port (poland4000): zip at
+  `~/Downloads/rustysync-source.zip` (extracted scratch copy:
+  `/tmp/opencode/rustysync-friend/`). His focus is 1:1 parity —
+  he has a Rust server + embedded hosting, schedule, danmaku,
+  updater, and Standard player. Strategy (owner, 2026-12-17):
+  **best of both per subsystem**, not either/or — prefer his PRs
+  for his components, re-implement in our idioms where ours is
+  stronger (perf, mpv-session, pacing). His gap review of our
+  port: `docs/notes/2026-12-17-friend-gap-review.md`.
 
 ## Domain contract (from the Flutter README)
 
