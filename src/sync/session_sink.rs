@@ -346,19 +346,6 @@ pub struct JellyfinPlayback {
 }
 
 impl JellyfinPlayback {
-    // Never feed another item's stream or a
-    // viewer-side relay URL back into the source channel.
-    pub(crate) fn guest_input(&self, item: &JellyfinRef) -> crate::jellyfin::guest::Resolution {
-        use crate::jellyfin::guest::Resolution;
-        let matches = |r: &JellyfinRef| r.server_id == item.server_id
-            && r.item_id == item.item_id && r.media_source_id == item.media_source_id;
-        match &self.plan {
-            JfPlan::Resolving { ref_, .. } if matches(ref_) => Resolution::Waiting,
-            JfPlan::Own { ref_, guest } if matches(ref_) => Resolution::Ready(guest.clone()),
-            _ => Resolution::Unavailable,
-        }
-    }
-
     pub fn new(
         service: JellyfinService,
         accounts: Arc<Mutex<AccountsStore>>,
@@ -375,6 +362,19 @@ impl JellyfinPlayback {
             started_at: Instant::now(),
             pending_tracks: None,
             current_series: None,
+        }
+    }
+
+    // Never feed another item's stream or a
+    // viewer-side relay URL back into the source channel.
+    pub(crate) fn guest_input(&self, item: &JellyfinRef) -> crate::jellyfin::guest::Resolution {
+        use crate::jellyfin::guest::Resolution;
+        let matches = |r: &JellyfinRef| r.server_id == item.server_id
+            && r.item_id == item.item_id && r.media_source_id == item.media_source_id;
+        match &self.plan {
+            JfPlan::Resolving { ref_, .. } if matches(ref_) => Resolution::Waiting,
+            JfPlan::Own { ref_, guest } if matches(ref_) => Resolution::Ready(guest.clone()),
+            _ => Resolution::Unavailable,
         }
     }
 

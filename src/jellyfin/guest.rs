@@ -221,7 +221,7 @@ fn mux(input: &Input, cache: &Path, cancel: &AtomicBool) -> Option<(GuestBytes, 
         .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(8)))
         .timeout_recv_response(Some(Duration::from_secs(20)))
-        .timeout_recv_body(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(20)))
         .build()
         .new_agent();
     let mut cmd = Command::new(exe);
