@@ -87,6 +87,16 @@ silently shipped. The current interim screens (connect form,
 simple transport row) predate this rule's enforcement and are
 replaced by the library-shell and Minimal-player slices.
 
+Completeness rule (owner, 2026-12-17): a feature is done only when
+its Dart counterpart surface is **fully present and its handlers
+verified firing** (buttons open their dialogs, toggles toggle,
+keys reach actions) — not when the underlying state logic exists.
+Slice briefs must enumerate the Dart surface element-by-element
+from source; anything deliberately not implemented is listed in
+the report as an explicit deferral with reason, never discovered
+later by the owner. "Implemented (tested)" must never be reported
+as "complete" when handlers/rows/pages of that surface are absent.
+
 ## Stack and pin
 
 - Workspace: the Rune app (root package) + `core/` (`starsync-core`:
