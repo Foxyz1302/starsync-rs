@@ -139,19 +139,21 @@ pub struct SessionOptions {
     /// as in the Flutter app (it pins the player, not the media);
     /// other formats ignore the option.
     pub live: bool,
+    /// Set pause before loading so a prepared source never starts playing.
+    pub start_paused: bool,
 }
 
 impl Default for SessionOptions {
     /// Audio on — the interactive library-caller default.
     fn default() -> Self {
-        Self { audio: true, live: false }
+        Self { audio: true, live: false, start_paused: false }
     }
 }
 
 impl SessionOptions {
     /// No audio device is opened (`ao=null`).
     pub fn silent() -> Self {
-        Self { audio: false, live: false }
+        Self { audio: false, live: false, start_paused: false }
     }
 
     #[must_use]

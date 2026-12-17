@@ -115,6 +115,7 @@ pub(crate) mod files;
 pub(crate) mod handoff;
 pub(crate) mod health;
 pub(crate) mod player;
+pub(crate) mod preload;
 pub(crate) mod queue;
 pub(crate) mod library;
 pub(crate) mod settings;
@@ -403,6 +404,7 @@ pub(crate) struct State {
     pub(crate) instance_guard: Option<crate::platform::InstanceGuard>,
     /// Outbound frames queued by handlers, flushed by `poll`.
     pub(crate) pending_out: Vec<ClientMsg>,
+    pub(crate) preload: preload::QueuePreload,
     /// A clip opened with no sync side (the spike's local-file mode)
     /// shows the session screen instead of home.
     pub(crate) local_clip_mode: bool,
@@ -965,6 +967,7 @@ impl Default for State {
             clip_checks_enabled: true,
             instance_guard: None,
             pending_out: Vec::new(),
+            preload: Default::default(),
             local_clip_mode: false,
             space: SpaceGesture::new(),
             space_down_clock: None,
@@ -1822,6 +1825,7 @@ impl State {
         // Session-log upload: what waits goes now (best effort).
         self.flush_diag_now();
         self.stop_source();
+        self.preload = Default::default();
         if self.local_play.is_some() {
             self.checkpoint_local();
             self.local_play = None;
@@ -2674,6 +2678,7 @@ impl State {
             );
             let backend = RealBackend {
                 session: &mut slot,
+                preload: &mut self.preload,
                 target,
                 waker: side.waker.clone(),
                 audio: side.audio,
