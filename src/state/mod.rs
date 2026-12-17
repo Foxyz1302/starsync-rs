@@ -5560,16 +5560,16 @@ impl State {
                             Some("cannot pass this on: not connected yet".to_owned());
                         continue;
                     }
+                    if let Some(warm) = self.warm_guest.as_mut()
+                        && let Some((handle, incomplete)) = warm.promote(side, &origin, self.settings.guest_subtitles)
+                    {
+                        self.relay_source = Some(handle);
+                        self.guest_incomplete = incomplete;
+                        self.source_note = Some(guest_serving_note(incomplete));
+                        continue;
+                    }
                     let spec = serve_spec(&origin, &name, duration, &host, port, &token);
                     if let starsync_core::MediaOrigin::Jellyfin { ref_, link } = origin {
-                        if let Some(warm) = self.warm_guest.take()
-                            && let Some((handle, incomplete)) = warm.promote(side, &ref_, self.settings.guest_subtitles)
-                        {
-                            self.relay_source = Some(handle);
-                            self.guest_incomplete = incomplete;
-                            self.source_note = Some(guest_serving_note(incomplete));
-                            continue;
-                        }
                         if let Some(handle) = &mut self.relay_source { handle.stop(); }
                         self.source_note = Some("preparing Jellyfin for guests".into());
                         self.guest_feed = Some(crate::jellyfin::guest::Pending::new(spec, ref_, link));
