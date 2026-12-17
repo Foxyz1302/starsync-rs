@@ -337,6 +337,19 @@ fn seconds_text(ms: i64) -> String {
     format!("{:.1} s", ms as f64 / 1000.0)
 }
 
+pub(crate) fn player_design(s: &State, t: &tok::Theme) -> El {
+    use starsync_core::settings_schema::ControlsSkin;
+    cycle_select(
+        "player-design", "Player design",
+        "Standard puts the seek bar above the buttons. Minimal shows time and chapters on a wider timeline.",
+        &["Minimal", "Standard"], usize::from(s.standard_controls()), t,
+        |s, index, _| {
+            s.settings.set_controls_skin(if index == 0 { ControlsSkin::Minimal } else { ControlsSkin::Standard });
+            s.timeline_hover = None;
+        },
+    )
+}
+
 fn player_page(s: &State, t: &tok::Theme, dark: bool) -> El {
     let mut page = col().w_full().gap(16.0);
     page = page.child(
@@ -424,17 +437,7 @@ fn player_page(s: &State, t: &tok::Theme, dark: bool) -> El {
     // Controls: design, waiting display, size, progress line; More:
     // which bar buttons show.
     let mut controls = col().w_full();
-    // Player design: Minimal is the only skin this build ships;
-    // Standard is shown with its note (flagged deviation).
-    let design_below = muted_text("Standard is not available in this build yet.", t);
-    let design = setting_row(
-        "Player design",
-        Some("Minimal has a thick timeline with chapters and what is downloaded yet"),
-        select_control("player-design", "Minimal", t, |_s: &mut State, _tx: &mut Tx| {}),
-        Some(design_below),
-        t,
-    );
-    controls = controls.child(design);
+    controls = controls.child(player_design(s, t));
     controls = controls.child(cycle_select(
         "wait-display",
         "Waiting display",
