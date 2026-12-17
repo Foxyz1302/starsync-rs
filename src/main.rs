@@ -2178,6 +2178,14 @@ mod tests {
             (after[3] - 38.0 * 1.25).abs() <= 2.0 && (after[3] / before[3] - 1.25).abs() <= 0.06,
             "play button scaled 38 -> 47.5: before {before:?} after {after:?}"
         );
+        scroll_panel_to(&mut rt, "player-design");
+        tap(&mut rt, "player-design");
+        frames(&mut rt, 15);
+        assert!(rt.find("standard-buttons").is_some());
+        assert!(rt.find("minimal-buttons").is_none());
+        tap(&mut rt, "player-design");
+        frames(&mut rt, 15);
+        assert!(rt.find("minimal-buttons").is_some());
         // Hidden bar button: subtitles leaves the bar, joins ⋯.
         let sub_shown = !rt.state.settings.hidden_controls.contains(&OptionalControl::Subtitles);
         assert!(sub_shown);
@@ -5349,6 +5357,10 @@ mod tests {
         rt.frame(0.0);
         tap(&mut rt, "tab-settings");
         frames(&mut rt, 2);
+        tap(&mut rt, "player-design");
+        assert!(rt.state.standard_controls());
+        tap(&mut rt, "player-design");
+        assert!(!rt.state.standard_controls());
         // Lift-subtitles switch flips and stores.
         assert!(!rt.state.settings.lift_subtitles);
         tap(&mut rt, "lift-subtitles");
@@ -6759,6 +6771,99 @@ mod tests {
     /// rule), and the mini time label centres on its play button.
     /// Layout boxes measure exact; residual ink-vs-line-box offset
     /// at fractional scales is the known tree blind spot.
+    #[test]
+    fn standard_bar_scrubs_to_the_end_and_clock_switches_independently() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.update(|s, _| {
+            s.settings.controls_skin = starsync_core::settings_schema::ControlsSkin::Standard
+        });
+        frames(&mut rt, 15);
+        let ([x, y, w, h], _) = rt.presented("seek-bar").unwrap();
+        let ([_, by, _, bh], _) = rt.presented("standard-buttons").unwrap();
+        assert!((y + h - by).abs() < 1.0 && (bh - 56.).abs() < 1.0);
+        assert!(rt.find("seek-elapsed").is_none() && rt.find("seek-total").is_none());
+        let before = rt.state.settings.time_remaining;
+        tap(&mut rt, "standard-clock");
+        assert_eq!(rt.state.settings.time_remaining, !before);
+        rt.pointer_down(x + w * 0.99, y + h / 2.);
+        rt.frame(0.);
+        assert!(rt.state.scrub_pos.unwrap() > 97.);
+        rt.pointer_up(x + w * 0.99, y + h / 2.);
+        rt.frame(0.);
+        assert!(rt.state.scrub_pos.is_none());
+        assert_eq!(rt.state.settings.time_remaining, !before);
+        tap(&mut rt, "standard-collapse");
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Mini);
+    }
+
+    #[test]
+    fn standard_live_offers_go_live_without_vod_clock() {
+        let mut rt = live_runtime(&RecordingLink::default(), 150., 42172.);
+        rt.update(|s, _| {
+            s.settings.controls_skin = starsync_core::settings_schema::ControlsSkin::Standard
+        });
+        frames(&mut rt, 10);
+        for key in [
+            "live-time",
+            "live-seek-bar",
+            "control-go-live",
+            "standard-buttons",
+        ] {
+            assert!(rt.find(key).is_some(), "{key}");
+        }
+        for key in ["seek-elapsed", "standard-clock", "control-chapter-next"] {
+            assert!(rt.find(key).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn standard_compacts_in_small_players_and_keeps_actions_in_bounds() {
+        let mut rt = online_runtime_brb_w(&RecordingLink::default(), false, 480., 420.);
+        rt.update(|s, _| {
+            s.settings.controls_skin = starsync_core::settings_schema::ControlsSkin::Standard;
+            s.settings.controls_size = starsync_core::settings_schema::ControlsSize::Large;
+        });
+        frames(&mut rt, 10);
+        assert!(rt.find("volume-bar").is_none());
+        let mut right = 0.;
+        for key in [
+            "play-toggle",
+            "volume-icon",
+            "standard-clock",
+            "control-subtitles",
+            "control-audio",
+            "control-settings",
+            "chat-toggle",
+            "fullscreen-toggle",
+        ] {
+            let ([x, _, w, _], _) = rt.presented(key).unwrap_or_else(|| panic!("{key}"));
+            assert!(
+                x >= right - 1. && w > 0. && x + w <= 481.,
+                "{key} {x} {w} after {right}"
+            );
+            right = x + w;
+        }
+    }
+
+    #[test]
+    fn standard_auto_hide_honours_progress_setting() {
+        let mut rt = session_runtime();
+        rt.update(|s, _| {
+            s.settings.controls_skin = starsync_core::settings_schema::ControlsSkin::Standard;
+            s.paused = false;
+        });
+        rt.pointer_move(480.0, 300.0);
+        rt.frame(0.0);
+        for _ in 0..40 {
+            rt.frame(0.1);
+        }
+        assert!(rt.find("standard-buttons").is_none());
+        assert!(rt.find("progress-line-standard").is_some());
+        rt.update(|s, _| s.settings.progress_line = false);
+        rt.frame(0.);
+        assert!(rt.find("progress-line-standard").is_none());
+    }
+
     #[test]
     fn minimal_capsule_children_share_centre_line() {
         let cy = |rt: &Runtime<State>, key: &str| {

@@ -161,13 +161,10 @@ pub struct ConnectSettings {
     /// Held this long while someone else is BRB, Space continues
     /// without them (1500..3000 ms, default 2000).
     pub continue_hold_ms: i64,
-    /// The player controls' skin. Dart defaults to Standard; this
-    /// port ships Minimal only, so the fresh default is Minimal
-    /// (flagged deviation — the stored value still round-trips).
+    /// Fresh installs use Minimal. Respect Standard when selected or imported.
     pub controls_skin: ControlsSkin,
     pub controls_size: ControlsSize,
-    /// Optional bar buttons switched off (stored; the Minimal bar
-    /// does not hide them yet — flagged in the slice report).
+    /// Optional bar buttons switched off in both designs.
     pub hidden_controls: Vec<OptionalControl>,
     /// Leave out of "Latest" what was added long after it aired
     /// (stored; set from the library's Latest menu in Dart).
@@ -1735,6 +1732,20 @@ mod tests {
         );
         assert_eq!(s2.link_previews.len(), LINK_PREVIEW_CAP);
         assert_eq!(s2.link_previews[0].0, "https://x/6", "oldest dropped past the cap");
+    }
+
+    #[test]
+    fn standard_controls_round_trip_and_import_legacy_choice() {
+        let dir = test_dir("standard");
+        let path = dir.join("settings.txt");
+        let mut settings = ConnectSettings::load(path.clone());
+        assert_eq!(settings.controls_skin, ControlsSkin::Minimal);
+        settings.set_controls_skin(ControlsSkin::Standard);
+        flush_persist_worker();
+        assert_eq!(ConnectSettings::load(path.clone()).controls_skin, ControlsSkin::Standard);
+        std::fs::write(&path, "mpvControls=0\n").unwrap();
+        assert_eq!(ConnectSettings::load(path).controls_skin, ControlsSkin::Standard);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

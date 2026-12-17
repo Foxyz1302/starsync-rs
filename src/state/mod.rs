@@ -4875,7 +4875,7 @@ impl State {
             return;
         };
         let (top, bottom) = if self.transport_visible {
-            (72.0, 90.0)
+            (72.0, self.controls_height())
         } else {
             (0.0, 0.0)
         };
@@ -5098,6 +5098,16 @@ impl State {
         false
     }
 
+    pub(crate) fn standard_controls(&self) -> bool {
+        self.settings.controls_skin == starsync_core::settings_schema::ControlsSkin::Standard
+    }
+
+    /// Height taken by the interactive rows, excluding gradient padding.
+    pub(crate) fn controls_height(&self) -> f32 {
+        let scale = self.settings.controls_size.scale();
+        if self.standard_controls() { 84.0 * scale } else { 82.0 * scale + 8.0 }
+    }
+
     /// Auto-hide: while playing with no move for 3 s (and no scrub
     /// running) the transport row hides; paused or scrubbing always
     /// shows. Simple version — see the slice report.
@@ -5108,8 +5118,7 @@ impl State {
     /// SubtitleLifter is not reproduced — the value steps at once.
     pub(crate) fn current_sub_pos(&self) -> f64 {
         if self.settings.lift_subtitles && self.transport_visible && self.player_mode() == PlayerMode::Full {
-            // The Minimal bar covers the bottom 90 logical px while
-            // shown (session.rs bottom_h); the view is the picture
+            // The view is the picture
             // here (no letterbox term — the fitted size is not
             // tracked separately, flagged in the slice report).
             starsync_core::settings_schema::subtitle_lift_pos(
@@ -5117,7 +5126,7 @@ impl State {
                 f64::from(self.video_size.1),
                 f64::from(self.video_size.0),
                 f64::from(self.video_size.1),
-                90.0,
+                f64::from(self.controls_height()),
                 8.0,
             )
         } else {
@@ -5208,6 +5217,7 @@ impl State {
     pub(crate) fn update_transport_visibility(&mut self, now: f64) -> bool {
         let show = self.paused
             || self.scrub_pos.is_some()
+            || self.live_scrub.is_some()
             || self.more_menu_open
             || self.track_menu.is_some()
             || self.chapters_menu_open

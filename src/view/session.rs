@@ -1,3 +1,4 @@
+//! Standard and Minimal share actions, menus and scrub state.
 //! The Minimal player (Dart `controls/minimal/` +
 //! `shell/session_player.dart`): full-bleed video; a top gradient
 //! bar with NowPlaying, the NEXT chip and the ⋯ menu; two glass
@@ -20,6 +21,8 @@
 //! `ControlsFrame.fade`); the band collapses 120 ms (height change
 //! is immediate here — flagged); menu/panel entrances ride the
 //! 320 ms ease (`view::ease_tween`).
+
+mod standard;
 
 use rune::tok::{self, type_};
 use rune::{
@@ -141,14 +144,13 @@ fn min_button<F>(
 where
     F: Fn(&mut State, &mut Tx) + 'static,
 {
-    min_button_scaled(key, glyph, text_label, a11y, badge, accent, enabled, dark, 1.0, press)
+    control_button(false, key, glyph, text_label, a11y, badge, accent, enabled, dark, 1.0, press)
 }
 
-/// A Minimal button at the controls-size scale (Dart
-/// `MinimalButton` under ControlsSize: box, icon, padding and
-/// label font all scale; style.dart:93-151).
+/// Shared actions with per-design sizing and emphasis.
 #[allow(clippy::too_many_arguments)]
-fn min_button_scaled<F>(
+fn control_button<F>(
+    standard: bool,
     key: &'static str,
     glyph: Option<&'static str>,
     text_label: Option<String>,
@@ -163,10 +165,10 @@ fn min_button_scaled<F>(
 where
     F: Fn(&mut State, &mut Tx) + 'static,
 {
-    let box_size = 38.0 * ui_scale;
+    let box_size = if standard { 48.0 } else { 38.0 } * ui_scale;
     // Dart: onPrimary over the accent fill; white elsewhere.
     let fg = if enabled { WHITE } else { dim().alpha(0.35) };
-    let fill = if accent {
+    let fill = if accent && !standard {
         primary(dark)
     } else {
         Color::TRANSPARENT
@@ -186,7 +188,7 @@ where
                     .color(fg)
                     .a11y_hidden(),
             ),
-        (Some(g), _) => icon_text(g, if accent { 26.0 } else { 22.0 } * ui_scale, fg).key(format!("{key}-icon")),
+        (Some(g), _) => icon_text(g, if standard { 24.0 } else if accent { 26.0 } else { 22.0 } * ui_scale, fg).key(format!("{key}-icon")),
         (_, Some(t)) => text(t)
             .font(TextStyle::new(20.0 * ui_scale, 700.0))
             .color(fg)
@@ -199,7 +201,7 @@ where
         .focusable(true)
         .keyboard_focus_only()
         .size(box_size, box_size)
-        .radius(if accent { box_size / 2.0 } else { 10.0 * ui_scale })
+        .radius(if standard || accent { box_size / 2.0 } else { 10.0 * ui_scale })
         .fill(fill)
         .cursor(if enabled {
             rune::Cursor::Pointer
@@ -211,6 +213,7 @@ where
         .child(icon_el);
     if has_label {
         button = button.h(box_size).min_w(box_size).px(10.0 * ui_scale);
+        if standard { button = button.w(110.0 * ui_scale); }
     }
     if enabled {
         if let Some(count) = badge.filter(|n| *n > 0) {
@@ -600,16 +603,17 @@ fn wants_play(s: &State) -> bool {
     }
 }
 
-fn top_bar(s: &State, dark: bool, vw: f32) -> El {
-    let _ = vw;
+fn top_bar(s: &State, dark: bool, _vw: f32) -> El {
+    let standard = s.standard_controls();
     let now = s.now_playing();
     let mut left = row().grow(1.0).min_w(0.0).items_center();
     if let Some(now) = &now {
         // Dart `ArtCover(..., wide: thumbnail)`: a web thumbnail
         // shows wide (16:9) at the same height.
-        let cover_w = if now.thumbnail { 48.0 * 16.0 / 9.0 } else { 32.0 };
+        let cover_h = if standard { 60.0 } else { 48.0 };
+        let cover_w = cover_h * if now.thumbnail { 16.0 / 9.0 } else { 2.0 / 3.0 };
         left = left
-            .child(cover_el(s, cover_w, 48.0, 4.0, "now-playing-cover"))
+            .child(cover_el(s, cover_w, cover_h, 4.0, "now-playing-cover"))
             .child(el().w(12.0));
         let mut texts = col().min_w(0.0).gap(1.0);
         texts = texts.child(
@@ -632,10 +636,8 @@ fn top_bar(s: &State, dark: bool, vw: f32) -> El {
         }
         left = left.child(texts);
     }
-    let playing = wants_play(s);
-    let _ = playing;
     let mut bar = row()
-        .key("minimal-top")
+        .key(if standard { "standard-top" } else { "minimal-top" })
         .w_full()
         .h(72.0)
         .px(16.0)
@@ -665,7 +667,7 @@ fn top_bar(s: &State, dark: bool, vw: f32) -> El {
     ));
     let fullscreen = s.fullscreen;
     bar = bar.child(min_button(
-        "minimal-collapse",
+        if standard { "standard-collapse" } else { "minimal-collapse" },
         Some(if fullscreen { glyphs::MINIMIZE } else { glyphs::MAXIMIZE }),
         None,
         if fullscreen {
@@ -678,15 +680,14 @@ fn top_bar(s: &State, dark: bool, vw: f32) -> El {
         true,
         dark,
         |s: &mut State, _tx: &mut Tx| {
-            // Mini player is deferred (player owns the body); the
-            // corner button exits fullscreen, and windowed it is
-            // inert until the mini layer lands (flagged).
             if s.fullscreen {
                 s.exit_fullscreen();
+            } else {
+                s.collapse_player();
             }
         },
     ));
-    el().key("minimal-top-grad")
+    el().key(if standard { "standard-top-grad" } else { "minimal-top-grad" })
         .w_full()
         .h(96.0)
         .linear_gradient(
@@ -797,18 +798,23 @@ fn track_count(s: &State, kind: mpv_session::TrackKind) -> i64 {
     s.tracks.iter().filter(|t| t.ty == kind).count() as i64
 }
 
-fn bottom_pills(s: &State, dark: bool) -> El {
+fn bottom_buttons(s: &State, dark: bool, width: f32) -> El {
     let playing = wants_play(s);
     // Controls size (live): bar buttons, capsule padding and the
     // band heights scale (Dart ControlsSize.scale).
-    let ui_scale = s.settings.controls_size.scale();
+    let standard = s.standard_controls();
+    let (ui_scale, slider) = if standard {
+        standard::metrics(s, width)
+    } else {
+        (s.settings.controls_size.scale(), true)
+    };
     let hidden = |c: starsync_core::settings_schema::OptionalControl| {
         s.settings.hidden_controls.contains(&c)
     };
     let mut left_children: Vec<El> = Vec::new();
     // Play/pause, accent-filled with 4 px breathing room (Dart).
     left_children.push(
-        el().pr(4.0).child(min_button_scaled(
+        el().pr(4.0).child(control_button(standard,
             "play-toggle",
             Some(if playing { glyphs::PAUSE } else { glyphs::PLAY }),
             None,
@@ -822,7 +828,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
         )),
     );
     if s.previous_label().is_some() {
-        left_children.push(min_button_scaled(
+        left_children.push(control_button(standard,
             "control-previous",
             Some(glyphs::SKIP_BACK),
             None,
@@ -838,7 +844,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
         ));
     }
     if let Some((label, _)) = s.next_label() {
-        left_children.push(min_button_scaled(
+        left_children.push(control_button(standard,
             "control-next",
             Some(glyphs::SKIP_FORWARD),
             None,
@@ -860,7 +866,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
         && !s.is_live()
         && !hidden(starsync_core::settings_schema::OptionalControl::Chapters)
     {
-        left_children.push(min_button_scaled(
+        left_children.push(control_button(standard,
             "control-chapter-previous",
             Some(glyphs::CHEVRON_LEFT),
             None,
@@ -875,7 +881,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
                 s.step_chapter(-1, scale);
             },
         ));
-        left_children.push(min_button_scaled(
+        left_children.push(control_button(standard,
             "control-chapter-next",
             Some(glyphs::CHEVRON_RIGHT),
             None,
@@ -892,7 +898,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
         ));
     }
     // Volume: icon (mute toggle) + slider.
-    left_children.push(min_button_scaled(
+    left_children.push(control_button(standard,
         "volume-icon",
         Some(if s.muted || s.volume <= 0.0 {
             glyphs::VOLUME_OFF
@@ -908,13 +914,16 @@ fn bottom_pills(s: &State, dark: bool) -> El {
         ui_scale,
         |s: &mut State, _tx: &mut Tx| toggle_mute(s),
     ));
-    left_children.push(
-        el().px(2.0).items_center().child(volume_bar(s, &crate::view::theme(dark), dark, 72.0, "volume-bar")),
-    );
-    // Go live: last in the left cluster, only while the group watches
-    // behind live (Dart controls_layout: `s.live && s.behindLive`).
+    if slider {
+        left_children.push(
+            el().px(2.0).items_center().child(volume_bar(s, &crate::view::theme(dark), dark, 72.0, "volume-bar")),
+        );
+    }
+    if standard {
+        left_children.push(standard::clock(s, ui_scale));
+    }
     if s.behind_live() {
-        left_children.push(el().pl(2.0).child(min_button_scaled(
+        left_children.push(el().pl(2.0).child(control_button(standard,
             "control-go-live",
             Some(glyphs::SKIP_FORWARD),
             Some("Go live".to_owned()),
@@ -933,7 +942,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
 
     let mut right_children: Vec<El> = Vec::new();
     if !hidden(starsync_core::settings_schema::OptionalControl::Subtitles) {
-    right_children.push(min_button_scaled(
+    right_children.push(control_button(standard,
         "control-subtitles",
         Some(glyphs::CAPTIONS),
         None,
@@ -951,7 +960,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
     ));
     }
     if !hidden(starsync_core::settings_schema::OptionalControl::Audio) {
-    right_children.push(min_button_scaled(
+    right_children.push(control_button(standard,
         "control-audio",
         Some(glyphs::AUDIO),
         None,
@@ -968,7 +977,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
         },
     ));
     }
-    right_children.push(min_button_scaled(
+    right_children.push(control_button(standard,
         "control-settings",
         Some(glyphs::SETTINGS),
         None,
@@ -984,7 +993,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
     ));
     if s.sync.is_some() && !hidden(starsync_core::settings_schema::OptionalControl::Chat) {
         let unread = s.unread_chat() as i64;
-        right_children.push(min_button_scaled(
+        right_children.push(control_button(standard,
             "chat-toggle",
             Some(glyphs::MESSAGE),
             None,
@@ -997,7 +1006,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
             |s: &mut State, _tx: &mut Tx| s.toggle_chat(),
         ));
     }
-    right_children.push(min_button_scaled(
+    right_children.push(control_button(standard,
         "fullscreen-toggle",
         Some(if s.fullscreen {
             glyphs::MINIMIZE
@@ -1019,6 +1028,10 @@ fn bottom_pills(s: &State, dark: bool) -> El {
             s.toggle_fullscreen();
         },
     ));
+
+    if standard {
+        return standard::buttons(left_children, right_children, s.settings.controls_size.scale());
+    }
 
     row().key("minimal-buttons")
         .w_full()
@@ -1273,7 +1286,8 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
         )
     };
     let ui_scale = s.settings.controls_size.scale();
-    let height = if expanded || live { 36.0 * ui_scale } else { 3.0 };
+    let standard = s.standard_controls();
+    let height = if standard { 28.0 * ui_scale } else if expanded || live { 36.0 * ui_scale } else { 3.0 };
     // Band-label box centring at this height (the 15px line box is
     // ~17.9pt): (36-17.9)/2 ≈ 9 at scale 1, as before.
     let label_y = ((height - 17.9) / 2.0).max(0.0);
@@ -1371,7 +1385,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             // A press on a hovered chapter dot jumps to that chapter;
             // on the right-hand time it switches elapsed/remaining
             // (Dart's two press targets, timeline.dart:360-380).
-            if matches!(drag.phase, Phase::Down) && duration > 0.0 {
+            if !s.standard_controls() && matches!(drag.phase, Phase::Down) && duration > 0.0 {
                 let chapters = s.marked_chapters();
                 let mut jumped = false;
                 for c in &chapters {
@@ -1422,7 +1436,11 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                 }
             }
         })
-        .child(timeline_canvas(s, expanded, primary(dark), model));
+        .child(if standard {
+            standard::seek(s, primary(dark), model)
+        } else {
+            timeline_canvas(s, expanded, primary(dark), model)
+        });
 
     if expanded && (duration > 0.0 || live) {
         let shown = if live {
@@ -1435,7 +1453,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
         } else {
             0.0
         };
-        if live {
+        if live && !standard {
             // Right end: the red dot at live, then LIVE or how far
             // behind live (Dart liveTimeText + liveDotColor
             // 0xFFE53935). No elapsed left, no cache label.
@@ -1462,7 +1480,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                     .color(WHITE),
             );
             band = band.child(right_row);
-        } else {
+        } else if !standard {
             // Elapsed left, total/remaining right (15 px, white,
             // shadowed in Dart — Rune text has no shadow here,
             // flagged).
@@ -1488,7 +1506,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
         // (never on live: a live stream is never buffered to its end).
         let ahead = s.buffered.max(0.0);
         let cache_at_end = duration - (position + ahead) <= 0.5;
-        if !live && ahead > 0.0 && ahead < 60.0 && !cache_at_end {
+        if !standard && !live && ahead > 0.0 && ahead < 60.0 && !cache_at_end {
             let label = format!("{}s", ahead.round() as i64);
             // Clamped between the two time labels (approx. insets).
             let w = s.seek_width.max(1.0);
@@ -3082,13 +3100,7 @@ fn player_panel(s: &State, dark: bool) -> El {
         let wait_cur = WaitDisplay::ALL.iter().position(|d| *d == s.settings.wait_display).unwrap_or(0);
         let size_cur = ControlsSize::ALL.iter().position(|c| *c == s.settings.controls_size).unwrap_or(0);
         let mut body = col().w_full()
-            .child(crate::view::settings::setting_row(
-                "Player design",
-                Some("Minimal has a thick timeline with chapters and what is downloaded yet"),
-                crate::view::settings::select_control("player-design", "Minimal", &t, |_s: &mut State, _tx: &mut Tx| {}),
-                Some(crate::view::settings::muted_text("Standard is not available in this build yet.", &t)),
-                &t,
-            ))
+            .child(crate::view::settings::player_design(s, &t))
             .child(crate::view::settings::setting_row(
                 "Waiting display",
                 Some("How waiting for someone who is BRB shows over the paused video"),
@@ -3344,17 +3356,12 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
     let vw = if s.video_size.0 > 0.0 { s.video_size.0 } else { win_w };
     let vh = if s.video_size.1 > 0.0 { s.video_size.1 } else { (win_h - 60.0).max(1.0) };
     let visible = s.transport_visible;
-    // Controls-size scale for the bottom cluster (Dart
-    // `MinimalControls.bottomHeight(scale)` = rowHeight + gap +
-    // timeline heightFor): at scale 1 this is the established 90
-    // (36 band + 8 gap + 46 capsule row).
+    let standard = s.standard_controls();
     let ui_scale = s.settings.controls_size.scale();
-    // Progress line when hidden (Dart `progressLine`, default on):
-    // off collapses the hidden band entirely.
     let bottom_h = if visible {
-        82.0 * ui_scale + 8.0
+        s.controls_height()
     } else if s.settings.progress_line {
-        3.0
+        if standard { 2.0 } else { 3.0 }
     } else {
         0.0
     };
@@ -3434,8 +3441,12 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
     if visible {
         stack = stack.child(top_bar(s, dark, vw).absolute(0.0, 0.0));
         stack = stack.child(
-            bottom_pills(s, dark)
-                .absolute(0.0, (vh - bottom_h).max(0.0))
+            (if standard {
+                standard::bar(s, dark, vw)
+            } else {
+                bottom_buttons(s, dark, vw)
+            })
+                .absolute(0.0, (vh - bottom_h - if standard { 24.0 * ui_scale } else { 0.0 }).max(0.0))
                 .w_full()
                 .opacity(1.0)
                 .transition(rune::Transition::opacity())
@@ -3446,7 +3457,9 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
     // On live the band keeps its height when hidden (blank). With
     // "Progress line when hidden" off, no line renders at all.
     let show_timeline = visible || s.is_live() || s.settings.progress_line;
-    if show_timeline {
+    if standard && !visible && s.settings.progress_line && !s.is_live() {
+        stack = stack.child(standard::progress(s, dark).absolute(0.0, (vh - 2.0).max(0.0)));
+    } else if !standard && show_timeline {
         let timeline_h = if visible || s.is_live() { 36.0 * ui_scale } else { 3.0 };
         stack = stack.child(
             timeline(s, dark, visible).absolute(0.0, (vh - timeline_h).max(0.0)).w_full(),
