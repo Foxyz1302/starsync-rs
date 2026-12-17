@@ -214,3 +214,13 @@ fn sign_ins_require_explicit_opt_in() {
         }
     }
 }
+
+#[test]
+fn danmaku_map_survives_profile_import() {
+    let settings = serde_json::json!({"danmakuStyle":{"avatars":false,"size":1.2}});
+    let text = settings_text(&settings, &Value::Null, &Value::Null, false);
+    let raw = text.lines().find_map(|l| l.strip_prefix("danmakuStyle=")).unwrap();
+    let style = crate::danmaku::DanmakuStyle::read(raw);
+    assert!(!style.avatars);
+    assert_eq!(style.size, 1.2);
+}

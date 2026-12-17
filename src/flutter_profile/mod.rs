@@ -186,6 +186,7 @@ fn settings_text(s: &Value, form: &Value, files: &Value, sign_ins: bool) -> Stri
             Value::Bool(v) => put(key, if *v { "1" } else { "0" }),
             Value::Number(n) => put(key, &n.to_string()),
             Value::String(v) => put(key, v),
+            Value::Object(_) if key == "danmakuStyle" => put(key, &s[key].to_string()),
             _ => {}
         }
     }

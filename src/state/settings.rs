@@ -22,7 +22,7 @@
 //!   written back untouched: a newer build's keys survive this build,
 //!   exactly the forward-compat the Hive box gets for free in Dart.
 //! - `danmakuStyle` / `whatsNewNotes` are Dart maps; here they are
-//!   opaque preserved strings (parsed by nobody in this build).
+//!   stored as escaped strings. Danmaku reads its JSON on demand.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -177,8 +177,7 @@ pub struct ConnectSettings {
     pub share_diagnostics: bool,
     /// How notifications show over the full player (default toasts).
     pub notify_style: NotifyStyle,
-    /// How danmaku lines look, as one opaque preserved string (Dart
-    /// stores a map; danmaku rendering is a deferred extra).
+    /// How danmaku lines look, as a JSON object.
     pub danmaku_style: String,
     pub chat_popups: ChatPopups,
     /// Joins and leaves also notify while out/backgrounded
@@ -893,6 +892,11 @@ impl ConnectSettings {
 
     pub fn set_share_diagnostics(&mut self, on: bool) {
         self.share_diagnostics = on;
+        self.persist();
+    }
+
+    pub fn set_danmaku_style(&mut self, style: crate::danmaku::DanmakuStyle) {
+        self.danmaku_style = style.to_json().to_string();
         self.persist();
     }
 

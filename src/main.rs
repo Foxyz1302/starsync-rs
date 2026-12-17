@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+mod danmaku;
 mod files;
 mod schedule;
 mod flutter_profile;
@@ -695,6 +696,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if refresh_status(s) {
         changed = true;
     }
+    changed |= s.poll_danmaku(now, tx);
     changed
 }
 
@@ -1877,6 +1879,7 @@ fn main() {
             }),
             ("files-demo", scene_files_demo),
             ("minimal-demo", scene_minimal_demo),
+            ("danmaku-demo", danmaku::demo),
             ("minimal-menu", scene_minimal_menu),
             ("minimal-playing", scene_minimal_playing),
             ("minimal-queue", scene_minimal_queue),
@@ -1884,6 +1887,10 @@ fn main() {
             ("settings-player", scene_settings_player),
             ("settings-party", scene_settings_party),
             ("settings-notifications", scene_settings_notifications),
+            ("danmaku-settings", |s| {
+                scene_settings(s, state::SettingsSection::Notifications);
+                s.settings_open_folds.push("notifications-more");
+            }),
             ("settings-library", scene_settings_library),
             ("settings-zen", scene_settings_zen),
             ("settings-updates", scene_settings_updates),
@@ -5762,7 +5769,7 @@ mod tests {
         assert!(rt.find("chat-popups").is_some());
         assert!(rt.find("sound-volume").is_some());
         assert!(rt.find("sound-preset").is_some());
-        // Danmaku stores (playback stays toasts in this build).
+        // Danmaku is opt-in.
         tap(&mut rt, "notify-style");
         frames(&mut rt, 2);
         assert_eq!(rt.state.settings.notify_style, starsync_core::settings_schema::NotifyStyle::Danmaku);
@@ -7928,6 +7935,40 @@ mod tests {
             sent.iter().any(|m| matches!(m, ClientMsg::Presence(p) if p.state == Presence::In)),
             "input after the guard sends back `in`: {sent:?}"
         );
+    }
+
+    #[test]
+    fn danmaku_respects_chat_policy_and_falls_back_in_mini() {
+        use state::notify::NoticeEvent;
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.state.audio_flag = false;
+        rt.frame(0.01); // Allow video-area on_layout to report its size.
+        assert!(rt.state.video_size.0 > 0.);
+        rt.state.settings.notify_style = starsync_core::settings_schema::NotifyStyle::Danmaku;
+        let chat = NoticeEvent::Chat(starsync_core::ChatNotice {
+            text: "hello room".to_owned(),
+            from: "Bob".to_owned(),
+            from_id: "m2".to_owned(),
+            ..Default::default()
+        });
+        rt.state.toasts.clear();
+        rt.state.toggle_chat();
+        assert!(!rt.state.handle_notice(&chat, 0.));
+        rt.state.toggle_chat();
+        assert!(rt.state.handle_notice(&chat, 0.));
+        rt.frame(0.05);
+        // The first frame starts just outside the right edge.
+        assert!(danmaku::view(&rt.state).is_some());
+        rt.frame(1.0);
+        assert!(rt.find("danmaku-0").is_some());
+        assert!(rt.state.toasts.current().is_none());
+        rt.state.handle_notice(&NoticeEvent::ActionFailed("Oops".into()), 0.1);
+        assert!(rt.state.toasts.current().is_some());
+        tap(&mut rt, "tab-settings");
+        assert!(rt.find("danmaku").is_none());
+        rt.state.toasts.clear();
+        assert!(rt.state.handle_notice(&chat, 0.2));
+        assert_eq!(rt.state.toasts.current().unwrap().text, "Bob: hello room");
     }
 
     #[test]

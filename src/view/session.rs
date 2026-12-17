@@ -2837,8 +2837,7 @@ fn panel_readout_row(label: &str, value: &str) -> El {
 /// Subtitles & audio (track lists, subtitle size, lift), Picture
 /// (shader preset + quality, sharp video, hwdec; Troubleshooting
 /// fold with the decoder/render readouts + Reload), Over the video
-/// (notification style, chat pop-ups — the danmaku look fold is the
-/// deferred danmaku extra), Controls (player design, waiting
+/// (notification style and chat pop-ups), Controls (player design, waiting
 /// display, controls size, progress line, hidden bar buttons).
 /// Footer: All settings (the last-used section's page) + Mark a
 /// problem. Every row applies live through the same setters the
@@ -3056,8 +3055,7 @@ fn player_panel(s: &State, dark: bool) -> El {
         sections = sections.child(panel_section(s, "picture", "Picture", body));
     }
 
-    // Over the video (danmaku look fold omitted: danmaku is a
-    // deferred extra — see slice report).
+    // Appearance controls live in Notifications and sounds.
     {
         let style_cur = NotifyStyle::ALL.iter().position(|m| *m == s.settings.notify_style).unwrap_or(0);
         let popups_cur = ChatPopups::ALL.iter().position(|m| *m == s.settings.chat_popups).unwrap_or(0);
@@ -3434,6 +3432,9 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         .on_wheel(|s: &mut State, ev: rune::WheelEvent, _tx: &mut Tx| s.video_wheel(&ev))
         .child(media);
 
+    if let Some(lines) = crate::danmaku::view(s) {
+        stack = stack.child(lines);
+    }
     if let Some(card) = start_card(s) {
         stack = stack.child(card.absolute(0.0, 0.0));
     }

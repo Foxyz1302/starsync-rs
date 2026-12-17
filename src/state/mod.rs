@@ -353,6 +353,7 @@ pub(crate) struct State {
     pub(crate) modifier: Option<u64>,
     pub(crate) error: Option<String>,
     pub(crate) status: String,
+    pub(crate) danmaku: crate::danmaku::Overlay,
     pub(crate) video_size: (f32, f32),
     pub(crate) last_sample: f64,
     pub(crate) sync: Option<SyncSide>,
@@ -991,6 +992,7 @@ impl Default for State {
             modifier: None,
             error: None,
             status: "0.0 / 0.0s · buffered 0.0s · hwdec: -".to_owned(),
+            danmaku: Default::default(),
             // 0 until the surface's on_layout reports: a stale
             // guessed size here fed the render fit at startup.
             video_size: (0.0, 0.0),

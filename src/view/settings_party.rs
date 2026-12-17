@@ -359,7 +359,7 @@ pub(crate) fn notifications_page(s: &State, t: &tok::Theme, dark: bool) -> El {
     ));
     let mut more = col().w_full();
     more = more.child(text("Danmaku look").font(TextStyle::new(14.0, 600.0)).color(t.text));
-    more = more.child(muted_text("The danmaku look is a deferred extra; it is not in this build.", t));
+    more = more.child(crate::danmaku::controls(s, t, dark));
     more = more.child(el().h(8.0).a11y_hidden());
     more = more.child(text("What pops up when").font(TextStyle::new(14.0, 600.0)).color(t.text));
     for (title, help) in [
