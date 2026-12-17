@@ -3,6 +3,7 @@
 //! stream URLs + headers. The player sink owns the pending state;
 //! this module owns classification and resolution.
 
+pub mod cookies;
 pub mod relay_source;
 pub mod source;
 pub mod ytdlp;

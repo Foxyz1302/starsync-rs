@@ -2684,6 +2684,7 @@ dependencies = [
  "sha1",
  "sha2",
  "starsync-core",
+ "tempfile",
  "tungstenite",
  "ureq",
  "which",

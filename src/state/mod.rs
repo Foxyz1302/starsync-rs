@@ -1688,24 +1688,7 @@ impl State {
             Some(opener) => opener,
             None => Box::new(crate::media::YtDlpResolver::new(waker.clone())),
         };
-        // Settings → Library & accounts → Web links cookies ride
-        // every resolver this connect builds (the env
-        // STARSYNC_YTDLP_COOKIES stands until a setting replaces it).
-        {
-            let file = self.settings.ytdlp_cookies_file.trim();
-            let file = (!file.is_empty() && std::path::Path::new(file).is_file())
-                .then(|| std::path::PathBuf::from(file));
-            let browser = self.settings.ytdlp_cookies_browser.trim();
-            let browser = (!browser.is_empty()).then(|| {
-                let profile = self.settings.ytdlp_cookies_profile.trim();
-                if profile.is_empty() {
-                    browser.to_owned()
-                } else {
-                    format!("{browser}:{profile}")
-                }
-            });
-            opener.set_cookies(file, browser);
-        }
+        self.settings.apply_cookies(opener.as_mut());
         let jellyfin = self.jellyfin_service.clone().map(|service| {
             JellyfinPlayback::new(
                 service,
@@ -3862,23 +3845,62 @@ impl State {
         );
     }
 
-    /// A cookies file was picked: keep its path (the resolver reads
-    /// it directly; Dart filters a private copy by site — flagged),
-    /// refresh the summary.
-    pub(crate) fn on_cookies_file_picked(&mut self, path: &std::path::Path) {
-        self.settings.set_ytdlp_cookies_file(&path.to_string_lossy());
-        self.refresh_cookies_summary();
-    }
-
-    pub(crate) fn save_cookies_browser(&mut self, browser: &str, profile: &str) {
-        self.settings.set_ytdlp_cookies_browser(browser, profile);
+    fn cookies_changed(&mut self) {
+        if let Some(side) = &mut self.sync {
+            self.settings.apply_cookies(side.opener.as_mut());
+        }
+        if let Some(opener) = &mut self.preview_opener {
+            self.settings.apply_cookies(opener.as_mut());
+        }
         self.cookies_browser_open = false;
         self.refresh_cookies_summary();
     }
 
+    pub(crate) fn on_cookies_file_picked(&mut self, path: &std::path::Path) {
+        use crate::media::cookies::Export;
+        let imported = Export::read(path).and_then(|export| {
+            let dir = self.settings.dir().ok_or("No settings directory available")?;
+            export.save(dir)
+        });
+        match imported {
+            Ok(saved) => {
+                self.settings.set_ytdlp_cookies_file(&saved.to_string_lossy());
+                self.cookies_changed();
+            }
+            Err(error) => self.cookies_summary = error.to_owned(),
+        }
+    }
+
+    // Never unlink a user-selected export from an older installation.
+    fn discard_import(&mut self) -> bool {
+        let Some(dir) = self.settings.dir() else { return true };
+        let managed = crate::media::cookies::managed_path(dir);
+        if std::path::Path::new(&self.settings.ytdlp_cookies_file) == managed {
+            if let Err(error) = std::fs::remove_file(managed) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    self.cookies_summary = "Could not remove the private cookies file".into();
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn save_cookies_browser(&mut self, browser: &str, profile: &str) {
+        if let Err(error) = crate::media::cookies::browser_arg(&format!("{browser}:{}", profile.trim())) {
+            self.cookies_summary = error.into();
+            return;
+        }
+        if !self.discard_import() { return; }
+        self.settings.set_ytdlp_cookies_browser(browser, profile);
+        self.cookies_changed();
+    }
+
     pub(crate) fn remove_cookies(&mut self) {
+        if !self.discard_import() { return; }
         self.settings.clear_ytdlp_cookies();
-        self.refresh_cookies_summary();
+        self.cookies_profile_text = TextEdit::new("");
+        self.cookies_changed();
     }
 
     /// (Re)probe the located yt-dlp for the Web links panel
@@ -5478,18 +5500,11 @@ fn cookies_summary_for(file: &str, browser: &str, profile: &str) -> String {
     if file.trim().is_empty() {
         return "No cookies: yt-dlp visits sites as a guest".to_owned();
     }
-    use std::io::Read as _;
-    let Ok(mut handle) = std::fs::File::open(file.trim()) else {
+    let Ok(export) = crate::media::cookies::Export::read(std::path::Path::new(file.trim())) else {
         return "No cookies: yt-dlp visits sites as a guest".to_owned();
     };
-    let mut text = String::new();
-    let _ = handle.take(1024 * 1024).read_to_string(&mut text);
-    let (count, mut sites) = count_cookies(&text);
-    sites.sort();
-    sites.dedup();
-    if count == 0 {
-        return "No cookies: yt-dlp visits sites as a guest".to_owned();
-    }
+    let count = export.count;
+    let sites: Vec<_> = export.sites.into_iter().collect();
     let noun = if count == 1 { "cookie" } else { "cookies" };
     if sites.len() <= 3 {
         format!("{count} {noun} for {}", sites.join(", "))
@@ -5498,74 +5513,38 @@ fn cookies_summary_for(file: &str, browser: &str, profile: &str) -> String {
     }
 }
 
-/// Count cookies + sites in a Netscape cookies.txt or a JSON export
-/// (Dart `parseCookies`, cookies.dart): Netscape lines are
-/// tab-separated with the domain first; JSON exports are arrays of
-/// objects with a `domain` string.
-fn count_cookies(text: &str) -> (usize, Vec<String>) {
-    let trimmed = text.trim();
-    if trimmed.starts_with('[') {
-        if let Ok(serde_json::Value::Array(list)) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            let mut sites = Vec::new();
-            let mut count = 0;
-            for entry in &list {
-                if let Some(domain) = entry.get("domain").and_then(|v| v.as_str()) {
-                    count += 1;
-                    sites.push(domain.trim_start_matches('.').to_owned());
-                }
-            }
-            return (count, sites);
-        }
-    }
-    let mut count = 0;
-    let mut sites = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        // `#HttpOnly_` lines are real cookies (Dart parseCookies).
-        let line = line.strip_prefix("#HttpOnly_").map(|rest| {
-            // Rebuild the tab-separated fields after the prefix.
-            // (The prefix glued onto the domain; keep it simple:
-            // count the line as a cookie line.)
-            rest
-        }).unwrap_or(line);
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split('\t');
-        if let Some(domain) = parts.next() {
-            // Netscape: domain, tailmatch, path, secure, expiry, name, value.
-            if parts.next().is_some() && parts.nth(4).is_some() {
-                count += 1;
-                sites.push(domain.trim_start_matches('.').to_owned());
-            }
-        }
-    }
-    (count, sites)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn cookies_count_netscape_and_json() {
-        let netscape = "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t1893456000\tsid\tabc\n\
-                        .youtube.com\tTRUE\t/\tFALSE\t1893456000\tVISITOR\txyz\n\
-                        #HttpOnly_.example.com\tTRUE\t/\tTRUE\t1893456000\th\tv\n";
-        let (count, mut sites) = count_cookies(netscape);
-        assert_eq!(count, 3, "#HttpOnly_ lines are real cookies; the header comment is not");
-        sites.sort();
-        sites.dedup();
-        assert_eq!(sites, ["example.com", "youtube.com"]);
-
-        let json = r#"[{"domain":".bilibili.com","name":"a"},{"domain":"x.com"}]"#;
-        let (count, mut sites) = count_cookies(json);
-        assert_eq!(count, 2);
-        sites.sort();
-        assert_eq!(sites, ["bilibili.com", "x.com"]);
-
-        assert_eq!(count_cookies(""), (0, Vec::new()));
-        assert_eq!(count_cookies("garbage line\n"), (0, Vec::new()));
+    fn cookie_import_is_private_exclusive_and_preserves_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::default();
+        state.settings = settings::ConnectSettings::load(dir.path().join("settings.txt"));
+        let original = dir.path().join("export.json");
+        let data = r#"[{"domain":"example.test","name":"sample","value":"fixture"}]"#;
+        std::fs::write(&original, data).unwrap();
+        state.save_cookies_browser("firefox", "work");
+        state.on_cookies_file_picked(&original);
+        assert!(state.settings.ytdlp_cookies_browser.is_empty());
+        assert_eq!(state.cookies_summary, "1 cookie for example.test");
+        let managed = crate::media::cookies::managed_path(dir.path());
+        assert!(managed.is_file());
+        let invalid = dir.path().join("bad.json");
+        std::fs::write(&invalid, "invalid-private-data").unwrap();
+        state.on_cookies_file_picked(&invalid);
+        assert!(!state.cookies_summary.contains("private-data"));
+        assert_eq!(std::path::Path::new(&state.settings.ytdlp_cookies_file), managed);
+        state.save_cookies_browser("zen", dir.path().to_str().unwrap());
+        assert_eq!(state.settings.ytdlp_cookies_browser, "zen");
+        assert!(!managed.exists());
+        assert!(state.settings.ytdlp_cookies_file.is_empty());
+        state.on_cookies_file_picked(&original);
+        state.remove_cookies();
+        assert!(!managed.exists());
+        assert_eq!(std::fs::read_to_string(original).unwrap(), data);
+        settings::flush_persist_worker();
     }
 
     #[test]

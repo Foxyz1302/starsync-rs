@@ -1676,6 +1676,12 @@ fn scene_settings_library(s: &mut State) {
     scene_settings(s, state::SettingsSection::Library);
 }
 
+fn scene_settings_zen(s: &mut State) {
+    scene_settings_library(s);
+    s.cookies_browser_open = true;
+    s.cookies_browser_pick = "zen".into();
+}
+
 fn scene_settings_updates(s: &mut State) {
     scene_settings(s, state::SettingsSection::Updates);
     s.settings_open_folds.push("updates-more");
@@ -1798,6 +1804,7 @@ fn main() {
             ("settings-party", scene_settings_party),
             ("settings-notifications", scene_settings_notifications),
             ("settings-library", scene_settings_library),
+            ("settings-zen", scene_settings_zen),
             ("settings-updates", scene_settings_updates),
             ("settings-help", scene_settings_help),
             ("shot-overlay", scene_shot_overlay),
@@ -7334,10 +7341,22 @@ mod tests {
         let (_, options) = rt.file_dialog().expect("cookies press asked for a dialog");
         assert!(options.title.contains("cookies"), "cookies dialog: {}", options.title);
         let cookies = dir.join("cookies.txt");
-        std::fs::write(&cookies, "# Netscape\n").unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        rt.state.settings = state::settings::ConnectSettings::load(profile.path().join("settings.txt"));
+        std::fs::write(&cookies, "example.test\tFALSE\t/\tTRUE\t0\ttest\tfixture\n").unwrap();
         rt.resolve_file_dialog(Some(cookies.clone())).unwrap();
         frames(&mut rt, 4);
-        assert_eq!(rt.state.settings.ytdlp_cookies_file, cookies.to_string_lossy().into_owned());
+        assert_eq!(std::path::Path::new(&rt.state.settings.ytdlp_cookies_file),
+            crate::media::cookies::managed_path(profile.path()));
+        assert_eq!(rt.state.cookies_summary, "1 cookie for example.test");
+        tap(&mut rt, "ytdlp-cookies-browser");
+        tap(&mut rt, "cookies-browser-pick");
+        assert_eq!(rt.state.cookies_browser_pick, "zen");
+        rt.state.cookies_profile_text = rune::TextEdit::new(profile.path().to_str().unwrap());
+        tap(&mut rt, "cookies-browser-use");
+        assert_eq!(rt.state.settings.ytdlp_cookies_browser, "zen");
+        assert!(rt.state.settings.ytdlp_cookies_file.is_empty());
+        state::settings::flush_persist_worker();
 
         // Settings → Player → Picture → More → Add .glsl files.
         // (Rebuild taller: the page scroll offset carried from the

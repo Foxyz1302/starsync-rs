@@ -1541,18 +1541,7 @@ impl State {
         let waker = self.waker.clone().unwrap_or_else(|| std::sync::Arc::new(|| {}) as rune::Waker);
         let mut opener: Box<dyn crate::media::MediaOpener> =
             Box::new(crate::media::YtDlpResolver::new(waker));
-        let file = self.settings.ytdlp_cookies_file.trim();
-        let file = (!file.is_empty() && std::path::Path::new(file).is_file())
-            .then(|| std::path::PathBuf::from(file));
-        let browser = self.settings.ytdlp_cookies_browser.trim();
-        let browser = (!browser.is_empty()).then(|| {
-            if self.settings.ytdlp_cookies_profile.trim().is_empty() {
-                browser.to_owned()
-            } else {
-                format!("{browser}:{}", self.settings.ytdlp_cookies_profile.trim())
-            }
-        });
-        opener.set_cookies(file, browser);
+        self.settings.apply_cookies(opener.as_mut());
         self.preview_opener = Some(opener);
     }
 

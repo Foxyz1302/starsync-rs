@@ -991,12 +991,27 @@ impl ConnectSettings {
         self.persist();
     }
 
+    pub fn apply_cookies(&self, opener: &mut dyn crate::media::MediaOpener) {
+        let browser = self.ytdlp_cookies_browser.trim();
+        let profile = self.ytdlp_cookies_profile.trim();
+        let file = self.ytdlp_cookies_file.trim();
+        if !browser.is_empty() {
+            let spec = if profile.is_empty() { browser.to_owned() } else { format!("{browser}:{profile}") };
+            opener.set_cookies(None, Some(spec));
+        } else {
+            opener.set_cookies((!file.is_empty()).then(|| PathBuf::from(file)), None);
+        }
+    }
+
     pub fn set_ytdlp_cookies_file(&mut self, path: &str) {
+        self.ytdlp_cookies_browser.clear();
+        self.ytdlp_cookies_profile.clear();
         self.ytdlp_cookies_file = path.trim().to_owned();
         self.persist();
     }
 
     pub fn set_ytdlp_cookies_browser(&mut self, browser: &str, profile: &str) {
+        self.ytdlp_cookies_file.clear();
         self.ytdlp_cookies_browser = browser.trim().to_owned();
         self.ytdlp_cookies_profile = profile.trim().to_owned();
         self.persist();
