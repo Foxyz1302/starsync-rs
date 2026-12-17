@@ -633,6 +633,14 @@ impl Session {
         }
     }
 
+    /// Expand SDR highlights on supported HDR outputs, including paused video.
+    #[cfg(target_os = "linux")]
+    pub fn set_inverse_tone_mapping(&mut self, enabled: bool) {
+        if let Backend::Exported(session) = &mut self.0 {
+            session.set_inverse_tone_mapping(enabled);
+        }
+    }
+
     /// Cap the render size at 1080p-class (`true`, the default) or
     /// render at screen size ("sharp video", Dart's
     /// `ScreenResSetting`): applies on the next `poll`'s target

@@ -3217,6 +3217,26 @@ fn player_panel(s: &State, dark: bool) -> El {
         }
 
         let mut body = col().w_full().child(shader_col);
+        #[cfg(target_os = "linux")]
+        if !software {
+            body = body.child(toggle_switch(
+                "panel-inverse-tone-mapping",
+                s.settings.inverse_tone_mapping,
+                "Inverse tone mapping",
+                |s: &mut State| {
+                    let on = !s.settings.inverse_tone_mapping;
+                    s.settings.set_inverse_tone_mapping(on);
+                    if let Some(session) = &mut s.session {
+                        session.set_inverse_tone_mapping(on);
+                    }
+                },
+            )).child(
+                text("Boost SDR highlights on HDR displays".to_owned())
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+        }
         // Troubleshooting fold (Dart player_panel.dart:107-110: the
         // fold holds Sharp video + Hwdec; the decoder/render
         // readouts and Reload ride along here too).

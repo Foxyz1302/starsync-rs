@@ -142,6 +142,7 @@ pub struct ConnectSettings {
     /// (`screenResVideo`, Dart default ON; the pre-8a Rust key
     /// `sharp-video` defaulted off and migrates when present).
     pub screen_res_video: bool,
+    pub inverse_tone_mapping: bool,
     pub hwdec_mode: HwdecMode,
     pub hwdec_custom: String,
     pub shader_preset: ShaderPreset,
@@ -275,6 +276,7 @@ impl ConnectSettings {
             sub_scale: SUB_SCALE_DEFAULT,
             lift_subtitles: false,
             screen_res_video: true,
+            inverse_tone_mapping: false,
             hwdec_mode: HwdecMode::Auto,
             hwdec_custom: String::new(),
             shader_preset: ShaderPreset::Off,
@@ -413,6 +415,7 @@ impl ConnectSettings {
                     "auto-advance" | "autoAdvance" => settings.auto_advance = value != "0",
                     "sharp-video" => legacy_sharp = Some(parse_bool(&value)),
                     "screenResVideo" => screen_res = Some(parse_bool(&value)),
+                    "inverseToneMapping" => settings.inverse_tone_mapping = parse_bool(&value),
                     "time-remaining" | "timeDisplay" => {
                         settings.time_remaining = if key == "timeDisplay" {
                             value == "remaining"
@@ -755,6 +758,12 @@ impl ConnectSettings {
 
     pub fn set_screen_res_video(&mut self, on: bool) {
         self.screen_res_video = on;
+        self.persist();
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn set_inverse_tone_mapping(&mut self, on: bool) {
+        self.inverse_tone_mapping = on;
         self.persist();
     }
 
@@ -1190,6 +1199,7 @@ impl ConnectSettings {
         body.push_str(&format!("subScale={}\n", self.sub_scale));
         body.push_str(&format!("liftSubtitles={}\n", flag(self.lift_subtitles)));
         body.push_str(&format!("screenResVideo={}\n", flag(self.screen_res_video)));
+        body.push_str(&format!("inverseToneMapping={}\n", flag(self.inverse_tone_mapping)));
         body.push_str(&format!("hwdecMode={}\n", self.hwdec_mode.wire()));
         body.push_str(&format!("hwdecCustom={}\n", escape(&self.hwdec_custom)));
         body.push_str(&format!("shaderPreset={}\n", self.shader_preset.wire()));
@@ -1663,6 +1673,7 @@ mod tests {
         assert_eq!(s.sub_scale, 1.0);
         assert!(!s.lift_subtitles);
         assert!(s.screen_res_video, "Dart screenResVideo defaults on");
+        assert!(!s.inverse_tone_mapping);
         assert_eq!(s.hwdec_mode, HwdecMode::Auto);
         assert_eq!(s.shader_preset, ShaderPreset::Off);
         assert_eq!(s.shader_quality, ShaderQuality::Hq);
@@ -1763,6 +1774,7 @@ mod tests {
         s.set_sub_scale(1.25);
         s.set_lift_subtitles(true);
         s.set_screen_res_video(false);
+        s.set_inverse_tone_mapping(true);
         s.set_hwdec_mode(HwdecMode::Custom);
         s.set_hwdec_custom("vaapi");
         s.set_shader_preset(ShaderPreset::Bb);
@@ -1797,6 +1809,7 @@ mod tests {
         assert_eq!(r.sub_scale, 1.25);
         assert!(r.lift_subtitles);
         assert!(!r.screen_res_video);
+        assert!(r.inverse_tone_mapping);
         assert_eq!(r.hwdec_mode, HwdecMode::Custom);
         assert_eq!(r.effective_hwdec(), "vaapi");
         assert_eq!(r.shader_preset, ShaderPreset::Bb);

@@ -101,6 +101,8 @@ pub(crate) fn install_shaders(
 /// must all honor the same decoder and shader settings.
 pub(crate) fn configure_video(session: &mut Session, settings: &ConnectSettings) -> Option<String> {
     session.set_render_cap(!settings.screen_res_video);
+    #[cfg(target_os = "linux")]
+    session.set_inverse_tone_mapping(settings.inverse_tone_mapping);
     session.set_sub_scale(settings.sub_scale);
     session.set_hwdec(&settings.effective_hwdec());
     install_shaders(settings, |value| session.set_glsl_shaders(value))

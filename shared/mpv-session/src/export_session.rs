@@ -66,6 +66,7 @@ pub(crate) struct ExportSession {
     /// Only AB30 frames rendered after switching mpv targets carry PQ.
     pq: bool,
     hdr_capable: Option<bool>,
+    inverse_tone_mapping: bool,
     pub(super) engine: Arc<Engine>,
     surface: NativeSurface,
     buffers: HashMap<BufferKey, Arc<DmabufBuffer>>,
@@ -223,6 +224,7 @@ impl ExportSession {
             source_size: None,
             pq: false,
             hdr_capable: None,
+            inverse_tone_mapping: false,
             target: (0, 0),
             render_cap: true,
             export_size: initial,
@@ -512,6 +514,25 @@ impl ExportSession {
         self.recompute_size();
     }
 
+    pub fn set_inverse_tone_mapping(&mut self, enabled: bool) {
+        self.inverse_tone_mapping = enabled;
+        self.update_surface_intent();
+    }
+
+    // The exported SDR buffer is sRGB even for tone-mapped HLG. Check the
+    // original transfer so native HDR and HDR fallback never get expanded.
+    fn update_surface_intent(&self) -> bool {
+        let gamma = if self.hdr_capable == Some(true) {
+            self.engine.get_property::<String>("video-params/gamma").ok()
+        } else {
+            None
+        };
+        self.surface.set_inverse_tone_mapping(
+            self.inverse_tone_mapping && is_sdr(gamma.as_deref()),
+        );
+        gamma.as_deref() == Some("pq")
+    }
+
     // Never relabel the frame that triggered a mode switch. Pool buffers still in
     // flight retain their fourcc and are retired on the render thread.
     fn accept_output(&mut self, fourcc: u32) -> bool {
@@ -522,11 +543,7 @@ impl ExportSession {
                     && import_formats().contains(&(DRM_FORMAT_ABGR2101010, DRM_FORMAT_MOD_LINEAR)),
             );
         }
-        let want = self.hdr_capable == Some(true)
-            && self
-                .engine
-                .get_property::<String>("video-params/gamma")
-                .is_ok_and(|gamma| gamma == "pq");
+        let want = self.update_surface_intent();
         let ten_bit = fourcc == DRM_FORMAT_ABGR2101010;
         if want == self.pq && (!want || ten_bit) {
             return ten_bit == want;
@@ -770,6 +787,24 @@ impl Drop for ExportSession {
     }
 }
 
+fn is_sdr(gamma: Option<&str>) -> bool {
+    matches!(
+        gamma,
+        Some("srgb" | "bt.1886" | "bt.709" | "gamma1.8" | "gamma2.0" | "gamma2.2"
+            | "gamma2.4" | "gamma2.6" | "gamma2.8")
+    )
+}
+
+#[test]
+fn only_sdr_requests_highlight_expansion() {
+    for gamma in [None, Some("unknown"), Some("pq"), Some("hlg"), Some("linear")] {
+        assert!(!is_sdr(gamma));
+    }
+    for gamma in ["srgb", "bt.1886", "gamma2.2"] {
+        assert!(is_sdr(Some(gamma)));
+    }
+}
+
 #[test]
 fn paused_pq_switch_replaces_the_buffer_and_restores_sdr() {
     use std::time::{Duration, Instant};
@@ -818,6 +853,8 @@ fn paused_pq_switch_replaces_the_buffer_and_restores_sdr() {
     let _ = std::fs::remove_file(clip);
     let ab30 = DRM_FORMAT_ABGR2101010;
     if session.pq {
+        session.set_inverse_tone_mapping(true);
+        assert!(!session.surface.inverse_tone_mapping());
         assert_eq!(session.frame_info().unwrap().0, ab30);
         assert_eq!(
             session.surface.latest().unwrap().color.transfer,
