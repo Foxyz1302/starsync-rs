@@ -634,6 +634,11 @@ impl State {
         if let Some(side) = &mut self.sync {
             let msgs = side.coord.swap_jellyfin(&ref_, None);
             self.send_msgs(msgs);
+            if let Some((poster, banner)) = self.jellyfin_art_urls(&server_id, item) {
+                if poster.is_some() || banner.is_some() {
+                    self.note_pending_art(crate::state::art::ArtKind::Urls { poster, banner });
+                }
+            }
             true
         } else {
             false

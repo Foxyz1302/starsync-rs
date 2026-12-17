@@ -1361,7 +1361,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             // 0xFFE53935). No elapsed left, no cache label.
             let behind = s.live_behind_cached;
             let mut right_row = row()
-                .absolute(0.0, 10.0)
+                .absolute(0.0, 9.0)
                 .w_full()
                 .pr(12.0)
                 .justify_end()
@@ -1386,8 +1386,11 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             // Elapsed left, total/remaining right (15 px, white,
             // shadowed in Dart — Rune text has no shadow here,
             // flagged).
+            // Band labels box-centred in the 36 pt band (Dart draws
+            // them centred, height/2 − fs/2 at line-height 1; Rune's
+            // 15 px line box is ~17.9 pt, so y=9 centres it).
             band = band.child(
-                el().absolute(12.0, 10.0)
+                el().absolute(12.0, 9.0)
                     .a11y_hidden()
                     .child(text(fmt_time(shown)).font(TextStyle::new(15.0, 500.0)).color(WHITE)),
             );
@@ -1397,7 +1400,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                 fmt_time(duration)
             };
             band = band.child(
-                row().absolute(0.0, 10.0).w_full().pr(12.0).justify_end().a11y_hidden()
+                row().absolute(0.0, 9.0).w_full().pr(12.0).justify_end().a11y_hidden()
                     .child(text(right).font(TextStyle::new(15.0, 500.0)).color(WHITE)),
             );
         }
@@ -1414,7 +1417,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             let max_x = w - 12.0 - 6.0 - text_w;
             let x = (w * frac + 6.0).clamp(min_x, max_x.max(min_x));
             band = band.child(
-                el().absolute(x, 13.0)
+                el().absolute(x, 10.8)
                     .a11y_hidden()
                     .child(
                         text(label)

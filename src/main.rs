@@ -4341,27 +4341,62 @@ mod tests {
         eprintln!("frame_time_probe: {per:.2} ms/frame (headless, debug_assertions={})", cfg!(debug_assertions));
     }
 
+    /// Centering victim #3 (rect-measured): every Minimal capsule
+    /// child shares one centre line (the per-container items_center
+    /// rule), and the mini time label centres on its play button.
+    /// Layout boxes measure exact; residual ink-vs-line-box offset
+    /// at fractional scales is the known tree blind spot.
     #[test]
-    fn probe_mini_time_centering() {
+    fn minimal_capsule_children_share_centre_line() {
+        let cy = |rt: &Runtime<State>, key: &str| {
+            let (r, _) = rt.presented(key).unwrap_or_else(|| panic!("{key} presented"));
+            r[1] + r[3] / 2.0
+        };
+        let rt = online_runtime(&RecordingLink::default());
+        let play = cy(&rt, "play-toggle");
+        for key in ["volume-icon", "volume-bar"] {
+            let got = cy(&rt, key);
+            assert!((got - play).abs() <= 0.6, "{key} cy {got} vs play-toggle cy {play}");
+        }
+        // Mini: shrink, then the time label centres on the play button.
         let mut rt = online_runtime(&RecordingLink::default());
-        // Shrink to the mini over the library body.
         rt.update(|s, _tx| s.collapse_player());
         rt.frame(0.0);
         rt.frame(0.0);
-        for key in ["mini-player", "mini-play", "mini-time", "mini-seek", "mini-title"] {
-            match rt.presented(key) {
-                Some((r, _)) => eprintln!("probe {key}: x={} y={} w={} h={} cy={}", r[0], r[1], r[2], r[3], r[1] + r[3] / 2.0),
-                None => eprintln!("probe {key}: NOT PRESENTED"),
-            }
-        }
-        // Full player capsule children.
-        let mut rt = online_runtime(&RecordingLink::default());
-        for key in ["play-toggle", "volume-icon", "volume-bar", "seek-bar"] {
-            match rt.presented(key) {
-                Some((r, _)) => eprintln!("probe full {key}: x={} y={} w={} h={} cy={}", r[0], r[1], r[2], r[3], r[1] + r[3] / 2.0),
-                None => eprintln!("probe full {key}: NOT PRESENTED"),
-            }
-        }
+        let play = cy(&rt, "mini-play");
+        let time = cy(&rt, "mini-time");
+        assert!((time - play).abs() <= 0.6, "mini-time cy {time} vs mini-play cy {play}");
+    }
+
+    /// Strip buttons icon-for-icon vs Dart party_strip.dart: chat is
+    /// icon-only (38 pt box, not the old text pill); non-compact
+    /// Join/Invite carry their icons (rect widens past the text).
+    #[test]
+    fn strip_buttons_match_dart_icons() {
+        // In-session (chat icon-only at any width).
+        let rt = online_runtime(&RecordingLink::default());
+        let (r, _) = rt.presented("strip-chat").expect("chat button presented");
+        assert!(r[2] <= 44.0, "icon-only chat box, not a text pill: w={}", r[2]);
+        assert!(rt.find("leave").is_some(), "Leave text pill stays (friend server)");
+        // Non-compact alone branch at 1280: Join a friend + Invite icons.
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(State::default(), view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        let (join, _) = rt.presented("strip-join").expect("join presented");
+        let (invite, _) = rt.presented("strip-invite").expect("invite presented");
+        assert!(join[2] > 110.0, "Join a friend carries its login icon: w={}", join[2]);
+        assert!(invite[2] > 72.0, "Invite carries its user-plus icon: w={}", invite[2]);
+        // Compact (960): text-only, narrower.
+        let mut rt = Runtime::new(State::default(), view::view, (960.0, 600.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        let (join, _) = rt.presented("strip-join").expect("join presented");
+        let (invite, _) = rt.presented("strip-invite").expect("invite presented");
+        assert!(join[2] < 100.0, "compact Join is text-only: w={}", join[2]);
+        assert!(invite[2] < 72.0, "compact Invite is text-only: w={}", invite[2]);
     }
 
     fn solid_png(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
@@ -4426,6 +4461,79 @@ mod tests {
         rt.update(|s, _tx| s.queue_panel_open = true);
         frames(&mut rt, 3);
         assert!(rt.find("queue-thumb-qart").is_some(), "queue thumb shows the art");
+    }
+
+    #[test]
+    fn own_swap_sends_art_when_our_state_lands() {
+        // Dart `_maybeSendArt`: pending art goes out only when the
+        // state shows OUR swap (mediaId advanced, swapBy == us).
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let png = solid_png(8, 8, [255, 0, 0, 255]);
+        let server_png = png.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_png.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&server_png);
+                let _ = stream.flush();
+            }
+        });
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.update(|s, _tx| {
+            s.art_fetcher = Some(state::avatars::AvatarFetcher::start(std::sync::Arc::new(|| {})));
+            s.note_pending_art(state::art::ArtKind::Urls {
+                poster: Some(format!("http://127.0.0.1:{port}/poster.png")),
+                banner: Some(format!("http://127.0.0.1:{port}/banner.png")),
+            });
+        });
+        rec.clear_sent();
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().expect("state");
+        st.event_id += 1;
+        st.media_id = 2;
+        st.media.as_mut().unwrap().swap_by = Some("m1".to_owned());
+        rec.push(sync::link::LinkEvent::Frame(starsync_core::ServerMsg::State(st)));
+        let mut art: Option<starsync_core::ArtMessage> = None;
+        for _ in 0..100 {
+            frames(&mut rt, 4);
+            if let Some(starsync_core::ClientMsg::Art(msg)) =
+                rec.sent().into_iter().find(|m| matches!(m, starsync_core::ClientMsg::Art(_)))
+            {
+                art = Some(msg);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let art = art.expect("Art sent after our swap landed");
+        assert_eq!(art.media_id, 2);
+        let poster = state::settings::base64_decode(art.poster.as_deref().unwrap_or_default())
+            .expect("poster b64");
+        assert_eq!(poster, png, "poster bytes are the fetched art");
+        assert!(art.banner.is_some(), "banner slot sent too");
+        server.join().unwrap();
+        // Guard: someone else's swap sends nothing.
+        rt.update(|s, _tx| {
+            s.note_pending_art(state::art::ArtKind::Given(vec![1, 2, 3]));
+        });
+        rec.clear_sent();
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().expect("state");
+        st.event_id += 1;
+        st.media_id = 3;
+        st.media.as_mut().unwrap().swap_by = Some("m2".to_owned());
+        rec.push(sync::link::LinkEvent::Frame(starsync_core::ServerMsg::State(st)));
+        frames(&mut rt, 10);
+        assert!(
+            !rec.sent().iter().any(|m| matches!(m, starsync_core::ClientMsg::Art(_))),
+            "no Art for another member's swap"
+        );
     }
 
     #[test]
@@ -5153,6 +5261,7 @@ mod tests {
                 title: "new-ep.mkv".to_owned(),
                 duration: None,
                 is_live: false,
+                thumbnail: None,
                 tracks: vec![ProbedTrack {
                     kind: String::new(),
                     url: "https://example.org/new-ep.mkv".to_owned(),
@@ -5220,6 +5329,7 @@ mod tests {
                 title: "Live".to_owned(),
                 duration: None,
                 is_live: true,
+                thumbnail: None,
                 tracks: vec![ProbedTrack {
                     kind: "video".to_owned(),
                     url: "https://cdn/live".to_owned(),

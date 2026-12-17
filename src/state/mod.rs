@@ -2783,6 +2783,9 @@ impl State {
         } else if let Some(side) = &mut self.sync {
             let msgs = side.coord.swap_url(url);
             self.send_msgs(msgs);
+            // Send-side art: the resolved thumbnail once the
+            // opener lands it (Dart `_probeFor(link).thumbnail`).
+            self.note_pending_art(crate::state::art::ArtKind::LinkPage(url.to_owned()));
         }
     }
 
@@ -2847,7 +2850,7 @@ impl State {
             _ => {
                 let ref_ = self.bare_link_ref(generation);
                 if let Some(ref_) = ref_ {
-                    self.finish_jellyfin_link_swap(generation, ref_);
+                    self.finish_jellyfin_link_swap(generation, ref_, None);
                 }
             }
         }
@@ -2887,7 +2890,12 @@ impl State {
     /// Put the ref up (Dart `mediaForLink`'s result into
     /// `swapLink`'s jellyfin branch): the coordinator's
     /// `swap_jellyfin`, keyed by the pasted link.
-    fn finish_jellyfin_link_swap(&mut self, generation: u64, ref_: starsync_core::JellyfinRef) {
+    fn finish_jellyfin_link_swap(
+        &mut self,
+        generation: u64,
+        ref_: starsync_core::JellyfinRef,
+        item: Option<&starsync_core::JellyfinItem>,
+    ) {
         let pending = self.jf_link_pending.take();
         let Some(pending) = pending.filter(|p| p.generation == generation) else {
             return;
@@ -2895,6 +2903,14 @@ impl State {
         if let Some(side) = &mut self.sync {
             let msgs = side.coord.swap_jellyfin(&ref_, Some(&pending.url));
             self.send_msgs(msgs);
+        }
+        // Send-side art when the item fetch gave us its refs.
+        if let Some(item) = item {
+            if let Some((poster, banner)) = self.jellyfin_art_urls(&ref_.server_id, item) {
+                if poster.is_some() || banner.is_some() {
+                    self.note_pending_art(crate::state::art::ArtKind::Urls { poster, banner });
+                }
+            }
         }
     }
 
@@ -2927,7 +2943,7 @@ impl State {
             match result {
                 Ok(item) => {
                     let ref_ = starsync_core::JellyfinRef::from_item(&item, server_id.as_deref().unwrap_or_default());
-                    self.finish_jellyfin_link_swap(generation, ref_);
+                    self.finish_jellyfin_link_swap(generation, ref_, Some(&item));
                 }
                 Err(e) => {
                     if e.is_unauthorized() {
@@ -2938,7 +2954,7 @@ impl State {
                     // The bare ref still goes up (Dart keeps it;
                     // only a 401 additionally marks expired).
                     if let Some(ref_) = self.bare_link_ref(generation) {
-                        self.finish_jellyfin_link_swap(generation, ref_);
+                        self.finish_jellyfin_link_swap(generation, ref_, None);
                     }
                 }
             }
@@ -3967,7 +3983,7 @@ impl State {
     /// session_coordinator.dart:1709-1711).
     pub(crate) fn poll_link_probes(&mut self) {
         enum Landed {
-            Send(Vec<ClientMsg>),
+            Send(Vec<ClientMsg>, Option<String>),
             Note(String),
         }
         let mut landed: Vec<Landed> = Vec::new();
@@ -3993,7 +4009,7 @@ impl State {
                         if link.is_live {
                             // A live stream is never passed on
                             // (session_coordinator.dart:1666-1672).
-                            landed.push(Landed::Send(side.coord.swap_url(&url)));
+                            landed.push(Landed::Send(side.coord.swap_url(&url), link.thumbnail.clone()));
                         } else if link.tracks.is_empty() {
                             landed.push(Landed::Note(
                                 "cannot pass this link on: This page has no video a relay can \
@@ -4029,6 +4045,7 @@ impl State {
                                 .collect();
                             landed.push(Landed::Send(
                                 side.coord.swap_link_relayed(&url, &name, size, &tracks),
+                                link.thumbnail.clone(),
                             ));
                         }
                     }
@@ -4037,7 +4054,14 @@ impl State {
         }
         for item in landed {
             match item {
-                Landed::Send(msgs) => self.send_msgs(msgs),
+                Landed::Send(msgs, thumb_url) => {
+                    self.send_msgs(msgs);
+                    // Send-side art: the probe's thumbnail
+                    // (Dart `_sendArt`'s web-link branch).
+                    if let Some(thumb) = thumb_url.filter(|u| !u.is_empty()) {
+                        self.note_pending_art(crate::state::art::ArtKind::ThumbUrl(thumb));
+                    }
+                }
                 Landed::Note(note) => {
                     self.diag(&format!("link probe: {note}"));
                     self.source_note = Some(note);
@@ -4129,6 +4153,9 @@ impl State {
                 if let Some(side) = &mut self.sync {
                     let msgs = side.coord.swap_file(&path_text, &name, meta.len() as i64);
                     self.send_msgs(msgs);
+                    // Send-side art: the cached thumbnail bytes
+                    // (Dart's `given` art for a file swap).
+                    self.note_pending_art(crate::state::art::ArtKind::FilePath(path_text.clone()));
                 }
             }
             _ => {

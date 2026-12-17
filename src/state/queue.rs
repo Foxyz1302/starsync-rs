@@ -406,9 +406,20 @@ impl State {
     /// Play [id] now from the panel (Dart `playNow`).
     pub(crate) fn play_queue_item(&mut self, id: &str) {
         let now_ms = crate::sync::now_ms();
+        // Send-side art: the item's thumb bytes when cached
+        // (Dart `swapQueued`'s given art).
+        let given = self
+            .sync
+            .as_ref()
+            .and_then(|side| side.coord.last_state())
+            .and_then(|state| state.queue.iter().find(|item| item.id == id))
+            .and_then(|item| self.art_bytes.get(&item.thumb).cloned());
         if let Some(side) = &mut self.sync {
             let msgs = side.coord.queue_play_now(id, now_ms);
             self.send_msgs(msgs);
+        }
+        if let Some(bytes) = given {
+            self.note_pending_art(crate::state::art::ArtKind::Given(bytes));
         }
     }
 

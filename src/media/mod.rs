@@ -53,6 +53,9 @@ pub struct ProbedLink {
     pub duration: Option<f64>,
     pub is_live: bool,
     pub tracks: Vec<ProbedTrack>,
+    /// The page's thumbnail URL (yt-dlp `thumbnail`; the send
+    /// side's link art source, Dart `thumbnailArt`).
+    pub thumbnail: Option<String>,
 }
 
 /// A finished probe (through-me swap check), addressed by the
