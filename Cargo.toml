@@ -10,6 +10,10 @@ members = [".", "core", "shared/mpv-session", "shared/leaf-ui", "shared/leaf-pas
 # dialog request with Err("file dialogs need Rune's native-file-dialog
 # feature") and windows show nothing (parity-1 owner finding).
 rune = { git = "https://github.com/anomalyco/rune", rev = "f1e6c9abc2ff18a69c0dcbe70edd6843c0d2301f", features = ["tooling", "native-file-dialog"] }
+# Desktop notifications at the SAME rev as the rune pin (the
+# crates.io namesake is a different project). Linux: freedesktop
+# notifications over D-Bus; Windows: toasts.
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "f1e6c9abc2ff18a69c0dcbe70edd6843c0d2301f" }
 
 [package]
 name = "starsync"
@@ -20,6 +24,7 @@ publish = false
 
 [dependencies]
 rune.workspace = true
+rune-notify.workspace = true
 mpv-session = { path = "shared/mpv-session" }
 leaf-ui = { path = "shared/leaf-ui" }
 leaf-pasteboard = { path = "shared/leaf-pasteboard" }

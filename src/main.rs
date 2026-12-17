@@ -154,6 +154,15 @@ fn setup(s: &mut State, waker: Waker) {
     );
     let (audio, headless, no_audio_env) = audio_for_run();
     s.waker = Some(waker.clone());
+    // A clicked system notification lands off-thread: note it and
+    // wake the poll (which raises the window / opens the chat).
+    {
+        let click_waker = waker.clone();
+        rune_notify::on_click(move |click: rune_notify::Click| {
+            state::notify::note_notification_click(click.get("payload") == Some("chat"));
+            click_waker();
+        });
+    }
     s.ensure_preview_opener();
     // Managed yt-dlp: probe what's here, download if missing,
     // daily-check if present (Dart `warmUp`).
@@ -343,6 +352,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if s.poll_ytdlp_download(now) {
+        changed = true;
+    }
+    if s.poll_system_notes(now) {
+        changed = true;
+    }
+    if s.poll_notification_clicks(tx) {
         changed = true;
     }
     s.observe_member_names();
@@ -1717,6 +1732,19 @@ fn main() {
         match platform::claim_default(&forward_line) {
             platform::Claim::HandedOff => return,
             platform::Claim::Primary(guard) => platform::stash(guard),
+        }
+    }
+    // Desktop notifications identity (rune-notify at the pin rev):
+    // before any window opens, so the taskbar/portal groups under
+    // it. Linux id matches the shipped desktop entry; Windows gets
+    // Dart's AppUserModelId. Headless tooling never registers.
+    if !headless_tooling_requested() {
+        #[cfg(windows)]
+        let notify_id = "Foxyz.Starsync";
+        #[cfg(not(windows))]
+        let notify_id = "starsync";
+        if let Err(e) = rune_notify::register(&rune_notify::Identity::new(notify_id, "Starsync")) {
+            eprintln!("starsync: notifications unavailable: {e}");
         }
     }
     // Windows: claim the `starsync://` handler for this install

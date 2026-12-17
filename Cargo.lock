@@ -2045,6 +2045,20 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=f1e6c9abc2ff18a69c0dcbe70edd6843c0d2301f#f1e6c9abc2ff18a69c0dcbe70edd6843c0d2301f"
 
 [[package]]
+name = "rune-notify"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=f1e6c9abc2ff18a69c0dcbe70edd6843c0d2301f#f1e6c9abc2ff18a69c0dcbe70edd6843c0d2301f"
+dependencies = [
+ "js-sys",
+ "rune-core",
+ "rune-dbus",
+ "rune-objc",
+ "rune-win32",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "rune-objc"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=f1e6c9abc2ff18a69c0dcbe70edd6843c0d2301f#f1e6c9abc2ff18a69c0dcbe70edd6843c0d2301f"
@@ -2531,6 +2545,7 @@ dependencies = [
  "leaf-ui",
  "mpv-session",
  "rune",
+ "rune-notify",
  "serde_json",
  "sha1",
  "sha2",

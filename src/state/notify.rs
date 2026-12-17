@@ -2,19 +2,29 @@
 //! `app_events.dart` + `notice_prefs.dart`): one way news reaches
 //! the user. An event becomes a toast (through the one-at-a-time
 //! leaf-ui pill — Dart stacks toasts, ours replaces, flagged), a
-//! sound (through `State::play_sfx`'s own gates), an attention
-//! request (no window-urgency API at this pin: toast+sound only,
-//! flagged) and an activity-log line (the coordinator's notices).
-//! System notifications while backgrounded are not wired (no
-//! platform sink in the Rune app yet, flagged); decaying the
-//! "system" gate here only decides toasts/sounds, exactly as
-//! Dart's policy does before its system-note branch.
+//! sound (through `State::play_sfx`'s own gates), a system
+//! notification while the window is in the background (rune-notify
+//! at the pin rev; paced/merged like Dart's `SystemNotePacer`), and
+//! an activity-log line (the coordinator's notices). Window
+//! attention for nudges rides the notification urgency (rune-notify
+//! `Urgency::TimeSensitive`); a separate taskbar-attention request
+//! has no pin API (flagged).
 
 use starsync_core::{
     ChatNotice, ChatPopups, FeedMessage, Presence, WindowActivity, format_clock,
 };
 
 use crate::state::State;
+
+/// A system-notification click landed off-thread (0 none, 1 focus,
+/// 2 focus + open chat). Set by the rune-notify click callback,
+/// drained by `State::poll_notification_clicks`.
+pub(crate) static NOTIFICATION_CLICK: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn note_notification_click(chat: bool) {
+    NOTIFICATION_CLICK.store(if chat { 2 } else { 1 }, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// What a notice is about (Dart `NoticeCategory`, notifier.dart:55-102).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +68,34 @@ impl NoticeCategory {
         }
     }
 
+    /// May go out as a system notification while the window is in
+    /// the background (Dart `system`, notifier.dart:99-101).
+    pub(crate) fn system(&self) -> bool {
+        matches!(
+            self,
+            NoticeCategory::Chat
+                | NoticeCategory::Nudge
+                | NoticeCategory::Start
+                | NoticeCategory::UpNext
+                | NoticeCategory::People
+        )
+    }
+
+    /// The Dart enum name (system-note tags, notifier.dart:450).
+    pub(crate) fn wire_name(&self) -> &'static str {
+        match self {
+            NoticeCategory::Chat => "chat",
+            NoticeCategory::Nudge => "nudge",
+            NoticeCategory::Start => "start",
+            NoticeCategory::UpNext => "upNext",
+            NoticeCategory::People => "people",
+            NoticeCategory::Party => "party",
+            NoticeCategory::Problem => "problem",
+            NoticeCategory::SelfKind => "self",
+            NoticeCategory::App => "app",
+        }
+    }
+
     /// Social: nothing of it plays or pops up while you watch alone (D9).
     pub(crate) fn social(&self) -> bool {
         matches!(
@@ -92,6 +130,120 @@ impl NoticeContext {
     }
 }
 
+/// A notification outside the window (Dart `SystemNote`,
+/// notifier.dart:132-168). A click opens the chat when
+/// [payload_chat] (Dart `payloadChat`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SystemNote {
+    pub title: String,
+    pub body: String,
+    pub tag: String,
+    pub payload_chat: bool,
+    /// The whole notice in one line (the toast's text), for a
+    /// note merged with others; the body when empty.
+    pub line: String,
+    /// Nudge urgency (rune-notify TimeSensitive).
+    pub urgent: bool,
+}
+
+impl SystemNote {
+    /// At most this many lines in a merged note (Dart
+    /// `mergedLines`); the last says how many more.
+    pub const MERGED_LINES: usize = 5;
+
+    /// [notes] as one (Dart `SystemNote.merge`): a single note as
+    /// itself; several under their shared title (else "Starsync",
+    /// lines as the whole notice), a line each, oldest first.
+    pub(crate) fn merge(notes: &[SystemNote]) -> SystemNote {
+        if notes.len() == 1 {
+            return notes[0].clone();
+        }
+        let shared_title = if notes.iter().all(|n| n.title == notes[0].title) {
+            Some(notes[0].title.clone())
+        } else {
+            None
+        };
+        let lines: Vec<String> = notes
+            .iter()
+            .map(|n| {
+                if shared_title.is_some() || n.line.is_empty() {
+                    n.body.clone()
+                } else {
+                    n.line.clone()
+                }
+            })
+            .collect();
+        let shown: Vec<String> = if lines.len() <= Self::MERGED_LINES {
+            lines.clone()
+        } else {
+            let mut shown = lines[..Self::MERGED_LINES - 1].to_vec();
+            shown.push(format!("+{} more", lines.len() - Self::MERGED_LINES + 1));
+            shown
+        };
+        SystemNote {
+            title: shared_title.unwrap_or_else(|| "Starsync".to_owned()),
+            body: shown.join("\n"),
+            tag: String::new(),
+            payload_chat: notes.iter().any(|n| n.payload_chat),
+            line: String::new(),
+            urgent: notes.iter().any(|n| n.urgent),
+        }
+    }
+}
+
+/// Paces system notifications (Dart `SystemNotePacer`,
+/// notifier.dart:170-205): the first after a quiet spell goes out
+/// at once; what comes within the gap waits and goes out merged
+/// when the gap ends (a later note with the same tag replaces a
+/// waiting one). Back in front, waiting notes drop.
+#[derive(Debug, Clone)]
+pub(crate) struct SystemNotePacer {
+    pub gap_secs: f64,
+    last_sent: Option<f64>,
+    waiting: Vec<SystemNote>,
+}
+
+impl Default for SystemNotePacer {
+    fn default() -> Self {
+        Self { gap_secs: 4.0, last_sent: None, waiting: Vec::new() }
+    }
+}
+
+impl SystemNotePacer {
+    /// Offer a note at [now]: `Some` when it goes out at once.
+    pub(crate) fn add(&mut self, note: SystemNote, now: f64) -> Option<SystemNote> {
+        if self.last_sent.is_none_or(|at| now - at >= self.gap_secs) && self.waiting.is_empty() {
+            self.last_sent = Some(now);
+            return Some(note);
+        }
+        if !note.tag.is_empty() {
+            self.waiting.retain(|w| w.tag != note.tag);
+        }
+        self.waiting.push(note);
+        None
+    }
+
+    /// The merged waiting burst once the gap ends, if any.
+    pub(crate) fn poll(&mut self, now: f64) -> Option<SystemNote> {
+        let at = self.last_sent?;
+        if now - at < self.gap_secs || self.waiting.is_empty() {
+            return None;
+        }
+        self.last_sent = Some(now);
+        let notes = std::mem::take(&mut self.waiting);
+        Some(SystemNote::merge(&notes))
+    }
+
+    /// Drop what waits (the window came back); the gap still runs.
+    pub(crate) fn drop_waiting(&mut self) {
+        self.waiting.clear();
+    }
+
+    pub(crate) fn waiting_count(&self) -> usize {
+        self.waiting.len()
+    }
+}
+
 /// What one event does (Dart `Notice`, notifier.dart:210-263).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Notice {
@@ -103,6 +255,8 @@ pub(crate) struct Notice {
     pub own: bool,
     pub sound: Option<&'static str>,
     pub attention: bool,
+    /// The system notification to pace out (background only).
+    pub system: Option<SystemNote>,
     /// The feed line it goes into the activity log as (the
     /// coordinator already appended it; carried for parity).
     pub log: Option<FeedMessage>,
@@ -121,6 +275,7 @@ impl Default for Notice {
             own: false,
             sound: None,
             attention: false,
+            system: None,
             log: None,
             life_secs: None,
         }
@@ -428,6 +583,33 @@ pub(crate) fn notice_for(event: &NoticeEvent, ctx: &NoticeContext, self_id: &str
     if cat == NoticeCategory::Chat && ctx.chat_open && !ctx.window.background() {
         toast = false;
     }
+    // The background branch (notifier.dart:441-455): what reaches
+    // you there also goes out as a system notification.
+    let mut n = n;
+    if toast && !own && ctx.window.background() && cat.system() && cat.reaches_away(ctx.people) {
+        if let Some(text) = n.toast.clone() {
+            let actor = n.actor.clone();
+            let body = match &actor {
+                Some(actor) if text.starts_with(actor.as_str()) => {
+                    // Dart: strip one leading ": " (or " ") (notifier.dart:445).
+                    let rest = &text[actor.len()..];
+                    rest.strip_prefix(": ")
+                        .or_else(|| rest.strip_prefix(' '))
+                        .unwrap_or(rest)
+                        .to_owned()
+                }
+                _ => text.clone(),
+            };
+            n.system = Some(SystemNote {
+                title: actor.unwrap_or_else(|| "Starsync".to_owned()),
+                body: if n.actor.is_none() { text.clone() } else { body },
+                tag: if cat == NoticeCategory::Chat { String::new() } else { cat.wire_name().to_owned() },
+                payload_chat: cat == NoticeCategory::Chat,
+                line: text,
+                urgent: cat == NoticeCategory::Nudge,
+            });
+        }
+    }
     n.with(toast, sound, own)
 }
 
@@ -464,9 +646,9 @@ impl State {
         }
     }
 
-    /// One event through the policy: toast, sound, attention (the
-    /// pin has no window-urgency API; toast+sound is the wired
-    /// part). Returns true when a toast went up.
+    /// One event through the policy: toast, sound, and (in the
+    /// background) a paced system notification. Returns true when
+    /// a toast went up.
     pub(crate) fn handle_notice(&mut self, event: &NoticeEvent, now: f64) -> bool {
         let self_id = self
             .sync
@@ -484,7 +666,75 @@ impl State {
         if let Some(kind) = n.sound {
             self.play_sfx(kind);
         }
+        if let Some(note) = n.system.clone() {
+            if let Some(send) = self.system_pacer.add(note, now) {
+                self.post_system_note(send);
+            }
+        }
         showed
+    }
+
+    /// Post one system notification through rune-notify (Dart
+    /// `DesktopNotifications.show`): same-tag notes replace.
+    /// Test builds record only (diag line) — never post for real.
+    pub(crate) fn post_system_note(&mut self, note: SystemNote) {
+        self.diag(&format!("system notification: {} — {}", note.title, note.body.replace('\n', " / ")));
+        #[cfg(not(test))]
+        {
+            let id = if note.tag.is_empty() {
+                let seq = self.system_seq;
+                self.system_seq += 1;
+                format!("starsync-{seq}")
+            } else {
+                format!("starsync-{}", note.tag)
+            };
+            let mut notification = rune_notify::Notification::new(id, note.title.clone()).body(note.body.clone());
+            if note.payload_chat {
+                notification = notification.info("payload", "chat");
+            }
+            if note.urgent {
+                notification = notification.urgency(rune_notify::Urgency::TimeSensitive);
+            }
+            let _ = rune_notify::post(&notification);
+        }
+        #[cfg(test)]
+        {
+            let _ = &note;
+        }
+    }
+
+    /// Pacer + window-foreground drop (Dart `Notifier.window`
+    /// setter): back in front, waiting notes drop (their toasts
+    /// show it); a burst whose gap ended goes out merged.
+    pub(crate) fn poll_system_notes(&mut self, now: f64) -> bool {
+        let background = self.window_activity.background();
+        if self.window_was_background && !background {
+            self.system_pacer.drop_waiting();
+        }
+        self.window_was_background = background;
+        match self.system_pacer.poll(now) {
+            Some(send) => {
+                self.post_system_note(send);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A clicked system notification (landed off-thread): bring
+    /// the window up; a chat payload opens the chat (Dart
+    /// `Notifier._clicked` → focusWindow (+ chat)).
+    pub(crate) fn poll_notification_clicks(&mut self, tx: &mut rune::Tx) -> bool {
+        let pending = NOTIFICATION_CLICK.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if pending == 0 {
+            return false;
+        }
+        self.diag("system notification clicked");
+        tx.focus_window("main");
+        if pending == 2 && self.sync.is_some() && !self.chat_open {
+            self.chat_open = true;
+        }
+        true
     }
 
     /// Status detectors feeding the notifier from each poll (Dart
@@ -588,6 +838,92 @@ mod tests {
     }
 
     const ME: &str = "m1";
+
+    fn bg_ctx() -> NoticeContext {
+        NoticeContext { window: WindowActivity::Unfocused, ..ctx() }
+    }
+
+    fn chat_event(from_id: &str, from: &str, text: &str) -> NoticeEvent {
+        NoticeEvent::Chat(starsync_core::ChatNotice {
+            text: text.to_owned(),
+            from: from.to_owned(),
+            from_id: from_id.to_owned(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn system_notes_gate_on_background_category_and_prefs() {
+        // Background chat from Bob: system note, actor as title,
+        // body stripped of the "Bob: " prefix, chat payload.
+        let n = notice_for(&chat_event("m2", "Bob", "hi there"), &bg_ctx(), ME);
+        let note = n.system.expect("background chat goes out as a system note");
+        assert_eq!(note.title, "Bob");
+        assert_eq!(note.body, "hi there");
+        assert_eq!(note.line, "Bob: hi there");
+        assert!(note.payload_chat);
+        assert_eq!(note.tag, "");
+        assert!(!note.urgent);
+        // Focused window: no system note.
+        let n = notice_for(&chat_event("m2", "Bob", "hi"), &ctx(), ME);
+        assert!(n.system.is_none(), "focused: toast only");
+        // Own chat never goes out (Dart `!own`).
+        let n = notice_for(&chat_event(ME, "Me", "hi"), &bg_ctx(), ME);
+        assert!(n.system.is_none(), "own chat stays in-app");
+        // People (join) in background: only with the people pref.
+        let n = notice_for(&feed("join", "Bob"), &bg_ctx(), ME);
+        assert!(n.system.is_none(), "joins need the people pref (notifyPeople off)");
+        let mut people_ctx = bg_ctx();
+        people_ctx.people = true;
+        let n = notice_for(&feed("join", "Bob"), &people_ctx, ME);
+        let note = n.system.expect("join goes out when notifyPeople is on");
+        assert_eq!(note.tag, "people");
+        assert_eq!(note.title, "Bob");
+        assert_eq!(note.body, "joined");
+        // Nudge: urgent (TimeSensitive at the sink).
+        let n = notice_for(&NoticeEvent::Nudged("Bob".to_owned()), &bg_ctx(), ME);
+        let note = n.system.expect("background nudge goes out");
+        assert!(note.urgent, "nudge is time-sensitive");
+        assert_eq!(note.tag, "nudge");
+    }
+
+    #[test]
+    fn system_note_pacer_spaces_and_merges() {
+        let note = |title: &str, body: &str, tag: &str| SystemNote {
+            title: title.to_owned(),
+            body: body.to_owned(),
+            tag: tag.to_owned(),
+            payload_chat: false,
+            line: format!("{title}: {body}"),
+            urgent: false,
+        };
+        let mut pacer = SystemNotePacer::default();
+        // First after a quiet spell: immediate.
+        let sent = pacer.add(note("Bob", "one", ""), 0.0).expect("first goes at once");
+        assert_eq!(sent.body, "one");
+        // Within the gap: waits; poll before the gap ends: nothing.
+        assert!(pacer.add(note("Bob", "two", ""), 1.0).is_none());
+        assert!(pacer.add(note("Cid", "three", ""), 2.0).is_none());
+        assert!(pacer.poll(3.9).is_none());
+        // Gap ended: merged under "Starsync" (titles differ), lines
+        // are the whole notices.
+        let merged = pacer.poll(4.0).expect("burst goes out merged");
+        assert_eq!(merged.title, "Starsync");
+        assert_eq!(merged.body, "Bob: two\nCid: three");
+        // Same tag replaces a waiting note.
+        let mut p2 = SystemNotePacer::default();
+        assert!(p2.add(note("Bob", "a", "people"), 10.0).is_some());
+        assert!(p2.add(note("Bob", "b", "people"), 11.0).is_none());
+        assert!(p2.add(note("Bob", "c ✓", "people"), 12.0).is_none());
+        assert_eq!(p2.waiting_count(), 1, "same-tag note replaced");
+        let merged = p2.poll(14.0).expect("replacement goes out");
+        assert_eq!(merged.body, "c ✓");
+        // Merge caps lines at five (last says +N more).
+        let many: Vec<SystemNote> = (0..7).map(|i| note("Bob", &format!("m{i}"), "")).collect();
+        let merged = SystemNote::merge(&many);
+        assert_eq!(merged.title, "Bob");
+        assert_eq!(merged.body, "m0\nm1\nm2\nm3\n+3 more");
+    }
 
     #[test]
     fn plain_feed_mapping_toasts_and_sounds() {

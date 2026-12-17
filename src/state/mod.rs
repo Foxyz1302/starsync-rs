@@ -893,6 +893,10 @@ pub(crate) struct State {
     pub(crate) notice_seen_held: Vec<i64>,
     /// Media ids whose start already toasted.
     pub(crate) notice_started: Vec<i64>,
+    /// System-notification pacing (Dart `SystemNotePacer`).
+    pub(crate) system_pacer: crate::state::notify::SystemNotePacer,
+    pub(crate) system_seq: u64,
+    pub(crate) window_was_background: bool,
     // -- player layer (mini player, 8b) ---------------------------------
     /// The drawn player layer (Dart `_mode`); effective only while
     /// [`State::player_open`] (media up in a session).
@@ -1199,6 +1203,9 @@ impl Default for State {
             notice_member_errors: std::collections::HashMap::new(),
             notice_seen_held: Vec::new(),
             notice_started: Vec::new(),
+            system_pacer: crate::state::notify::SystemNotePacer::default(),
+            system_seq: 0,
+            window_was_background: false,
             player_mode_field: PlayerMode::Full,
             auto_full: false,
             last_seen_media_id: 0,
