@@ -3445,6 +3445,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 name = "starsync"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "crc32fast",
  "flate2",
@@ -3463,7 +3464,10 @@ dependencies = [
  "sha1 0.11.0",
  "sha2",
  "starsync-core",
+ "starsync-server",
+ "starsync-server-core",
  "tempfile",
+ "tokio",
  "tungstenite 0.30.0",
  "ureq",
  "url",

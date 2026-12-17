@@ -449,6 +449,8 @@ pub struct Connection {
     /// `set_jellyfin_capability`); every (re)dial reads them.
     hello_avatar: String,
     hello_color: Option<String>,
+    /// The host key sent in hello (own server): empty/none for friends.
+    hello_host_key: Option<String>,
 }
 
 impl Connection {
@@ -484,6 +486,7 @@ impl Connection {
             last_feed_seq: 0,
             hello_avatar: String::new(),
             hello_color: None,
+            hello_host_key: None,
         }
     }
 
@@ -545,6 +548,12 @@ impl Connection {
         self.hello_color = color_wire;
     }
 
+    /// The host key the next hello carries: our own server marks the
+    /// member `host` (its crown). Not set for a friend's server.
+    pub fn set_host_key(&mut self, key: &str) {
+        self.hello_host_key = (!key.is_empty()).then(|| key.to_owned());
+    }
+
     pub fn identity(&self) -> &IdentityStore {
         &self.identity
     }
@@ -601,7 +610,7 @@ impl Connection {
                 color: self.hello_color.clone(),
             },
             media: serde_json::json!({}),
-            host_key: None,
+            host_key: self.hello_host_key.clone(),
             client: Some(self.identity.client_id().to_owned()),
             seq,
             app: APP_VERSION.to_owned(),

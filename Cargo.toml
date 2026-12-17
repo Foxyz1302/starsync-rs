@@ -17,9 +17,10 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "b4a41bc5a871c236a9a4e
 # crates.io namesake is a different project). Linux: freedesktop
 # notifications over D-Bus; Windows: toasts.
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "b4a41bc5a871c236a9a4e9dc1599eabf8ad8cafe" }
-# Server stack (server/ + vendored server-core/): tokio/axum/reqwest stay out
-# of the client binary's dependency graph. Versions follow rustysync's
-# workspace manifest (MIT), minus deps its server/core did not use.
+# Server stack (server/ + vendored server-core/): linked into the root
+# client for the embedded own server (P0 Track A2 — in-process runner
+# on its own thread/runtime). Versions follow rustysync's workspace
+# manifest (MIT), minus deps its server/core did not use.
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
@@ -73,10 +74,14 @@ mpv-session = { path = "shared/mpv-session" }
 leaf-ui = { path = "shared/leaf-ui" }
 leaf-pasteboard = { path = "shared/leaf-pasteboard" }
 starsync-core = { path = "core" }
+starsync-server = { path = "server" }
+starsync-server-core = { path = "server-core" }
+tokio.workspace = true
 serde = { version = "1", features = ["derive"] }
 ring = "0.17"
 semver = "1"
 serde_json = "1"
+base64 = "0.22"
 url = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

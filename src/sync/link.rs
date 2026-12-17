@@ -17,7 +17,6 @@
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -66,6 +65,8 @@ enum LinkCmd {
     },
     Send(String),
     Disconnect,
+    /// The handle is gone: finish queued commands, close the socket, exit.
+    Shutdown,
 }
 
 type Socket = WebSocket<TcpStream>;
@@ -75,7 +76,6 @@ pub struct WsLink {
     cmd_tx: mpsc::Sender<LinkCmd>,
     event_rx: mpsc::Receiver<LinkEvent>,
     open: bool,
-    shutdown: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -83,17 +83,14 @@ impl WsLink {
     pub fn new(waker: Waker) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<LinkCmd>();
         let (event_tx, event_rx) = mpsc::channel::<LinkEvent>();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let thread_shutdown = Arc::clone(&shutdown);
         let join = std::thread::Builder::new()
             .name("starsync-link".to_owned())
-            .spawn(move || link_thread(cmd_rx, event_tx, waker, thread_shutdown))
+            .spawn(move || link_thread(cmd_rx, event_tx, waker))
             .ok();
         Self {
             cmd_tx,
             event_rx,
             open: false,
-            shutdown,
             join,
         }
     }
@@ -148,9 +145,12 @@ impl Link for WsLink {
 
 impl Drop for WsLink {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        // Finish queued frames (a `bye` sent just before leaving) and let
+        // the thread exit on its own; don't block the UI thread joining a
+        // thread that may sit in a read timeout or a dial.
+        let _ = self.cmd_tx.send(LinkCmd::Shutdown);
         if let Some(join) = self.join.take() {
-            let _ = join.join();
+            drop(join);
         }
     }
 }
@@ -165,10 +165,9 @@ fn link_thread(
     cmd_rx: mpsc::Receiver<LinkCmd>,
     event_tx: mpsc::Sender<LinkEvent>,
     waker: Waker,
-    shutdown: Arc<AtomicBool>,
 ) {
     let mut socket: Option<Socket> = None;
-    while !shutdown.load(Ordering::Acquire) {
+    loop {
         match &mut socket {
             None => {
                 // Idle: wait for a connect (or shutdown / stray sends).
@@ -182,6 +181,7 @@ fn link_thread(
                     }
                     Ok(LinkCmd::Send(_)) => {} // nowhere to send yet
                     Ok(LinkCmd::Disconnect) => {}
+                    Ok(LinkCmd::Shutdown) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
@@ -189,6 +189,7 @@ fn link_thread(
             Some(sock) => {
                 // Drain outbound frames first…
                 let mut disconnected = false;
+                let mut shutdown = false;
                 if let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
                         LinkCmd::Send(text) => {
@@ -208,6 +209,10 @@ fn link_thread(
                             }
                         }
                         LinkCmd::Disconnect => disconnected = true,
+                        LinkCmd::Shutdown => {
+                            disconnected = true;
+                            shutdown = true;
+                        }
                         LinkCmd::Connect { .. } => {
                             // A fresh dial supersedes: drop and redial by
                             // requeueing is overkill — close and let the
@@ -219,6 +224,9 @@ fn link_thread(
                 if disconnected {
                     let _ = sock.close(None);
                     socket = None;
+                    if shutdown {
+                        break;
+                    }
                     continue;
                 }
                 // …then one read (≤100 ms timeout on the TCP stream).

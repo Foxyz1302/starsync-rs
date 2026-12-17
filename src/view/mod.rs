@@ -323,7 +323,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 .modal(true, |s: &mut State| s.cancel_leave_confirm())
                                 .child(text("Leave server?".to_owned()).font(rune::TextStyle::new(16.0, 700.0)).color(t.text))
                                 .child(
-                                    text("You leave the room. You can rejoin right away.".to_owned())
+                                    text("You go back to your own server. You can rejoin right away.".to_owned())
                                         .font(rune::TextStyle::new(13.0, 400.0))
                                         .color(t.text_secondary)
                                         .wrap(),
