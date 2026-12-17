@@ -103,6 +103,43 @@ scroll/overflow sweep of every tab body and panel.
   Audit Dart cursor handling in source vs pin cursor APIs;
   implement differences in the fix slice.
 
+## Addendum #4 (player parity audit, 2026-12-17)
+
+Full report: `docs/notes/2026-12-17-player-parity-audit.md`.
+Queued for the post-pin fix slice:
+
+- **Gestures**: wheel volume must only block over floating
+  elements (ours blocks over any overlay); seek drags seek live
+  per move in Dart (ours preview+commit in full player; mini
+  already matches); auto-hide: Dart holds chrome for its full
+  hold set (pills/cards/previews), ours exempts paused and has
+  no exit-hide; wake threshold 2pt vs Dart 0.5px.
+- **Menus missing**: now-playing-title right-click, Jellyfin card
+  + details ⋮, Files tile/show-card, queue-row, chat message,
+  Schedule menus. Dropdowns cycle-on-press where Dart lists.
+  Right-hold radial menu absent (ours: ⋯ on right-press).
+- **Tooltips/hover**: zero in ours; pin `El::help` exists
+  (party.rs comment claiming otherwise is wrong). Dart has
+  ~41 tooltips + 80 tooltip params; hover via pin
+  `hover_fill`/`hover_scale` (doc example uses Dart's 1.015).
+- **Cursor shapes missing**: Grab (queue rows), zoomIn (person
+  picture), precise (shot overlay).
+- **Player panel**: track rows are expanded lists vs Dart
+  dropdowns; shader/hwdec cycle-press; software-GL shader
+  warning missing; troubleshooting has extra rows; design row
+  inert; Mark-a-problem has no dialog; no entrance transition;
+  our modal may close panel on outside-click (Dart's doesn't).
+- **FPS feel, ranked hypotheses** (pin has no 30Hz cap):
+  H1 debug-build frame cost missing alternate vsyncs (runebooru
+  desktop runs are `--release`; ours `cargo run` is debug);
+  H2 our 16ms poll floor vs runebooru `wake_after(ZERO)`
+  continuous wakes; H3 poll-driven surfaces (seek bar, folds,
+  space pill at sampler cadence) vs engine-driven transitions
+  (chat open/close is smooth partly because it has NO transition
+  — a pop, not an animation). Fix direction: ZERO-wake while
+  playing/animating with timestamp-gated sampling like
+  runebooru, and judge fps on the release binary.
+
 ## Addendum #4 (owner windowed run, post-9b)
 
 - **Join autoplays while group is paused**: on join/open, video

@@ -56,10 +56,12 @@ sync transport (play/pause/seek/BRB/out/continue/nudge), chat panel,
 Up Next + countdown, Skip OP / next episode, standard player
 controls (subtitle/audio tracks, chapters, volume), local files,
 Jellyfin, links via yt-dlp, live streams, settings, basic profile,
-simple toasts, screenshots. Player chrome: the Minimal design is
+simple toasts, screenshots. Schedule (AnimeFlow + AniList data
+sources) is in scope (owner, 2026-12-17 — it contributes to the
+main experience, not an extra). Player chrome: the Minimal design is
 primary (owner's daily design per reference screenshots); the
 Standard design is deferred. Deferred extras: danmaku (scrolling
-notices/chat over the picture), Schedule/AniList/AnimeFlow,
+notices/chat over the picture),
 SFX packs, rich people-card popups, the
 signed updater, automatic diagnostics sharing, remote config.
 The hosted Dart server stays as-is for the MVP (client speaks proto
@@ -142,6 +144,7 @@ as "complete" when handlers/rows/pages of that surface are absent.
   from `docs/ROADMAP.md`. Stop only for owner decisions/verification,
   repeated infra failure, or queue exhaustion. Commit early/often
   (OOM safety); agents commit on their slice branch, never push.
+  (Model selection is the owner's call per task — don't assume.)
 - Run (desktop): `cargo run`
 - Windows type-check (Linux host): `scripts/cargo.sh check --target
   x86_64-pc-windows-gnu -p starsync -p mpv-session -p starsync-core`
