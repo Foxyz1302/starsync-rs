@@ -2673,6 +2673,7 @@ dependencies = [
 name = "starsync"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "flate2",
  "image",
  "leaf-pasteboard",
@@ -2684,6 +2685,7 @@ dependencies = [
  "sha1",
  "sha2",
  "starsync-core",
+ "tempfile",
  "tungstenite",
  "ureq",
  "which",

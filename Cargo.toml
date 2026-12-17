@@ -45,6 +45,8 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 # rustls + webpki-roots only (no platform-verifier, no gzip/json extras).
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 which = "8.0.7"
+crc32fast = "1"
+tempfile = "3"
 # Local-library thumbnails: JPEG encode/readback of grabbed frames
 # only (Dart's mpv screenshot-jpeg path), and SHA1 cache keys
 # mirroring Dart thumbnails.dart's thumbnailKey.
