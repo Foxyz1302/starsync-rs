@@ -24,12 +24,10 @@
 //! (the swap names no URL/path), the state claiming this member as
 //! the relay's source activates its origin (own playback reads the
 //! file/link itself), and serve/stop actions are drained for the
-//! app's source channel (`media::relay_source`). Jellyfin origins
-//! and server-restart restore (`resumeAs`) are later slices.
+//! app's source channel (`media::relay_source`).
+//! Jellyfin feeds start on demand for guests without a working account.
 //!
-//! Remainders (documented, next slices): serving a Jellyfin origin
-//! to viewers without an account (the relay-feeder seam),
-//! relay recovery
+//! Remainders (documented, next slices): relay recovery
 //! (`media.recover` beyond the source-gone note), server-restart
 //! media restore (`_beginRestore`), out-member unload
 //! (`_holdForOut`), AFK watching. Live-stream follow (`_applyLive`,
@@ -903,23 +901,38 @@ impl Coordinator {
                 // switchTo :439-450): own file/link starts this
                 // member's relay source for a new media id; any other
                 // plan for a media we serve stops it.
-                match &plan {
-                    ViewerSource::OwnFile { .. } | ViewerSource::OwnLink { .. } => {
-                        if self.serving_media_id != Some(state.media_id) {
-                            if let Some(origin) = claimed_origin.clone() {
-                                self.source_actions.push(SourceAction::Start {
-                                    origin,
-                                    name: media.name.clone(),
-                                    duration: media.duration,
-                                });
-                                self.serving_media_id = Some(state.media_id);
+                // Flutter relay_feeder.dart: wait for an account report from
+                // capable peers. A failed resolve reports an explicit false.
+                let guest = match (&plan, &claimed_origin) {
+                    (ViewerSource::Jellyfin { ref_, origin: true, .. },
+                     Some(MediaOrigin::Jellyfin { ref_: ours, .. }))
+                        if ref_.server_id == ours.server_id && ref_.item_id == ours.item_id
+                            && ref_.media_source_id == ours.media_source_id => {
+                        !state.relay && state.members.iter().any(|m| {
+                            if m.id == self_id || !starsync_core::delivery::is_present(m) {
+                                return false;
                             }
+                            let waiting = m.caps.as_ref().is_some_and(|caps| caps.jellyfin)
+                                && m.jf.as_ref().is_none_or(|jf| jf.is_empty());
+                            !waiting && m.jf.as_ref().and_then(|jf| jf.get(&ref_.server_id)) != Some(&true)
+                        })
+                    }
+                    _ => false,
+                };
+                if guest || matches!(plan, ViewerSource::OwnFile { .. } | ViewerSource::OwnLink { .. }) {
+                    if self.serving_media_id != Some(state.media_id) {
+                        if let Some(origin) = claimed_origin.clone() {
+                            self.source_actions.push(SourceAction::Start {
+                                origin,
+                                name: media.name.clone(),
+                                duration: media.duration,
+                            });
+                            self.serving_media_id = Some(state.media_id);
                         }
                     }
-                    _ => {
-                        if self.serving_media_id.take().is_some() {
-                            self.source_actions.push(SourceAction::Stop);
-                        }
+                } else {
+                    if self.serving_media_id.take().is_some() {
+                        self.source_actions.push(SourceAction::Stop);
                     }
                 }
                 let is_opened = self.opened_media_id == Some(state.media_id);
@@ -3626,6 +3639,41 @@ mod tests {
         c.set_jellyfin_servers(vec!["srv1".to_owned(), "srv2".to_owned()]);
         c.on_server_msg(&ServerMsg::State(jellyfin_state(3, 5, "srv1", "ep1")), t0() + 2_000, &mut sink);
         assert_eq!(sink.jf_opens.len(), 2);
+    }
+
+    #[test]
+    fn jellyfin_guest_only_serves_claimed_media_on_demand() {
+        let mut c = welcomed();
+        c.set_jellyfin_servers(vec!["srv1".into()]);
+        let mut sink = FakePlayer::default();
+        let mut st = jellyfin_state(1, 9, "srv1", "ep1");
+        let media = st.media.as_mut().unwrap();
+        c.swap_jellyfin(media.jellyfin.as_ref().unwrap(), None);
+        media.relay = Some(relay("m1", false));
+        st.members = vec![starsync_core::Member {
+            id: "guest".into(), caps: Some(starsync_core::protocol::Caps {
+                jellyfin: true, ..Default::default()
+            }), ..Default::default()
+        }];
+        let mut apply = |st: &mut StateBroadcast| {
+            st.event_id += 1;
+            c.on_server_msg(&ServerMsg::State(st.clone()), t0(), &mut sink);
+            c.take_source_actions()
+        };
+        assert!(apply(&mut st).is_empty(), "waiting for account report");
+        st.members[0].jf = Some([("srv1".into(), true)].into());
+        assert!(apply(&mut st).is_empty());
+        st.members[0].jf = Some([("srv1".into(), false)].into());
+        assert!(matches!(apply(&mut st).as_slice(), [SourceAction::Start { .. }]));
+        assert!(apply(&mut st).is_empty());
+        st.relay = true;
+        assert_eq!(apply(&mut st), [SourceAction::Stop]);
+        st.relay = false;
+        st.members[0].presence = "out".into();
+        assert!(apply(&mut st).is_empty());
+        st.members[0].presence = "in".into();
+        st.media.as_mut().unwrap().relay = Some(relay("other", true));
+        assert!(apply(&mut st).is_empty());
     }
 
     #[test]

@@ -915,6 +915,17 @@ pub(crate) fn library_page(s: &State, t: &tok::Theme, dark: bool) -> El {
     }
     jf = jf.child(header);
     jf = jf.child(jf_account_rows(s, t, dark));
+    jf = jf.child(crate::view::settings::switch_row(
+        "jf-guest-subtitles",
+        "Include external subtitles for guests",
+        "For your next Jellyfin relay, FFmpeg saves a temporary copy of the whole video before guests can watch. Leave off for immediate streaming.",
+        s.settings.guest_subtitles,
+        t,
+        dark,
+        |s: &mut State, _tx: &mut Tx| {
+            s.settings.set_guest_subtitles(!s.settings.guest_subtitles);
+        },
+    ));
     if s.jf_adding {
         jf = jf.child(el().w_full().h(1.0).fill(t.separator).a11y_hidden());
         jf = jf.child(jf_flow_view(s, t, dark));

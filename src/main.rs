@@ -5633,6 +5633,9 @@ mod tests {
         tap(&mut rt, "settings-library");
         frames(&mut rt, 2);
         assert!(rt.find("jf-accounts").is_some(), "accounts panel mounted");
+        assert!(!rt.state.settings.guest_subtitles);
+        tap(&mut rt, "jf-guest-subtitles");
+        assert!(rt.state.settings.guest_subtitles);
         assert!(rt.find("jf-add-server").is_some());
         assert!(rt.find("web-links").is_some(), "Web links panel mounted");
         tap(&mut rt, "jf-add-server");

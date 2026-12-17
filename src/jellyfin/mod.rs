@@ -7,6 +7,7 @@
 
 pub mod accounts;
 pub mod client;
+pub mod guest;
 pub mod progress;
 pub mod subtitles;
 pub mod track_prefs;
