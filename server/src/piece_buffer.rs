@@ -188,18 +188,32 @@ impl Inner {
         bps * p.d()
     }
 
-    /// Estimated byte offset of every piece (prefix sums), for distances.
-    fn offsets(&self) -> Vec<f64> {
-        let Some(list) = &self.list else {
-            return vec![0.0];
-        };
-        let mut out = Vec::with_capacity(list.pieces.len() + 1);
-        out.push(0.0);
-        for i in 0..list.pieces.len() {
-            let last = out[i];
-            out.push(last + self.est(i));
+    /// Only differences matter. Start at the earliest cached segment or
+    /// viewer and stop at the next segment beyond the latest of those.
+    /// The fill loop stops at its first missing segment, so it can never
+    /// query a distance beyond this window, even after eviction.
+    fn offsets(&self, list: &RelayPieceList, positions: &[usize]) -> Offsets {
+        let mut first = list.pieces.len();
+        let mut last = 0;
+        for &i in positions.iter().chain(self.pieces.keys()) {
+            if list.pieces[i].is_segment() {
+                first = first.min(i);
+                last = last.max(i);
+            }
         }
-        out
+        if first > last {
+            return Offsets { first, bytes: Vec::new() };
+        }
+        let mut bytes = Vec::with_capacity(last - first + 2);
+        let mut offset = 0.0;
+        for i in first..list.pieces.len() {
+            bytes.push(offset);
+            if i > last && list.pieces[i].is_segment() {
+                break;
+            }
+            offset += self.est(i);
+        }
+        Offsets { first, bytes }
     }
 
     /// Whether a viewer still waits on piece `i` for its fill decisions
@@ -212,7 +226,7 @@ impl Inner {
     /// Cached segments past the budget, farthest first (Dart `_evict`);
     /// returns the distance of the farthest segment kept (a fill farther
     /// than it would only be evicted again).
-    fn evict(&mut self, off: &[f64], positions: &[usize]) -> f64 {
+    fn evict(&mut self, off: &Offsets, positions: &[usize]) -> f64 {
         let Some(list) = self.list.clone() else {
             return f64::INFINITY;
         };
@@ -275,7 +289,7 @@ impl Inner {
     fn next_missing(&mut self) -> Option<usize> {
         let list = self.list.clone()?;
         let positions = self.active_positions();
-        let off = self.offsets();
+        let off = self.offsets(&list, &positions);
         let keep = self.evict(&off, &positions);
 
         // Blocked pieces: a viewer's missing newest segment, then every
@@ -358,16 +372,23 @@ impl Inner {
     }
 }
 
+struct Offsets {
+    first: usize,
+    bytes: Vec<f64>,
+}
+
 /// How far piece `i` sits from viewers at `positions` over the offsets
 /// `off` (Dart `_distance`); behind a viewer costs 4x (it was already
 /// watched).
-fn distance(i: usize, off: &[f64], positions: &[usize]) -> f64 {
+fn distance(i: usize, off: &Offsets, positions: &[usize]) -> f64 {
     let mut d = f64::INFINITY;
+    let i = i - off.first;
     for &pos in positions {
+        let pos = pos - off.first;
         let dist = if i >= pos {
-            off[i] - off[pos]
+            off.bytes[i] - off.bytes[pos]
         } else {
-            (off[pos] - off[i]) * 4.0
+            (off.bytes[pos] - off.bytes[i]) * 4.0
         };
         d = d.min(dist);
     }
@@ -1088,5 +1109,32 @@ impl TrackBuffer for PieceBuffer {
 
     fn feed_fail(&self, id: u64, reason: &str) {
         PieceBuffer::feed_fail(self, id, reason);
+    }
+}
+
+#[cfg(test)]
+mod offset_tests {
+    use super::*;
+    use starsync_core::relay_pieces::RelayPiece;
+
+    #[test]
+    fn distances_use_only_the_active_span_and_next_segment() {
+        let buf = PieceBuffer::new();
+        let mut inner = buf.s.inner.lock();
+        let mut pieces = vec![RelayPiece::segment(2., None, None, None, false); 16_384];
+        pieces[0] = RelayPiece::init();
+        pieces[8002] = RelayPiece::key();
+        let list = Arc::new(RelayPieceList::new(pieces));
+        inner.list = Some(list.clone());
+        inner.pieces.insert(0, Bytes::new());
+        inner.pieces.insert(8001, Bytes::new());
+        inner.sizes.insert(8000, 50);
+        inner.sizes.insert(8001, 70);
+        inner.sizes.insert(8002, 16);
+        let offsets = inner.offsets(&list, &[8000]);
+        assert_eq!(offsets.first, 8000);
+        assert_eq!(offsets.bytes, [0., 50., 120., 136.]);
+        assert_eq!(distance(8003, &offsets, &[8000]), 136.);
+        assert_eq!(distance(8000, &offsets, &[8001]), 200.);
     }
 }
