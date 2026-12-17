@@ -17,6 +17,8 @@ pub(crate) mod library;
 pub(crate) mod menu;
 pub(crate) mod mini_player;
 pub(crate) mod party;
+pub(crate) mod profile;
+pub(crate) mod profile_edit;
 pub(crate) mod queue_panel;
 pub(crate) mod session;
 pub(crate) mod shot_overlay;
@@ -245,11 +247,6 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(party::party_strip(s, &t, dark, compact, insets.leading, insets.trailing));
     }
     root = root.child(body_row);
-    // The pinned person card: anchored under the member's strip
-    // avatar wherever the strip is (Dart showPersonCard).
-    if let Some(popover) = party::person_popover(s, &t, dark) {
-        root = root.child(popover);
-    }
     // Join popover: dim barrier + card at the strip's bottom-right
     // (Dart Alignment(0.8,-0.75), black26 barrier) — runebooru's
     // proven in-window layer pattern (controls.rs:460-490 there):
@@ -450,7 +447,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )
                 .child(
                     row().w_full().h_full().justify_center().items_center().padding(16.0)
-                        .child(party::name_card(s, &t, dark)),
+                        .child(profile::name_card(s, &t, dark)),
                 ),
         );
     }
@@ -551,6 +548,26 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                     ),
                 ),
         );
+    }
+    // Person surfaces (Dart overlays above the shell and the members
+    // card): the hover-intent card, the pinned person card, the profile
+    // card, then the full-size picture view.
+    if let Some(card) = profile::hover_card(s, &t, dark) {
+        root = root.child(card);
+    }
+    if let Some(popover) = profile::person_popover(s, &t, dark) {
+        root = root.child(popover);
+    }
+    if let Some(layer) = profile::profile_card_layer(s, &t, dark, win_w, win_h) {
+        root = root.child(layer);
+    }
+    if let Some(layer) = profile::picture_view_layer(s, &t, dark, win_w, win_h) {
+        root = root.child(layer);
+    }
+    // The picture crop picker (Dart `CropPicker`): centred over a dim
+    // scrim, above cards and the name prompt.
+    if let Some(layer) = profile::picker_layer(s, &t, dark, win_w, win_h) {
+        root = root.child(layer);
     }
     if let Some(toast) = s.toasts.current() {
         if toast.kind.is_none() {

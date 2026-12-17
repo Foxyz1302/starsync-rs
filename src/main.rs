@@ -1911,6 +1911,55 @@ fn scene_person_popover(s: &mut State) {
     s.selected_member = Some("m2".to_owned());
 }
 
+/// Demo seed for `--scene profile-card`: the full profile card from the
+/// strip's own avatar in the demo room (the card's own facts, edit
+/// rows and footer links).
+fn scene_profile_card(s: &mut State) {
+    scene_online_room(s);
+    if let Some(side) = &mut s.sync {
+        if let Some(mut st) = side.coord.last_state().cloned() {
+            if let Some(me) = st.members.iter_mut().find(|m| m.id == "m1") {
+                me.name = "Rune".to_owned();
+                me.app = Some("0.1.0".to_owned());
+            }
+            let mut sink = DemoSink::default();
+            side.coord
+                .on_server_msg(&starsync_core::ServerMsg::State(st), sync::now_ms(), &mut sink);
+        }
+    }
+    s.open_profile_card();
+}
+
+/// Demo seed for `--scene profile-color`: the profile card with the
+/// custom colour picker open.
+fn scene_profile_color(s: &mut State) {
+    scene_profile_card(s);
+    s.toggle_party_color_custom();
+}
+
+/// Demo seed for `--scene profile-picker`: the profile card with the
+/// crop picker open.
+fn scene_profile_picker(s: &mut State) {
+    scene_profile_card(s);
+    s.open_picture_picker();
+}
+
+/// Demo seed for `--scene profile-picker-loaded`: the picker with a
+/// picture loaded (editor, previews, zoom slider).
+fn scene_profile_picker_loaded(s: &mut State) {
+    scene_profile_card(s);
+    s.open_picture_picker();
+    s.picker_load_bytes(demo_art_png());
+}
+
+/// Demo seed for `--scene profile-name-card`: the first-join name card
+/// (Dart `askYourName` / `NameCard`).
+fn scene_profile_name_card(s: &mut State) {
+    scene_online_room(s);
+    s.name_prompt_open = true;
+    s.name_prompt_text = rune::TextEdit::new("Rune");
+}
+
 fn scene_offer(s: &mut State) {
     s.offer_invite(starsync_core::InviteLink {
         host: "example.org".to_owned(),
@@ -2008,6 +2057,11 @@ fn main() {
             ("shot-overlay", scene_shot_overlay),
             ("mini-player", scene_mini_player),
             ("person-popover", scene_person_popover),
+            ("profile-card", scene_profile_card),
+            ("profile-color", scene_profile_color),
+            ("profile-picker", scene_profile_picker),
+            ("profile-picker-loaded", scene_profile_picker_loaded),
+            ("profile-name-card", scene_profile_name_card),
             ("chat-activity", scene_chat_activity),
             ("library-browse", scene_library_browse),
             ("schedule-demo", schedule::demo),
@@ -5755,6 +5809,479 @@ mod tests {
         assert!(rt.state.avatar_failed_at.contains_key("hash2"), "failure remembered for the 10 s retry");
     }
 
+    fn profile_test_runtime(mut state: State) -> Runtime<State> {
+        state.party_name = rune::TextEdit::new(&state.settings.name.clone());
+        let mut rt = Runtime::new(
+            state,
+            view::view,
+            (1280.0, 720.0),
+            Env { system_dark: true, scale: 2.0 },
+        );
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn sample_png() -> Vec<u8> {
+        use image::ImageEncoder;
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 30, 90, 255]));
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(img.as_raw(), 8, 8, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        png
+    }
+
+    #[test]
+    fn profile_card_opens_edits_and_footer_links() {
+        let mut state = State::default();
+        state.settings.name = "Bob".to_owned();
+        state.settings.profile_color = "#009688".to_owned();
+        let mut rt = profile_test_runtime(state);
+        tap(&mut rt, "strip-profile");
+        frames(&mut rt, 2);
+        assert!(rt.state.profile_card_open, "strip avatar opens the profile card");
+        assert!(rt.find("person-card").is_some());
+        assert!(rt.find("profile-name").is_some(), "name edits in place");
+        assert!(rt.find("profile-picture").is_some(), "picture edits in place");
+        assert!(rt.find("profile-picture-add").is_some(), "no picture: add badge");
+        assert!(rt.find("profile-color-0").is_some(), "swatches");
+        assert!(rt.find("color-custom").is_some());
+        assert!(rt.find("profile-link-library").is_some());
+        assert!(rt.find("profile-link-settings").is_some());
+        assert!(rt.find("profile-link-updates").is_some());
+        assert!(rt.find("profile-link-help").is_some());
+        assert!(rt.find("person-action-out").is_none(), "alone: no member actions");
+        assert!(rt.find("person-everyone").is_none(), "alone: no members link");
+
+        // Each footer link closes the card and opens its Settings page.
+        tap(&mut rt, "profile-link-help");
+        frames(&mut rt, 2);
+        assert!(!rt.state.profile_card_open, "footer link closes the card");
+        assert_eq!(rt.state.tab, state::ShellTab::Settings);
+        assert_eq!(rt.state.settings_section, state::SettingsSection::Help);
+        assert!(rt.find("settings-help-page").is_some());
+
+        tap(&mut rt, "strip-profile");
+        frames(&mut rt, 2);
+        tap(&mut rt, "profile-link-settings");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.settings_section, state::SettingsSection::Party);
+        assert!(rt.find("party-you").is_some());
+        assert!(rt.find("party-name").is_some());
+
+        tap(&mut rt, "strip-profile");
+        frames(&mut rt, 2);
+        tap(&mut rt, "profile-link-library");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.settings_section, state::SettingsSection::Library);
+        assert!(rt.find("settings-library-page").is_some());
+
+        tap(&mut rt, "strip-profile");
+        frames(&mut rt, 2);
+        tap(&mut rt, "profile-link-updates");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.settings_section, state::SettingsSection::Updates);
+        assert!(rt.find("updates-panel").is_some());
+
+        // Esc closes; a click outside closes too.
+        tap(&mut rt, "strip-profile");
+        frames(&mut rt, 2);
+        assert!(rt.find("person-card").is_some());
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        frames(&mut rt, 2);
+        assert!(!rt.state.profile_card_open, "Esc closes the profile card");
+        tap(&mut rt, "strip-profile");
+        frames(&mut rt, 2);
+        rt.pointer_down(1200.0, 650.0);
+        rt.pointer_up(1200.0, 650.0);
+        frames(&mut rt, 2);
+        assert!(!rt.state.profile_card_open, "click away closes the profile card");
+
+        // Online own card: member facts, actions, and the members link.
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.update(|s, _tx| {
+            s.settings.name = "Rune".to_owned();
+            s.party_name = rune::TextEdit::new("Rune");
+        });
+        tap(&mut rt, "strip-profile");
+        frames(&mut rt, 2);
+        assert!(rt.find("person-action-out").is_some(), "online own card offers Out");
+        assert!(rt.find("person-action-nudge").is_none(), "never nudge yourself");
+        assert!(rt.find("person-everyone").is_some(), "link back to the members card");
+        assert!(rt.find("person-card-hover").is_none());
+        tap(&mut rt, "person-everyone");
+        frames(&mut rt, 2);
+        assert!(!rt.state.profile_card_open);
+        assert!(!rt.state.selected_member.as_deref().is_some());
+        assert!(rt.find("members-card").is_some(), "Everyone opens the members card");
+    }
+
+    #[test]
+    fn profile_card_name_edits_in_place_and_restores_when_emptied() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.update(|s, _tx| {
+            s.settings.name = "Alex".to_owned();
+            s.party_name = rune::TextEdit::new("Alex");
+        });
+        rt.state.open_profile_card();
+        frames(&mut rt, 2);
+        rt.update(|_s, tx| tx.focus("profile-name", false));
+        frames(&mut rt, 2);
+        assert_eq!(rt.presented_focus_key(), Some("profile-name"));
+        rt.key(rune::KeyEvent::from(rune::Key::Text("x".to_owned())));
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.settings.name, "Alexx", "typing updates the profile live");
+        rec.clear_sent();
+        let later = state::wall_secs() + 1.0;
+        rt.update(|s, _tx| {
+            s.poll_profile_pushes_at(later);
+        });
+        frames(&mut rt, 2);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                starsync_core::ClientMsg::Profile(p) if p.name.as_deref() == Some("Alexx")
+            )),
+            "settled name pushes: {:?}",
+            rec.sent()
+        );
+        // Esc while typing closes the pinned card (Dart ProfileName).
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        frames(&mut rt, 2);
+        assert!(!rt.state.profile_card_open, "Esc closes the profile card even in the field");
+        // Empty when left restores the stored name.
+        rt.update(|s, _tx| {
+            s.open_profile_card();
+            s.on_profile_name_focus("profile-name", true);
+            s.party_name = rune::TextEdit::new("   ");
+            s.on_profile_name_focus("profile-name", false);
+        });
+        assert_eq!(rt.state.party_name.text, "Alexx", "emptied field shows the stored name on blur");
+    }
+
+    #[test]
+    fn profile_card_colour_picker_swatches_hex_and_drag() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        tap(&mut rt, "strip-profile");
+        frames(&mut rt, 2);
+        tap(&mut rt, "color-custom");
+        frames(&mut rt, 2);
+        assert!(rt.state.party_color_custom_open);
+        assert!(rt.find("color-picker").is_some(), "opens in place");
+        assert!(rt.find("color-area").is_some());
+        assert!(rt.find("color-value").is_some());
+        assert!(rt.find("color-hex").is_some());
+        assert_eq!(rt.state.party_hex.text, "673ab7", "starts at the current colour");
+        // A swatch applies at once and moves the picker along.
+        tap(&mut rt, "profile-color-2");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.settings.profile_color, "#009688");
+        assert_eq!(rt.state.party_hex.text, "009688");
+        // A typed hex code round-trips through the real field lens:
+        // clear the 6 hex digits, then type 7e57c2; live on valid parses.
+        rt.update(|_s, tx| tx.focus("color-hex", false));
+        frames(&mut rt, 2);
+        assert_eq!(rt.presented_focus_key(), Some("color-hex"));
+        for _ in 0..6 {
+            rt.key(rune::KeyEvent::from(rune::Key::Backspace));
+        }
+        for ch in "7e57c2".chars() {
+            rt.key(rune::KeyEvent::from(rune::Key::Text(ch.to_string())));
+        }
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.party_hex.text, "7e57c2");
+        assert_eq!(rt.state.settings.profile_color, "#7e57c2");
+        assert!(rt.find("color-own").is_some(), "custom colour shows as your own");
+        assert_eq!(rt.state.profile_color_hsv().0.round() as i32, 262, "purple hue");
+        // Dragging the area changes hue/saturation (40% along = green hue).
+        let ([ax, ay, aw, ah], _) = rt.presented("color-area").expect("area presented");
+        rt.pointer_down(ax + aw * 0.4, ay + 2.0);
+        rt.pointer_move(ax + aw * 0.4, ay + 2.0);
+        rt.pointer_up(ax + aw * 0.4, ay + 2.0);
+        frames(&mut rt, 2);
+        let (h, s, _v) = rt.state.profile_color_hsv();
+        assert!((h - 144.0).abs() < 4.0, "hue near green: {h}");
+        assert!(s > 0.9, "near full saturation: {s}");
+        // Dragging the brightness bar changes value with the hue kept.
+        let ([bx, by, bw, bh], _) = rt.presented("color-value").expect("value bar presented");
+        rt.pointer_down(bx + bw * 0.3, by + bh * 0.5);
+        rt.pointer_move(bx + bw * 0.3, by + bh * 0.5);
+        rt.pointer_up(bx + bw * 0.3, by + bh * 0.5);
+        frames(&mut rt, 2);
+        let (h2, _, v2) = rt.state.profile_color_hsv();
+        assert!((v2 - 0.3).abs() < 0.06, "brightness 0.3: {v2}");
+        assert!((h2 - h).abs() < 2.0, "hue stays across brightness drag");
+        // Settled colour pushes once as #rrggbb.
+        rec.clear_sent();
+        let wire = rt.state.settings.profile_color.clone();
+        let later = state::wall_secs() + 1.0;
+        rt.update(|s, _tx| {
+            s.poll_profile_pushes_at(later);
+        });
+        frames(&mut rt, 2);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                starsync_core::ClientMsg::Profile(p) if p.color.as_deref() == Some(wire.as_str())
+            )),
+            "colour intent pushed: {:?}",
+            rec.sent()
+        );
+        // Closing the picker hides it; blur resets a rejected hex draft.
+        tap(&mut rt, "color-custom");
+        frames(&mut rt, 2);
+        assert!(rt.find("color-picker").is_none());
+        rt.update(|s, _tx| {
+            s.on_profile_hex_focus(true);
+            s.party_hex = rune::TextEdit::new("bad");
+            s.on_profile_hex_focus(false);
+        });
+        assert_eq!(rt.state.party_hex.text, wire.trim_start_matches('#'));
+    }
+
+    #[test]
+    fn profile_card_picture_picker_paste_use_and_remove() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        tap(&mut rt, "strip-profile");
+        frames(&mut rt, 2);
+        tap(&mut rt, "profile-picture");
+        frames(&mut rt, 2);
+        assert!(rt.state.picker_open, "the app's picker opens at once");
+        assert!(rt.find("picture-picker").is_some());
+        assert!(rt.find("picture-drop").is_some());
+        assert!(rt.find("picture-paste").is_some());
+        assert!(rt.find("picture-browse").is_some());
+        assert!(rt.find("picture-cancel").is_some());
+        assert!(rt.find("picture-use").is_some());
+        // Clipboard without a picture says so.
+        tap(&mut rt, "picture-paste");
+        frames(&mut rt, 2);
+        answer_clipboard(&mut rt, rune::ClipboardContent::new(""));
+        frames(&mut rt, 2);
+        assert!(rt.find("picture-error").is_some());
+        assert!(rt.state.picker_preview.is_none());
+        // Clipboard with a picture loads the editor with previews.
+        let png = sample_png();
+        tap(&mut rt, "picture-paste");
+        frames(&mut rt, 2);
+        let image = rune::ClipboardImage::from_png(png.clone()).unwrap();
+        answer_clipboard(&mut rt, rune::ClipboardContent::new("").with_image(image));
+        frames(&mut rt, 3);
+        assert!(rt.state.picker_preview.is_some(), "preview texture built");
+        assert!(rt.find("picture-editor").is_some(), "editor replaces the drop square");
+        assert!(rt.find("picture-drop").is_none());
+        assert!(rt.find("picture-zoom").is_some(), "zoom slider shows");
+        assert!(rt.find("picture-error").is_none());
+        // Scroll zooms; drag pans; Use this applies the 256 px crop and closes.
+        let (ix, iy) = rt.find("picture-editor").unwrap();
+        rt.wheel_event(rune::WheelEvent::new(0.0, 100.0).at(ix, iy));
+        rt.frame(0.0);
+        assert!(rt.state.picker_zoom > 1.0, "wheel up zooms in");
+        rt.pointer_down(ix, iy);
+        rt.pointer_move(ix + 30.0, iy - 20.0);
+        rt.pointer_up(ix + 30.0, iy - 20.0);
+        frames(&mut rt, 2);
+        assert!(rt.state.picker_pan.0 > 0.0 && rt.state.picker_pan.1 < 0.0, "drag pans: {:?}", rt.state.picker_pan);
+        tap(&mut rt, "picture-use");
+        frames(&mut rt, 4);
+        assert!(!rt.state.picker_open, "Use this closes the picker");
+        assert!(!rt.state.settings.avatar_png_b64.is_empty(), "avatar stored");
+        assert!(rt.find("profile-remove-picture").is_some(), "picture row appears");
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                starsync_core::ClientMsg::Profile(p) if p.avatar.as_deref().is_some_and(|a| !a.is_empty())
+            )),
+            "avatar pushed: {:?}",
+            rec.sent()
+        );
+        // Remove picture clears it and brings the camera badge back.
+        tap(&mut rt, "profile-remove-picture");
+        frames(&mut rt, 3);
+        assert!(rt.state.settings.avatar_png_b64.is_empty());
+        assert!(rt.find("profile-remove-picture").is_none());
+        assert!(rt.find("profile-picture-add").is_some());
+        // Cancel and Esc close the picker without changing the picture.
+        tap(&mut rt, "profile-picture");
+        frames(&mut rt, 2);
+        tap(&mut rt, "picture-cancel");
+        frames(&mut rt, 2);
+        assert!(!rt.state.picker_open);
+        tap(&mut rt, "profile-picture");
+        frames(&mut rt, 2);
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        frames(&mut rt, 2);
+        assert!(!rt.state.picker_open, "Esc closes the picker");
+        // Browse opens the chooser only when clicked, and loads the file.
+        tap(&mut rt, "profile-picture");
+        frames(&mut rt, 2);
+        tap(&mut rt, "picture-browse");
+        let (_, options) = rt.file_dialog().expect("Browse asked for a dialog");
+        assert_eq!(options.title, "Pick a picture");
+        let dir = std::env::temp_dir().join("starsync-profile-picker-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("me.png");
+        std::fs::write(&file, &png).unwrap();
+        rt.resolve_file_dialog(Some(file.clone())).unwrap();
+        frames(&mut rt, 4);
+        assert!(rt.find("picture-editor").is_some(), "picked file loads into the editor");
+        // Drop behaviour (Dart `_drop`): a picture path loads, anything
+        // else says what it takes.
+        rt.update(|s, _tx| s.picker_load_bytes(Vec::new()));
+        assert_eq!(s_picker_error(&mut rt), "Couldn't read that picture");
+        rt.update(|s, _tx| {
+            s.picker_drop_paths(&[file.clone()]);
+        });
+        frames(&mut rt, 3);
+        assert!(rt.find("picture-editor").is_some(), "dropped picture loads");
+        rt.update(|s, _tx| {
+            s.picker_drop_paths(&[std::path::PathBuf::from("/tmp/notes.txt")]);
+        });
+        frames(&mut rt, 2);
+        assert_eq!(
+            s_picker_error(&mut rt),
+            "That is not a picture (PNG, JPG, WebP, GIF or BMP)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn s_picker_error(rt: &mut Runtime<State>) -> String {
+        rt.state.picker_error.clone().unwrap_or_default()
+    }
+
+    #[test]
+    fn person_hover_card_shows_on_rest_keeps_and_hides() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        frames(&mut rt, 3);
+        let (x, y) = rt.find("member-m2").expect("Bob's strip avatar");
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.hover_card.is_some(), "hover tracked");
+        frames(&mut rt, 10);
+        assert!(
+            rt.find("person-card-hover").is_none(),
+            "not shown on a passing mouse (before 450 ms)"
+        );
+        frames(&mut rt, 25);
+        assert!(rt.find("person-card-hover").is_some(), "resting shows the card");
+        assert!(rt.find("person-card").is_some(), "the card itself");
+        assert!(rt.find("person-action-dontWaitFor").is_some(), "Bob BRB actions");
+        // Into the card keeps it.
+        let (cx, cy) = rt.find("person-card-hover").expect("hover card");
+        rt.pointer_move(cx, cy);
+        frames(&mut rt, 30);
+        assert!(rt.find("person-card-hover").is_some(), "moving into the card keeps it");
+        // Leaving both hides it after 220 ms.
+        rt.pointer_move(5.0, 500.0);
+        frames(&mut rt, 4);
+        assert!(rt.find("person-card-hover").is_some(), "still there in the grace");
+        frames(&mut rt, 20);
+        assert!(rt.find("person-card-hover").is_none(), "hidden after the grace");
+        // A click pins the person card (Esc closes).
+        let (x, y) = rt.find("member-m2").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        frames(&mut rt, 40);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        frames(&mut rt, 4);
+        assert!(rt.state.selected_member.as_deref() == Some("m2"));
+        assert!(rt.find("person-card-hover").is_none(), "pin closes the hover card");
+        rt.pointer_move(5.0, 500.0);
+        frames(&mut rt, 30);
+        assert!(rt.find("person-card").is_some(), "pinned stays");
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        frames(&mut rt, 2);
+        assert!(rt.find("person-card").is_none(), "Esc closes the pinned card");
+        // The members card's rows hover too (everyone link off), and the
+        // hover card layers above the members card; clicking pins above.
+        rt.update(|s, _tx| {
+            s.members_open = true;
+        });
+        frames(&mut rt, 2);
+        assert!(rt.find("members-card").is_some());
+        let (nx, ny) = rt.find("member-tile-name-m2").expect("Bob's row name");
+        rt.pointer_move(nx, ny);
+        rt.frame(0.0);
+        frames(&mut rt, 40);
+        assert!(rt.find("person-card-hover").is_some(), "row hover card shows");
+        assert!(rt.find("person-everyone").is_none(), "no link back to the members card");
+        rt.pointer_move(nx, ny);
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        frames(&mut rt, 4);
+        assert_eq!(rt.state.selected_member.as_deref(), Some("m2"));
+        assert!(rt.find("person-card").is_some(), "pinned card above the members card");
+        assert!(rt.find("person-everyone").is_none(), "pinned from the members card: no link back");
+    }
+
+    #[test]
+    fn person_card_facts_passing_picture_view_and_members() {
+        let mut state = State::default();
+        scene_online_room(&mut state);
+        state.member_avatars.insert(
+            "h1".to_owned(),
+            state
+                .image_cache
+                .as_ref()
+                .unwrap()
+                .rgba(4, 4, std::sync::Arc::<[u8]>::from(vec![200u8; 4 * 4 * 4])),
+        );
+        if let Some(side) = &mut state.sync {
+            if let Some(mut st) = side.coord.last_state().cloned() {
+                st.members[1].app = Some("0.1.0".to_owned());
+                st.members[1].avatar_hash = Some("h1".to_owned());
+                let mut sink = DemoSink::default();
+                side.coord
+                    .on_server_msg(&starsync_core::ServerMsg::State(st), sync::now_ms(), &mut sink);
+            }
+        }
+        let mut rt = profile_test_runtime(state);
+        frames(&mut rt, 2);
+        our_tap(&mut rt, "member-m2");
+        frames(&mut rt, 2);
+        assert!(rt.find("person-card").is_some());
+        assert!(rt.find("person-passing").is_some(), "Bob passes the video on");
+        assert!(rt.find("person-route").is_none(), "the passing fact replaces the route");
+        assert!(rt.find("person-app").is_some(), "Starsync version fact");
+        assert!(rt.find("person-host-pill").is_some() || rt.find("person-passing").is_some());
+        // Picture opens full size; Esc closes the view, not the card.
+        assert!(rt.find("person-picture").is_some(), "picture is clickable");
+        our_tap(&mut rt, "person-picture");
+        frames(&mut rt, 2);
+        assert!(rt.find("person-picture-view").is_some(), "full-size picture view");
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        frames(&mut rt, 2);
+        assert!(rt.find("person-picture-view").is_none(), "Esc closes the picture view");
+        assert!(rt.find("person-card").is_some(), "card stays underneath");
+        // Everyone in the server closes the card and opens the members card.
+        our_tap(&mut rt, "person-everyone");
+        frames(&mut rt, 2);
+        assert!(rt.find("person-card").is_none());
+        assert!(rt.find("members-card").is_some());
+        assert!(rt.state.members_open);
+        // Self card online: route fact + everyone, and the profile card matches.
+        rt.update(|s, _tx| {
+            s.members_open = false;
+            s.open_profile_card();
+        });
+        frames(&mut rt, 2);
+        assert!(rt.find("person-route").is_some(), "own delivery fact");
+        assert!(rt.find("person-action-out").is_some());
+        assert!(rt.find("person-everyone").is_some());
+    }
+
+    fn our_tap(rt: &mut Runtime<State>, key: &str) {
+        tap(rt, key);
+    }
+
     fn jf_auth_done() -> crate::jellyfin::client::AuthDone {
         use starsync_core::{AuthResult, JellyfinUser, ServerInfo};
         crate::jellyfin::client::AuthDone {
@@ -8604,10 +9131,15 @@ mod tests {
             std::fs::write(&pic, png).unwrap();
             tap(&mut rt, "tab-settings");
             tap(&mut rt, "settings-party");
-            tap(&mut rt, "profile-change-picture");
-            let (_, options) = rt.file_dialog().expect("avatar press asked for a dialog");
+            tap(&mut rt, "profile-picture");
+            assert!(rt.find("picture-picker").is_some(), "the app's crop picker opens at once");
+            tap(&mut rt, "picture-browse");
+            let (_, options) = rt.file_dialog().expect("Browse asked for a dialog");
             assert_eq!(options.title, "Pick a picture");
             rt.resolve_file_dialog(Some(pic)).unwrap();
+            frames(&mut rt, 4);
+            assert!(rt.find("picture-editor").is_some(), "picked picture loads into the crop editor");
+            tap(&mut rt, "picture-use");
             frames(&mut rt, 4);
             assert!(!rt.state.settings.avatar_png_b64.is_empty(), "avatar stored from the picked file");
             assert!(rt.find("profile-remove-picture").is_some(), "picture row now offers Remove");
