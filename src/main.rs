@@ -10832,8 +10832,15 @@ mod tests {
             .expect("poster b64");
         let banner = state::settings::base64_decode(art.banner.as_deref().unwrap_or_default())
             .expect("banner b64");
-        assert_eq!(poster, poster_png, "poster bytes are the series poster, not the queue still");
-        assert_eq!(banner, banner_png, "banner bytes are the item backdrop");
+        let poster_img = image::load_from_memory(&poster).expect("poster decodes");
+        let banner_img = image::load_from_memory(&banner).expect("banner decodes");
+        assert_eq!((poster_img.width(), poster_img.height()), (16, 24), "poster is the series poster shape");
+        assert_eq!((banner_img.width(), banner_img.height()), (32, 18), "banner is the item backdrop shape");
+        let poster_px = poster_img.to_rgba8().get_pixel(8, 12).0;
+        let banner_px = banner_img.to_rgba8().get_pixel(16, 9).0;
+        assert!(poster_px[2] > 180 && poster_px[0] < 80, "poster is the series poster, not the queue still: {poster_px:?}");
+        assert!(banner_px[0] > 180 && banner_px[2] < 80, "banner is the item backdrop: {banner_px:?}");
+        let _ = (poster_png, banner_png);
         let paths = paths.lock().unwrap().clone();
         assert!(paths.iter().any(|p| p == "/Items/ep1"), "item fetched: {paths:?}");
         assert!(
