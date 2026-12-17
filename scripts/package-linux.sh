@@ -33,10 +33,10 @@ fi
 
 # Mirror scripts/cargo.sh's target-dir default (shared on-disk dir).
 TARGET_DIR="${CARGO_TARGET_DIR:-/home/foxyz/Projects/Apps/starsync/target}"
-if [[ ! -x "$TARGET_DIR/release/$NAME" && -x "$ROOT/target/release/$NAME" ]]; then
+if [[ ! -x "$TARGET_DIR/release/starsync-rs" && -x "$ROOT/target/release/starsync-rs" ]]; then
   TARGET_DIR="$ROOT/target"
 fi
-BIN="$TARGET_DIR/release/$NAME"
+BIN="$TARGET_DIR/release/starsync-rs"
 [[ -x "$BIN" ]] || { echo "error: release binary missing (build first): $BIN" >&2; exit 1; }
 
 FOLDER="$NAME-$VERSION-linux-$ARCH"
@@ -47,8 +47,8 @@ TARBALL="$DIST/$FOLDER.tar.gz"
 rm -rf "$STAGE_ROOT"
 mkdir -p "$STAGE/share/applications" "$STAGE/share/doc/$NAME" "$DIST"
 
-install -m 755 "$BIN" "$STAGE/$NAME"
-install -m 644 "$ROOT/packaging/linux/starsync.desktop" "$STAGE/share/applications/starsync.desktop"
+install -m 755 "$BIN" "$STAGE/starsync-rs"
+install -m 644 "$ROOT/packaging/linux/starsync.desktop" "$STAGE/share/applications/starsync-rs.desktop"
 cp -r "$ROOT/packaging/linux/icons" "$STAGE/share/icons"
 install -m 644 "$ROOT/packaging/linux/README.packaging.txt" "$STAGE/share/doc/$NAME/README.packaging.txt"
 if [[ -f "$ROOT/LICENSE" ]]; then

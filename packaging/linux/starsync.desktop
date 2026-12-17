@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=Starsync
+Name=Starsync RS
 Comment=Watch videos together, in sync
-Exec=starsync %u
-Icon=starsync
-StartupWMClass=starsync
+Exec=starsync-rs %u
+Icon=starsync-rs
+StartupWMClass=starsync-rs
 StartupNotify=true
 MimeType=x-scheme-handler/starsync;
 Categories=AudioVideo;Video;Player;Network;

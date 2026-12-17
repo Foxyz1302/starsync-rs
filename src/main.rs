@@ -1806,7 +1806,7 @@ fn main() {
             ("chat-activity", scene_chat_activity),
             ("library-browse", scene_library_browse),
         ],
-        ..AppSpec::new("Starsync", (1280.0, 720.0), State::default, view::view)
+        ..AppSpec::new("Starsync RS", (1280.0, 720.0), State::default, view::view)
     })
     .titlebar(rune::Titlebar::new(60.0).own_frame(true))
     .on_visibility(|s: &mut State, visible: bool, tx: &mut Tx| {

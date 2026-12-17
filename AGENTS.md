@@ -1,7 +1,11 @@
 # Starsync (Rune port) — project facts
 
-Tentative name/directory: this is the Rune port of the owner's released
-Flutter app Starsync; the owner may rename it. Don't treat the name as
+Tentative name/directory: temporary display/binary name is
+**Starsync RS** (`starsync-rs`, owner 2026-12-17) to avoid confusion
+with the released Flutter app while both are installed side by
+side. The final name will be something else entirely (owner's
+call); data directories stay `starsync/` and the crate/package name
+stays `starsync` for continuity. Don't treat any of these names as
 settled branding.
 
 ## What this is

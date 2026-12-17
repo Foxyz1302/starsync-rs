@@ -22,6 +22,13 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
+# Temporary binary name (owner, 2026-12-17): avoids confusion with the
+# released Flutter app while both are installed side by side. Final
+# name TBD by owner; data dirs stay `starsync/` for continuity.
+[[bin]]
+name = "starsync-rs"
+path = "src/main.rs"
+
 [dependencies]
 rune.workspace = true
 rune-notify.workspace = true

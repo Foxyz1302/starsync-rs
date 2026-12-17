@@ -86,12 +86,12 @@ export MPV_LIBRARY_DIR="${MPV_LIBRARY_DIR:-$(dirname "$MPV_DLL_PATH")}"
 
 # --- exe ---
 TARGET_DIR="${CARGO_TARGET_DIR:-/home/foxyz/Projects/Apps/starsync/target}"
-EXE="$TARGET_DIR/$TARGET/release/$NAME.exe"
+EXE="$TARGET_DIR/$TARGET/release/starsync-rs.exe"
 if [[ "$STAGE_ONLY" != "1" && "$SKIP_BUILD" != "1" ]]; then
   "$ROOT/scripts/cargo.sh" build --release --target "$TARGET" -p "$NAME"
 fi
-if [[ ! -f "$EXE" && -f "$ROOT/target/$TARGET/release/$NAME.exe" ]]; then
-  EXE="$ROOT/target/$TARGET/release/$NAME.exe"
+if [[ ! -f "$EXE" && -f "$ROOT/target/$TARGET/release/starsync-rs.exe" ]]; then
+  EXE="$ROOT/target/$TARGET/release/starsync-rs.exe"
 fi
 [[ -f "$EXE" ]] || { echo "error: release exe missing (build first): $EXE" >&2; exit 1; }
 
@@ -102,7 +102,7 @@ STAGE="$STAGE_ROOT/$FOLDER"
 rm -rf "$STAGE_ROOT"
 mkdir -p "$STAGE" "$DIST"
 
-install -m 755 "$EXE" "$STAGE/$NAME.exe"
+install -m 755 "$EXE" "$STAGE/starsync-rs.exe"
 install -m 644 "$MPV_DLL_PATH" "$STAGE/libmpv-2.dll"
 install -m 644 "$ROOT/packaging/windows/README.packaging.txt" "$STAGE/README.packaging.txt"
 if [[ -n "${MPV_LICENSE_PATH:-}" ]]; then
