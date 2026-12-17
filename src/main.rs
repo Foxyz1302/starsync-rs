@@ -10065,6 +10065,204 @@ mod tests {
         );
     }
 
+    #[test]
+    fn jellyfin_episode_cover_without_art_shows_placeholder() {
+        use starsync_core::{JellyfinRef, ServerMsg};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().expect("state");
+        st.event_id += 2;
+        st.media_id = 2;
+        st.position = 0.0;
+        st.transport = "held".to_owned();
+        st.queue.clear();
+        st.media = Some(starsync_core::Media {
+            name: "Show - S01E01".to_owned(),
+            jellyfin: Some(JellyfinRef {
+                server_id: "srv1".to_owned(),
+                item_id: "ep1".to_owned(),
+                title: "Show - S01E01".to_owned(),
+                subtitle: Some("Show · S01E01".to_owned()),
+                ..JellyfinRef::default()
+            }),
+            swap_by: Some("m2".to_owned()),
+            ..starsync_core::Media::default()
+        });
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(st)));
+        frames(&mut rt, 4);
+        assert!(rt.find("now-playing-cover-placeholder").is_some(), "top bar cover placeholder");
+        assert!(rt.find("now-playing-cover-img").is_none(), "no fallback screenshot in cover shape");
+        assert!(rt.find("start-card-cover-placeholder").is_some(), "start card cover placeholder");
+    }
+
+    #[test]
+    fn jellyfin_queue_swap_sends_series_poster_art() {
+        use std::collections::BTreeMap;
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use starsync_core::{ClientMsg, JellyfinRef, QueueHow, QueueItem, ServerMsg};
+        let poster_png = solid_png(16, 24, [10, 120, 220, 255]);
+        let banner_png = solid_png(32, 18, [220, 120, 10, 255]);
+        let still_png = solid_png(16, 9, [255, 0, 0, 255]);
+        let paths: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let paths_srv = Arc::clone(&paths);
+        let stop_srv = Arc::clone(&stop);
+        let poster_srv = poster_png.clone();
+        let banner_srv = banner_png.clone();
+        let still_srv = still_png.clone();
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        let _ = reader.read_line(&mut line);
+                        loop {
+                            let mut h = String::new();
+                            if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                                break;
+                            }
+                        }
+                        let target = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                        let path = target.split('?').next().unwrap_or("").to_owned();
+                        paths_srv.lock().unwrap().push(path.clone());
+                        let (ctype, body): (&str, Vec<u8>) = match path.as_str() {
+                            "/Items/ep1" => (
+                                "application/json",
+                                r#"{"Id":"ep1","Name":"Ep 1","Type":"Episode","SeriesId":"show1","SeriesName":"Show","SeriesPrimaryImageTag":"seriesTag","ImageTags":{"Primary":"stillTag"},"BackdropImageTags":["backdropTag"],"IndexNumber":1,"ParentIndexNumber":1}"#.as_bytes().to_vec(),
+                            ),
+                            "/Items/show1/Images/Primary" => ("image/png", poster_srv.clone()),
+                            "/Items/ep1/Images/Backdrop/0" => ("image/png", banner_srv.clone()),
+                            "/Items/ep1/Images/Primary" => ("image/png", still_srv.clone()),
+                            _ => ("application/json", b"{}".to_vec()),
+                        };
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(2)),
+                    Err(_) => break,
+                }
+            }
+        });
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        let service = jellyfin::JellyfinService::new(waker);
+        let base_url = format!("http://{addr}");
+        rt.update(|s, _tx| {
+            s.art_fetcher = Some(state::avatars::AvatarFetcher::start(std::sync::Arc::new(|| {})));
+            s.jellyfin_service = Some(service.clone());
+            if let Some(store) = &s.jellyfin_accounts {
+                store.lock().unwrap().upsert(jellyfin::JellyfinAccount {
+                    server_id: "srv1".to_owned(),
+                    server_name: "Home Jelly".to_owned(),
+                    server_version: "10.11.0".to_owned(),
+                    urls: vec![base_url.clone()],
+                    user_id: "u1".to_owned(),
+                    user_name: "me".to_owned(),
+                    user_image_tag: None,
+                    token: "T".to_owned(),
+                    expired: false,
+                });
+            }
+            s.art_bytes.insert("stillhash".to_owned(), still_png.clone());
+        });
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().expect("state");
+        st.event_id += 1;
+        for m in &mut st.members {
+            if m.id == "m1" {
+                m.jf = Some(BTreeMap::from([("srv1".to_owned(), true)]));
+            }
+        }
+        let ref_ = JellyfinRef {
+            server_id: "srv1".to_owned(),
+            item_id: "ep1".to_owned(),
+            title: "Ep 1".to_owned(),
+            subtitle: Some("Show - S01E01".to_owned()),
+            ..JellyfinRef::default()
+        };
+        let mut qitem = QueueItem::default();
+        qitem.id = "qjf".to_owned();
+        qitem.how = QueueHow::Jellyfin;
+        qitem.title = "Ep 1".to_owned();
+        qitem.by = "m1".to_owned();
+        qitem.by_name = "Me".to_owned();
+        qitem.thumb = "stillhash".to_owned();
+        qitem.media.name = "Ep 1".to_owned();
+        qitem.media.jellyfin = Some(ref_.clone());
+        st.queue = vec![qitem];
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(st.clone())));
+        frames(&mut rt, 4);
+        rec.clear_sent();
+        rt.update(|s, _tx| s.play_queue_item("qjf"));
+        frames(&mut rt, 3);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Swap(s) if s.queue_id.as_deref() == Some("qjf"))),
+            "jellyfin queue item swap sent: {:?}",
+            rec.sent()
+        );
+        assert!(rt.state.pending_art.is_none(), "no queue-thumb Given art for a Jellyfin item");
+        assert!(
+            !rec.sent().iter().any(|m| matches!(m, ClientMsg::Art(_))),
+            "no Art before our swap lands"
+        );
+        let mut landed = st.clone();
+        landed.event_id += 1;
+        landed.media_id = 2;
+        landed.queue.clear();
+        landed.media = Some(starsync_core::Media {
+            name: "Ep 1".to_owned(),
+            jellyfin: Some(ref_.clone()),
+            swap_by: Some("m1".to_owned()),
+            ..starsync_core::Media::default()
+        });
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(landed)));
+        let mut art = None;
+        for _ in 0..300 {
+            frames(&mut rt, 2);
+            if let Some(msg) = rec.sent().into_iter().find_map(|m| match m {
+                ClientMsg::Art(a) => Some(a),
+                _ => None,
+            }) {
+                art = Some(msg);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let art = art.expect("jellyfin art sent after our queue swap landed");
+        assert_eq!(art.media_id, 2);
+        let poster = state::settings::base64_decode(art.poster.as_deref().unwrap_or_default())
+            .expect("poster b64");
+        let banner = state::settings::base64_decode(art.banner.as_deref().unwrap_or_default())
+            .expect("banner b64");
+        assert_eq!(poster, poster_png, "poster bytes are the series poster, not the queue still");
+        assert_eq!(banner, banner_png, "banner bytes are the item backdrop");
+        let paths = paths.lock().unwrap().clone();
+        assert!(paths.iter().any(|p| p == "/Items/ep1"), "item fetched: {paths:?}");
+        assert!(
+            paths.iter().any(|p| p == "/Items/show1/Images/Primary"),
+            "series poster requested: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p == "/Items/ep1/Images/Primary"),
+            "episode own still never requested for the cover: {paths:?}"
+        );
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+    }
+
     /// Mini placement matrix vs Dart `_playerLayer`/`_cornerPos`
     /// (app_shell.dart): the mini snaps in the body-minus-chat area
     /// (margin 16) and overlays a docked details panel; only an

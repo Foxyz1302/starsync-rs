@@ -494,8 +494,6 @@ impl State {
             self.jf_adjacent = None;
             self.jf_further.clear();
             self.segments.clear();
-            self.jf_poster = None;
-            self.jf_poster_for = None;
         }
         let Some((media_id, owner)) = linked else { return true };
         let Some(snap) = self.account_snap(&owner.0) else { return false };
@@ -541,12 +539,6 @@ impl State {
                 self.segments = data.segments;
                 self.jf_further = data.further;
                 self.jf_adjacent = Some((data.previous, data.next));
-                if let Some(bytes) = data.poster {
-                    if let Some(cache) = &self.image_cache {
-                        self.jf_poster = Some(cache.load_scaled(bytes, 320.0, 2.0));
-                        self.jf_poster_for = self.jf_adjacent_for;
-                    }
-                }
             }
             Err(_) => {
                 self.jf_adjacent = Some((None, None));

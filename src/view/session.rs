@@ -571,11 +571,10 @@ pub(crate) fn meta_line(item: &QueueItem, self_id: &str, font_size: f32) -> El {
         .a11y_hidden()
 }
 
-/// The cover image by priority (Dart `ArtCover` + the contexts
-/// this app reaches): the media's art hash from `/i/` (poster),
-/// a local file's cached thumbnail (local-only playback), then
-/// our own Jellyfin poster's adjacent fetch for this media id.
-/// None → the film-icon placeholder.
+/// The cover image by priority (Dart `ArtCover`): the media's art
+/// hash from `/i/` (poster), then a local file's cached thumbnail
+/// (local-only playback). None → the film-icon placeholder; never
+/// an episode still or other fallback picture.
 fn cover_image(s: &State) -> Option<rune::Image> {
     if let Some(now) = s.now_playing() {
         if !now.poster_hash.is_empty() {
@@ -588,14 +587,6 @@ fn cover_image(s: &State) -> Option<rune::Image> {
         if let Some(image) = s.thumb_image(&local.path) {
             return Some(image.clone());
         }
-    }
-    let current = s
-        .sync
-        .as_ref()
-        .and_then(|side| side.coord.last_state())
-        .map(|state| state.media_id);
-    if s.jf_poster_for.is_some() && s.jf_poster_for == current {
-        return s.jf_poster.clone();
     }
     None
 }

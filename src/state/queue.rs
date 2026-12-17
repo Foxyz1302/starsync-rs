@@ -461,14 +461,24 @@ impl State {
     /// Play [id] now from the panel (Dart `playNow`).
     pub(crate) fn play_queue_item(&mut self, id: &str) {
         let now_ms = crate::sync::now_ms();
-        // Send-side art: the item's thumb bytes when cached
-        // (Dart `swapQueued`'s given art).
-        let given = self
+        // Send-side art: cached thumb bytes only for non-Jellyfin
+        // items (Dart `swapQueued`'s given art). A Jellyfin item's
+        // queue thumb is a wide episode still; its cover/banner come
+        // from `jellyfinArt` after the swap lands (Dart `_swapTo` ->
+        // `swapJellyfin` -> `_sendArt`), never the thumb.
+        let item = self
             .sync
             .as_ref()
             .and_then(|side| side.coord.last_state())
             .and_then(|state| state.queue.iter().find(|item| item.id == id))
+            .cloned();
+        let given = item
+            .as_ref()
+            .filter(|item| item.media.jellyfin.is_none())
             .and_then(|item| self.art_bytes.get(&item.thumb).cloned());
+        // A new swap replaces any pending art job (Dart `_swap`'s
+        // `_pendingArt = pending`).
+        self.pending_art = None;
         if let Some(side) = &mut self.sync {
             let msgs = side.coord.queue_play_now(id, now_ms);
             self.send_msgs(msgs);
