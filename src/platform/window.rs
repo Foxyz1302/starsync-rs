@@ -1,0 +1,126 @@
+//! The main window's Rune `WindowHandle`, parked for code that runs
+//! outside a `Tx` handler (attention requests, single-instance
+//! activation, the close-time window save), plus the startup restore
+//! check against connected displays.
+//!
+//! `App::on_ready` stashes the handle once the native window exists
+//! and applies the Dart `WindowMemory` placement rules to whatever
+//! Rune opened with: a saved position that no longer lands on a
+//! connected display is centred, one Rune dropped but Dart's grip rule
+//! accepts is placed, and a saved size larger than the work area is
+//! clamped. Wayland keeps Rune's size/maximized restore (the
+//! compositor owns placement).
+
+use std::sync::Mutex;
+
+use rune::{Tx, WindowHandle};
+
+use super::window_memory::{self, DisplayArea, SavedBounds};
+
+static HANDLE: Mutex<Option<WindowHandle>> = Mutex::new(None);
+
+struct StartupRestore {
+    saved: Option<SavedBounds>,
+    can_place: bool,
+}
+
+static STARTUP: Mutex<Option<StartupRestore>> = Mutex::new(None);
+
+/// Record the saved bounds read before the window was created, so
+/// `ready` can verify the placement once displays are queryable.
+pub fn remember_startup(saved: Option<SavedBounds>, can_place: bool) {
+    let mut slot = STARTUP.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = Some(StartupRestore { saved, can_place });
+}
+
+/// Park the main window handle (called from `App::on_ready`).
+pub fn stash(handle: &WindowHandle) {
+    let mut slot = HANDLE.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = Some(handle.clone());
+}
+
+/// `App::on_ready`: park the handle and apply the display-validated
+/// restore plan (Dart `WindowMemory.restore`).
+pub fn ready(handle: &WindowHandle) {
+    stash(handle);
+    apply_startup_restore(handle);
+}
+
+fn apply_startup_restore(handle: &WindowHandle) {
+    let Some((saved, can_place)) = ({
+        let mut slot = STARTUP.lock().unwrap_or_else(|e| e.into_inner());
+        slot.take().map(|entry| (entry.saved, entry.can_place))
+    }) else {
+        return;
+    };
+    let Some(saved) = saved else {
+        return;
+    };
+    if !can_place {
+        // Wayland: Rune already restored size/maximized; the compositor
+        // owns placement (Dart also never places on Wayland).
+        return;
+    }
+    let mut displays = Vec::new();
+    for display in rune::displays() {
+        let scale = if display.scale.is_finite() && display.scale > 0.0 {
+            display.scale
+        } else {
+            1.0
+        };
+        let ((work_x, work_y), (work_w, work_h)) = display.work_area();
+        if work_w == 0 || work_h == 0 {
+            continue;
+        }
+        displays.push(DisplayArea::visible(
+            f64::from(work_x) / scale,
+            f64::from(work_y) / scale,
+            f64::from(work_w) / scale,
+            f64::from(work_h) / scale,
+        ));
+    }
+    if displays.is_empty() {
+        return;
+    }
+    let plan = window_memory::restore_plan(Some(&saved), &displays, can_place);
+    let current = handle.placement();
+    let had_position = window_memory::has_position_from_saved(Some(&saved), can_place);
+    if let Some((x, y)) = plan.position {
+        let needs_move = match current {
+            Some(current) => {
+                let (cx, cy) = current.logical_position();
+                (cx - x).abs() > 1.0 || (cy - y).abs() > 1.0
+            }
+            None => true,
+        };
+        if needs_move {
+            handle.set_logical_position((x, y));
+        }
+    } else if plan.center && had_position {
+        // The saved position no longer lands on a connected display:
+        // Dart centres it.
+        handle.center();
+    }
+    let saved_size = window_memory::size_from_saved(Some(&saved));
+    if plan.size != saved_size {
+        handle.resize_instant(plan.size);
+    }
+}
+
+/// The main window handle once the native window exists.
+pub fn handle() -> Option<WindowHandle> {
+    HANDLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Bring the main window up with another start's activation token
+/// (`""` when none) or focus it through `Tx` when no handle exists yet
+/// (tests, headless).
+pub fn present_window(token: &str, tx: &mut Tx) {
+    match handle() {
+        Some(handle) => handle.activate(token.to_owned()),
+        None => tx.focus_window("main"),
+    }
+}

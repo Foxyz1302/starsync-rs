@@ -6,9 +6,9 @@
 //! notification while the window is in the background (rune-notify
 //! at the pin rev; paced/merged like Dart's `SystemNotePacer`), and
 //! an activity-log line (the coordinator's notices). Window
-//! attention for nudges rides the notification urgency (rune-notify
-//! `Urgency::TimeSensitive`); a separate taskbar-attention request
-//! has no pin API (flagged).
+//! attention (taskbar urgency/flash) goes through the pin's
+//! `WindowHandle::request_attention` (`platform::attention`); nudge
+//! notifications also carry rune-notify's `TimeSensitive` urgency.
 
 use starsync_core::{
     ChatNotice, ChatPopups, FeedMessage, Presence, WindowActivity, format_clock,
@@ -17,13 +17,17 @@ use starsync_core::{
 use crate::state::State;
 
 /// A system-notification click landed off-thread (0 none, 1 focus,
-/// 2 focus + open chat). Set by the rune-notify click callback,
-/// drained by `State::poll_notification_clicks`.
-pub(crate) static NOTIFICATION_CLICK: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
+/// 2 focus + open chat) plus the notification server's activation
+/// token (Linux) when it sent one. Set by the rune-notify click
+/// callback, drained by `State::poll_notification_clicks`.
+pub(crate) static NOTIFICATION_CLICK: std::sync::Mutex<(u8, Option<String>)> =
+    std::sync::Mutex::new((0, None));
 
-pub(crate) fn note_notification_click(chat: bool) {
-    NOTIFICATION_CLICK.store(if chat { 2 } else { 1 }, std::sync::atomic::Ordering::SeqCst);
+pub(crate) fn note_notification_click(chat: bool, activation_token: Option<String>) {
+    let mut slot = NOTIFICATION_CLICK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *slot = (if chat { 2 } else { 1 }, activation_token);
 }
 
 /// What a notice is about (Dart `NoticeCategory`, notifier.dart:55-102).
@@ -668,6 +672,9 @@ impl State {
         if let Some(kind) = n.sound {
             self.play_sfx(kind);
         }
+        if n.attention {
+            crate::platform::attention::request(ctx.window);
+        }
         if let Some(note) = n.system.clone() {
             if let Some(send) = self.system_pacer.add(note, now) {
                 self.post_system_note(send);
@@ -727,12 +734,20 @@ impl State {
     /// the window up; a chat payload opens the chat (Dart
     /// `Notifier._clicked` → focusWindow (+ chat)).
     pub(crate) fn poll_notification_clicks(&mut self, tx: &mut rune::Tx) -> bool {
-        let pending = NOTIFICATION_CLICK.swap(0, std::sync::atomic::Ordering::SeqCst);
+        let (pending, activation) = {
+            let mut slot = NOTIFICATION_CLICK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *slot, (0, None))
+        };
         if pending == 0 {
             return false;
         }
         self.diag("system notification clicked");
-        tx.focus_window("main");
+        // Linux: present with the notification server's activation token
+        // (Wayland can't take focus without one); without a handle (tests,
+        // headless) this falls back to `Tx::focus_window`.
+        crate::platform::window::present_window(activation.as_deref().unwrap_or(""), tx);
         if pending == 2 && self.sync.is_some() && !self.chat_open {
             self.chat_open = true;
         }
@@ -1130,6 +1145,13 @@ mod tests {
         assert_eq!(n.toast.as_deref(), Some("Bob nudged you"));
         assert_eq!(n.sound, Some("nudge"));
         assert!(n.attention);
+        assert!(
+            crate::platform::attention::should_request(WindowActivity::Focused) == false
+                && crate::platform::attention::should_request(WindowActivity::Unfocused)
+                && crate::platform::attention::should_request(WindowActivity::Minimised),
+            "attention is a background-only request like the Dart runner"
+        );
+        assert!(!notice_for(&NoticeEvent::PlaybackStarted("Ep".to_owned()), &c, ME).attention);
         let n = notice_for(&NoticeEvent::Nudged(String::new()), &c, ME);
         assert_eq!(n.toast.as_deref(), Some("Someone nudged you"));
         let n = notice_for(

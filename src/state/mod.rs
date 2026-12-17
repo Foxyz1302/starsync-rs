@@ -571,6 +571,9 @@ pub(crate) struct State {
     /// The single-instance guard claimed in `main()` (lock + handoff
     /// listener); `None` in tests and when opted out.
     pub(crate) instance_guard: Option<crate::platform::InstanceGuard>,
+    /// Window size/position/maximized memory; loaded in `setup()` for
+    /// interactive runs, `None` in tests and headless tooling.
+    pub(crate) window_memory: Option<crate::platform::window_memory::RuntimeWindowMemory>,
     /// Outbound frames queued by handlers, flushed by `poll`.
     pub(crate) pending_out: Vec<ClientMsg>,
     pub(crate) preload: preload::QueuePreload,
@@ -1297,6 +1300,7 @@ impl Default for State {
             clip_read_inflight: false,
             clip_checks_enabled: true,
             instance_guard: None,
+            window_memory: None,
             pending_out: Vec::new(),
             preload: Default::default(),
             local_clip_mode: false,
@@ -2071,11 +2075,13 @@ impl State {
             return false;
         }
         tx.wake_after(std::time::Duration::from_millis(250));
-        let lines = guard.poll_lines();
+        let handoffs = guard.poll_handoffs();
         let mut changed = false;
-        for line in lines {
-            tx.focus_window("main");
-            let line = line.trim();
+        for handoff in handoffs {
+            // Bring the window up with the other start's activation token
+            // when it had one (Wayland compositor focus), else focus it.
+            crate::platform::window::present_window(&handoff.activation, tx);
+            let line = handoff.line.trim();
             if line.is_empty() {
                 self.diag("single-instance: focus handoff (no invite)");
                 eprintln!("starsync: single-instance handoff (focus only)");

@@ -22,8 +22,12 @@
 //!
 //! All per-user paths come from [`paths`], the one resolver.
 
+pub mod attention;
+pub mod desktop_entry;
 pub mod paths;
 pub mod scheme;
+pub mod window;
+pub mod window_memory;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -62,6 +66,53 @@ pub fn forward_line_from_args<I: IntoIterator<Item = String>>(args: I) -> String
         }
     }
     String::new()
+}
+
+/// What a second start hands to the running app: its invite line (or
+/// empty for focus only) and this start's desktop activation token
+/// (Linux `XDG_ACTIVATION_TOKEN`/`DESKTOP_STARTUP_ID`, `""` when none).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Handoff {
+    pub line: String,
+    pub activation: String,
+}
+
+/// One handoff line on the wire: the plain line when there is no
+/// activation token (unchanged protocol), else a one-line JSON
+/// envelope (an invite line never starts with `{`).
+pub fn encode_handoff(handoff: &Handoff) -> String {
+    if handoff.activation.is_empty() {
+        return handoff.line.clone();
+    }
+    serde_json::json!({
+        "v": 1,
+        "line": handoff.line,
+        "activation": handoff.activation,
+    })
+    .to_string()
+}
+
+/// Decodes one wire line: JSON envelope when present, else a plain
+/// handoff line.
+pub fn parse_handoff(line: &str) -> Handoff {
+    if line.starts_with('{') {
+        if let Ok(serde_json::Value::Object(object)) = serde_json::from_str::<serde_json::Value>(line) {
+            if let Some(text) = object.get("line").and_then(serde_json::Value::as_str) {
+                return Handoff {
+                    line: text.to_owned(),
+                    activation: object
+                        .get("activation")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                };
+            }
+        }
+    }
+    Handoff {
+        line: line.to_owned(),
+        activation: String::new(),
+    }
 }
 
 /// The IPC listener type: Unix socket on Unix, loopback TCP on
@@ -148,22 +199,34 @@ fn bind_listener(path: &Path) -> Option<std::os::unix::net::UnixListener> {
     }
 }
 
-/// One forward attempt: connect, write the line, done. The primary
-/// never replies (our protocol is one-way, unlike Dart's token
+/// One forward attempt: connect, write the handoff line, done. The
+/// primary never replies (our protocol is one-way, unlike Dart's token
 /// round-trip), so a completed write is success.
 #[cfg(target_family = "unix")]
-fn forward_once(path: &Path, line: &str) -> bool {
+fn forward_handoff_once(path: &Path, handoff: &Handoff) -> bool {
     use std::io::Write as _;
     let mut stream = match std::os::unix::net::UnixStream::connect(path) {
         Ok(stream) => stream,
         Err(_) => return false,
     };
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let line = encode_handoff(handoff);
     let ok = stream.write_all(line.as_bytes()).is_ok()
         && stream.write_all(b"\n").is_ok()
         && stream.flush().is_ok();
     let _ = stream.shutdown(std::net::Shutdown::Write);
     ok
+}
+
+#[cfg(target_family = "unix")]
+fn forward_once(path: &Path, line: &str) -> bool {
+    forward_handoff_once(
+        path,
+        &Handoff {
+            line: line.to_owned(),
+            activation: String::new(),
+        },
+    )
 }
 
 /// Format the Windows port file content: the decimal loopback
@@ -226,9 +289,9 @@ fn bind_listener(path: &Path) -> Option<std::net::TcpListener> {
 }
 
 /// One Windows forward attempt: read the primary's port file,
-/// connect, write the line, done.
+/// connect, write the handoff line, done.
 #[cfg(windows)]
-fn forward_once(path: &Path, line: &str) -> bool {
+fn forward_handoff_once(path: &Path, handoff: &Handoff) -> bool {
     use std::io::Write as _;
     let Some(port) = read_port_file(path) else {
         return false;
@@ -238,6 +301,7 @@ fn forward_once(path: &Path, line: &str) -> bool {
         Err(_) => return false,
     };
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let line = encode_handoff(handoff);
     let ok = stream.write_all(line.as_bytes()).is_ok()
         && stream.write_all(b"\n").is_ok()
         && stream.flush().is_ok();
@@ -245,8 +309,24 @@ fn forward_once(path: &Path, line: &str) -> bool {
     ok
 }
 
+#[cfg(windows)]
+fn forward_once(path: &Path, line: &str) -> bool {
+    forward_handoff_once(
+        path,
+        &Handoff {
+            line: line.to_owned(),
+            activation: String::new(),
+        },
+    )
+}
+
 #[cfg(not(any(target_family = "unix", windows)))]
 fn forward_once(_path: &Path, _line: &str) -> bool {
+    false
+}
+
+#[cfg(not(any(target_family = "unix", windows)))]
+fn forward_handoff_once(_path: &Path, _handoff: &Handoff) -> bool {
     false
 }
 
@@ -255,6 +335,18 @@ fn forward_once(_path: &Path, _line: &str) -> bool {
 /// [socket] is the IPC endpoint: the Unix socket path on Unix, the
 /// port file path on Windows.
 pub fn claim_at(data_dir: &Path, socket: &Path, forward_line: &str) -> Claim {
+    claim_at_handoff(
+        data_dir,
+        socket,
+        &Handoff {
+            line: forward_line.to_owned(),
+            activation: String::new(),
+        },
+    )
+}
+
+/// [`claim_at`] with an activation token and invite line.
+pub fn claim_at_handoff(data_dir: &Path, socket: &Path, handoff: &Handoff) -> Claim {
     if let Some(lock) = try_acquire_lock(data_dir) {
         eprintln!("starsync: single-instance: primary (pid {})", std::process::id());
         return Claim::Primary(InstanceGuard::new(Some(lock), socket.to_path_buf()));
@@ -263,7 +355,7 @@ pub fn claim_at(data_dir: &Path, socket: &Path, forward_line: &str) -> Claim {
     // is still starting (lock taken, listener not yet bound).
     let started = std::time::Instant::now();
     loop {
-        if forward_once(socket, forward_line) {
+        if forward_handoff_once(socket, handoff) {
             eprintln!("starsync: single-instance: handed off to the running instance");
             return Claim::HandedOff;
         }
@@ -301,6 +393,12 @@ fn ipc_endpoint(data_dir: &Path) -> PathBuf {
 /// Claim with the real paths (`STARSYNC_NO_SINGLE_INSTANCE=1` opts
 /// out entirely — the headless-tooling escape hatch).
 pub fn claim_default(forward_line: &str) -> Claim {
+    claim_default_with(forward_line, "")
+}
+
+/// [`claim_default`] with this start's desktop activation token
+/// (forwarded to the running app so it can present its window).
+pub fn claim_default_with(forward_line: &str, activation: &str) -> Claim {
     if std::env::var("STARSYNC_NO_SINGLE_INSTANCE")
         .map(|v| v.trim() == "1")
         .unwrap_or(false)
@@ -310,7 +408,14 @@ pub fn claim_default(forward_line: &str) -> Claim {
     }
     let dir = data_dir();
     let socket = ipc_endpoint(&dir);
-    claim_at(&dir, &socket, forward_line)
+    claim_at_handoff(
+        &dir,
+        &socket,
+        &Handoff {
+            line: forward_line.to_owned(),
+            activation: activation.to_owned(),
+        },
+    )
 }
 
 static STASHED: std::sync::Mutex<Option<InstanceGuard>> = std::sync::Mutex::new(None);
@@ -393,17 +498,22 @@ impl InstanceGuard {
         }
     }
 
-    /// Drain finished handoff lines (nonblocking). Callers poll this
-    /// on the frame cadence; a live forwarder writes and closes, so
-    /// its line lands here within one poll tick.
+    /// Drain finished handoff lines (nonblocking), dropping activation
+    /// tokens. Callers poll this on the frame cadence; a live forwarder
+    /// writes and closes, so its line lands here within one poll tick.
     pub fn poll_lines(&mut self) -> Vec<String> {
+        self.poll_handoffs().into_iter().map(|h| h.line).collect()
+    }
+
+    /// Drain finished handoffs (nonblocking), with activation tokens.
+    pub fn poll_handoffs(&mut self) -> Vec<Handoff> {
         #[cfg(not(any(target_family = "unix", windows)))]
         {
             Vec::new()
         }
         #[cfg(any(target_family = "unix", windows))]
         {
-            let mut lines = Vec::new();
+            let mut lines: Vec<String> = Vec::new();
             if let Some(listener) = &self.listener {
                 loop {
                     match listener.accept() {
@@ -449,7 +559,7 @@ impl InstanceGuard {
                 }
             }
             self.conns = live;
-            lines
+            lines.into_iter().map(|line| parse_handoff(&line)).collect()
         }
     }
 }
@@ -579,6 +689,76 @@ mod tests {
         let mut buf = vec![b'x'; MAX_LINE + 1];
         assert!(extract_lines(&mut buf, false).is_empty());
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn handoff_encoding_keeps_plain_lines_and_carries_activation() {
+        let plain = Handoff {
+            line: "starsync://h.example:9000/?name=A".to_owned(),
+            activation: String::new(),
+        };
+        assert_eq!(encode_handoff(&plain), plain.line);
+        assert_eq!(parse_handoff(&plain.line), plain);
+
+        let with_token = Handoff {
+            line: "starsync://h.example:9000".to_owned(),
+            activation: "xdg-act/1".to_owned(),
+        };
+        let encoded = encode_handoff(&with_token);
+        assert!(encoded.starts_with('{'), "{encoded}");
+        assert!(!encoded.contains('\n'));
+        assert_eq!(parse_handoff(&encoded), with_token);
+
+        // Focus-only handoff with a token.
+        let focus = Handoff {
+            line: String::new(),
+            activation: "x11-tok".to_owned(),
+        };
+        assert_eq!(parse_handoff(&encode_handoff(&focus)), focus);
+
+        // Malformed JSON-looking line stays a plain line.
+        assert_eq!(
+            parse_handoff("{not json"),
+            Handoff {
+                line: "{not json".to_owned(),
+                activation: String::new()
+            }
+        );
+        assert_eq!(
+            parse_handoff(r#"{"other": 1}"#),
+            Handoff {
+                line: r#"{"other": 1}"#.to_owned(),
+                activation: String::new()
+            }
+        );
+    }
+
+    #[cfg(target_family = "unix")]
+    #[test]
+    fn forwarded_activation_token_reaches_primary_with_invite() {
+        let dir = temp_data("act");
+        let socket = dir.join("starsync.sock");
+        let Claim::Primary(mut guard) = claim_at(&dir, &socket, "") else {
+            panic!("expected primary");
+        };
+        let handoff = Handoff {
+            line: "starsync://127.0.0.1:18099".to_owned(),
+            activation: "wl-token-7".to_owned(),
+        };
+        assert!(forward_handoff_once(&socket, &handoff));
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            got.extend(guard.poll_handoffs());
+            if !got.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(got, vec![handoff]);
+        // poll_lines still exposes only the invite line.
+        assert!(guard.poll_lines().is_empty());
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -159,12 +159,21 @@ fn setup(s: &mut State, waker: Waker) {
     );
     let (audio, headless, no_audio_env) = audio_for_run();
     s.waker = Some(waker.clone());
+    if !headless {
+        // Window size/position/maximized memory (Dart `WindowMemory`),
+        // persisted beside the settings file. Skipped under headless
+        // tooling so snapshots and trees never touch the user's window.
+        s.window_memory = Some(platform::window_memory::RuntimeWindowMemory::load_default());
+    }
     // A clicked system notification lands off-thread: note it and
     // wake the poll (which raises the window / opens the chat).
     {
         let click_waker = waker.clone();
         rune_notify::on_click(move |click: rune_notify::Click| {
-            state::notify::note_notification_click(click.get("payload") == Some("chat"));
+            state::notify::note_notification_click(
+                click.get("payload") == Some("chat"),
+                click.activation_token().map(str::to_owned),
+            );
             click_waker();
         });
     }
@@ -332,6 +341,7 @@ fn setup(s: &mut State, waker: Waker) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.ui_clock = now;
     s.render_scale = tx.scale();
+    poll_window_memory(s, now, tx);
     // Fold height glides are state-driven: keep frames coming
     // until they land, and report the change so the view
     // re-commits with the new progress each frame.
@@ -2245,6 +2255,140 @@ fn scene_offer(s: &mut State) {
     });
 }
 
+/// `App::on_placement` (X11/Windows): remember the normal bounds for
+/// the debounced save and wake the poll at the debounce deadline.
+fn on_window_placement(s: &mut State, placement: rune::WindowPlacement, tx: &mut Tx) -> bool {
+    let (x, y) = placement.logical_position();
+    let (width, height) = placement.logical_content_size();
+    let snapshot = platform::window_memory::WindowSnapshot {
+        full_screen: placement.full_screen || s.fullscreen || s.fullscreen_applied,
+        minimized: placement.minimized,
+        maximized: placement.maximized,
+        bounds: platform::window_memory::Rect::new(
+            x,
+            y,
+            f64::from(width),
+            f64::from(height),
+        ),
+        scale: Some(placement.scale),
+    };
+    let now = s.ui_clock;
+    if let Some(memory) = &mut s.window_memory {
+        memory.note_snapshot(snapshot, now);
+        tx.wake_after(Duration::from_secs_f64(
+            platform::window_memory::SAVE_DEBOUNCE.as_secs_f64(),
+        ));
+    }
+    false
+}
+
+/// `App::on_window_event`: Wayland has no placement events, so track
+/// the logical content size from `Resized` (with the confirmed
+/// maximized/fullscreen state); position stays compositor-owned.
+fn on_window_event(s: &mut State, event: &rune::WindowEvent, tx: &mut Tx) -> bool {
+    if let rune::WindowEvent::Resized { width, height } = event {
+        let now = s.ui_clock;
+        let full_screen = s.fullscreen || s.fullscreen_applied;
+        let maximized = tx.window_maximized();
+        let scale = f64::from(tx.scale());
+        if let Some(memory) = &mut s.window_memory {
+            memory.note_wayland_resize(*width, *height, scale, maximized, full_screen, now);
+            if memory.has_pending() {
+                tx.wake_after(Duration::from_secs_f64(
+                    platform::window_memory::SAVE_DEBOUNCE.as_secs_f64(),
+                ));
+            }
+        }
+    }
+    false
+}
+
+/// Per-frame window-memory debounce timer (Dart's 400 ms save timer).
+fn poll_window_memory(s: &mut State, now: f64, tx: &mut Tx) {
+    let Some(memory) = &mut s.window_memory else {
+        return;
+    };
+    match memory.poll(now) {
+        platform::window_memory::WindowPoll::Wait(left) => {
+            tx.wake_after(Duration::from_secs_f64(left.max(0.01)));
+        }
+        platform::window_memory::WindowPoll::Idle | platform::window_memory::WindowPoll::Saved => {}
+    }
+}
+
+/// Close-time window save (Dart `saveWindow` before hiding): query the
+/// live placement when the platform reports one (X11/Windows), else
+/// use the last Wayland resize snapshot, and write it synchronously.
+fn save_window_memory_on_close(s: &mut State, tx: &mut Tx) {
+    let handle = platform::window::handle();
+    let placement = handle.as_ref().and_then(|h| h.placement());
+    let full_screen = s.fullscreen
+        || s.fullscreen_applied
+        || placement.is_some_and(|p| p.full_screen);
+    let minimized = placement
+        .map(|p| p.minimized)
+        .unwrap_or_else(|| handle.as_ref().and_then(|h| h.is_minimized()).unwrap_or(false));
+    let maximized = placement
+        .map(|p| p.maximized)
+        .unwrap_or_else(|| tx.window_maximized());
+    let Some(memory) = &mut s.window_memory else {
+        return;
+    };
+    let snapshot = match placement {
+        Some(p) => {
+            let (x, y) = p.logical_position();
+            let (width, height) = p.logical_content_size();
+            platform::window_memory::WindowSnapshot {
+                full_screen,
+                minimized,
+                maximized,
+                bounds: platform::window_memory::Rect::new(
+                    x,
+                    y,
+                    f64::from(width),
+                    f64::from(height),
+                ),
+                scale: Some(p.scale),
+            }
+        }
+        None => match memory.last_snapshot() {
+            Some(last) => platform::window_memory::WindowSnapshot {
+                full_screen,
+                minimized,
+                maximized,
+                ..last
+            },
+            None => return,
+        },
+    };
+    memory.save_now(snapshot);
+}
+
+/// Rune `WindowPlacement` from the saved logical bounds: X11/Windows
+/// take physical desktop pixels, Wayland divides the size back by
+/// `scale` (and ignores the origin).
+fn rune_startup_placement(
+    placement: &platform::window_memory::StartPlacement,
+) -> rune::WindowPlacement {
+    let scale = if placement.scale.is_finite() && placement.scale > 0.0 {
+        placement.scale
+    } else {
+        1.0
+    };
+    let (x, y) = placement.position.unwrap_or((0.0, 0.0));
+    rune::WindowPlacement {
+        position: ((x * scale).round() as i32, (y * scale).round() as i32),
+        content_size: (
+            (placement.size.0 * scale).round().max(0.0) as u32,
+            (placement.size.1 * scale).round().max(0.0) as u32,
+        ),
+        scale,
+        maximized: placement.maximized,
+        full_screen: false,
+        ..Default::default()
+    }
+}
+
 fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--import-flutter-profile")) {
         if let Err(error) = flutter_profile::run(std::env::args_os().skip(2)) {
@@ -2259,14 +2403,18 @@ fn main() {
     // before any window exists. `STARSYNC_NO_SINGLE_INSTANCE=1`
     // opts out (headless tooling).
     let forward_line = platform::forward_line_from_args(std::env::args().skip(1));
+    let launch_token = platform::attention::window_launch_token_current();
     // Headless tooling never claims the lock (documented above): a
     // `--snap` must not hand off to (and focus) the running app.
     if !headless_tooling_requested() {
-        match platform::claim_default(&forward_line) {
+        match platform::claim_default_with(&forward_line, &launch_token) {
             platform::Claim::HandedOff => return,
             platform::Claim::Primary(guard) => platform::stash(guard),
         }
     }
+    // Wayland app_id / X11 WM_CLASS matching the desktop entry and the
+    // icons installed by `desktop_entry.rs` (and packaged in the tarball).
+    rune::set_app_id(platform::desktop_entry::APP_ID);
     // Desktop notifications identity (rune-notify at the pin rev):
     // before any window opens, so the taskbar/portal groups under
     // it. Linux id matches the shipped desktop entry; Windows gets
@@ -2285,10 +2433,35 @@ fn main() {
     // only, on a detached thread, primary process only).
     #[cfg(windows)]
     platform::scheme::spawn_register_url_scheme();
+    // Linux: runtime launcher entry, hicolor icons and `starsync://`
+    // default handler (Dart `installDesktopEntry()` at startup;
+    // release installed builds, off-thread, primary process only).
+    if !headless_tooling_requested() {
+        platform::desktop_entry::spawn_install_desktop_entry();
+    }
+    // Window memory (Dart `WindowMemory`): open at the last normal
+    // size, restore the saved position/maximized state; headless
+    // tooling always opens at Flutter's default 1280×720.
+    let window_startup = if headless_tooling_requested() {
+        platform::window::remember_startup(None, false);
+        platform::window_memory::Startup::default()
+    } else {
+        let memory = platform::window_memory::WindowMemory::new(
+            platform::window_memory::bounds_path_current(),
+            platform::window_memory::can_place_current(),
+        );
+        platform::window::remember_startup(memory.saved().cloned(), memory.can_place());
+        memory.startup()
+    };
+    let startup_placement = window_startup
+        .placement
+        .as_ref()
+        .map(rune_startup_placement);
+    let startup_centered = window_startup.centered;
     // Flutter's default window is 1280×720 (audit D2); the 60 px
     // own-frame titlebar is the party strip band, with Rune drawing
     // the caption buttons over it (runebooru app.rs pattern).
-    rune::App::new(AppSpec {
+    let mut app = rune::App::new(AppSpec {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
@@ -2352,25 +2525,47 @@ fn main() {
             ("library-browse", scene_library_browse),
             ("schedule-demo", schedule::demo),
         ],
-        ..AppSpec::new("Starsync RS", (1280.0, 720.0), State::default, view::view)
+        min_size: Some(platform::window_memory::MIN_SIZE),
+        ..AppSpec::new("Starsync RS", window_startup.size, State::default, view::view)
     })
     .titlebar(rune::Titlebar::new(60.0).own_frame(true))
+    .on_ready(|handle| {
+        platform::window::ready(handle);
+    })
+    .on_placement(on_window_placement)
+    .on_window_event(on_window_event)
     .on_visibility(|s: &mut State, visible: bool, tx: &mut Tx| {
         s.on_visibility_clock(visible, tx.clock());
     })
     .on_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
+        if focused {
+            // Focusing the window clears the taskbar/urgency attention
+            // request (Dart runner `window_focus_in_cb`).
+            platform::attention::clear();
+        }
         s.on_focus_clock(focused, tx.clock());
     })
     // Bounded decoded-poster residency (pin ImageCache GPU budget):
     // 48 MiB resident heads + 96 MiB purgeable past that, so a long
     // library never holds every poster's full decode.
     .image_gpu_budget(Some(rune::GpuBudget { resident: 48 * 1024 * 1024, volatile: 96 * 1024 * 1024 }))
-    .on_close(|s: &mut State, _tx: &mut Tx| {
-        // App close stops the embedded own server (Dart app_shutdown:
-        // leave + server stop; sockets closed, port freed).
+    .on_close(|s: &mut State, tx: &mut Tx| {
+        // Close: remember the window bounds, then stop the embedded own
+        // server (Dart app_shutdown: leave + server stop; sockets
+        // closed, port freed).
+        save_window_memory_on_close(s, tx);
         s.shutdown_own_server();
-    })
-    .run();
+    });
+    if let Some(placement) = startup_placement {
+        app = app.window_placement(placement);
+    }
+    if startup_centered {
+        // Rune's `centered()` after `window_placement` keeps the saved
+        // size/maximized state and drops any position, like Dart
+        // `center: !memory.hasPosition` (a no-op on Wayland).
+        app = app.centered();
+    }
+    app.run();
     // Drain the settings persist worker so a toggle made just
     // before quit still lands (writes are off-thread now).
     state::settings::flush_persist_worker();
