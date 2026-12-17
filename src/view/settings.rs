@@ -32,6 +32,9 @@ pub(crate) fn panel(key: &str, title: &str, t: &tok::Theme, child: El) -> El {
         .pb(12.0)
         .gap(6.0)
         .radius(16.0)
+        // Clip to the card: an expanding fold's rows must never
+        // spill past the rounded bounds (owner screenshot).
+        .clip_rounded(16.0)
         .fill(t.card)
         .child(text(title.to_owned()).font(TextStyle::new(15.0, 700.0)).color(t.text))
         .child(child)
@@ -225,7 +228,7 @@ pub(crate) fn fold(s: &State, id: &'static str, title: &str, t: &tok::Theme, con
             .gap(6.0)
             .items_center()
             .cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut State| s.toggle_settings_fold(id))
+            .on_press(move |s: &mut State, tx: &mut Tx| s.toggle_settings_fold(id, tx.clock()))
             .child(icon_text(
                 if open { glyphs::CHEVRON_DOWN } else { glyphs::CHEVRON_RIGHT },
                 18.0,
@@ -233,8 +236,26 @@ pub(crate) fn fold(s: &State, id: &'static str, title: &str, t: &tok::Theme, con
             ))
             .child(text(title.to_owned()).font(TextStyle::new(13.0, 400.0)).color(t.text_secondary)),
     );
-    if open {
-        out = out.child(content);
+    // Dart `AnimatedSize` (320 ms, easeTime/ease, top-aligned):
+    // the body mounts while opening/closing and its wrapper clips
+    // to the eased fraction of the measured height; settled-open
+    // is natural height, settled-closed unmounts (as Dart does).
+    let progress = s.fold_progress(id, open);
+    if open || progress > 0.001 {
+        let measured = s.fold_measured_h(id);
+        let inner = content.on_layout(move |s: &mut State, r: [f32; 4]| {
+            s.set_fold_measured(id, r[3]);
+        });
+        let mut wrap = el().key(format!("settings-fold-body-{id}")).w_full().clip_rounded(0.0);
+        if progress < 0.999 {
+            // Mid-glide: explicit clipped height; the body sits
+            // absolute so its layout height stays natural and
+            // `on_layout` above learns it even while clipped.
+            wrap = wrap.h(measured * progress).child(inner.absolute(0.0, 0.0));
+        } else {
+            wrap = wrap.child(inner);
+        }
+        out = out.child(wrap);
     }
     out
 }
@@ -732,7 +753,10 @@ pub(crate) fn settings_view(s: &State, dark: bool, win_w: f32) -> El {
     let t = theme(dark);
     let narrow = win_w < 760.0;
     let nav: El = if narrow {
-        let mut chips = row().key("settings-nav-chips").w_full().px(20.0).py(8.0).gap(8.0).items_center();
+        // Dart: HScroll horizontal chips (mouse drag; plain wheel
+        // scrolls the page, Shift+wheel the row — pin `scroll_x`
+        // defaults match, see the scroll audit in the slice notes).
+        let mut chips = row().key("settings-nav-chips").w_full().min_w(0.0).px(20.0).py(8.0).gap(8.0).items_center().scroll_x();
         for section in SettingsSection::ALL {
             let selected = s.settings_section == section;
             let prim = primary(dark);
@@ -753,7 +777,10 @@ pub(crate) fn settings_view(s: &State, dark: bool, win_w: f32) -> El {
         }
         chips
     } else {
-        let mut rail = col().key("settings-nav").w(280.0).h_full().px(16.0).py(20.0).gap(4.0);
+        // Dart: the rail is its own vertical ListView
+        // (settings_tab.dart) — it scrolls independently.
+        let mut rail = col().key("settings-nav").w(280.0).h_full().min_h(0.0).px(16.0).py(20.0).gap(4.0)
+            .scroll(ScrollSpec { stick_bottom: false });
         for section in SettingsSection::ALL {
             let selected = s.settings_section == section;
             let prim = primary(dark);
@@ -798,8 +825,13 @@ pub(crate) fn settings_view(s: &State, dark: bool, win_w: f32) -> El {
             .color(t.text_secondary),
     );
 
+    // The viewport needs a bounded height: `min_h(0)` on every
+    // flex column between the bounded root and here, or it grows
+    // to fit the content and never overflows (pin `El::scroll`
+    // docs) — that was the unreachable Settings bottom.
     let scroll = col().key("settings-scroll")
         .w_full()
+        .min_h(0.0)
         .grow(1.0)
         .scroll(ScrollSpec { stick_bottom: false })
         .child(
@@ -810,7 +842,7 @@ pub(crate) fn settings_view(s: &State, dark: bool, win_w: f32) -> El {
     if narrow {
         root = root.child(nav).child(scroll);
     } else {
-        root = root.child(row().key("settings-layout").w_full().grow(1.0).child(nav).child(scroll));
+        root = root.child(row().key("settings-layout").w_full().min_h(0.0).grow(1.0).child(nav).child(scroll));
     }
     root
 }

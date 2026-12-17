@@ -184,7 +184,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .child(icon_text(glyphs::REFRESH, 16.0, t.text)),
         );
 
-    let mut body = col().key("library-jellyfin").w_full().grow(1.0).child(header);
+    let mut body = col().key("library-jellyfin").w_full().min_h(0.0).grow(1.0).child(header);
 
     if s.library_search_term.is_some() {
         body = body.child(search_results(s, t, dark));
@@ -258,7 +258,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool) -> El {
         }
         rows = rows
             .child(headline(t, "Continue", "row-continue-title"))
-            .child(cards.scroll_x())
+            .child(cards.w_full().min_w(0.0).scroll_x())
             .child(el().h(16.0).a11y_hidden());
     }
 
@@ -274,7 +274,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool) -> El {
         }
         rows = rows
             .child(headline(t, &format!("Latest in {view_name}"), &format!("row-latest-{view_id}-title")))
-            .child(cards.scroll_x())
+            .child(cards.w_full().min_w(0.0).scroll_x())
             .child(el().h(16.0).a11y_hidden());
     }
 
@@ -284,13 +284,14 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool) -> El {
         );
     }
 
-    body.child(rows.scroll(ScrollSpec { stick_bottom: false }))
+    // Bounded viewport (grow + min_h(0) chain — see settings.rs).
+    body.child(rows.grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }))
 }
 
 fn search_results(s: &State, t: &tok::Theme, dark: bool) -> El {
     let term = s.library_search_term.clone().unwrap_or_default();
     let server_id = s.home_server.clone().unwrap_or_else(|| s.library_account_id().unwrap_or_default());
-    let mut body = col().key("search-results").w_full().grow(1.0).px(20.0).gap(10.0)
+    let mut body = col().key("search-results").w_full().min_h(0.0).grow(1.0).px(20.0).gap(10.0)
         .child(
             row().w_full().items_center().gap(10.0)
                 .child(headline(t, &format!("Results for “{term}”"), "search-title"))
@@ -324,7 +325,7 @@ fn search_results(s: &State, t: &tok::Theme, dark: bool) -> El {
         }
         grid = grid.child(line);
     }
-    body.child(grid.scroll(ScrollSpec { stick_bottom: false }))
+    body.child(grid.grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }))
 }
 
 /// One media card (poster 2:3 or thumb 16:9, r10, gap 12; title +
@@ -390,7 +391,7 @@ fn card_el(
 
 fn link_body(s: &State, t: &tok::Theme, dark: bool) -> El {
     let prim = primary(dark);
-    let mut body = col().key("library-link").w_full().grow(1.0).px(20.0).gap(12.0)
+    let mut body = col().key("library-link").w_full().min_h(0.0).grow(1.0).px(20.0).gap(12.0)
         .child(
             row().w_full().gap(10.0).items_center()
                 .child(
@@ -486,7 +487,8 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool) -> El {
         }
         body = body.child(list);
     }
-    body
+    // Dart `LibraryLinkSource` is a SingleChildScrollView.
+    body.scroll(ScrollSpec { stick_bottom: false })
 }
 // ---------------------------------------------------------------------
 // Files tab (Dart files_page.dart + library_view.dart + file_tiles.dart
@@ -764,7 +766,7 @@ fn files_sidebar(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .font(TextStyle::new(11.0, 400.0))
                 .color(t.text_secondary),
         );
-    el().key("files-sidebar-wrap").child(col_el.scroll(ScrollSpec { stick_bottom: false }))
+    el().key("files-sidebar-wrap").min_h(0.0).child(col_el.min_h(0.0).scroll(ScrollSpec { stick_bottom: false }))
 }
 
 fn chip_el(
@@ -850,7 +852,7 @@ fn files_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .on_press(|s: &mut State, tx: &mut Tx| files_browse_press(s, tx))
                 .child(text("Browse…").font(type_::LABEL).color(t.text)),
         );
-    chips.scroll_x()
+    chips.min_w(0.0).scroll_x()
 }
 
 fn files_empty(t: &tok::Theme, glyph: &str, title: &str, detail: &str, action: Option<El>) -> El {
@@ -984,6 +986,7 @@ fn files_main(s: &State, t: &tok::Theme, dark: bool, narrow: bool, inner_w: f32)
     let mut body = col()
         .key("files-main")
         .w_full()
+        .min_h(0.0)
         .grow(1.0)
         .px(if narrow { 20.0 } else { 12.0 })
         .pt(20.0)
@@ -1620,7 +1623,7 @@ fn files_show_page(
                     .child(text(season.title()).font(type_::LABEL).color(if selected { prim } else { t.text_secondary })),
             );
         }
-        body = body.child(chips.scroll_x());
+        body = body.child(chips.min_w(0.0).scroll_x());
     }
 
     let season = show

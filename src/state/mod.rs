@@ -304,6 +304,21 @@ impl JfFlow {
     }
 }
 
+/// One fold's height animation (Dart `AnimatedSize`, 320 ms,
+/// `fastEaseInToSlowEaseOut` — motion.dart `easeTime`/`ease`;
+/// setting_rows.dart `SettingFold`): `from` is the eased progress
+/// when the toggle landed, `to_open` the target. Progress is
+/// computed against `State::ui_clock` (the poll clock).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FoldAnim {
+    pub start: f64,
+    pub from: f32,
+    pub to_open: bool,
+}
+
+/// Dart `easeTime` (motion.dart:9).
+pub(crate) const FOLD_DURATION_SECS: f64 = 0.32;
+
 pub(crate) struct State {
     pub(crate) session: Option<Session>,
     pub(crate) paused: bool,
@@ -620,6 +635,17 @@ pub(crate) struct State {
     /// Folded-under-"More" groups currently open, by fold id (Dart
     /// `SettingFold` starts closed).
     pub(crate) settings_open_folds: Vec<&'static str>,
+    /// Last poll clock (seconds), stamped every `poll`; fold
+    /// animations and other view-side tweens read it (the view fn
+    /// gets no clock of its own).
+    pub(crate) ui_clock: f64,
+    /// Fold height animations in flight, by fold id (settings
+    /// folds and player-panel folds share the namespace).
+    pub(crate) fold_anims: std::collections::HashMap<&'static str, FoldAnim>,
+    /// Measured natural heights of fold bodies, learned via
+    /// `on_layout` so a closing/opening fold can clip to an
+    /// explicit height mid-glide (Dart `AnimatedSize` behaviour).
+    pub(crate) fold_measured: std::collections::HashMap<&'static str, f32>,
     /// `STARSYNC_NAME` when set: wins over the stored profile name
     /// in `profile_name` (documented precedence, pinned by tests).
     pub(crate) env_name: Option<String>,
@@ -937,6 +963,9 @@ impl Default for State {
             jf_signin_fake: None,
             settings_section: SettingsSection::Player,
             settings_open_folds: Vec::new(),
+            ui_clock: 0.0,
+            fold_anims: std::collections::HashMap::new(),
+            fold_measured: std::collections::HashMap::new(),
             env_name: None,
             env_color: None,
             hwdec_custom_text: TextEdit::new(""),
@@ -4280,16 +4309,69 @@ impl State {
         self.settings_section = section;
     }
 
-    pub(crate) fn toggle_settings_fold(&mut self, fold: &'static str) {
-        if let Some(at) = self.settings_open_folds.iter().position(|f| *f == fold) {
-            self.settings_open_folds.remove(at);
+    pub(crate) fn toggle_settings_fold(&mut self, fold: &'static str, now: f64) {
+        let was_open = self.settings_fold_open(fold);
+        let from = self.fold_progress(fold, was_open);
+        if was_open {
+            self.settings_open_folds.retain(|f| *f != fold);
         } else {
             self.settings_open_folds.push(fold);
         }
+        self.fold_anims.insert(fold, FoldAnim { start: now, from, to_open: !was_open });
     }
 
     pub(crate) fn settings_fold_open(&self, fold: &'static str) -> bool {
         self.settings_open_folds.contains(&fold)
+    }
+
+    /// Toggle a player-panel fold section (inverted storage:
+    /// `panel_folded` lists the closed ones), starting its height
+    /// animation from the current eased progress.
+    pub(crate) fn toggle_panel_fold(&mut self, section: &'static str, now: f64) {
+        let was_folded = self.panel_folded.contains(&section);
+        let from = self.fold_progress(section, !was_folded);
+        if was_folded {
+            self.panel_folded.retain(|f| *f != section);
+        } else {
+            self.panel_folded.push(section);
+        }
+        self.fold_anims.insert(section, FoldAnim { start: now, from, to_open: was_folded });
+    }
+
+    /// Eased 0..1 open progress for [fold] against the target
+    /// [open] (Dart `AnimatedSize` over `easeTime`): no animation
+    /// recorded settles at the target.
+    pub(crate) fn fold_progress(&self, fold: &str, open: bool) -> f32 {
+        match self.fold_anims.get(fold) {
+            None => if open { 1.0 } else { 0.0 },
+            Some(a) => {
+                let t = ((self.ui_clock - a.start) / FOLD_DURATION_SECS).clamp(0.0, 1.0) as f32;
+                if t >= 1.0 {
+                    return if a.to_open { 1.0 } else { 0.0 };
+                }
+                let eased = rune::Easing::cubic(0.4, 0.0, 0.2, 1.0).eval(t);
+                let target = if a.to_open { 1.0 } else { 0.0 };
+                a.from + (target - a.from) * eased
+            }
+        }
+    }
+
+    /// Whether any fold animation is still running (poll keeps
+    /// waking while true so the glide lands without input).
+    pub(crate) fn fold_animating(&self) -> bool {
+        self.fold_anims
+            .values()
+            .any(|a| self.ui_clock - a.start < FOLD_DURATION_SECS)
+    }
+
+    pub(crate) fn set_fold_measured(&mut self, fold: &'static str, height: f32) {
+        if height > 0.0 {
+            self.fold_measured.insert(fold, height);
+        }
+    }
+
+    pub(crate) fn fold_measured_h(&self, fold: &str) -> f32 {
+        self.fold_measured.get(fold).copied().unwrap_or(0.0)
     }
 
     /// Subtitle size (mpv `sub-scale`): stored and live.

@@ -77,6 +77,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
     let mut content = col()
         .key("details-scroll")
         .w_full()
+        .min_h(0.0)
         .grow(1.0)
         .scroll(ScrollSpec { stick_bottom: false })
         .child(
@@ -433,6 +434,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
     let mut content = col()
         .key("file-details-scroll")
         .w_full()
+        .min_h(0.0)
         .grow(1.0)
         .scroll(ScrollSpec { stick_bottom: false })
         .child(

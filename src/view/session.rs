@@ -1926,13 +1926,7 @@ fn fold_header(s: &State, section: &'static str, title: &str) -> El {
         .h(28.0)
         .items_center()
         .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut State| {
-            if let Some(at) = s.panel_folded.iter().position(|f| *f == section) {
-                s.panel_folded.remove(at);
-            } else {
-                s.panel_folded.push(section);
-            }
-        })
+        .on_press(move |s: &mut State, tx: &mut Tx| s.toggle_panel_fold(section, tx.clock()))
         .child(
             text(title.to_uppercase())
                 .font(TextStyle::new(11.0, 600.0))
@@ -2035,58 +2029,88 @@ fn player_panel(s: &State, dark: bool) -> El {
         });
     // Sound
     panel = panel.child(fold_header(s, "sound", "Sound"));
-    if !s.panel_folded.contains(&"sound") {
-        panel = panel.child(
-            row().w_full().h(36.0).items_center().gap(10.0)
-                .child(text("Volume").font(TextStyle::new(13.0, 400.0)).color(WHITE))
-                .child(el().grow(1.0))
-                .child(volume_bar(s, &t, dark, 140.0, "panel-volume"))
-                .child(
-                    text(format!("{:.0}", s.volume))
-                        .font(TextStyle::new(12.0, 400.0))
-                        .color(dim()),
-                ),
-        );
+    {
+        let body = row().w_full().h(36.0).items_center().gap(10.0)
+            .child(text("Volume").font(TextStyle::new(13.0, 400.0)).color(WHITE))
+            .child(el().grow(1.0))
+            .child(volume_bar(s, &t, dark, 140.0, "panel-volume"))
+            .child(
+                text(format!("{:.0}", s.volume))
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(dim()),
+            );
+        if let Some(wrap) = fold_body(s, "sound", body) {
+            panel = panel.child(wrap);
+        }
     }
     // Subtitles & audio
     panel = panel.child(fold_header(s, "subtitles", "Subtitles & audio"));
-    if !s.panel_folded.contains(&"subtitles") {
-        panel = panel
+    {
+        let body = col().w_full()
             .child(text("Subtitles").font(TextStyle::new(12.0, 600.0)).color(dim()))
             .child(track_pick_rows(s, mpv_session::TrackKind::Sub, "panel-sub"))
             .child(text("Audio").font(TextStyle::new(12.0, 600.0)).color(dim()))
             .child(track_pick_rows(s, mpv_session::TrackKind::Audio, "panel-audio"));
+        if let Some(wrap) = fold_body(s, "subtitles", body) {
+            panel = panel.child(wrap);
+        }
     }
     // Picture
     panel = panel.child(fold_header(s, "picture", "Picture"));
-    if !s.panel_folded.contains(&"picture") {
-        panel = panel.child(
-            row().w_full().h(36.0).items_center()
-                .child(text("Hardware decoding").font(TextStyle::new(13.0, 400.0)).color(WHITE))
-                .child(el().grow(1.0))
-                .child(text("auto").font(TextStyle::new(13.0, 400.0)).color(dim())),
-        );
-        panel = panel.child(toggle_switch(
-            "panel-sharp-video",
-            s.settings.screen_res_video,
-            "Sharp video and subtitles",
-            |s: &mut State| {
-                let on = !s.settings.screen_res_video;
-                s.set_screen_res_video(on);
-            },
-        ));
-        panel = panel.child(fold_header(s, "troubleshooting", "Troubleshooting"));
-        if !s.panel_folded.contains(&"troubleshooting") {
-            let hwdec = if s.hwdec.is_empty() { "—" } else { s.hwdec.as_str() };
-            panel = panel.child(
+    {
+        let mut body = col().w_full()
+            .child(
                 row().w_full().h(36.0).items_center()
-                    .child(text("Decoder in use").font(TextStyle::new(13.0, 400.0)).color(WHITE))
+                    .child(text("Hardware decoding").font(TextStyle::new(13.0, 400.0)).color(WHITE))
                     .child(el().grow(1.0))
-                    .child(text(hwdec.to_owned()).font(TextStyle::new(13.0, 400.0)).color(dim())),
-            );
+                    .child(text("auto").font(TextStyle::new(13.0, 400.0)).color(dim())),
+            )
+            .child(toggle_switch(
+                "panel-sharp-video",
+                s.settings.screen_res_video,
+                "Sharp video and subtitles",
+                |s: &mut State| {
+                    let on = !s.settings.screen_res_video;
+                    s.set_screen_res_video(on);
+                },
+            ));
+        body = body.child(fold_header(s, "troubleshooting", "Troubleshooting"));
+        let hwdec = if s.hwdec.is_empty() { "—" } else { s.hwdec.as_str() }.to_owned();
+        let trouble = row().w_full().h(36.0).items_center()
+            .child(text("Decoder in use").font(TextStyle::new(13.0, 400.0)).color(WHITE))
+            .child(el().grow(1.0))
+            .child(text(hwdec).font(TextStyle::new(13.0, 400.0)).color(dim()));
+        if let Some(wrap) = fold_body(s, "troubleshooting", trouble) {
+            body = body.child(wrap);
+        }
+        if let Some(wrap) = fold_body(s, "picture", body) {
+            panel = panel.child(wrap);
         }
     }
     panel
+}
+
+/// A player-panel fold body, height-gliding like the settings
+/// folds (Dart `SettingFold`'s `AnimatedSize`): clipped to the
+/// eased fraction of its measured height while animating,
+/// unmounted when settled closed.
+fn fold_body(s: &State, id: &'static str, content: El) -> Option<El> {
+    let open = !s.panel_folded.contains(&id);
+    let progress = s.fold_progress(id, open);
+    if !open && progress <= 0.001 {
+        return None;
+    }
+    let measured = s.fold_measured_h(id);
+    let inner = content.on_layout(move |s: &mut State, r: [f32; 4]| {
+        s.set_fold_measured(id, r[3]);
+    });
+    let mut wrap = el().key(format!("panel-fold-body-{id}")).w_full().clip_rounded(0.0);
+    if progress < 0.999 {
+        wrap = wrap.h(measured * progress).child(inner.absolute(0.0, 0.0));
+    } else {
+        wrap = wrap.child(inner);
+    }
+    Some(wrap)
 }
 
 fn swap_bar(s: &State, t: &tok::Theme, vw: f32) -> El {

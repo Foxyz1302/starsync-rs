@@ -280,7 +280,16 @@ fn setup(s: &mut State, waker: Waker) {
 /// Per-frame: take new frames, resize the render target to the video area,
 /// and sample position/duration/buffered/hwdec at ~4 Hz while session exists.
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
+    s.ui_clock = now;
+    // Fold height glides are state-driven: keep frames coming
+    // until they land, and report the change so the view
+    // re-commits with the new progress each frame.
+    let fold_animating = s.fold_animating();
+    if fold_animating {
+        tx.wake_after(Duration::from_millis(16));
+        tx.animated();
+    }
+    let mut changed = fold_animating;
     let mut status_dirty = false;
     // Shell surfaces: toast expiry + clipboard settlements run
     // whether or not a sync session is up.
@@ -2370,6 +2379,96 @@ mod tests {
         assert_eq!(state::library::format_runtime_secs(24.0 * 60.0), "24 min");
     }
 
+    fn element_rect(rt: &Runtime<State>, key: &str) -> Option<[f32; 4]> {
+        rt.elements().iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.rect)
+    }
+
+    #[test]
+    fn settings_body_scrolls_at_small_window_height() {
+        // 480pt window: the Player page is taller than the body —
+        // the bottom (version line) must be reachable by wheel.
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(State::default(), view::view, (1280.0, 480.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        tap(&mut rt, "tab-settings");
+        // Let the 360ms fade-through exit of the library body finish
+        // (it overlays the settings body while exiting).
+        frames(&mut rt, 40);
+        let (_, max_y) = rt.scroll_max_f64("settings-scroll").expect("settings viewport");
+        assert!(max_y > 40.0, "page overflows the small window (max {max_y})");
+        let (_, y0) = rt.find("settings-version").expect("version line mounted");
+        assert!(y0 > 480.0, "version starts below the fold: {y0}");
+        // Wheel over the content's left/title area (some rows
+        // consume the wheel themselves; the title block does not).
+        rt.set_wheel_glide(false);
+        for _ in 0..8 {
+            rt.wheel(400.0, 150.0, -400.0);
+            frames(&mut rt, 12);
+            let (_, off_y) = rt.scroll_offset_f64("settings-scroll").unwrap_or((0.0, 0.0));
+            if off_y >= max_y - 0.5 {
+                break;
+            }
+        }
+        let (_, off_y) = rt.scroll_offset_f64("settings-scroll").expect("offset reads");
+        assert!(off_y > 0.0, "wheel scrolled the settings body");
+        let (_, y1) = rt.find("settings-version").expect("version line mounted");
+        assert!(y1 < 480.0 && y1 > 60.0, "version reachable inside the window: {y1}");
+    }
+
+    #[test]
+    fn library_rows_scroll_at_small_window_height() {
+        let mut state = State::default();
+        state.library_fake = Some(std::sync::Arc::new(fake_library()));
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(state, view::view, (1280.0, 480.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        frames(&mut rt, 6);
+        let (_, max_y) = rt.scroll_max_f64("library-rows").expect("library viewport");
+        assert!(max_y > 40.0, "rows overflow the small window (max {max_y})");
+        rt.set_wheel_glide(false);
+        for _ in 0..8 {
+            rt.wheel(120.0, 300.0, -400.0);
+            frames(&mut rt, 12);
+            let (_, off_y) = rt.scroll_offset_f64("library-rows").unwrap_or((0.0, 0.0));
+            if off_y >= max_y - 0.5 {
+                break;
+            }
+        }
+        let (_, off_y) = rt.scroll_offset_f64("library-rows").expect("offset reads");
+        assert!(off_y > 0.0, "wheel scrolled the library rows");
+    }
+
+    #[test]
+    fn settings_fold_glides_clipped_then_settles() {
+        // Dart `SettingFold`: AnimatedSize 320ms. Closed = body
+        // unmounted; mid-glide the wrapper clips to a fraction of
+        // the measured height; settled-open it is full height and
+        // inside the card panel (panel clips at r16 — the spill fix).
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(State::default(), view::view, (1280.0, 2000.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        tap(&mut rt, "tab-settings");
+        frames(&mut rt, 2);
+        let body_key = "settings-fold-body-picture-more";
+        assert!(element_rect(&rt, body_key).is_none(), "settled closed: body unmounted");
+        tap(&mut rt, "settings-fold-picture-more");
+        // tap() already advanced ~0.1s of the 0.32s glide.
+        let mid = element_rect(&rt, body_key).expect("body mounting during the glide");
+        assert!(mid[3] > 0.0, "glide has started opening: {mid:?}");
+        frames(&mut rt, 60);
+        let full = element_rect(&rt, body_key).expect("body mounted when open");
+        assert!(full[3] > mid[3], "settled taller than mid-glide: {full:?} vs {mid:?}");
+        assert!(rt.state.settings_fold_open("picture-more"));
+        // Closing glides back down and unmounts.
+        tap(&mut rt, "settings-fold-picture-more");
+        frames(&mut rt, 60);
+        assert!(element_rect(&rt, body_key).is_none(), "settled closed again");
+    }
+
     #[test]
     fn library_card_click_opens_details_with_episodes() {
         let mut rt = library_runtime(fake_library());
@@ -2827,8 +2926,10 @@ mod tests {
         assert_eq!(rt.state.settings.shader_preset, starsync_core::ShaderPreset::A);
         assert!(rt.find("shader-quality-hq").is_some(), "quality segmented under an Anime4K mode");
         // The picture fold opens first (custom files, sharp, hwdec).
+        // Let the 320 ms fold glide settle before tapping inside it
+        // (mid-glide the body is clipped, as in Dart's AnimatedSize).
         tap(&mut rt, "settings-fold-picture-more");
-        frames(&mut rt, 2);
+        frames(&mut rt, 30);
         assert!(rt.find("add-shaders").is_some(), "custom shader files row in More");
         assert!(rt.find("screen-res-video").is_some(), "sharp video switch in More");
         // Hwdec select cycles Auto -> Off -> Custom; the custom

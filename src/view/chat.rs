@@ -53,7 +53,7 @@ pub(crate) fn chat_panel(s: &State, t: &tok::Theme) -> El {
             );
         }
     }
-    let list = list.scroll(ScrollSpec {
+    let list = list.grow(1.0).min_h(0.0).scroll(ScrollSpec {
         stick_bottom: true,
     });
 

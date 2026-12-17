@@ -131,6 +131,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let body_el = el()
         .key(format!("body-{body_key}"))
         .w_full()
+        .min_h(0.0)
         .grow(1.0)
         .transition(
             Transition::opacity().combined(Transition::scale(0.985)),
@@ -138,7 +139,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .transition_motion(ease_tween(0.36), Curve::tween(0.36, Easing::EASE_IN))
         .child(body);
 
-    let mut body_row = row().key("shell-body").w_full().grow(1.0).child(body_el);
+    let mut body_row = row().key("shell-body").w_full().min_h(0.0).grow(1.0).child(body_el);
     // Details panel: docked 400 px at window ≥1000 (slide-in 320 ms
     // offset+fade; Dart's 0↔400 width animation has no proven Rune
     // layout-track equivalent at this pin — flagged), floating
@@ -151,6 +152,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         body_row = body_row.child(
             el().key("details-dock")
                 .w(400.0)
+                .min_h(0.0)
                 .h_full()
                 .transition(
                     Transition::offset(400.0, 0.0).combined(Transition::opacity()),
@@ -168,6 +170,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         body_row = body_row.child(
             el().key("file-details-dock")
                 .w(400.0)
+                .min_h(0.0)
                 .h_full()
                 .transition(
                     Transition::offset(400.0, 0.0).combined(Transition::opacity()),

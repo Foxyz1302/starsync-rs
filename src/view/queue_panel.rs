@@ -406,7 +406,7 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
     let mut card_inner = col().w(424.0).h(card_h)
         .child(header)
         .child(
-            col().w_full().grow(1.0)
+            col().w_full().grow(1.0).min_h(0.0)
                 .scroll(rune::ScrollSpec { stick_bottom: false })
                 .child(list),
         )
