@@ -734,6 +734,8 @@ pub(crate) struct State {
     /// Our last swap's art job, awaiting its state landing
     /// (Dart `_pendingArt`/`_maybeSendArt`).
     pub(crate) pending_art: Option<art::PendingArt>,
+    pub(crate) series_art: Option<art::series::Job>,
+    pub(crate) anilist_cache: std::path::PathBuf,
     /// In-flight send fetches: generation -> (media_id, slot).
     pub(crate) art_send_jobs: std::collections::HashMap<u64, (i64, art::ArtSlot)>,
     /// Send accumulation per media id until both slots resolve.
@@ -1407,6 +1409,11 @@ impl Default for State {
             art_recv_inflight: std::collections::HashMap::new(),
             art_failed_at: std::collections::HashMap::new(),
             art_gen: 0,
+            series_art: None,
+            anilist_cache: {
+                use crate::platform::paths;
+                paths::cache_dir(paths::current(), paths::env()).join("anilist")
+            },
             pending_art: None,
             art_send_jobs: std::collections::HashMap::new(),
             art_send_accum: std::collections::HashMap::new(),
@@ -1969,6 +1976,10 @@ impl State {
             .as_ref()
             .and_then(|m| m.swap_by.as_deref())
             .is_some_and(|by| by == own && !own.is_empty());
+        self.series_art = None;
+        if swap_by_self {
+            self.start_series_art(media_id);
+        }
         if self.auto_full || first || swap_by_self {
             self.player_mode_field = PlayerMode::Full;
         } else if self.player_mode_field == PlayerMode::None {
@@ -2254,6 +2265,10 @@ impl State {
         // re-stamped lazily by the first input/tick.
         self.afk_started = false;
         self.afk_last_tick_ms = 0;
+        self.series_art = None;
+        self.pending_art = None;
+        self.art_send_jobs.clear();
+        self.art_send_accum.clear();
         self.last_seen_media_id = 0;
         self.auto_full = true;
         self.player_mode_field = PlayerMode::Full;
