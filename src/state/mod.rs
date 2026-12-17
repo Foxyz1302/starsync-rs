@@ -118,6 +118,7 @@ pub(crate) mod player;
 pub(crate) mod preload;
 pub(crate) mod queue;
 pub(crate) mod library;
+pub(crate) mod menu;
 pub(crate) mod settings;
 pub(crate) use files::FilesPlace;
 pub(crate) use library::{DetailsState, LibraryFake, LibrarySource};
@@ -665,6 +666,31 @@ pub(crate) struct State {
     pub(crate) jf_details_gen: u64,
     pub(crate) jf_episodes_gen: u64,
     pub(crate) jf_browse_gen: u64,
+    pub(crate) jf_series_gen: u64,
+    pub(crate) jf_series_episodes_gen: u64,
+    pub(crate) jf_playable_gen: u64,
+    /// Server id of an in-flight playable-target resolve.
+    pub(crate) jf_playable_server: Option<String>,
+    /// Last episode-card tap (double-click-to-put-up window, Dart
+    /// MediaCard `_lastTap`): (item id, clock secs).
+    pub(crate) card_last_tap: Option<(String, f64)>,
+    /// Hovered home row key (shows the Dart MediaRow page arrows).
+    pub(crate) hovered_row: Option<String>,
+    /// Where the next anchored menu opens (window points, captured by
+    /// button/row `on_any_press` down observers).
+    pub(crate) menu_anchor: (f32, f32),
+    /// One anchored context menu (Dart `showAppMenu`).
+    pub(crate) context_menu: Option<menu::ContextMenu>,
+    /// Plain-words offline error of the active server (drives the
+    /// status banner: "Can't reach <name>: <error>").
+    pub(crate) library_offline_error: Option<String>,
+    /// NoJellyfinPanel's inline "Link a server" expansion.
+    pub(crate) library_jf_signin_open: bool,
+    /// Confirmed show-mark dialog (`jf-confirm-mark`).
+    pub(crate) confirm_show_mark: Option<menu::ShowMarkConfirm>,
+    /// Last episode tile tap on the series page (double-click-to-play
+    /// window, Dart `EpisodeTile._lastTap`): (episode id, clock secs).
+    pub(crate) series_last_tap: Option<(String, f64)>,
     /// The Jellyfin browser's back stack (browse_scope.dart):
     /// `[Home, Library…]` — the top route is what the Library tab
     /// shows. Pages below the top keep their loaded state.
@@ -673,8 +699,15 @@ pub(crate) struct State {
     /// Poster bytes cache by image URL (bounded, FIFO-evicting).
     pub(crate) images: library::ImageMap,
     pub(crate) image_order: library::ImageOrder,
-    /// In-flight image jobs: generation -> URL.
-    pub(crate) image_inflight: std::collections::HashMap<u64, String>,
+    /// In-flight image jobs: generation -> (URL, decode width pt).
+    pub(crate) image_inflight: std::collections::HashMap<u64, (String, f32)>,
+    /// Failed image URLs with their last failure time (epoch ms):
+    /// negative cache so a missing/403 poster is not re-queued every
+    /// poll (Dart retries on next build; the audit asked for backoff).
+    pub(crate) image_failed_at: std::collections::HashMap<String, i64>,
+    /// Device scale (Dpr) from the last poll; image width steps use
+    /// box width × scale like Dart `JellyfinImage` (images.dart:42-46).
+    pub(crate) render_scale: f32,
     pub(crate) image_cache: Option<rune::ImageCache>,
     /// Library scroll trackers by viewport key ("" = the rows
     /// page, else a card row's key): `[offset_x, offset_y,
@@ -1110,11 +1143,25 @@ impl Default for State {
             jf_details_gen: 0,
             jf_episodes_gen: 0,
             jf_browse_gen: 0,
+            jf_series_gen: 0,
+            jf_series_episodes_gen: 0,
+            jf_playable_gen: 0,
+            jf_playable_server: None,
+            card_last_tap: None,
+            hovered_row: None,
+            menu_anchor: (200.0, 120.0),
+            context_menu: None,
+            library_offline_error: None,
+            library_jf_signin_open: false,
+            confirm_show_mark: None,
+            series_last_tap: None,
             browse_stack: vec![library::BrowseRoute::Home],
             jf_image_gen: 0,
             images: std::collections::HashMap::new(),
             image_order: std::collections::VecDeque::new(),
             image_inflight: std::collections::HashMap::new(),
+            image_failed_at: std::collections::HashMap::new(),
+            render_scale: 1.0,
             image_cache: Some(library::new_image_cache()),
             library_scroll: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             library_fake: None,
@@ -3387,6 +3434,9 @@ impl State {
             let mut store = lock(store_arc);
             Self::store_authenticated(&mut store, done)?
         };
+        if let Some(service) = &self.jellyfin_service {
+            service.invalidate_cache(&server_id);
+        }
         if let (Some(snap), Some(old)) = (old_snap, old_token) {
             if old != new_token {
                 if let Some(service) = &self.jellyfin_service {
@@ -3409,6 +3459,7 @@ impl State {
     fn finish_jf_flow(&mut self) {
         self.jf_flow = None;
         self.jf_adding = false;
+        self.library_jf_signin_open = false;
         self.settings_jf_password = TextEdit::new("");
     }
 
@@ -3523,6 +3574,9 @@ impl State {
         if let Some(store) = &self.jellyfin_accounts {
             lock(store).remove(server_id);
         }
+        if let Some(service) = &self.jellyfin_service {
+            service.invalidate_cache(server_id);
+        }
         if self.library_account.as_deref() == Some(server_id) {
             self.library_account = None;
             self.home = None;
@@ -3554,6 +3608,7 @@ impl State {
         self.next_jf_generation();
         self.jf_flow = None;
         self.jf_adding = false;
+        self.library_jf_signin_open = false;
     }
 
     /// Reconnect an expired account: address + username prefilled
@@ -3860,6 +3915,9 @@ impl State {
         }
         if let Some(store) = &self.jellyfin_accounts {
             lock(store).remove(server_id);
+        }
+        if let Some(service) = &self.jellyfin_service {
+            service.invalidate_cache(server_id);
         }
         if self.library_account.as_deref() == Some(server_id) {
             self.library_account = None;

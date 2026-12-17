@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use rune::{Image, ImageCache, TextEdit, Tx};
 use starsync_core::jellyfin::{ItemKind, UserData as JfUserData};
-use starsync_core::{ImageType, JellyfinItem, JellyfinRef};
+use starsync_core::{ImageRef, ImageType, JellyfinItem, JellyfinRef};
 
 use crate::jellyfin::client::JellyfinClient;
 use crate::jellyfin::{AccountSnap, BrowseEvent, DetailsData, HomeData};
@@ -32,6 +32,9 @@ pub(crate) enum LibrarySource {
 pub(crate) struct DetailsState {
     pub server_id: String,
     pub item: JellyfinItem,
+    /// The series item when an episode is selected/opened (Dart
+    /// `_Data.series`; details_panel.dart:88-109).
+    pub series: Option<JellyfinItem>,
     pub seasons: Vec<JellyfinItem>,
     pub episodes: Vec<JellyfinItem>,
     pub next: Option<JellyfinItem>,
@@ -42,17 +45,6 @@ pub(crate) struct DetailsState {
     /// Last episode tap (double-click-to-play window, Dart
     /// `doubleClickTime`): (episode id, `Tx::clock` seconds).
     pub last_tap: Option<(String, f64)>,
-    /// The episode whose dedicated page the panel shows (parity
-    /// slice 1: a click on an episode row opens its page; Back
-    /// returns to the series list). `None` = the series/item view.
-    pub viewing_episode: Option<String>,
-    /// A fresh pointer-down landed on the episode page since it
-    /// mounted (P0 windowed fix): the native press path fires the
-    /// row's press on button-down and the same click's release on
-    /// the just-mounted page, which must not count as the
-    /// double-click's second tap. Set by the page's `on_any_press`
-    /// (a button-down observer), consumed by the page-root press.
-    pub page_fresh_down: bool,
 }
 
 /// What the Link field's URL turned out to be (Dart `LinkPreview`,
@@ -80,6 +72,8 @@ pub(crate) struct LibraryFake {
     /// being browsed (shape/sort/filter/paging applied locally by
     /// [`fake_browse_page`], mirroring the server's `items`).
     pub browse: Vec<JellyfinItem>,
+    /// Series-page episodes per season id (empty = use `episodes`).
+    pub series_episodes: HashMap<String, Vec<JellyfinItem>>,
 }
 
 impl Default for HomeData {
@@ -90,7 +84,7 @@ impl Default for HomeData {
 
 impl Default for DetailsData {
     fn default() -> Self {
-        Self { item: JellyfinItem::default(), seasons: Vec::new(), next: None }
+        Self { item: JellyfinItem::default(), series: None, seasons: Vec::new(), next: None }
     }
 }
 
@@ -502,11 +496,62 @@ impl BrowsePageState {
     }
 }
 
+/// One series page's load state (Dart `JellyfinSeriesPage` state:
+/// series + seasons + next, season pick, episodes of that season).
+#[derive(Debug, Clone)]
+pub(crate) struct SeriesPageState {
+    pub server_id: String,
+    pub series: JellyfinItem,
+    /// The season asked for on open (from a season card or an
+    /// episode), or the current pick.
+    pub season_id: Option<String>,
+    pub seasons: Vec<JellyfinItem>,
+    pub next: Option<JellyfinItem>,
+    pub episodes: Vec<JellyfinItem>,
+    /// Season the current `episodes` list belongs to (Some while a
+    /// request is in flight too).
+    pub episodes_season: Option<String>,
+    pub loading: bool,
+    pub episodes_loading: bool,
+    pub error: Option<String>,
+    pub episodes_error: Option<String>,
+    pub generation: u64,
+    pub episodes_generation: u64,
+    pub overview_more: bool,
+}
+
+impl SeriesPageState {
+    pub(crate) fn new(server_id: String, series: JellyfinItem, season_id: Option<String>) -> Self {
+        Self {
+            server_id,
+            series,
+            season_id,
+            seasons: Vec::new(),
+            next: None,
+            episodes: Vec::new(),
+            episodes_season: None,
+            loading: true,
+            episodes_loading: true,
+            error: None,
+            episodes_error: None,
+            generation: 0,
+            episodes_generation: 0,
+            overview_more: false,
+        }
+    }
+
+    /// Dart route key (`series:<id>`, browse_scope.dart:50).
+    pub(crate) fn key(&self) -> String {
+        format!("series:{}", self.series.id)
+    }
+}
+
 /// One level of the library browser's back stack (browse_scope.dart).
 #[derive(Debug, Clone)]
 pub(crate) enum BrowseRoute {
     Home,
     Library(BrowsePageState),
+    Series(SeriesPageState),
 }
 
 impl BrowseRoute {
@@ -514,6 +559,7 @@ impl BrowseRoute {
         match self {
             BrowseRoute::Home => "home".to_owned(),
             BrowseRoute::Library(page) => page.key(),
+            BrowseRoute::Series(page) => page.key(),
         }
     }
 
@@ -521,6 +567,7 @@ impl BrowseRoute {
         match self {
             BrowseRoute::Home => "Home".to_owned(),
             BrowseRoute::Library(page) => page.folder.name.clone(),
+            BrowseRoute::Series(page) => page.series.name.clone(),
         }
     }
 }
@@ -615,31 +662,105 @@ pub(crate) fn fake_browse_page(
     starsync_core::ItemPage { items: items[start..end].to_vec(), total_record_count: total, start_index }
 }
 
-/// Queue one card's poster URL if unseen/uncached/not in flight.
-fn consider_url(
-    snap: &AccountSnap,
-    item: &JellyfinItem,
-    thumb: bool,
-    seen: &mut HashSet<String>,
-    images: &HashMap<String, Image>,
-    inflight: &HashMap<u64, String>,
-    wanted: &mut Vec<(String, i64)>,
-) {
-    let ref_ = if thumb {
-        item.own_image(ImageType::Thumb, 0)
-            .or_else(|| item.image(ImageType::Thumb))
-            .or_else(|| item.image(ImageType::Backdrop))
-            .or_else(|| item.image(ImageType::Primary))
-    } else {
-        item.image(ImageType::Primary)
-    };
-    if let Some(ref_) = ref_ {
-        let client = JellyfinClient::with_auth(&snap.base_url, snap.client_info.clone(), None, None, std::time::Duration::from_secs(5));
-        let url = client.image_url(&ref_, Some(480), None, 90);
-        if seen.insert(url.clone()) && !images.contains_key(&url) && !inflight.values().any(|u| *u == url) {
-            wanted.push((url, if thumb { 480 } else { 360 }));
+/// Dart's server-side scale steps (`images.dart:6-13`): nearby sizes
+/// share one URL/cache entry instead of per-pixel variants.
+pub(crate) const IMAGE_WIDTH_STEPS: [i64; 9] = [160, 240, 320, 480, 640, 960, 1280, 1920, 2560];
+
+/// Next step at or above `physical_width` = display box × dpr (last
+/// step for anything larger).
+pub(crate) fn image_width_step(physical_width: f32) -> i64 {
+    for step in IMAGE_WIDTH_STEPS {
+        if step as f32 >= physical_width {
+            return step;
         }
     }
+    *IMAGE_WIDTH_STEPS.last().unwrap()
+}
+
+/// Quality on every Jellyfin image URL (Dart `JellyfinImage`: 85;
+/// our old code sent 90 — images.dart:46).
+pub(crate) const IMAGE_QUALITY: i64 = 85;
+
+/// How long a failed image URL stays out of the queue before we try
+/// again (audit §3.3 fix 4; the art cache's 10 s pattern).
+pub(crate) const IMAGE_RETRY_MS: i64 = 10_000;
+
+/// Dart `cardImage` (cards.dart:32-42): posters use the primary
+/// (episode -> series primary via `item.image`), thumbs prefer the
+/// item's own wide screenshot/primary else thumb/backdrop/primary.
+pub(crate) fn card_image_ref(item: &JellyfinItem, thumb: bool) -> Option<ImageRef> {
+    if !thumb {
+        return item.image(ImageType::Primary);
+    }
+    let own = item.own_image(ImageType::Primary, 0);
+    let primary_is_wide = item.primary_image_aspect_ratio.unwrap_or(0.0) > 1.2
+        || matches!(item.kind(), ItemKind::Episode | ItemKind::Video);
+    if own.is_some() && primary_is_wide {
+        return own;
+    }
+    item.image(ImageType::Thumb)
+        .or_else(|| item.image(ImageType::Backdrop))
+        .or_else(|| item.image(ImageType::Primary))
+}
+
+/// Dart SeriesPage `EpisodeTile` image chain (series_page.dart:430-435):
+/// own primary, else thumb, else backdrop.
+pub(crate) fn episode_tile_image_ref(item: &JellyfinItem) -> Option<ImageRef> {
+    item.own_image(ImageType::Primary, 0)
+        .or_else(|| item.image(ImageType::Thumb))
+        .or_else(|| item.image(ImageType::Backdrop))
+}
+
+/// Dart details-panel episode row chain (details_panel.dart:448-451):
+/// own primary, else thumb.
+pub(crate) fn details_episode_image_ref(item: &JellyfinItem) -> Option<ImageRef> {
+    item.own_image(ImageType::Primary, 0)
+        .or_else(|| item.image(ImageType::Thumb))
+}
+
+/// Dart details banner chain (details_panel.dart:251-254):
+/// backdrop -> thumb -> (episode: own primary) -> primary.
+pub(crate) fn details_banner_ref(shown: &JellyfinItem, opened: &JellyfinItem) -> Option<ImageRef> {
+    shown
+        .image(ImageType::Backdrop)
+        .or_else(|| shown.image(ImageType::Thumb))
+        .or_else(|| if opened.kind() == ItemKind::Episode { opened.own_image(ImageType::Primary, 0) } else { None })
+        .or_else(|| shown.image(ImageType::Primary))
+}
+
+/// Queue one image ref at a render box width (points) if unseen,
+/// uncached, not in flight and not in failure backoff.
+#[allow(clippy::too_many_arguments)]
+fn consider_ref(
+    base_url: &str,
+    ref_: Option<ImageRef>,
+    width_pt: f32,
+    scale: f32,
+    seen: &mut HashSet<String>,
+    images: &HashMap<String, Image>,
+    inflight: &HashMap<u64, (String, f32)>,
+    failed: &HashMap<String, i64>,
+    now_ms: i64,
+    wanted: &mut Vec<(String, f32)>,
+) {
+    let Some(ref_) = ref_ else { return };
+    let step = image_width_step(width_pt * scale);
+    let url = JellyfinClient::image_url_for(base_url, &ref_, Some(step), None, IMAGE_QUALITY);
+    if !seen.insert(url.clone()) {
+        return;
+    }
+    if images.contains_key(&url) || inflight.values().any(|(u, _)| u == &url) {
+        return;
+    }
+    if image_backoff_active(failed, &url, now_ms) {
+        return;
+    }
+    wanted.push((url, width_pt));
+}
+
+/// Whether a failed image URL is still inside its retry backoff.
+pub(crate) fn image_backoff_active(failed: &HashMap<String, i64>, url: &str, now_ms: i64) -> bool {
+    failed.get(url).is_some_and(|at| now_ms.saturating_sub(*at) < IMAGE_RETRY_MS)
 }
 
 // -- library virtualization ranges ---------------------------------------
@@ -696,6 +817,175 @@ pub(crate) fn visible_card_range(count: usize, card_w: f32, cell: [f32; 4]) -> (
     let start = (((x0 - pitch) / pitch).floor() as i64).clamp(0, count as i64) as usize;
     let end = (((x1 + pitch) / pitch).ceil() as i64).clamp(0, count as i64) as usize;
     (start, end.max(start))
+}
+
+/// Encode a browse route stack as JSON (Dart `encodeBrowseStack`,
+/// browse_scope.dart:56-100): only ids, names and the fields pages
+/// start from; each page loads the full item itself.
+pub(crate) fn encode_browse_stack(stack: &[BrowseRoute]) -> serde_json::Value {
+    use serde_json::{Map, Value};
+    fn item_json(item: &JellyfinItem) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("id".into(), Value::String(item.id.clone()));
+        m.insert("name".into(), Value::String(item.name.clone()));
+        m.insert("type".into(), Value::String(item.item_type.clone()));
+        if item.is_folder {
+            m.insert("isFolder".into(), Value::Bool(true));
+        }
+        if let Some(v) = &item.collection_type {
+            m.insert("collectionType".into(), Value::String(v.clone()));
+        }
+        if let Some(v) = &item.series_id {
+            m.insert("seriesId".into(), Value::String(v.clone()));
+        }
+        if let Some(v) = &item.series_name {
+            m.insert("seriesName".into(), Value::String(v.clone()));
+        }
+        if let Some(v) = &item.season_id {
+            m.insert("seasonId".into(), Value::String(v.clone()));
+        }
+        if let Some(v) = item.index_number {
+            m.insert("indexNumber".into(), Value::from(v));
+        }
+        if let Some(v) = item.parent_index_number {
+            m.insert("parentIndexNumber".into(), Value::from(v));
+        }
+        m
+    }
+    let list: Vec<Value> = stack
+        .iter()
+        .map(|route| match route {
+            BrowseRoute::Home => {
+                let mut m = Map::new();
+                m.insert("r".into(), Value::String("home".into()));
+                Value::Object(m)
+            }
+            BrowseRoute::Library(page) => {
+                let mut m = item_json(&page.folder);
+                m.insert("r".into(), Value::String("lib".into()));
+                if page.sort != LibrarySort::Name {
+                    let name = match page.sort {
+                        LibrarySort::Added => "added",
+                        LibrarySort::Premiere => "premiere",
+                        LibrarySort::Rating => "rating",
+                        LibrarySort::Random => "random",
+                        LibrarySort::Name => "name",
+                    };
+                    m.insert("sort".into(), Value::String(name.into()));
+                }
+                Value::Object(m)
+            }
+            BrowseRoute::Series(page) => {
+                let mut m = item_json(&page.series);
+                m.insert("r".into(), Value::String("series".into()));
+                if let Some(season) = &page.season_id {
+                    m.insert("seasonId".into(), Value::String(season.clone()));
+                }
+                Value::Object(m)
+            }
+        })
+        .collect();
+    serde_json::Value::Array(list)
+}
+
+fn decode_item_json(e: &serde_json::Map<String, serde_json::Value>, is_series_route: bool) -> Option<JellyfinItem> {
+    let s = |k: &str| -> Option<String> {
+        e.get(k).and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(str::to_owned)
+    };
+    let id = s("id")?;
+    let mut item = JellyfinItem::default();
+    item.id = id;
+    item.name = s("name").unwrap_or_default();
+    item.item_type = s("type").unwrap_or_default();
+    item.is_folder = e.get("isFolder").and_then(|v| v.as_bool()).unwrap_or(false);
+    item.collection_type = s("collectionType");
+    item.series_id = s("seriesId");
+    item.series_name = s("seriesName");
+    if !is_series_route {
+        item.season_id = s("seasonId");
+    }
+    item.index_number = e.get("indexNumber").and_then(|v| v.as_i64());
+    item.parent_index_number = e.get("parentIndexNumber").and_then(|v| v.as_i64());
+    Some(item)
+}
+
+/// Inverse of [`encode_browse_stack`] (Dart `decodeBrowseStack`,
+/// browse_scope.dart:71-87): always starts with Home; unknown routes
+/// and duplicates are skipped; null when [raw] is not an array.
+pub(crate) fn decode_browse_stack(raw: &serde_json::Value) -> Option<Vec<BrowseRoute>> {
+    let list = raw.as_array()?;
+    let mut out = vec![BrowseRoute::Home];
+    for entry in list {
+        let Some(e) = entry.as_object() else { return None };
+        let route_kind = e.get("r").and_then(|v| v.as_str()).unwrap_or("");
+        let route = match route_kind {
+            "lib" => decode_item_json(e, false).map(|item| {
+                let sort = LibrarySort::from_route_name(e.get("sort").and_then(|v| v.as_str()));
+                BrowseRoute::Library(BrowsePageState::new(item, sort))
+            }),
+            "series" => decode_item_json(e, true).map(|item| {
+                let season = e
+                    .get("seasonId")
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned);
+                BrowseRoute::Series(SeriesPageState::new(String::new(), item, season))
+            }),
+            _ => None,
+        };
+        if let Some(route) = route {
+            if out.iter().all(|r| r.key() != route.key()) {
+                out.push(route);
+            }
+        }
+    }
+    Some(out)
+}
+
+impl State {
+    /// Save the current server's route stack (Dart `_remember`,
+    /// browse_scope.dart:207-210).
+    pub(crate) fn remember_browse_location(&mut self) {
+        let Some(server) = self.library_account_id() else { return };
+        let encoded = encode_browse_stack(&self.browse_stack);
+        if let Some(store) = &self.jellyfin_accounts {
+            lock_store(store).save_browse_location(&server, encoded);
+        }
+    }
+
+    /// Restore the current server's saved location (Dart `_restored`,
+    /// browse_scope.dart:203-205): saved stack else Home. Called at
+    /// startup and on server switch.
+    pub(crate) fn restore_browse_location(&mut self) {
+        let Some(server) = self.library_account_id() else {
+            self.browse_stack = vec![BrowseRoute::Home];
+            return;
+        };
+        let saved = self
+            .jellyfin_accounts
+            .as_ref()
+            .and_then(|store| lock_store(store).browse_location(&server).cloned());
+        let stack = saved
+            .as_ref()
+            .and_then(decode_browse_stack)
+            .unwrap_or_else(|| vec![BrowseRoute::Home]);
+        self.browse_stack = stack;
+        if let Some(BrowseRoute::Series(page)) = self.browse_stack.last_mut() {
+            page.server_id = server;
+            page.loading = true;
+        }
+        if self.series_page().is_some() {
+            self.load_series_top();
+        }
+    }
+
+    /// Reconnect an expired account from the library status banner
+    /// (Dart `showReconnectDialog` → JellyfinSignInPanel).
+    pub(crate) fn reconnect_library_account(&mut self) {
+        if let Some(server) = self.library_account_id() {
+            self.open_jf_reconnect(&server);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -758,17 +1048,72 @@ impl State {
         self.home_error = None;
         self.search_results.clear();
         self.library_search_term = None;
-        // The open pages belong to the server left behind (Dart
-        // switchServer restores the new server's stack; browse
-        // locations are not persisted by this port yet).
-        self.browse_stack = vec![BrowseRoute::Home];
+        // Dart switchServer restores the new server's saved stack
+        // (browse_scope.dart:203-218).
+        self.restore_browse_location();
     }
 
+    /// Refresh button (Dart browser.dart:349-353): drop the server's
+    /// whole browse memo and rebuild Home, the open library stack,
+    /// Search and the details panel (old pages reload in place).
     pub(crate) fn refresh_library(&mut self) {
+        let server_id = self
+            .home_server
+            .clone()
+            .or_else(|| self.details.as_ref().map(|d| d.server_id.clone()))
+            .or_else(|| self.library_account_id());
+        if let (Some(service), Some(id)) = (&self.jellyfin_service, &server_id) {
+            service.invalidate_cache(id);
+        }
+        self.jf_home_gen += 1;
         self.home = None;
         self.home_server = None;
         self.home_error = None;
         self.home_loading = false;
+        for route in &mut self.browse_stack {
+            match route {
+                BrowseRoute::Library(page) => {
+                    page.items.clear();
+                    page.total = None;
+                    page.error = None;
+                    page.loading = false;
+                }
+                BrowseRoute::Series(page) => {
+                    page.seasons.clear();
+                    page.episodes.clear();
+                    page.next = None;
+                    page.error = None;
+                    page.episodes_error = None;
+                    page.loading = true;
+                    page.episodes_loading = true;
+                    page.episodes_season = None;
+                }
+                BrowseRoute::Home => {}
+            }
+        }
+        if self.series_page().is_some() {
+            self.load_series_top();
+        }
+        if let Some(term) = self.library_search_term.clone() {
+            self.start_library_search(&term);
+        } else {
+            self.search_results.clear();
+        }
+        if let Some((server, item_id)) = self
+            .details
+            .as_ref()
+            .map(|d| (d.server_id.clone(), d.item.id.clone()))
+        {
+            if let Some(d) = &mut self.details {
+                d.error = None;
+                d.loading = true;
+            }
+            self.jf_details_gen += 1;
+            let generation = self.jf_details_gen;
+            if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(&server)) {
+                service.start_details(generation, snap, &item_id);
+            }
+        }
     }
 
     // -- browse stack (browse_scope.dart) ------------------------------
@@ -788,10 +1133,442 @@ impl State {
         }
     }
 
+    /// The series page on top of the stack, if any.
+    pub(crate) fn series_page(&self) -> Option<&SeriesPageState> {
+        match self.browse_stack.last() {
+            Some(BrowseRoute::Series(page)) => Some(page),
+            _ => None,
+        }
+    }
+
+    fn series_page_mut(&mut self) -> Option<&mut SeriesPageState> {
+        match self.browse_stack.last_mut() {
+            Some(BrowseRoute::Series(page)) => Some(page),
+            _ => None,
+        }
+    }
+
+    /// The item id selected in the library (details panel): Dart
+    /// `selectedItemId` (browse_scope.dart; used by the series page's
+    /// episode tiles and next-button check).
+    pub(crate) fn selected_item_id(&self) -> Option<&str> {
+        self.details.as_ref().map(|d| d.item.id.as_str())
+    }
+
+    /// Open a series page (Dart `controller.open(SeriesRoute(...))`);
+    /// a season card or an episode's "open show" passes its season.
+    pub(crate) fn push_series(&mut self, server_id: &str, series: JellyfinItem, season_id: Option<String>) {
+        let page = SeriesPageState::new(server_id.to_owned(), series, season_id);
+        if self.browse_stack.last().is_some_and(|r| r.key() == page.key()) {
+            return;
+        }
+        self.browse_stack.push(BrowseRoute::Series(page));
+        self.remember_browse_location();
+        self.load_series_top();
+    }
+
+    /// Open the show page from the details panel (`Open the show
+    /// page`, item_actions.dart:200-218): a series' own page, an
+    /// episode's page on its season, a season's page on that season.
+    pub(crate) fn open_show_from_details(&mut self) {
+        let Some(d) = &self.details else { return };
+        let server_id = d.server_id.clone();
+        let Some(subject) = self.details_subject() else { return };
+        let (series, season_id) = match subject.kind() {
+            ItemKind::Series => (subject.clone(), None),
+            ItemKind::Season => {
+                let series = d.series.clone().unwrap_or_else(|| {
+                    let mut stub = subject.clone();
+                    stub.id = subject.series_id.clone().unwrap_or_default();
+                    stub.item_type = "Series".to_owned();
+                    stub
+                });
+                (series, Some(subject.id.clone()))
+            }
+            ItemKind::Episode => {
+                let series = d.series.clone().unwrap_or_else(|| {
+                    let mut stub = JellyfinItem::default();
+                    stub.id = subject.series_id.clone().unwrap_or_default();
+                    stub.name = subject.series_name.clone().unwrap_or_default();
+                    stub.item_type = "Series".to_owned();
+                    stub.is_folder = true;
+                    stub
+                });
+                (series, subject.season_id.clone())
+            }
+            _ => return,
+        };
+        self.push_series(&server_id, series, season_id);
+    }
+
+    /// Load (or reload) the series on top: `_SeriesData` (item +
+    /// seasons + next-up) from the memo; fake answers land at once.
+    pub(crate) fn load_series_top(&mut self) {
+        let Some(page) = self.series_page().cloned() else { return };
+        let server_id = page.server_id.clone();
+        if let Some(fake) = &self.library_fake {
+            let seasons = fake.details.seasons.clone();
+            let next = fake.details.next.clone();
+            let season_id = resolve_series_season(page.season_id.as_deref(), &seasons, next.as_ref());
+            let episodes = if let Some(season) = &season_id {
+                fake.series_episodes.get(season).cloned().unwrap_or_else(|| fake.episodes.clone())
+            } else {
+                Vec::new()
+            };
+            if let Some(p) = self.series_page_mut() {
+                p.loading = false;
+                p.error = None;
+                p.seasons = seasons;
+                p.next = next;
+                p.season_id = season_id;
+                p.episodes = episodes;
+                p.episodes_loading = false;
+                p.episodes_error = None;
+                p.episodes_season = p.season_id.clone();
+            }
+            return;
+        }
+        self.jf_series_gen += 1;
+        let generation = self.jf_series_gen;
+        if let Some(p) = self.series_page_mut() {
+            p.generation = generation;
+            p.loading = true;
+            p.error = None;
+        }
+        if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(&server_id)) {
+            service.start_series(generation, snap, &page.series.id);
+        } else if let Some(p) = self.series_page_mut() {
+            p.loading = false;
+            p.episodes_loading = false;
+        }
+    }
+
+    fn apply_series_event(&mut self, generation: u64, result: Result<DetailsData, String>) -> bool {
+        let Some(page) = self.series_page() else { return false };
+        if page.generation != generation {
+            return false;
+        }
+        match result {
+            Ok(data) => {
+                let DetailsData { item, seasons, next, .. } = data;
+                let season_id = resolve_series_season(page.season_id.as_deref(), &seasons, next.as_ref());
+                if let Some(p) = self.series_page_mut() {
+                    p.loading = false;
+                    p.error = None;
+                    p.series = item;
+                    p.seasons = seasons;
+                    p.next = next;
+                    p.season_id = season_id;
+                }
+                self.ensure_series_episodes();
+                true
+            }
+            Err(e) => {
+                if let Some(p) = self.series_page_mut() {
+                    p.loading = false;
+                    p.error = Some(e);
+                }
+                true
+            }
+        }
+    }
+
+    /// Start loading the selected season's episodes when the current
+    /// list is not for that season yet (Dart `_EpisodeList` per
+    /// season key, memoized under `episodes:<series>:<season>`).
+    fn ensure_series_episodes(&mut self) {
+        let Some(page) = self.series_page().cloned() else { return };
+        let Some(season_id) = page.season_id.clone() else {
+            if let Some(p) = self.series_page_mut() {
+                p.episodes.clear();
+                p.episodes_loading = false;
+                p.episodes_season = None;
+            }
+            return;
+        };
+        if page.episodes_season.as_deref() == Some(season_id.as_str())
+            && (page.episodes_loading || !page.episodes.is_empty() || page.episodes_error.is_none())
+        {
+            return;
+        }
+        let server_id = page.server_id.clone();
+        let series_id = page.series.id.clone();
+        if let Some(fake) = &self.library_fake {
+            let episodes = fake.series_episodes.get(&season_id).cloned().unwrap_or_else(|| fake.episodes.clone());
+            if let Some(p) = self.series_page_mut() {
+                p.episodes = episodes;
+                p.episodes_loading = false;
+                p.episodes_error = None;
+                p.episodes_season = Some(season_id);
+            }
+            return;
+        }
+        self.jf_series_episodes_gen += 1;
+        let generation = self.jf_series_episodes_gen;
+        if let Some(p) = self.series_page_mut() {
+            p.episodes_generation = generation;
+            p.episodes.clear();
+            p.episodes_loading = true;
+            p.episodes_error = None;
+            p.episodes_season = Some(season_id.clone());
+        }
+        if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(&server_id)) {
+            service.start_series_episodes(generation, snap, &series_id, &season_id);
+        } else if let Some(p) = self.series_page_mut() {
+            p.episodes_loading = false;
+        }
+    }
+
+    fn apply_series_episodes_event(&mut self, generation: u64, result: Result<Vec<JellyfinItem>, String>) -> bool {
+        let Some(page) = self.series_page() else { return false };
+        if page.episodes_generation != generation {
+            return false;
+        }
+        match result {
+            Ok(items) => {
+                if let Some(p) = self.series_page_mut() {
+                    p.episodes = items;
+                    p.episodes_loading = false;
+                    p.episodes_error = None;
+                }
+            }
+            Err(e) => {
+                if let Some(p) = self.series_page_mut() {
+                    p.episodes_loading = false;
+                    p.episodes_error = Some(e);
+                }
+            }
+        }
+        true
+    }
+
+    /// Season chip press (Dart `_seasonId = s.id`).
+    pub(crate) fn select_series_season(&mut self, season_id: &str) {
+        let Some(page) = self.series_page() else { return };
+        if page.season_id.as_deref() == Some(season_id) {
+            return;
+        }
+        if let Some(p) = self.series_page_mut() {
+            p.season_id = Some(season_id.to_owned());
+            p.episodes_season = None;
+        }
+        self.series_last_tap = None;
+        self.ensure_series_episodes();
+    }
+
+    /// The episodes list Retry (Dart LoadError onRetry).
+    pub(crate) fn retry_series_page(&mut self) {
+        if let Some(p) = self.series_page_mut() {
+            p.error = None;
+            p.loading = true;
+        }
+        self.load_series_top();
+    }
+
+    pub(crate) fn retry_series_episodes(&mut self) {
+        if let Some(p) = self.series_page_mut() {
+            p.episodes_error = None;
+            p.episodes_season = None;
+        }
+        self.ensure_series_episodes();
+    }
+
+    /// Toggle the series overview's 3-line clamp (Dart `_more`).
+    pub(crate) fn toggle_series_overview(&mut self) {
+        if let Some(p) = self.series_page_mut() {
+            p.overview_more = !p.overview_more;
+        }
+    }
+
+    /// Series-page `Next` button: selects the next episode in the
+    /// details panel (`scope.onSelect(next)`, series_page.dart:247).
+    pub(crate) fn select_series_next(&mut self) {
+        let Some(page) = self.series_page() else { return };
+        let Some(next) = page.next.clone() else { return };
+        let server_id = page.server_id.clone();
+        self.open_details(&server_id, &next.id);
+    }
+
+    /// Series-page episode tile tap (Dart `EpisodeTile._tap`,
+    /// series_page.dart:369-379): first click selects the episode in
+    /// the details panel; a second click on the same episode within
+    /// 350 ms puts it up.
+    pub(crate) fn series_episode_tap(&mut self, episode_id: &str, now: f64) {
+        let Some(page) = self.series_page().cloned() else { return };
+        let server_id = page.server_id.clone();
+        let again = self
+            .series_last_tap
+            .as_ref()
+            .is_some_and(|(id, at)| id == episode_id && now - *at < 0.35);
+        self.series_last_tap = if again { None } else { Some((episode_id.to_owned(), now)) };
+        if again {
+            let item = page.episodes.iter().find(|e| e.id == episode_id).cloned();
+            if let Some(item) = item {
+                self.play_item_ref_on(&server_id, &item);
+            }
+        } else {
+            self.open_details(&server_id, episode_id);
+        }
+    }
+
+    /// The next episode of the series page (Dart `playableFor` for a
+    /// series: next-up, else first unwatched, else first).
+    pub(crate) fn series_playable(&self) -> Option<JellyfinItem> {
+        let page = self.series_page()?;
+        if let Some(next) = &page.next {
+            return Some(
+                page.episodes.iter().find(|e| e.id == next.id).cloned().unwrap_or_else(|| next.clone()),
+            );
+        }
+        page.episodes
+            .iter()
+            .find(|e| !e.user_data.played)
+            .cloned()
+            .or_else(|| page.episodes.first().cloned())
+    }
+
+    pub(crate) fn series_in_continue(&self) -> bool {
+        let Some(page) = self.series_page() else { return false };
+        let key = continue_key(&page.series);
+        self.continue_items().iter().any(|i| continue_key(i) == key)
+    }
+
+    /// Series header Mark watched/unwatched (subject = show).
+    pub(crate) fn series_mark(&mut self, played: bool) {
+        let Some(page) = self.series_page().cloned() else { return };
+        let server_id = page.server_id.clone();
+        if let Some(service) = &self.jellyfin_service {
+            service.invalidate_cache(&server_id);
+        }
+        let mut data = page.series.user_data.clone();
+        data.played = played;
+        data.play_count = if played { 1 } else { 0 };
+        data.playback_position_ticks = 0;
+        data.unplayed_item_count = if played { Some(0) } else { data.unplayed_item_count };
+        self.apply_played_local(&page.series.id, &data);
+        if let Some(p) = self.series_page_mut() {
+            p.series.user_data = data.clone();
+            for season in &mut p.seasons {
+                season.user_data.played = played;
+                season.user_data.unplayed_item_count = if played { Some(0) } else { season.user_data.unplayed_item_count };
+                season.user_data.play_count = if played { 1 } else { 0 };
+            }
+            for ep in &mut p.episodes {
+                ep.user_data.played = played;
+                ep.user_data.play_count = if played { ep.user_data.play_count.max(1) } else { 0 };
+                ep.user_data.playback_position_ticks = 0;
+            }
+        }
+        self.jf_marks.push((page.series.id.clone(), played));
+        if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(&server_id)) {
+            service.start_mark(snap, &page.series.id, played);
+        }
+    }
+
+    /// Season chip's Mark watched/unwatched (subject = season).
+    pub(crate) fn series_mark_season(&mut self, season_id: &str, played: bool) {
+        let Some(page) = self.series_page().cloned() else { return };
+        let server_id = page.server_id.clone();
+        let Some(season) = page.seasons.iter().find(|s| s.id == season_id).cloned() else { return };
+        if let Some(service) = &self.jellyfin_service {
+            service.invalidate_cache(&server_id);
+        }
+        let mut data = season.user_data.clone();
+        data.played = played;
+        data.play_count = if played { 1 } else { 0 };
+        data.playback_position_ticks = 0;
+        data.unplayed_item_count = if played { Some(0) } else { None };
+        self.apply_played_local(season_id, &data);
+        if let Some(p) = self.series_page_mut() {
+            if let Some(s) = p.seasons.iter_mut().find(|s| s.id == season_id) {
+                s.user_data = data;
+            }
+            p.episodes.iter_mut().for_each(|ep| {
+                ep.user_data.played = played;
+                ep.user_data.play_count = if played { ep.user_data.play_count.max(1) } else { 0 };
+                ep.user_data.playback_position_ticks = 0;
+            });
+        }
+        self.jf_marks.push((season_id.to_owned(), played));
+        if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(&server_id)) {
+            service.start_mark(snap, season_id, played);
+        }
+    }
+
+    /// Series header Add to queue: queues the playable episode
+    /// (`playableFor` resolution). Returns an error text.
+    pub(crate) fn series_add_to_queue(&mut self, now: f64) -> Result<(), String> {
+        let Some(page) = self.series_page().cloned() else { return Ok(()) };
+        let Some(item) = self.series_playable() else {
+            return Err("nothing to play in there".to_owned());
+        };
+        let ref_ = JellyfinRef::from_item(&item, &page.server_id);
+        self.add_jellyfin_to_queue(&ref_, now)
+    }
+
+    /// Series header Remove from Continue (browse_scope.dart
+    /// `removeFromContinue` on the show: dismiss its continue key and
+    /// clear every resumable episode's position).
+    pub(crate) fn series_remove_from_continue(&mut self) {
+        let Some(page) = self.series_page().cloned() else { return };
+        let server_id = page.server_id.clone();
+        let key = continue_key(&page.series);
+        let now_ms = crate::sync::now_ms();
+        if let Some(store) = &self.jellyfin_accounts {
+            lock_store(store).dismiss_continue(&server_id, &key, now_ms);
+        }
+        let mut resumable: Vec<String> = Vec::new();
+        if let Some(home) = &self.home {
+            for r in &home.resume {
+                if continue_key(r) == key && r.user_data.is_resumable() {
+                    resumable.push(r.id.clone());
+                }
+            }
+        }
+        for ep in &page.episodes {
+            if ep.user_data.is_resumable() && !resumable.contains(&ep.id) {
+                resumable.push(ep.id.clone());
+            }
+        }
+        for id in &resumable {
+            self.jf_cleared_resume.push(id.clone());
+            if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(&server_id)) {
+                let report = starsync_core::PlaybackReport { item_id: id.clone(), ..Default::default() };
+                service.enqueue_report(snap, crate::jellyfin::progress::ReportKind::ClearResume, report);
+            }
+        }
+        let mut clear = |item: &mut JellyfinItem| {
+            if resumable.contains(&item.id) {
+                item.user_data.playback_position_ticks = 0;
+            }
+        };
+        if let Some(home) = &mut self.home {
+            home.resume.iter_mut().for_each(&mut clear);
+            home.next_up.iter_mut().for_each(&mut clear);
+            for (_, _, items) in &mut home.latest {
+                items.iter_mut().for_each(&mut clear);
+            }
+        }
+        if let Some(p) = self.series_page_mut() {
+            p.episodes.iter_mut().for_each(&mut clear);
+            if let Some(next) = &mut p.next {
+                clear(next);
+            }
+        }
+        if let Some(d) = &mut self.details {
+            clear(&mut d.item);
+            if let Some(n) = &mut d.next {
+                clear(n);
+            }
+            d.episodes.iter_mut().for_each(&mut clear);
+        }
+    }
+
     /// Home, then [route] (browse_scope.dart `openTop`: library chips).
     pub(crate) fn open_top_library(&mut self, folder: JellyfinItem, sort_name: Option<&str>) {
         let sort = LibrarySort::from_route_name(sort_name);
         self.browse_stack = vec![BrowseRoute::Home, BrowseRoute::Library(BrowsePageState::new(folder, sort))];
+        self.remember_browse_location();
     }
 
     /// Push a library page unless it is already on top (`open`).
@@ -802,6 +1579,7 @@ impl State {
             return;
         }
         self.browse_stack.push(BrowseRoute::Library(page));
+        self.remember_browse_location();
     }
 
     pub(crate) fn browse_back(&mut self) -> bool {
@@ -809,13 +1587,33 @@ impl State {
             return false;
         }
         self.browse_stack.pop();
+        self.after_stack_move();
         true
     }
 
     pub(crate) fn browse_pop_to(&mut self, index: usize) {
         if index < self.browse_stack.len() {
             self.browse_stack.truncate(index + 1);
+            self.after_stack_move();
         }
+    }
+
+    /// A pop landed on a page: reload a series page that has no data
+    /// yet (restored or invalidated); remember the new location.
+    fn after_stack_move(&mut self) {
+        let server = self.library_account_id().unwrap_or_default();
+        let mut needs_load = false;
+        if let Some(BrowseRoute::Series(page)) = self.browse_stack.last_mut() {
+            page.server_id = server;
+            needs_load = page.seasons.is_empty() && !page.loading;
+            if needs_load {
+                page.loading = true;
+            }
+        }
+        if needs_load {
+            self.load_series_top();
+        }
+        self.remember_browse_location();
     }
 
     /// Click/Enter on a card (browse_scope.dart `activate`): playable
@@ -829,10 +1627,14 @@ impl State {
             return;
         }
         if item.kind() == ItemKind::Season {
-            match &item.series_id {
-                Some(sid) => self.open_details(server_id, sid),
-                None => self.open_details(server_id, &item.id),
-            }
+            // Dart `activate`: a season opens its series page on that
+            // season (browse_scope.dart:449-455).
+            let mut series = JellyfinItem::default();
+            series.id = item.series_id.clone().unwrap_or_else(|| item.id.clone());
+            series.name = item.series_name.clone().unwrap_or_else(|| item.name.clone());
+            series.item_type = "Series".to_owned();
+            series.is_folder = true;
+            self.push_series(server_id, series, Some(item.id.clone()));
             return;
         }
         if item.is_folder || matches!(item.kind(), ItemKind::Folder | ItemKind::CollectionFolder) {
@@ -1012,17 +1814,22 @@ impl State {
             self.clear_library_search();
             return;
         }
-        self.library_search_term = Some(term);
+        self.library_search_term = Some(term.clone());
+        self.start_library_search(&term);
+    }
+
+    fn start_library_search(&mut self, term: &str) {
         if let Some(fake) = &self.library_fake {
             self.search_results = fake.search.clone();
             self.search_loading = false;
             return;
         }
         self.search_loading = true;
+        self.search_results.clear();
         self.jf_search_gen += 1;
         let generation = self.jf_search_gen;
         if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.selected_snap()) {
-            service.start_search(generation, snap, self.library_search_term.as_deref().unwrap_or(""));
+            service.start_search(generation, snap, term);
         } else {
             self.search_loading = false;
         }
@@ -1039,7 +1846,21 @@ impl State {
     /// [server_id] (fetches the full item + seasons/next).
     pub(crate) fn open_details(&mut self, server_id: &str, item_id: &str) {
         if let Some(fake) = &self.library_fake {
-            let data = fake.details.clone();
+            // Opening an episode item loads its series too (Dart
+            // details_panel `_load`: item + item:<seriesId> + seasons
+            // + next): the panel is the series panel with the episode
+            // targeted.
+            let data = if let Some(ep) = fake.episodes.iter().find(|e| e.id == item_id)
+                .or_else(|| fake.series_episodes.values().flatten().find(|e| e.id == item_id)) {
+                DetailsData {
+                    item: ep.clone(),
+                    series: Some(fake.details.item.clone()),
+                    seasons: fake.details.seasons.clone(),
+                    next: fake.details.next.clone(),
+                }
+            } else {
+                fake.details.clone()
+            };
             self.apply_details_data(server_id, data, fake.episodes.clone());
             return;
         }
@@ -1051,6 +1872,7 @@ impl State {
         self.details = Some(DetailsState {
             server_id: server_id.to_owned(),
             item,
+            series: None,
             seasons: Vec::new(),
             episodes: Vec::new(),
             next: None,
@@ -1059,8 +1881,6 @@ impl State {
             loading: true,
             error: None,
             last_tap: None,
-            viewing_episode: None,
-            page_fresh_down: false,
         });
         if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(server_id)) {
             service.start_details(generation, snap, item_id);
@@ -1083,18 +1903,26 @@ impl State {
         self.join_open = true;
     }
 
-    /// The details banner image URL (backdrop → thumb → episode
-    /// primary → primary, details_panel.dart:251-254).
+    /// Width step URL for [ref_] on [server_id] at render width
+    /// [width_pt] (Dart `JellyfinImage` width step × dpr, quality 85).
+    pub(crate) fn image_url_for(
+        &self,
+        server_id: &str,
+        ref_: &ImageRef,
+        width_pt: f32,
+    ) -> Option<String> {
+        let snap = self.account_snap(server_id)?;
+        let step = image_width_step(width_pt * self.render_scale.max(0.01));
+        Some(JellyfinClient::image_url_for(&snap.base_url, ref_, Some(step), None, IMAGE_QUALITY))
+    }
+
+    /// The details banner image URL (details_panel.dart:251-254, box
+    /// width 400: backdrop → thumb → episode primary → primary).
     pub(crate) fn details_banner_url(&self) -> Option<String> {
         let d = self.details.as_ref()?;
-        let snap = self.account_snap(&d.server_id)?;
-        let shown = &d.item;
-        let ref_ = shown.image(ImageType::Backdrop)
-            .or_else(|| shown.image(ImageType::Thumb))
-            .or_else(|| if shown.kind() == ItemKind::Episode { shown.own_image(ImageType::Primary, 0) } else { None })
-            .or_else(|| shown.image(ImageType::Primary))?;
-        let client = JellyfinClient::with_auth(&snap.base_url, snap.client_info.clone(), None, None, std::time::Duration::from_secs(5));
-        Some(client.image_url(&ref_, Some(800), None, 90))
+        let shown = d.series.as_ref().unwrap_or(&d.item);
+        let ref_ = details_banner_ref(shown, &d.item)?;
+        self.image_url_for(&d.server_id, &ref_, 400.0)
     }
 
     fn find_browsed_item(&self, item_id: &str) -> Option<JellyfinItem> {
@@ -1116,21 +1944,26 @@ impl State {
     }
 
     fn apply_details_data(&mut self, server_id: &str, data: DetailsData, fake_episodes: Vec<JellyfinItem>) {
-        let DetailsData { item, seasons, next } = data;
-        let season_id = pick_season(&seasons, next.as_ref());
+        let DetailsData { item, series, seasons, next } = data;
+        let series = match item.kind() {
+            ItemKind::Series => Some(item.clone()),
+            ItemKind::Episode => series,
+            _ => None,
+        };
+        // Dart `_body`: the opened episode is the preferred target and
+        // its season wins the pick (details_panel.dart:210-217).
+        let preferred = (item.kind() == ItemKind::Episode).then_some(&item);
+        let season_id = pick_season(&seasons, next.as_ref(), preferred);
         let loading = season_id.is_some() && fake_episodes.is_empty() && self.library_fake.is_none();
         let series_id = if item.kind() == ItemKind::Series {
             Some(item.id.clone())
         } else {
             item.series_id.clone()
         };
-        // Opening an episode item directly lands on its page
-        // (parity slice 1); a series opens on its list.
-        let viewing_episode =
-            (item.kind() == ItemKind::Episode).then(|| item.id.clone());
         self.details = Some(DetailsState {
             server_id: server_id.to_owned(),
             item,
+            series,
             seasons,
             episodes: fake_episodes,
             next,
@@ -1139,8 +1972,6 @@ impl State {
             loading,
             error: None,
             last_tap: None,
-            viewing_episode,
-            page_fresh_down: false,
         });
         if let (Some(season_id), Some(series_id)) = (season_id, series_id) {
             self.start_episodes(&series_id, &season_id);
@@ -1179,118 +2010,136 @@ impl State {
         }
     }
 
-    /// Episode row press: a click picks the episode AND opens its
-    /// dedicated page (parity slice 1); a second press on that page
-    /// within the double-click window puts it up — the panel-space
-    /// transplant of Dart's `_tapEpisode`/`EpisodeTile._tap`
-    /// (details_panel.dart:157-164, series_page.dart:369-379: click
-    /// selects, second click soon after puts up), since the row
-    /// itself unmounts under the page. [now] is `Tx::clock` seconds.
+    /// Episode row press (Dart `_tapEpisode`, details_panel.dart:157-164):
+    /// a click only picks the row as the panel target (Play label and
+    /// actions switch to it, the series list stays); a second click on
+    /// the same episode within 350 ms puts it up. [now] is `Tx::clock`
+    /// seconds. The old invented episode page is gone: the row stays
+    /// mounted, so no fresh-down release guard is needed anymore.
     pub(crate) fn tap_episode(&mut self, episode_id: &str, now: f64) {
-        self.diag(&format!(
-            "episode tap {episode_id} viewing={:?}",
-            self.details.as_ref().and_then(|d| d.viewing_episode.as_deref())
-        ));
+        self.diag(&format!("episode tap {episode_id}"));
         let again = self.details.as_ref().is_some_and(|d| {
-            d.viewing_episode.as_deref() == Some(episode_id)
-                && d.last_tap
-                    .as_ref()
-                    .is_some_and(|(id, at)| id == episode_id && now - *at <= 0.35)
+            d.last_tap
+                .as_ref()
+                .is_some_and(|(id, at)| id == episode_id && now - *at < 0.35)
         });
-        if again {
-            if let Some(d) = &mut self.details {
-                d.last_tap = None;
-            }
-            self.play_episode(episode_id);
-            return;
-        }
         if let Some(d) = &mut self.details {
             d.target_id = Some(episode_id.to_owned());
-            d.viewing_episode = Some(episode_id.to_owned());
-            d.last_tap = Some((episode_id.to_owned(), now));
-            d.page_fresh_down = false;
+            d.last_tap = if again { None } else { Some((episode_id.to_owned(), now)) };
+        }
+        if again {
+            self.play_episode(episode_id);
         }
     }
 
-    /// A pointer-down landed on the episode page (its `on_any_press`
-    /// observer): the next press on the page may be the genuine
-    /// second tap of a double-click (P0 windowed fix — see
-    /// `DetailsState::page_fresh_down`).
-    pub(crate) fn note_episode_page_down(&mut self) {
+    /// Right-click on an episode row: it becomes the panel target
+    /// before its menu opens (Dart `_episodeMenu`, details_panel.dart:151-155).
+    pub(crate) fn target_episode(&mut self, episode_id: &str) {
         if let Some(d) = &mut self.details {
-            d.page_fresh_down = true;
+            d.target_id = Some(episode_id.to_owned());
         }
     }
 
-    /// The episode page root's press: the double-click transplant's
-    /// second tap. Ignored when no fresh pointer-down preceded it
-    /// (the same physical click whose down opened the page — the
-    /// native press path fires down on the row, then up here).
-    pub(crate) fn tap_episode_page(&mut self, episode_id: &str, now: f64) {
-        let fresh = self.details.as_ref().is_some_and(|d| d.page_fresh_down);
-        if !fresh {
-            self.diag("episode page press ignored (no fresh down; same-click release)");
-            return;
-        }
-        if let Some(d) = &mut self.details {
-            d.page_fresh_down = false;
-        }
-        self.tap_episode(episode_id, now);
-    }
-
-    /// The episode the panel's page shows, if any (list, next-up,
-    /// else the opened item itself).
-    pub(crate) fn viewing_episode_item(&self) -> Option<JellyfinItem> {
-        let d = self.details.as_ref()?;
-        let id = d.viewing_episode.as_deref()?;
-        d.episodes
-            .iter()
-            .find(|e| e.id == id)
-            .cloned()
-            .or_else(|| (d.item.id == id).then(|| d.item.clone()))
-            .or_else(|| d.next.as_ref().filter(|n| n.id == id).cloned())
-    }
-
-    /// Back from the episode page to the series list (the page's
-    /// Back button and Esc). True when a page was showing.
-    pub(crate) fn back_to_series_list(&mut self) -> bool {
-        match self.details.as_mut() {
-            Some(d) if d.viewing_episode.is_some() => {
-                d.viewing_episode = None;
-                d.last_tap = None;
-                d.page_fresh_down = false;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// The episode Play puts up (series): picked target, else
-    /// next-up, else first unwatched, else first (details_panel).
+    /// The episode Play puts up (Dart details_panel `_body` target
+    /// choice, :210-236): picked target, else the opened episode, else
+    /// next-up, else first unwatched, else first.
     pub(crate) fn details_target(&self) -> Option<JellyfinItem> {
         let d = self.details.as_ref()?;
-        if d.item.kind() == ItemKind::Series {
+        let find = |id: &str| -> Option<JellyfinItem> {
+            d.episodes.iter().find(|e| e.id == id).cloned()
+                .or_else(|| (d.item.id == id).then(|| d.item.clone()))
+                .or_else(|| d.next.as_ref().filter(|n| n.id == id).cloned())
+        };
+        if d.series.is_some() {
             if let Some(tid) = &d.target_id {
-                if let Some(e) = d.episodes.iter().find(|e| &e.id == tid) {
-                    return Some(e.clone());
+                if let Some(e) = find(tid) {
+                    return Some(e);
+                }
+            }
+            if d.item.kind() == ItemKind::Episode {
+                if let Some(e) = find(&d.item.id) {
+                    return Some(e);
                 }
             }
             if let Some(next) = &d.next {
-                if let Some(e) = d.episodes.iter().find(|e| e.id == next.id) {
-                    return Some(e.clone());
+                if let Some(e) = find(&next.id) {
+                    return Some(e);
                 }
                 return Some(next.clone());
             }
-            d.episodes.iter().find(|e| !e.user_data.played).cloned().or_else(|| d.episodes.first().cloned())
-        } else if d.item.kind() == ItemKind::Episode {
+            return d
+                .episodes
+                .iter()
+                .find(|e| !e.user_data.played)
+                .cloned()
+                .or_else(|| d.episodes.first().cloned());
+        }
+        if d.item.kind() == ItemKind::Episode {
             if let Some(tid) = &d.target_id {
-                if let Some(e) = d.episodes.iter().find(|e| &e.id == tid) {
-                    return Some(e.clone());
+                if let Some(e) = find(tid) {
+                    return Some(e);
                 }
             }
+            return Some(d.item.clone());
+        }
+        is_playable(&d.item).then(|| d.item.clone())
+    }
+
+    /// The item whose actions the panel shows (Dart `subject`,
+    /// details_panel.dart:268-274): a series' own (show-wide marks),
+    /// an opened episode's targeted episode, else the item itself.
+    pub(crate) fn details_subject(&self) -> Option<JellyfinItem> {
+        let d = self.details.as_ref()?;
+        match d.item.kind() {
+            ItemKind::Series => Some(d.series.clone().unwrap_or_else(|| d.item.clone())),
+            ItemKind::Episode => Some(self.details_target().unwrap_or_else(|| d.item.clone())),
+            _ => Some(d.item.clone()),
+        }
+    }
+
+    /// The item the panel shows (Dart `shown = d.series ?? d.item`).
+    pub(crate) fn details_shown(&self) -> Option<&JellyfinItem> {
+        let d = self.details.as_ref()?;
+        Some(d.series.as_ref().unwrap_or(&d.item))
+    }
+
+    /// The show page an item belongs to (item_actions.dart `showIdOf`):
+    /// a series' own, a season's or episode's series; none otherwise.
+    pub(crate) fn show_id_of(item: &JellyfinItem) -> Option<String> {
+        match item.kind() {
+            ItemKind::Series => Some(item.id.clone()),
+            ItemKind::Season | ItemKind::Episode => item.series_id.clone(),
+            _ => None,
+        }
+    }
+
+    /// The details subject's show id (for `Open the show page`).
+    pub(crate) fn details_show_id(&self) -> Option<String> {
+        let subject = self.details_subject()?;
+        Self::show_id_of(&subject)
+    }
+
+    /// Whether the details subject's show page is open (`onShowPage`,
+    /// item_actions.dart:151-155).
+    pub(crate) fn details_on_show_page(&self) -> bool {
+        let Some(show) = self.details_show_id() else { return false };
+        let Some(d) = &self.details else { return false };
+        if self.library_account_id().as_deref() != Some(d.server_id.as_str()) {
+            return false;
+        }
+        self.series_page().is_some_and(|page| page.series.id == show)
+    }
+
+    /// The item Play / Add to queue act on (Dart `to = playable ?? subject`),
+    /// target episode for a series panel, item for a movie.
+    pub(crate) fn details_action_target(&self) -> Option<JellyfinItem> {
+        let d = self.details.as_ref()?;
+        if d.series.is_some() {
+            self.details_target()
+        } else if is_playable(&d.item) {
             Some(d.item.clone())
         } else {
-            is_playable(&d.item).then(|| d.item.clone())
+            self.details_subject()
         }
     }
 
@@ -1305,11 +2154,18 @@ impl State {
     }
 
     pub(crate) fn play_episode(&mut self, episode_id: &str) {
-        let Some(item) = self
-            .details
-            .as_ref()
-            .and_then(|d| d.episodes.iter().find(|e| e.id == episode_id).cloned())
-        else {
+        let Some(item) = self.details.as_ref().and_then(|d| {
+            d.episodes.iter().find(|e| e.id == episode_id).cloned().or_else(|| {
+                (d.item.id == episode_id || d.next.as_ref().is_some_and(|n| n.id == episode_id))
+                    .then(|| {
+                        if d.item.id == episode_id {
+                            d.item.clone()
+                        } else {
+                            d.next.clone().unwrap()
+                        }
+                    })
+            })
+        }) else {
             return;
         };
         self.play_item_ref(&item);
@@ -1322,19 +2178,23 @@ impl State {
             .map(|d| d.server_id.clone())
             .or_else(|| self.library_account_id())
             .unwrap_or_default();
+        self.play_item_ref_on(&server_id, item);
+    }
+
+    pub(crate) fn play_item_ref_on(&mut self, server_id: &str, item: &JellyfinItem) {
         if self.sync.is_none() {
             if let Some(d) = &mut self.details {
                 d.error = Some("Connect to a server first — then Play puts this up for everyone there.".to_owned());
             }
             return;
         }
-        let ref_ = JellyfinRef::from_item(item, &server_id);
+        let ref_ = JellyfinRef::from_item(item, server_id);
         if let Some(side) = &mut self.sync {
             let msgs = side.coord.swap_jellyfin(&ref_, None);
             self.send_msgs(msgs);
         }
         // Send-side art (Dart `_sendArt` jellyfin branch).
-        if let Some((poster, banner)) = self.jellyfin_art_urls(&server_id, item) {
+        if let Some((poster, banner)) = self.jellyfin_art_urls(server_id, item) {
             if poster.is_some() || banner.is_some() {
                 self.note_pending_art(crate::state::art::ArtKind::Urls { poster, banner });
             }
@@ -1343,33 +2203,54 @@ impl State {
         self.details = None;
     }
 
-    /// Mark played/unplayed on the panel subject (a show's marks
-    /// are the whole show's; an episode's its own — details_panel).
-    /// Applied locally at once (Dart `marked`), reported off-thread.
+    /// Mark played/unplayed on the panel subject (Dart `subject`: a
+    /// show's marks are the whole show's, an opened episode's its
+    /// own — details_panel.dart:268-274). Applied locally at once
+    /// (Dart `marked`), reported off-thread; cached lists invalidate.
     pub(crate) fn mark_details(&mut self, played: bool) {
-        let Some(subject_id) = self.details.as_ref().map(|d| {
-            if let Some(ep) = &d.viewing_episode {
-                // The episode page marks the episode itself.
-                ep.clone()
-            } else if d.item.kind() == ItemKind::Series {
-                d.item.id.clone()
-            } else if d.item.kind() == ItemKind::Episode {
-                d.target_id.clone().unwrap_or_else(|| d.item.id.clone())
-            } else {
-                d.item.id.clone()
-            }
-        }) else {
-            return;
-        };
+        let Some(subject) = self.details_subject() else { return };
+        let subject_id = subject.id.clone();
         let server_id = self.details.as_ref().map(|d| d.server_id.clone()).unwrap_or_default();
-        self.apply_played_local(&subject_id, &JfUserData { played, ..Default::default() });
+        if let Some(service) = &self.jellyfin_service {
+            service.invalidate_cache(&server_id);
+        }
+        let data = JfUserData { played, play_count: if played { 1 } else { 0 }, ..subject.user_data.clone() };
+        self.apply_played_local(&subject_id, &data);
+        // A show's mark covers its seasons/episodes locally too (Dart
+        // `marked` applies item/season/series ids; lists reload after).
+        if let Some(d) = &mut self.details {
+            if d.item.kind() == ItemKind::Series || d.series.as_ref().is_some_and(|s| s.id == subject_id) {
+                for season in &mut d.seasons {
+                    season.user_data.played = played;
+                    season.user_data.unplayed_item_count = if played { Some(0) } else { season.user_data.unplayed_item_count };
+                }
+                for ep in &mut d.episodes {
+                    if ep.series_id.as_deref() == Some(subject_id.as_str()) || d.item.kind() == ItemKind::Series {
+                        ep.user_data.played = played;
+                        ep.user_data.play_count = if played { ep.user_data.play_count.max(1) } else { 0 };
+                        ep.user_data.playback_position_ticks = 0;
+                    }
+                }
+                if let Some(series) = &mut d.series {
+                    if series.id == subject_id {
+                        series.user_data.played = played;
+                        series.user_data.unplayed_item_count = if played { Some(0) } else { None };
+                        series.user_data.play_count = if played { 1 } else { 0 };
+                    }
+                }
+                if d.item.kind() == ItemKind::Series && d.item.id == subject_id {
+                    d.item.user_data.played = played;
+                    d.item.user_data.unplayed_item_count = if played { Some(0) } else { None };
+                }
+            }
+        }
         self.jf_marks.push((subject_id.clone(), played));
         if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(&server_id)) {
             service.start_mark(snap, &subject_id, played);
         }
     }
 
-    fn apply_played_local(&mut self, item_id: &str, user_data: &JfUserData) {
+    pub(crate) fn apply_played_local(&mut self, item_id: &str, user_data: &JfUserData) {
         let mut set = |item: &mut JellyfinItem| {
             if item.id == item_id {
                 item.user_data = user_data.clone();
@@ -1796,17 +2677,35 @@ impl State {
                 if let Ok(user_data) = result {
                     self.apply_played_local(&item_id, &user_data);
                     self.jf_marks.push((item_id, played));
+                    let server_id = self
+                        .details
+                        .as_ref()
+                        .map(|d| d.server_id.clone())
+                        .or_else(|| self.home_server.clone());
+                    if let Some(id) = server_id {
+                        service.invalidate_cache(&id);
+                    }
                     changed = true;
                 }
             }
             let scale = tx.scale();
             for (generation, result) in service.poll_images() {
-                let Some(url) = self.image_inflight.remove(&generation) else { continue };
-                if let Ok(bytes) = result {
-                    if let Some(cache) = &self.image_cache {
-                        let image = cache.load_scaled(bytes, 320.0, scale);
-                        self.insert_image(url, image);
-                        changed = true;
+                let Some((url, width_pt)) = self.image_inflight.remove(&generation) else { continue };
+                match result {
+                    Ok(bytes) => {
+                        self.image_failed_at.remove(&url);
+                        if let Some(cache) = &self.image_cache {
+                            let image = cache.load_scaled(bytes, width_pt, scale);
+                            self.insert_image(url, image);
+                            changed = true;
+                        }
+                    }
+                    Err(_) => {
+                        let now_ms = crate::sync::now_ms();
+                        if self.image_failed_at.len() >= 512 {
+                            self.image_failed_at.retain(|_, at| now_ms.saturating_sub(*at) < IMAGE_RETRY_MS);
+                        }
+                        self.image_failed_at.insert(url, now_ms);
                     }
                 }
             }
@@ -1828,6 +2727,7 @@ impl State {
                     if self.home.is_none() {
                         self.home = Some(fake.home.clone());
                         self.home_server = Some(String::new());
+                        self.library_offline_error = None;
                         return true;
                     }
                 }
@@ -1841,6 +2741,7 @@ impl State {
             self.home = Some(fake.home.clone());
             self.home_server = Some(server_id);
             self.home_error = None;
+            self.library_offline_error = None;
             return true;
         }
         let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(&server_id)) else {
@@ -1865,12 +2766,15 @@ impl State {
                     Ok(data) => {
                         self.home = Some(data);
                         self.home_error = None;
+                        self.library_offline_error = None;
                     }
                     Err(e) => {
                         if e.is_unauthorized() {
                             if let (Some(store), Some(sid)) = (&self.jellyfin_accounts, self.home_server.clone()) {
                                 lock_store(store).mark_expired(&sid);
                             }
+                        } else {
+                            self.library_offline_error = Some(short_error(&e.message));
                         }
                         self.home_error = Some(short_error(&e.message));
                     }
@@ -1883,9 +2787,15 @@ impl State {
                 }
                 self.search_loading = false;
                 match result {
-                    Ok(items) => self.search_results = items,
+                    Ok(items) => {
+                        self.search_results = items;
+                        self.library_offline_error = None;
+                    }
                     Err(e) => {
                         self.search_results.clear();
+                        if !e.is_unauthorized() {
+                            self.library_offline_error = Some(short_error(&e.message));
+                        }
                         self.home_error = Some(short_error(&e.message));
                     }
                 }
@@ -1937,6 +2847,18 @@ impl State {
                 }
                 true
             }
+            BrowseEvent::Series { generation, result } => {
+                let mapped = result.map_err(|e| short_error(&e.message));
+                self.apply_series_event(generation, mapped)
+            }
+            BrowseEvent::SeriesEpisodes { generation, result } => {
+                let mapped = result.map_err(|e| short_error(&e.message));
+                self.apply_series_episodes_event(generation, mapped)
+            }
+            BrowseEvent::Playable { generation, result } => {
+                let mapped = result.map_err(|e| short_error(&e.message));
+                self.apply_playable_event(generation, mapped)
+            }
         }
     }
 
@@ -1980,16 +2902,15 @@ impl State {
         }
         let server_id = self.details.as_ref().map(|d| d.server_id.clone()).unwrap_or_else(|| self.home_server.clone().unwrap_or_default());
         let Some(snap) = self.account_snap(&server_id) else { return false };
-        let mut wanted: Vec<(String, i64)> = Vec::new();
+        let scale = self.render_scale.max(0.01);
+        let now_ms = crate::sync::now_ms();
+        let mut wanted: Vec<(String, f32)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         if let Some(home) = &self.home {
-            // Visible-range fetching (the owner finding: posters
-            // loaded past the visible area): only row blocks
-            // intersecting the page viewport (+overscan) queue
-            // fetches, and within a block only cards intersecting
-            // its horizontal viewport (+one card). Ranges come
-            // from the tracked scroll cells; unknown (first
-            // layout) falls back to everything, in row order.
+            // Visible-range fetching: only row blocks intersecting the
+            // page viewport (+overscan) queue fetches, and within a
+            // block only cards intersecting its horizontal viewport
+            // (+one card), like Dart's lazily built MediaRow children.
             let page = self.scroll_values("");
             let (view_y, view_h) = (page[1], page[3]);
             let mut y = 0.0f32;
@@ -1999,7 +2920,10 @@ impl State {
                 if block_intersects(y, total, view_y, view_h) {
                     let (s, e) = visible_card_range(cont.len(), 260.0, self.scroll_values("row-continue-cards"));
                     for item in cont[s..e].iter() {
-                        consider_url(&snap, item, true, &mut seen, &self.images, &self.image_inflight, &mut wanted);
+                        consider_ref(
+                            &snap.base_url, card_image_ref(item, true), 260.0, scale,
+                            &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
+                        );
                     }
                 }
                 y += total;
@@ -2016,21 +2940,27 @@ impl State {
                     let key = format!("row-latest-{view_id}-cards");
                     let (s, e) = visible_card_range(cards_list.len(), w, self.scroll_values(&key));
                     for card in &cards_list[s..e] {
-                        consider_url(&snap, &card.display, thumb, &mut seen, &self.images, &self.image_inflight, &mut wanted);
+                        consider_ref(
+                            &snap.base_url, card_image_ref(&card.display, thumb), w, scale,
+                            &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
+                        );
                     }
                 }
                 y += total;
             }
         }
         if let Some(d) = &self.details {
-            consider_url(&snap, &d.item, true, &mut seen, &self.images, &self.image_inflight, &mut wanted);
-            if let Some(url) = self.details_banner_url() {
-                if seen.insert(url.clone()) && !self.images.contains_key(&url) && !self.image_inflight.values().any(|u| *u == url) {
-                    wanted.push((url, 800));
-                }
-            }
-            for e in d.episodes.iter().take(12) {
-                consider_url(&snap, e, true, &mut seen, &self.images, &self.image_inflight, &mut wanted);
+            // Details banner (shown = series ?? item, 400 pt box).
+            let shown = d.series.as_ref().unwrap_or(&d.item);
+            consider_ref(
+                &snap.base_url, details_banner_ref(shown, &d.item), 400.0, scale,
+                &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
+            );
+            for e in d.episodes.iter() {
+                consider_ref(
+                    &snap.base_url, details_episode_image_ref(e), 64.0, scale,
+                    &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
+                );
             }
         }
         // Browse-page posters: rows intersecting the browse viewport
@@ -2048,38 +2978,123 @@ impl State {
             for (i, item) in page.items.iter().enumerate() {
                 let row_y = (i / cols.max(1)) as f32 * pitch;
                 if block_intersects(row_y, pitch, cell[1], cell[3]) {
-                    consider_url(&snap, item, thumb, &mut seen, &self.images, &self.image_inflight, &mut wanted);
+                    consider_ref(
+                        &snap.base_url, card_image_ref(item, thumb), min_w, scale,
+                        &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
+                    );
                 }
             }
         }
+        // Series page: header backdrop (full page width), logo
+        // 320x72, and the season's episode tiles (176 pt).
+        if let Some(page) = self.series_page() {
+            let width = series_content_width(self, &page.series.id);
+            let shown = &page.series;
+            consider_ref(
+                &snap.base_url,
+                shown
+                    .image(ImageType::Backdrop)
+                    .or_else(|| shown.image(ImageType::Thumb))
+                    .or_else(|| shown.image(ImageType::Primary)),
+                width,
+                scale,
+                &mut seen,
+                &self.images,
+                &self.image_inflight,
+                &self.image_failed_at,
+                now_ms,
+                &mut wanted,
+            );
+            consider_ref(
+                &snap.base_url,
+                shown.image(ImageType::Logo),
+                320.0,
+                scale,
+                &mut seen,
+                &self.images,
+                &self.image_inflight,
+                &self.image_failed_at,
+                now_ms,
+                &mut wanted,
+            );
+            for ep in &page.episodes {
+                consider_ref(
+                    &snap.base_url,
+                    episode_tile_image_ref(ep),
+                    176.0,
+                    scale,
+                    &mut seen,
+                    &self.images,
+                    &self.image_inflight,
+                    &self.image_failed_at,
+                    now_ms,
+                    &mut wanted,
+                );
+            }
+        }
+        // Search results (audit §0.6: never requested before): the
+        // flat grid renders poster cards 150 pt wide.
+        for item in &self.search_results {
+            consider_ref(
+                &snap.base_url, card_image_ref(item, false), 150.0, scale,
+                &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
+            );
+        }
         let mut changed = false;
-        for (url, _) in wanted {
-            if self.image_inflight.len() >= 6 {
+        for (url, width_pt) in wanted {
+            if self.image_inflight.len() >= 12 {
                 break;
             }
             self.jf_image_gen += 1;
             let generation = self.jf_image_gen;
-            self.image_inflight.insert(generation, url.clone());
+            self.image_inflight.insert(generation, (url.clone(), width_pt));
             service.start_image(generation, &url);
             changed = true;
         }
         changed
     }
 
-    /// Image URL for a card/banner ref on [server_id] (the view's
-    /// cache key; requests happen in `request_posters`).
+    /// Image URL for a card ref on [server_id] (the view's cache key;
+    /// requests happen in `request_posters`): Dart `cardImage` and the
+    /// card's own box width (150 poster / 260 thumb).
     pub(crate) fn card_image_url(&self, server_id: &str, item: &JellyfinItem, thumb: bool) -> Option<String> {
-        let snap = self.account_snap(server_id)?;
-        let ref_ = if thumb {
-            item.own_image(ImageType::Thumb, 0)
-                .or_else(|| item.image(ImageType::Thumb))
-                .or_else(|| item.image(ImageType::Backdrop))
-                .or_else(|| item.image(ImageType::Primary))
-        } else {
-            item.image(ImageType::Primary)
-        }?;
-        let client = JellyfinClient::with_auth(&snap.base_url, snap.client_info.clone(), None, None, std::time::Duration::from_secs(5));
-        Some(client.image_url(&ref_, Some(480), None, 90))
+        let ref_ = card_image_ref(item, thumb)?;
+        self.image_url_for(server_id, &ref_, if thumb { 260.0 } else { 150.0 })
+    }
+
+    /// Episode-tile thumbnail URL at a box width (series page 176 pt,
+    /// details rows 64 pt; Dart `episodeTile` chain).
+    pub(crate) fn episode_image_url(&self, server_id: &str, item: &JellyfinItem, width_pt: f32) -> Option<String> {
+        let ref_ = episode_tile_image_ref(item)?;
+        self.image_url_for(server_id, &ref_, width_pt)
+    }
+
+    /// Details-row episode thumbnail URL (own primary else thumb).
+    pub(crate) fn details_episode_image_url(&self, server_id: &str, item: &JellyfinItem) -> Option<String> {
+        let ref_ = details_episode_image_ref(item)?;
+        self.image_url_for(server_id, &ref_, 64.0)
+    }
+
+    /// Series-page header backdrop URL at the page content width.
+    pub(crate) fn series_backdrop_url(&self, server_id: &str, series: &JellyfinItem) -> Option<String> {
+        let ref_ = series
+            .image(ImageType::Backdrop)
+            .or_else(|| series.image(ImageType::Thumb))
+            .or_else(|| series.image(ImageType::Primary))?;
+        let width = series_content_width(self, &series.id);
+        self.image_url_for(server_id, &ref_, width)
+    }
+
+    /// Series-page logo URL (320x72 box).
+    pub(crate) fn series_logo_url(&self, server_id: &str, series: &JellyfinItem) -> Option<String> {
+        let ref_ = series.image(ImageType::Logo)?;
+        self.image_url_for(server_id, &ref_, 320.0)
+    }
+
+    /// Series-page episode tile image (176 pt box, Dart chain).
+    pub(crate) fn episode_tile_url(&self, server_id: &str, episode: &JellyfinItem) -> Option<String> {
+        let ref_ = episode_tile_image_ref(episode)?;
+        self.image_url_for(server_id, &ref_, 176.0)
     }
 
     /// Continue row items (merged) for the current home data,
@@ -2103,14 +3118,7 @@ impl State {
     /// resume point (item_actions.dart `inContinue`): the Remove
     /// from Continue button's visibility rule.
     pub(crate) fn details_in_continue(&self) -> bool {
-        let Some(d) = &self.details else { return false };
-        let subject = if d.item.kind() == ItemKind::Series {
-            d.item.clone()
-        } else if d.item.kind() == ItemKind::Episode {
-            self.details_target().unwrap_or_else(|| d.item.clone())
-        } else {
-            d.item.clone()
-        };
+        let Some(subject) = self.details_subject() else { return false };
         if is_playable(&subject) && subject.user_data.is_resumable() {
             return true;
         }
@@ -2128,13 +3136,7 @@ impl State {
     /// `client.clear_resume_position`).
     pub(crate) fn remove_from_continue_details(&mut self) {
         let Some(d) = &self.details else { return };
-        let subject = if d.item.kind() == ItemKind::Series {
-            d.item.clone()
-        } else if d.item.kind() == ItemKind::Episode {
-            self.details_target().unwrap_or_else(|| d.item.clone())
-        } else {
-            d.item.clone()
-        };
+        let Some(subject) = self.details_subject() else { return };
         let server_id = d.server_id.clone();
         let key = continue_key(&subject);
         let now_ms = crate::sync::now_ms();
@@ -2185,11 +3187,43 @@ impl State {
     }
 }
 
+/// Dart `_defaultSeason` (series_page.dart:52-59): the requested
+/// season when valid, else the next episode's season, else the first
+/// with something unwatched, else the first.
+fn resolve_series_season(requested: Option<&str>, seasons: &[JellyfinItem], next: Option<&JellyfinItem>) -> Option<String> {
+    if let Some(id) = requested {
+        if seasons.iter().any(|s| s.id == id) {
+            return Some(id.to_owned());
+        }
+    }
+    if let Some(season_id) = next.and_then(|n| n.season_id.as_deref()) {
+        if seasons.iter().any(|s| s.id == season_id) {
+            return Some(season_id.to_owned());
+        }
+    }
+    seasons
+        .iter()
+        .find(|s| !s.user_data.played)
+        .or_else(|| seasons.first())
+        .map(|s| s.id.clone())
+}
+
+/// The series page's content width for image width steps: the
+/// tracked series viewport width once laid out, else 1000 pt.
+pub(crate) fn series_content_width(s: &State, series_id: &str) -> f32 {
+    let cell = s.scroll_values(&format!("series:{series_id}"));
+    if cell[2] > 0.0 { cell[2] } else { 1000.0 }
+}
+
 /// Dart's season choice (details_panel.dart:213-217): the target's
 /// season, else the first unwatched season, else the first.
-fn pick_season(seasons: &[JellyfinItem], next: Option<&JellyfinItem>) -> Option<String> {
-    if let Some(next) = next {
-        if let Some(season_id) = &next.season_id {
+fn pick_season(
+    seasons: &[JellyfinItem],
+    next: Option<&JellyfinItem>,
+    preferred: Option<&JellyfinItem>,
+) -> Option<String> {
+    for candidate in preferred.into_iter().chain(next.into_iter()) {
+        if let Some(season_id) = &candidate.season_id {
             if seasons.iter().any(|s| &s.id == season_id) {
                 return Some(season_id.clone());
             }
@@ -2300,7 +3334,7 @@ pub(crate) fn demo_fake_library() -> LibraryFake {
                 ("view2".to_owned(), "Movies".to_owned(), vec![movie]),
             ],
         },
-        details: DetailsData { item: series.clone(), seasons: vec![season], next: Some(ep.clone()) },
+        details: DetailsData { item: series.clone(), series: None, seasons: vec![season], next: Some(ep.clone()) },
         episodes: vec![ep, ep2],
         browse: vec![series, item("series2", "Moon Harbor", "Series"), item("series3", "Paper Kings", "Series")],
         ..LibraryFake::default()
@@ -2608,7 +3642,7 @@ mod continue_tests {
             recently_played: vec![],
             latest: vec![],
         };
-        fake.details = DetailsData { item: series, seasons: vec![], next: Some(resume_ep) };
+        fake.details = DetailsData { item: series, series: None, seasons: vec![], next: Some(resume_ep) };
         let mut s = State::default();
         s.jellyfin_accounts = Some(Arc::new(std::sync::Mutex::new(crate::jellyfin::AccountsStore::ephemeral())));
         s.library_fake = Some(Arc::new(fake));
@@ -2625,5 +3659,74 @@ mod continue_tests {
         drop(store);
         assert!(s.continue_items().is_empty(), "row no longer shows the show");
         assert!(!s.details.as_ref().unwrap().next.as_ref().unwrap().user_data.is_resumable());
+    }
+}
+
+#[cfg(test)]
+mod image_pipeline_tests {
+    use super::*;
+
+    #[test]
+    fn width_step_matches_dart_steps() {
+        // images.dart:6-13: next step >= physical width, last beyond.
+        for (w, want) in [
+            (0.0, 160),
+            (150.0, 160),
+            (160.0, 160),
+            (160.1, 240),
+            (300.0, 320),
+            (520.0, 640),
+            (800.0, 960),
+            (1921.0, 2560),
+            (9000.0, 2560),
+        ] {
+            assert_eq!(image_width_step(w), want, "width {w}");
+        }
+        assert_eq!(IMAGE_QUALITY, 85);
+    }
+
+    #[test]
+    fn card_urls_use_box_x_dpr_width_steps_and_quality() {
+        let mut s = State::default();
+        let mut store = crate::jellyfin::AccountsStore::ephemeral();
+        store.upsert(crate::jellyfin::JellyfinAccount {
+            server_id: "srv1".to_owned(),
+            server_name: "S".to_owned(),
+            server_version: String::new(),
+            urls: vec!["http://jf.example:8096".to_owned()],
+            user_id: "u".to_owned(),
+            user_name: "me".to_owned(),
+            user_image_tag: None,
+            token: "T".to_owned(),
+            expired: false,
+        });
+        s.jellyfin_accounts = Some(Arc::new(std::sync::Mutex::new(store)));
+        s.render_scale = 2.0;
+        let mut item = JellyfinItem::default();
+        item.id = "i1".to_owned();
+        item.item_type = "Movie".to_owned();
+        item.image_tags.insert("Primary".to_owned(), "tag1".to_owned());
+        let poster = s.card_image_url("srv1", &item, false).unwrap();
+        assert!(poster.contains("maxWidth=320"), "150pt*2=300 -> 320: {poster}");
+        assert!(poster.contains("quality=85"), "{poster}");
+        let thumb = s.card_image_url("srv1", &item, true).unwrap();
+        assert!(thumb.contains("maxWidth=640"), "260pt*2=520 -> 640: {thumb}");
+        let ep = s.details_episode_image_url("srv1", &item).unwrap();
+        assert!(ep.contains("maxWidth=160"), "64pt*2=128 -> 160: {ep}");
+        // Scale 1: poster 150 -> 160.
+        s.render_scale = 1.0;
+        let poster1 = s.card_image_url("srv1", &item, false).unwrap();
+        assert!(poster1.contains("maxWidth=160"), "{poster1}");
+    }
+
+    #[test]
+    fn failed_image_backoff_skips_until_ttl_then_retries() {
+        let mut failed = HashMap::new();
+        let t0 = 1_000_000i64;
+        failed.insert("http://img/a".to_owned(), t0);
+        assert!(image_backoff_active(&failed, "http://img/a", t0));
+        assert!(image_backoff_active(&failed, "http://img/a", t0 + IMAGE_RETRY_MS - 1));
+        assert!(!image_backoff_active(&failed, "http://img/a", t0 + IMAGE_RETRY_MS));
+        assert!(!image_backoff_active(&failed, "http://img/other", t0));
     }
 }

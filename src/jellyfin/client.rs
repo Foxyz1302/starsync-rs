@@ -37,6 +37,7 @@
 //! self-signed Jellyfin servers need a real certificate (or http),
 //! in both apps alike.
 
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -610,6 +611,44 @@ impl JellyfinClient {
         )
     }
 
+    /// Build an image URL without constructing a client/agent (the
+    /// view and poster requester used to create a fresh ureq Agent
+    /// per card per frame; audit §3.1 point 6).
+    pub fn image_url_for(
+        base_url: &str,
+        image_ref: &ImageRef,
+        max_width: Option<i64>,
+        max_height: Option<i64>,
+        quality: i64,
+    ) -> String {
+        let base = normalize_server_url(base_url).unwrap_or_else(|| base_url.trim_end_matches('/').to_owned());
+        let idx = if image_ref.image_type == ImageType::Backdrop {
+            format!("/{}", image_ref.index)
+        } else {
+            String::new()
+        };
+        let mut query: Vec<(String, String)> = vec![("tag".into(), image_ref.tag.clone())];
+        if let Some(w) = max_width {
+            query.push(("maxWidth".into(), w.to_string()));
+        }
+        if let Some(h) = max_height {
+            query.push(("maxHeight".into(), h.to_string()));
+        }
+        query.push(("quality".into(), quality.to_string()));
+        let mut url = format!(
+            "{base}/Items/{}/Images/{}{idx}",
+            image_ref.item_id,
+            image_ref.image_type.api_name()
+        );
+        let encoded: Vec<String> = query
+            .iter()
+            .map(|(k, v)| format!("{}={}", encode_query_component(k), encode_query_component(v)))
+            .collect();
+        url.push('?');
+        url.push_str(&encoded.join("&"));
+        url
+    }
+
     /// User avatar URL, or `None` if the user has none
     /// (client.dart:487-489).
     pub fn user_image_url(&self, user: &JellyfinUser) -> Option<String> {
@@ -936,6 +975,9 @@ pub struct HomeData {
 #[derive(Debug, Clone)]
 pub struct DetailsData {
     pub item: JellyfinItem,
+    /// The series item when [item] is an episode (details_panel.dart
+    /// `_load` loads `item:<seriesId>`); `None` otherwise.
+    pub series: Option<JellyfinItem>,
     pub seasons: Vec<JellyfinItem>,
     pub next: Option<JellyfinItem>,
 }
@@ -970,6 +1012,22 @@ pub enum BrowseEvent {
     Episodes {
         generation: u64,
         result: Result<Vec<JellyfinItem>, JellyfinError>,
+    },
+    /// The series page's `_SeriesData` load (item + seasons + next-up).
+    Series {
+        generation: u64,
+        result: Result<DetailsData, JellyfinError>,
+    },
+    /// One series-page season's episodes.
+    SeriesEpisodes {
+        generation: u64,
+        result: Result<Vec<JellyfinItem>, JellyfinError>,
+    },
+    /// A put-up/queue target resolved for a series (Dart
+    /// `playableFor`: next-up else first unplayed else first).
+    Playable {
+        generation: u64,
+        result: Result<Option<JellyfinItem>, JellyfinError>,
     },
     Adjacent {
         generation: u64,
@@ -1048,6 +1106,22 @@ enum Job {
         series_id: String,
         season_id: String,
     },
+    BrowseSeries {
+        generation: u64,
+        account: AccountSnap,
+        item_id: String,
+    },
+    BrowseSeriesEpisodes {
+        generation: u64,
+        account: AccountSnap,
+        series_id: String,
+        season_id: String,
+    },
+    ResolvePlayable {
+        generation: u64,
+        account: AccountSnap,
+        item_id: String,
+    },
     BrowseAdjacent {
         generation: u64,
         account: AccountSnap,
@@ -1057,10 +1131,6 @@ enum Job {
         generation: u64,
         account: AccountSnap,
         query: ItemQuery,
-    },
-    BrowseImage {
-        generation: u64,
-        url: String,
     },
     BrowseMark {
         account: AccountSnap,
@@ -1097,8 +1167,86 @@ enum Job {
     },
 }
 
+/// One image fetch on the dedicated image pool. Kept off the JSON
+/// worker so posters never queue behind browse/home/details calls and
+/// can overlap (Dart: Flutter's shared HttpClient fires every visible
+/// image concurrently, `painting/_network_image_io.dart:97-120`).
+struct ImageJob {
+    generation: u64,
+    url: String,
+}
+
+/// A cached browse response (Dart `JellyfinAccounts._memo` values are
+/// untyped futures; the Rust port caches the landed JSON models).
+#[derive(Debug, Clone)]
+pub enum MemoValue {
+    Item(JellyfinItem),
+    Items(Vec<JellyfinItem>),
+    Page(ItemPage),
+}
+
+/// Dart's 3-minute browse memo TTL (`accounts.dart:531`).
+pub const MEMO_TTL_MS: i64 = 3 * 60 * 1000;
+
+/// Per-server in-memory request memo (Dart `_memo`, accounts.dart:182,
+/// 530-551): key is `serverId|key`, entries expire after
+/// [`MEMO_TTL_MS`], failures are never stored (callers only insert
+/// `Ok` results), and invalidation clears a server's keys and bumps
+/// its epoch so an in-flight request started before the invalidation
+/// cannot repopulate stale data when it lands.
+#[derive(Default)]
+pub struct RequestMemo {
+    entries: HashMap<String, (i64, MemoValue)>,
+    epochs: HashMap<String, u64>,
+}
+
+impl RequestMemo {
+    pub fn get(&self, server_id: &str, key: &str, now_ms: i64) -> Option<MemoValue> {
+        let full = format!("{server_id}|{key}");
+        let (at, value) = self.entries.get(&full)?;
+        if now_ms - *at < MEMO_TTL_MS && now_ms >= *at {
+            Some(value.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn put(&mut self, server_id: &str, key: &str, now_ms: i64, value: MemoValue) {
+        self.entries.insert(format!("{server_id}|{key}"), (now_ms, value));
+    }
+
+    pub fn epoch(&self, server_id: &str) -> u64 {
+        *self.epochs.get(server_id).unwrap_or(&0)
+    }
+
+    /// Drop every cached key of [server_id] and invalidate any request
+    /// already in flight for it (`invalidate` / `_clearMemo`).
+    pub fn invalidate_server(&mut self, server_id: &str) {
+        let prefix = format!("{server_id}|");
+        self.entries.retain(|k, _| !k.starts_with(&prefix));
+        *self.epochs.entry(server_id.to_owned()).or_default() += 1;
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        for epoch in self.epochs.values_mut() {
+            *epoch += 1;
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 struct Inner {
     cmd_tx: Mutex<Option<mpsc::Sender<Job>>>,
+    image_tx: Mutex<Option<mpsc::Sender<ImageJob>>>,
+    memo: Arc<Mutex<RequestMemo>>,
     auth_rx: Mutex<mpsc::Receiver<AuthEvent>>,
     signin_rx: Mutex<mpsc::Receiver<SignInEvent>>,
     probe_rx: Mutex<mpsc::Receiver<(u64, Result<ServerInfo, JellyfinError>)>>,
@@ -1110,6 +1258,7 @@ struct Inner {
     mark_rx: Mutex<mpsc::Receiver<(String, bool, Result<UserData, JellyfinError>)>>,
     shutdown: Arc<AtomicBool>,
     join: Mutex<Option<JoinHandle<()>>>,
+    image_join: Mutex<Vec<JoinHandle<()>>>,
 }
 
 /// The app's Jellyfin worker: blocking HTTP off the UI thread, FIFO.
@@ -1132,8 +1281,13 @@ impl JellyfinService {
         let (browse_tx, browse_rx) = mpsc::channel::<BrowseEvent>();
         let (image_tx, image_rx) = mpsc::channel::<(u64, Result<Vec<u8>, JellyfinError>)>();
         let (mark_tx, mark_rx) = mpsc::channel::<(String, bool, Result<UserData, JellyfinError>)>();
+        let (img_job_tx, img_job_rx) = mpsc::channel::<ImageJob>();
         let shutdown = Arc::new(AtomicBool::new(false));
+        let memo = Arc::new(Mutex::new(RequestMemo::default()));
         let thread_shutdown = Arc::clone(&shutdown);
+        let thread_memo = Arc::clone(&memo);
+        let img_result_tx = image_tx.clone();
+        let worker_waker = waker.clone();
         let join = std::thread::Builder::new()
             .name("starsync-jellyfin".to_owned())
             .spawn(move || {
@@ -1149,15 +1303,38 @@ impl JellyfinService {
                         browse_tx,
                         image_tx,
                         mark_tx,
+                        memo: thread_memo,
                     },
-                    waker,
+                    worker_waker,
                     thread_shutdown,
                 )
             })
             .ok();
+        // Dedicated parallel image pool: 4 workers sharing one ureq
+        // Agent (keep-alive connection reuse) and one bounded job
+        // queue, so N visible images overlap (audit §3.3 fixes 1-2).
+        const IMAGE_WORKERS: usize = 4;
+        let img_rx = Arc::new(Mutex::new(img_job_rx));
+        let image_agent = agent_with_timeout(Duration::from_secs(10));
+        let mut image_joins = Vec::new();
+        for index in 0..IMAGE_WORKERS {
+            let rx = Arc::clone(&img_rx);
+            let agent = image_agent.clone();
+            let tx = img_result_tx.clone();
+            let waker = waker.clone();
+            let shutdown = Arc::clone(&shutdown);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("starsync-jf-img-{index}"))
+                .spawn(move || image_worker_loop(rx, agent, tx, waker, shutdown))
+            {
+                image_joins.push(handle);
+            }
+        }
         Self {
             inner: Arc::new(Inner {
                 cmd_tx: Mutex::new((join.is_some()).then_some(cmd_tx)),
+                image_tx: Mutex::new(Some(img_job_tx)),
+                memo,
                 auth_rx: Mutex::new(auth_rx),
                 signin_rx: Mutex::new(signin_rx),
                 probe_rx: Mutex::new(probe_rx),
@@ -1169,6 +1346,7 @@ impl JellyfinService {
                 mark_rx: Mutex::new(mark_rx),
                 shutdown,
                 join: Mutex::new(join),
+                image_join: Mutex::new(image_joins),
             }),
         }
     }
@@ -1345,6 +1523,31 @@ impl JellyfinService {
         });
     }
 
+    pub fn start_series(&self, generation: u64, account: AccountSnap, item_id: &str) {
+        let _ = self.send(Job::BrowseSeries {
+            generation,
+            account,
+            item_id: item_id.to_owned(),
+        });
+    }
+
+    pub fn start_series_episodes(&self, generation: u64, account: AccountSnap, series_id: &str, season_id: &str) {
+        let _ = self.send(Job::BrowseSeriesEpisodes {
+            generation,
+            account,
+            series_id: series_id.to_owned(),
+            season_id: season_id.to_owned(),
+        });
+    }
+
+    pub fn start_resolve_playable(&self, generation: u64, account: AccountSnap, item_id: &str) {
+        let _ = self.send(Job::ResolvePlayable {
+            generation,
+            account,
+            item_id: item_id.to_owned(),
+        });
+    }
+
     /// The neighbourhood of the item this member plays with its own
     /// account (player adjacent episodes + poster + segments).
     pub fn start_adjacent(&self, generation: u64, account: AccountSnap, item_id: &str) {
@@ -1361,10 +1564,26 @@ impl JellyfinService {
     }
 
     pub fn start_image(&self, generation: u64, url: &str) {
-        let _ = self.send(Job::BrowseImage {
-            generation,
-            url: url.to_owned(),
-        });
+        let guard = self.inner.image_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = &*guard {
+            let _ = tx.send(ImageJob {
+                generation,
+                url: url.to_owned(),
+            });
+        }
+    }
+
+    /// Drop [server_id]'s cached browse responses (refresh, sign-out,
+    /// watched changes, re-link) and fence in-flight requests so their
+    /// late answers are not cached.
+    pub fn invalidate_cache(&self, server_id: &str) {
+        let mut memo = self.inner.memo.lock().unwrap_or_else(|e| e.into_inner());
+        memo.invalidate_server(server_id);
+    }
+
+    /// Test/diagnostic view of how many browse responses are memoized.
+    pub fn memo_len(&self) -> usize {
+        self.inner.memo.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn start_mark(&self, account: AccountSnap, item_id: &str, played: bool) {
@@ -1406,40 +1625,141 @@ fn browse_client(account: &AccountSnap) -> JellyfinClient {
     )
 }
 
-fn run_home(account: &AccountSnap) -> Result<HomeData, JellyfinError> {
+/// Per-job view of the shared browse memo: checks `serverId|key`,
+/// only stores when the server's invalidation epoch is unchanged
+/// (Dart `cached` + `invalidate`).
+struct MemoCtx<'a> {
+    memo: &'a Arc<Mutex<RequestMemo>>,
+    server_id: &'a str,
+    epoch: u64,
+}
+
+impl<'a> MemoCtx<'a> {
+    fn new(memo: &'a Arc<Mutex<RequestMemo>>, server_id: &'a str) -> Self {
+        let epoch = memo.lock().unwrap_or_else(|e| e.into_inner()).epoch(server_id);
+        Self { memo, server_id, epoch }
+    }
+
+    fn get(&self, key: &str) -> Option<MemoValue> {
+        self.memo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(self.server_id, key, crate::sync::now_ms())
+    }
+
+    fn store(&self, key: &str, value: MemoValue) {
+        let mut memo = self.memo.lock().unwrap_or_else(|e| e.into_inner());
+        if memo.epoch(self.server_id) == self.epoch {
+            memo.put(self.server_id, key, crate::sync::now_ms(), value);
+        }
+    }
+
+    fn items(
+        &self,
+        client: &JellyfinClient,
+        key: &str,
+        load: impl FnOnce(&JellyfinClient) -> JResult<Vec<JellyfinItem>>,
+    ) -> JResult<Vec<JellyfinItem>> {
+        if let Some(MemoValue::Items(items)) = self.get(key) {
+            return Ok(items);
+        }
+        let items = load(client)?;
+        self.store(key, MemoValue::Items(items.clone()));
+        Ok(items)
+    }
+
+    fn item(
+        &self,
+        client: &JellyfinClient,
+        key: &str,
+        load: impl FnOnce(&JellyfinClient) -> JResult<JellyfinItem>,
+    ) -> JResult<JellyfinItem> {
+        if let Some(MemoValue::Item(item)) = self.get(key) {
+            return Ok(item);
+        }
+        let item = load(client)?;
+        self.store(key, MemoValue::Item(item.clone()));
+        Ok(item)
+    }
+
+    fn page(
+        &self,
+        client: &JellyfinClient,
+        key: &str,
+        load: impl FnOnce(&JellyfinClient) -> JResult<ItemPage>,
+    ) -> JResult<ItemPage> {
+        if let Some(MemoValue::Page(page)) = self.get(key) {
+            return Ok(page);
+        }
+        let page = load(client)?;
+        self.store(key, MemoValue::Page(page.clone()));
+        Ok(page)
+    }
+}
+
+fn run_home(account: &AccountSnap, memo: &Arc<Mutex<RequestMemo>>) -> Result<HomeData, JellyfinError> {
     let client = browse_client(account);
-    let views: Vec<JellyfinItem> = client.user_views()?.into_iter().filter(is_video_library).collect();
-    let resume = client.resume(40, None)?;
-    let next_up = client.next_up(40, None, None, true)?;
+    let ctx = MemoCtx::new(memo, &account.server_id);
+    let all_views = ctx.items(&client, "views", |c| c.user_views())?;
+    let views: Vec<JellyfinItem> = all_views.into_iter().filter(is_video_library).collect();
+    let resume = ctx.items(&client, "resume", |c| c.resume(40, None))?;
+    let next_up = ctx.items(&client, "nextup", |c| c.next_up(40, None, None, true))?;
     // Only for ordering: a failure leaves the row as it is
-    // (home_page.dart:114-116).
-    let recently_played = client.recently_played(150).unwrap_or_default();
+    // (home_page.dart:114-116); failures are never memoized.
+    let recently_played = ctx
+        .items(&client, "played", |c| c.recently_played(150))
+        .unwrap_or_default();
     let mut latest = Vec::new();
     // Every video view gets a Latest row (home_page.dart:58 — no cap).
     for view in views.iter() {
-        let items = client.latest(&view.id, 100, false).unwrap_or_default();
+        let key = format!("latest:{}", view.id);
+        let items = ctx
+            .items(&client, &key, |c| c.latest(&view.id, 100, false))
+            .unwrap_or_default();
         latest.push((view.id.clone(), view.name.clone(), items));
     }
     Ok(HomeData { views, resume, next_up, recently_played, latest })
 }
 
-fn run_details(account: &AccountSnap, item_id: &str) -> Result<DetailsData, JellyfinError> {
+fn run_details(account: &AccountSnap, item_id: &str, memo: &Arc<Mutex<RequestMemo>>) -> Result<DetailsData, JellyfinError> {
     let client = browse_client(account);
-    let item = client.item(item_id)?;
+    let ctx = MemoCtx::new(memo, &account.server_id);
+    let key = format!("item:{item_id}");
+    let item = ctx.item(&client, &key, |c| c.item(item_id))?;
+    let series_id = if item.kind() == starsync_core::ItemKind::Series {
+        Some(item.id.clone())
+    } else {
+        item.series_id.clone()
+    };
+    let series = match item.kind() {
+        starsync_core::ItemKind::Episode => match &item.series_id {
+            Some(sid) => {
+                let key = format!("item:{sid}");
+                ctx.item(&client, &key, |c| c.item(sid)).ok()
+            }
+            None => None,
+        },
+        _ => None,
+    };
     let (seasons, next) = match item.kind() {
         starsync_core::ItemKind::Series => {
-            let seasons = client.seasons(item_id).unwrap_or_default();
-            let next = client
-                .next_up(1, Some(item_id), None, true)
+            let sid = item_id.to_owned();
+            let skey = format!("seasons:{sid}");
+            let seasons = ctx.items(&client, &skey, |c| c.seasons(&sid)).unwrap_or_default();
+            let nkey = format!("next:{sid}");
+            let next = ctx
+                .items(&client, &nkey, |c| c.next_up(1, Some(&sid), None, true))
                 .ok()
                 .and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) });
             (seasons, next)
         }
-        starsync_core::ItemKind::Episode => match &item.series_id {
-            Some(series_id) => {
-                let seasons = client.seasons(series_id).unwrap_or_default();
-                let next = client
-                    .next_up(1, Some(series_id), None, true)
+        starsync_core::ItemKind::Episode => match &series_id {
+            Some(sid) => {
+                let skey = format!("seasons:{sid}");
+                let seasons = ctx.items(&client, &skey, |c| c.seasons(sid)).unwrap_or_default();
+                let nkey = format!("next:{sid}");
+                let next = ctx
+                    .items(&client, &nkey, |c| c.next_up(1, Some(sid), None, true))
                     .ok()
                     .and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) });
                 (seasons, next)
@@ -1448,7 +1768,36 @@ fn run_details(account: &AccountSnap, item_id: &str) -> Result<DetailsData, Jell
         },
         _ => (Vec::new(), None),
     };
-    Ok(DetailsData { item, seasons, next })
+    Ok(DetailsData { item, series, seasons, next })
+}
+
+fn run_playable(
+    account: &AccountSnap,
+    item_id: &str,
+    memo: &Arc<Mutex<RequestMemo>>,
+) -> Result<Option<JellyfinItem>, JellyfinError> {
+    use starsync_core::ItemKind;
+    let client = browse_client(account);
+    let ctx = MemoCtx::new(memo, &account.server_id);
+    let key = format!("item:{item_id}");
+    let item = ctx.item(&client, &key, |c| c.item(item_id))?;
+    let playable = matches!(item.kind(), ItemKind::Movie | ItemKind::Episode | ItemKind::Video)
+        || (!item.is_folder && item.media_type.as_deref() == Some("Video"));
+    if playable {
+        return Ok(Some(item));
+    }
+    if item.kind() != ItemKind::Series {
+        return Ok(None);
+    }
+    let nkey = format!("next:{item_id}");
+    if let Ok(list) = ctx.items(&client, &nkey, |c| c.next_up(1, Some(item_id), None, true)) {
+        if let Some(first) = list.into_iter().next() {
+            return Ok(Some(first));
+        }
+    }
+    let ekey = format!("episodes:{item_id}");
+    let eps = ctx.items(&client, &ekey, |c| c.episodes(item_id, None, false))?;
+    Ok(eps.iter().find(|e| !e.user_data.played).cloned().or_else(|| eps.first().cloned()))
 }
 
 fn run_adjacent(account: &AccountSnap, item_id: &str) -> Result<AdjacentData, JellyfinError> {
@@ -1479,6 +1828,12 @@ fn run_adjacent(account: &AccountSnap, item_id: &str) -> Result<AdjacentData, Je
 /// an unbounded body: 4 MiB+1 then fail honestly).
 fn fetch_image(url: &str) -> Result<Vec<u8>, JellyfinError> {
     let agent = agent_with_timeout(Duration::from_secs(10));
+    fetch_image_with_agent(&agent, url)
+}
+
+/// One image fetch reusing a long-lived agent (keep-alive connection
+/// reuse across posters; audit §3.1 point 2).
+fn fetch_image_with_agent(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, JellyfinError> {
     let mut resp = agent
         .get(url)
         .call()
@@ -1508,8 +1863,16 @@ impl Drop for JellyfinService {
             if let Ok(mut tx) = self.inner.cmd_tx.lock() {
                 tx.take();
             }
+            if let Ok(mut tx) = self.inner.image_tx.lock() {
+                tx.take();
+            }
             if let Ok(mut join) = self.inner.join.lock() {
                 if let Some(join) = join.take() {
+                    let _ = join.join();
+                }
+            }
+            if let Ok(mut joins) = self.inner.image_join.lock() {
+                for join in joins.drain(..) {
                     let _ = join.join();
                 }
             }
@@ -1536,6 +1899,7 @@ struct JobOut {
     browse_tx: mpsc::Sender<BrowseEvent>,
     image_tx: mpsc::Sender<(u64, Result<Vec<u8>, JellyfinError>)>,
     mark_tx: mpsc::Sender<(String, bool, Result<UserData, JellyfinError>)>,
+    memo: Arc<Mutex<RequestMemo>>,
 }
 
 fn worker_loop(cmd_rx: mpsc::Receiver<Job>, out: JobOut, waker: Waker, shutdown: Arc<AtomicBool>) {
@@ -1633,7 +1997,7 @@ fn run_job(job: Job, out: &JobOut) {
             });
         }
         Job::BrowseHome { generation, account } => {
-            let result = run_home(&account);
+            let result = run_home(&account, &out.memo);
             let _ = out.browse_tx.send(BrowseEvent::Home { generation, result });
         }
         Job::BrowseSearch {
@@ -1642,7 +2006,9 @@ fn run_job(job: Job, out: &JobOut) {
             term,
         } => {
             let client = browse_client(&account);
-            let result = client.search(&term, 60, &["Movie", "Series", "Episode"]);
+            let ctx = MemoCtx::new(&out.memo, &account.server_id);
+            let key = format!("search:{term}");
+            let result = ctx.items(&client, &key, |c| c.search(&term, 80, &["Movie", "Series", "Episode"]));
             let _ = out.browse_tx.send(BrowseEvent::Search { generation, result });
         }
         Job::BrowseDetails {
@@ -1650,7 +2016,7 @@ fn run_job(job: Job, out: &JobOut) {
             account,
             item_id,
         } => {
-            let result = run_details(&account, &item_id);
+            let result = run_details(&account, &item_id, &out.memo);
             let _ = out.browse_tx.send(BrowseEvent::Details { generation, result });
         }
         Job::BrowseEpisodes {
@@ -1660,8 +2026,38 @@ fn run_job(job: Job, out: &JobOut) {
             season_id,
         } => {
             let client = browse_client(&account);
-            let result = client.episodes(&series_id, Some(&season_id), false);
+            let ctx = MemoCtx::new(&out.memo, &account.server_id);
+            let key = format!("episodes:{series_id}:{season_id}");
+            let result = ctx.items(&client, &key, |c| c.episodes(&series_id, Some(&season_id), false));
             let _ = out.browse_tx.send(BrowseEvent::Episodes { generation, result });
+        }
+        Job::BrowseSeries {
+            generation,
+            account,
+            item_id,
+        } => {
+            let result = run_details(&account, &item_id, &out.memo);
+            let _ = out.browse_tx.send(BrowseEvent::Series { generation, result });
+        }
+        Job::BrowseSeriesEpisodes {
+            generation,
+            account,
+            series_id,
+            season_id,
+        } => {
+            let client = browse_client(&account);
+            let ctx = MemoCtx::new(&out.memo, &account.server_id);
+            let key = format!("episodes:{series_id}:{season_id}");
+            let result = ctx.items(&client, &key, |c| c.episodes(&series_id, Some(&season_id), false));
+            let _ = out.browse_tx.send(BrowseEvent::SeriesEpisodes { generation, result });
+        }
+        Job::ResolvePlayable {
+            generation,
+            account,
+            item_id,
+        } => {
+            let result = run_playable(&account, &item_id, &out.memo);
+            let _ = out.browse_tx.send(BrowseEvent::Playable { generation, result });
         }
         Job::BrowseAdjacent {
             generation,
@@ -1679,10 +2075,6 @@ fn run_job(job: Job, out: &JobOut) {
             let client = browse_client(&account);
             let result = client.items(&query);
             let _ = out.browse_tx.send(BrowseEvent::Library { generation, result });
-        }
-        Job::BrowseImage { generation, url } => {
-            let result = fetch_image(&url);
-            let _ = out.image_tx.send((generation, result));
         }
         Job::BrowseMark {
             account,
@@ -1767,6 +2159,33 @@ fn run_job(job: Job, out: &JobOut) {
                 server_id: account.server_id.clone(),
                 result,
             });
+        }
+    }
+}
+
+fn image_worker_loop(
+    rx: Arc<Mutex<mpsc::Receiver<ImageJob>>>,
+    agent: ureq::Agent,
+    tx: mpsc::Sender<(u64, Result<Vec<u8>, JellyfinError>)>,
+    waker: Waker,
+    shutdown: Arc<AtomicBool>,
+) {
+    while !shutdown.load(Ordering::Acquire) {
+        let job = {
+            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.recv_timeout(Duration::from_millis(100))
+        };
+        match job {
+            Ok(ImageJob { generation, url }) => {
+                let result = fetch_image_with_agent(&agent, &url);
+                let _ = tx.send((generation, result));
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                waker();
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }
@@ -2300,5 +2719,221 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(reported, "report event");
+    }
+}
+
+
+#[cfg(test)]
+mod memo_and_image_pool_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn item(id: &str) -> JellyfinItem {
+        JellyfinItem { id: id.to_owned(), name: id.to_owned(), item_type: "Movie".to_owned(), ..JellyfinItem::default() }
+    }
+
+    #[test]
+    fn request_memo_ttl_expiry_failure_and_invalidation_with_fake_clock() {
+        let mut memo = RequestMemo::default();
+        let now = 1_000_000i64;
+        memo.put("srv1", "item:x", now, MemoValue::Item(item("x")));
+        memo.put("srv2", "item:x", now, MemoValue::Item(item("x")));
+        assert!(matches!(memo.get("srv1", "item:x", now + 1000), Some(MemoValue::Item(i)) if i.id == "x"));
+        // Still inside the Dart 3-minute TTL (inclusive boundary).
+        assert!(memo.get("srv1", "item:x", now + MEMO_TTL_MS - 1).is_some());
+        // Expired after 3 min: no background sweep, lookup misses.
+        assert!(memo.get("srv1", "item:x", now + MEMO_TTL_MS).is_none());
+        assert_eq!(memo.len(), 2, "expired entry overwritten lazily");
+        // Failure is represented by absence: a result never put is never a hit.
+        assert!(memo.get("srv1", "item:missing", now).is_none());
+        // Invalidation clears only that server and bumps its epoch.
+        let before = memo.epoch("srv1");
+        memo.invalidate_server("srv1");
+        assert!(memo.get("srv1", "item:x", now).is_none());
+        assert!(memo.get("srv2", "item:x", now).is_some(), "other server untouched");
+        assert_eq!(memo.epoch("srv1"), before + 1);
+        assert_eq!(memo.epoch("srv2"), 0);
+        // Epoch fence: an in-flight request started before the
+        // invalidation must not store its stale answer when it lands.
+        let shared = Arc::new(Mutex::new(RequestMemo::default()));
+        let ctx = MemoCtx::new(&shared, "srv1");
+        shared.lock().unwrap().invalidate_server("srv1");
+        ctx.store("item:x", MemoValue::Item(item("x")));
+        assert!(shared.lock().unwrap().get("srv1", "item:x", now).is_none(), "stale in-flight answer fenced");
+    }
+
+    #[test]
+    fn cached_browse_calls_hit_memo_and_invalidation_refetches() {
+        // Loopback stub with a request counter per path.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits: Arc<std::sync::Mutex<HashMap<String, usize>>> = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let hits_thread = Arc::clone(&hits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        listener.set_nonblocking(true).unwrap();
+        let join = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        let _ = reader.read_line(&mut line);
+                        let target = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                        // drain headers
+                        loop {
+                            let mut h = String::new();
+                            if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                                break;
+                            }
+                        }
+                        let path = target.split('?').next().unwrap_or("");
+                        *hits_thread.lock().unwrap().entry(path.to_owned()).or_default() += 1;
+                        let payload = match path {
+                            "/Items/series1" => r#"{"Id":"series1","Name":"Show","Type":"Series"}"#,
+                            "/Items/series2" => r#"{"Id":"series2","Name":"Show 2","Type":"Series"}"#,
+                            _ => r#"{"Items":[]}"#,
+                        };
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(4)),
+                    Err(_) => break,
+                }
+            }
+        });
+        let account = AccountSnap {
+            server_id: "srv1".to_owned(),
+            base_url: format!("http://{addr}"),
+            token: "TOK".to_owned(),
+            user_id: "u1".to_owned(),
+            client_info: JellyfinClientInfo { client: "Watch Together".into(), device: "T".into(), device_id: "d".into(), version: "1".into() },
+        };
+        let memo = Arc::new(Mutex::new(RequestMemo::default()));
+        // First details load: item + seasons + next.
+        let first = run_details(&account, "series1", &memo).unwrap();
+        assert_eq!(first.item.id, "series1");
+        let after_first = hits.lock().unwrap().clone();
+        assert_eq!(after_first.get("/Items/series1"), Some(&1));
+        assert_eq!(after_first.get("/Shows/series1/Seasons"), Some(&1));
+        // Second load within TTL: no HTTP at all (cache hit).
+        let second = run_details(&account, "series1", &memo).unwrap();
+        assert_eq!(second.item.id, "series1");
+        assert_eq!(*hits.lock().unwrap(), after_first, "memo hit refetched nothing");
+        // Invalidate: refetch.
+        memo.lock().unwrap().invalidate_server("srv1");
+        let third = run_details(&account, "series1", &memo).unwrap();
+        assert_eq!(third.item.id, "series1");
+        let after_invalidate = hits.lock().unwrap().clone();
+        assert_eq!(after_invalidate.get("/Items/series1"), Some(&2));
+        assert_eq!(after_invalidate.get("/Shows/series1/Seasons"), Some(&2));
+        // Two identical queued details jobs share one in-flight HTTP
+        // fetch (Dart memo caches the Future): the second job finds the
+        // first's cached answer and issues no second request.
+        let service = JellyfinService::new(Arc::new(|| {}));
+        service.start_details(1, account.clone(), "series2");
+        service.start_details(2, account.clone(), "series2");
+        let mut details_seen = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while details_seen < 2 && Instant::now() < deadline {
+            for event in service.poll_browse() {
+                if matches!(event, BrowseEvent::Details { result: Ok(d), .. } if d.item.id == "series2") {
+                    details_seen += 1;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(details_seen, 2, "both queued jobs answered");
+        assert_eq!(
+            hits.lock().unwrap().get("/Items/series2"),
+            Some(&1),
+            "in-flight/queued duplicate shared one request"
+        );
+        stop.store(true, Ordering::Release);
+        let _ = join.join();
+    }
+
+    #[test]
+    fn image_pool_fetches_concurrently_with_shared_agent() {
+        // Stub that holds every image response for 200 ms and records
+        // concurrent in-flight count.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let active_thread = Arc::clone(&active);
+        let max_thread = Arc::clone(&max_active);
+        let join = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_thread.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let a = Arc::clone(&active_thread);
+                        let m = Arc::clone(&max_thread);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            let _ = reader.read_line(&mut line);
+                            loop {
+                                let mut h = String::new();
+                                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                                    break;
+                                }
+                            }
+                            let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                            m.fetch_max(cur, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(200));
+                            let payload = b"not-an-image";
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.write_all(payload);
+                            let _ = stream.flush();
+                            a.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(2)),
+                    Err(_) => break,
+                }
+            }
+        });
+        let service = JellyfinService::new(Arc::new(|| {}));
+        let start = Instant::now();
+        for i in 0..8u64 {
+            service.start_image(i, &format!("http://{addr}/Items/x{i}/Images/Primary"));
+        }
+        let mut results = 0usize;
+        while results < 8 {
+            results += service.poll_images().len();
+            if start.elapsed() > Duration::from_secs(5) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(results, 8, "all eight image results landed");
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "8 x 200ms images with 4 workers should finish in ~400ms (2 waves), got {elapsed:?}"
+        );
+        assert!(max_active.load(Ordering::SeqCst) >= 3, "parallel fetches overlapped: max {}", max_active.load(Ordering::SeqCst));
+        stop.store(true, Ordering::Release);
+        let _ = join.join();
     }
 }

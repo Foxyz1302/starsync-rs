@@ -2336,8 +2336,18 @@ fn menu_card(key: &'static str, rows: Vec<El>) -> El {
         .transition_motion(ease_tween(0.32), rune::Curve::tween(0.12, rune::Easing::EASE_IN))
         .role("dialog")
         .modal(true, |s: &mut State| s.close_player_overlays());
-    for row_el in rows {
-        card = card.child(row_el);
+    if rows.len() > 12 {
+        // Long track/chapter lists scroll inside the menu instead of
+        // running off the window (Dart _AppMenuPanel SingleChildScrollView).
+        let mut list = col().w_full().gap(2.0);
+        for row_el in rows {
+            list = list.child(row_el);
+        }
+        card = card.child(list.h(464.0).scroll(rune::ScrollSpec { stick_bottom: false }));
+    } else {
+        for row_el in rows {
+            card = card.child(row_el);
+        }
     }
     card
 }

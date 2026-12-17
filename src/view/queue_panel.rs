@@ -142,11 +142,15 @@ fn queue_row(s: &State, item: &QueueItem, index: usize, count: usize, self_id: &
                 s.remove_queue_item(&id_remove);
             },
         ));
+    let menu_item = item.clone();
     row().key(format!("queue-row-{id}"))
         .w_full()
         .h(64.0)
         .pr(8.0)
         .items_center()
+        .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
+            s.open_queue_menu_at(p.x, p.y, menu_item.clone());
+        })
         .child(grip_col)
         .child(blank_thumb(s, item, 80.0, 6.0))
         .child(el().w(12.0))

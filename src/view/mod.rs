@@ -8,9 +8,12 @@
 
 pub(crate) mod chat;
 pub(crate) mod details;
+
+pub(crate) use details::premiere_date as details_premiere_date;
 pub(crate) mod icons;
 pub(crate) mod join;
 pub(crate) mod library;
+pub(crate) mod menu;
 pub(crate) mod mini_player;
 pub(crate) mod party;
 pub(crate) mod queue_panel;
@@ -198,24 +201,6 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(details::details_panel(s, &t, dark, false)),
         );
     }
-    // File details (Files tab): the same docked/floating treatment.
-    let file_details_showing = s.file_details_path.is_some()
-        && s.tab == ShellTab::Library
-        && s.library_source == crate::state::LibrarySource::Files
-        && mode != crate::state::PlayerMode::Full;
-    if file_details_showing && body_w >= 1000.0 {
-        body_row = body_row.child(
-            el().key("file-details-dock")
-                .w(400.0)
-                .min_h(0.0)
-                .h_full()
-                .transition(
-                    Transition::offset(400.0, 0.0).combined(Transition::opacity()),
-                )
-                .transition_motion(ease_tween(0.32), Curve::tween(0.32, Easing::EASE_IN))
-                .child(details::file_details_panel(s, &t, dark, false)),
-        );
-    }
     if s.chat_open && s.sync.is_some() {
         body_row = body_row.child(chat::chat_panel(s, &t, dark));
     }
@@ -373,15 +358,6 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(details::details_panel(s, &t, dark, true)),
         );
     }
-    if file_details_showing && body_w < 1000.0 {
-        root = root.child(
-            el().key("file-details-float")
-                .w(400.0)
-                .h((win_h - 76.0).max(200.0))
-                .absolute(body_w - 408.0, 68.0)
-                .child(details::file_details_panel(s, &t, dark, true)),
-        );
-    }
     // Join offer: floating top-centre card over the body.
     if let Some(offer) = join::offer_card(s, &t, dark, win_w) {
         let card_w = 560.0f32.min((win_w - 32.0).max(240.0));
@@ -502,6 +478,50 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(
                     row().w_full().h_full().justify_center().items_center().padding(16.0)
                         .child(library::link_menu_card(s, &t, dark, &menu_url)),
+                ),
+        );
+    }
+    // Anchored context menus (Dart showAppMenu) and the show-mark
+    // confirmation dialog.
+    if let Some(layer) = menu::context_menu_layer(s, &t, dark, win_w, win_h) {
+        root = root.child(layer);
+    }
+    if let Some(layer) = menu::confirm_show_mark_layer(s, &t, dark, win_w, win_h) {
+        root = root.child(layer);
+    }
+    // Reconnect dialog over the library (Dart showReconnectDialog
+    // from the expired status banner).
+    if s.jf_adding
+        && s.tab != ShellTab::Settings
+        && s.jf_flow.as_ref().is_some_and(|f| f.reconnect.is_some())
+    {
+        let card_w = 520.0f32.min((win_w - 32.0).max(240.0));
+        root = root.child(
+            el().key("jf-reconnect-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .child(
+                    el().key("jf-reconnect-scrim")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .fill(rune::Color::BLACK.alpha(0.26))
+                        .on_press(|s: &mut State| s.close_jf_add()),
+                )
+                .child(
+                    row().w_full().h_full().justify_center().items_center().padding(16.0).child(
+                        col().key("jf-reconnect-dialog")
+                            .w(card_w)
+                            .padding(20.0)
+                            .radius(16.0)
+                            .fill(t.card)
+                            .border(1.0, t.card_border)
+                            .shadow(0.0, 8.0, rune::Color::BLACK.alpha(0.4))
+                            .role("dialog")
+                            .modal(true, |s: &mut State| s.close_jf_add())
+                            .child(settings_party::jf_flow_view(s, &t, dark)),
+                    ),
                 ),
         );
     }
