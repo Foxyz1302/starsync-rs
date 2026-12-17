@@ -9,14 +9,13 @@ members = [".", "core", "server", "server-core", "shared/mpv-session", "shared/l
 # `native-file-dialog`: without it the pin's presenter answers every
 # dialog request with Err("file dialogs need Rune's native-file-dialog
 # feature") and windows show nothing (parity-1 owner finding).
-# b4a41bc5a is dev tip 2026-12-17 (+551 past f1e6c9abc). Fallback
-# f1e6c9abc2ff18a69c0dcbe70edd6843c0d2301f (pre-bump pin, plus
-# runebooru's fallback chain if reverting further).
-rune = { git = "https://github.com/anomalyco/rune", rev = "b4a41bc5a871c236a9a4e9dc1599eabf8ad8cafe", features = ["tooling", "native-file-dialog"] }
+# Pinned to b4a41bc5a plus the opt-in Wayland PQ swapchain patch. Keep
+# both Rune dependencies at the same revision until upstream supports it.
+rune = { git = "https://github.com/poland4000/rune", rev = "743b2666d076fd0915e30d45f08083569eed3b4d", features = ["tooling", "native-file-dialog", "wayland-hdr10"] }
 # Desktop notifications at the SAME rev as the rune pin (the
 # crates.io namesake is a different project). Linux: freedesktop
 # notifications over D-Bus; Windows: toasts.
-rune-notify = { git = "https://github.com/anomalyco/rune", rev = "b4a41bc5a871c236a9a4e9dc1599eabf8ad8cafe" }
+rune-notify = { git = "https://github.com/poland4000/rune", rev = "743b2666d076fd0915e30d45f08083569eed3b4d" }
 # Server stack (server/ + vendored server-core/): tokio/axum/reqwest stay out
 # of the client binary's dependency graph. Versions follow rustysync's
 # workspace manifest (MIT), minus deps its server/core did not use.
