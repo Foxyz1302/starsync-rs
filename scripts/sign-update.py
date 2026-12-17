@@ -20,6 +20,16 @@ def main():
     parser.add_argument("--protocol", type=int, default=17)
     parser.add_argument("--linux", type=Path, help="Release starsync-rs executable")
     parser.add_argument("--windows", type=Path, help="Release starsync-rs.exe executable")
+    parser.add_argument(
+        "--linux-bundle",
+        type=Path,
+        help="Release whole-folder tarball (starsync-<version>-linux-x64.tar.gz)",
+    )
+    parser.add_argument(
+        "--windows-bundle",
+        type=Path,
+        help="Release whole-folder zip (starsync-<version>-windows-x64.zip)",
+    )
     parser.add_argument("--notes", default="")
     args = parser.parse_args()
     url = urlsplit(args.base_url)
@@ -28,6 +38,10 @@ def main():
         parser.error("use a plain HTTPS base URL")
     if not args.linux and not args.windows:
         parser.error("supply at least one executable")
+    if args.linux_bundle and not args.linux:
+        parser.error("--linux-bundle requires --linux")
+    if args.windows_bundle and not args.windows:
+        parser.error("--windows-bundle requires --windows")
     number = r"(?:0|[1-9][0-9]*)"
     ident = rf"(?:{number}|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
     if not re.fullmatch(rf"{number}\.{number}\.{number}(?:-{ident}(?:\.{ident})*)?", args.version):
@@ -61,6 +75,30 @@ def main():
         release["assets"][platform] = args.base_url.rstrip("/") + "/" + name
         release["assetBytes"][platform] = dest.stat().st_size
         release["assetSha256"][platform] = digest.hexdigest()
+    bundles = {}
+    for platform, source, magic, ext in [
+        ("linux-x64", args.linux_bundle, b"\x1f\x8b", ".tar.gz"),
+        ("windows-x64", args.windows_bundle, b"PK\x03\x04", ".zip"),
+    ]:
+        if source is None:
+            continue
+        name = f"starsync-{args.version}-{platform}{ext}"
+        dest = args.output / name
+        if not source.is_file() or not 0 < source.stat().st_size <= 512 * 1024**2:
+            parser.error(f"invalid bundle archive size for {platform}")
+        with source.open("rb") as file:
+            if file.read(len(magic)) != magic:
+                parser.error(f"expected a {platform} release archive")
+        shutil.copyfile(source, dest)
+        digest = hashlib.sha256()
+        with dest.open("rb") as file:
+            for block in iter(lambda: file.read(1024**2), b""):
+                digest.update(block)
+        bundles[platform] = dict(url=args.base_url.rstrip("/") + "/" + name,
+                                 bytes=dest.stat().st_size,
+                                 sha256=digest.hexdigest())
+    if bundles:
+        release["bundles"] = bundles
     manifest = args.output / ("manifest-dev.json" if dev else "manifest.json")
     manifest.write_bytes((json.dumps(release, indent=2) + "\n").encode())
     pub = subprocess.check_output(["openssl", "pkey", "-in", args.key, "-pubout", "-outform", "DER"])

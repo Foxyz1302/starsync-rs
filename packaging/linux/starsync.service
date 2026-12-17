@@ -1,0 +1,34 @@
+# Dedicated Starsync server (no display needed).
+# Install: unpack the Linux release archive, rename the unpacked folder to
+# /opt/starsync (the unit runs starsync-server from there), copy this file to
+# /etc/systemd/system/starsync.service, edit its flags (better: point it at a
+# root-only --config YAML file), then:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now starsync
+# Update: run /opt/starsync/update.sh (signed release feed), then
+#   sudo systemctl restart starsync
+# The dedicated server binary has no bundled web assets or config files: it
+# takes its flags/config from the command line and downloads yt-dlp into the
+# state directory on first use. Its logs and yt-dlp go to StateDirectory below.
+# Flags: --port <n> (default 8080), --secret <password> (empty = open server,
+# anyone who can reach the port can join), --name, --media <file>,
+# --advertise-host <host>, --jellyfin <file.yaml|json>, --[no-]yt-dlp,
+# --yt-dlp-dir <dir>, --yt-dlp-cookies <file>, --animeflow <url>,
+# --config <file.yaml|json>, --log-dir <dir>. See docs/GUIDE.md.
+# Prefer --config with a root-only file over --secret here: unit files and
+# process lists are readable by other users.
+
+[Unit]
+Description=Starsync dedicated server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/starsync/starsync-server --port 8080 --secret change-me
+Restart=on-failure
+DynamicUser=true
+StateDirectory=starsync
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
