@@ -36,9 +36,12 @@
 //! resolve/open/report work itself is the app sink's
 //! (`session_sink::JellyfinPlayback`).
 //!
+//! Restart offers and queue restoration live in `restart`. Server-only
+//! fetch URLs cannot be reconstructed from a broadcast.
 //! All clocks are injected local epoch ms; server-clock math goes
 //! through core `ClockSync`/`server_position_at`.
 
+mod restart;
 mod resume;
 
 use starsync_core::constants::MAX_MEMBER_ERROR_LENGTH;
@@ -79,6 +82,8 @@ pub enum SourceAction {
 /// flush-position rule); the app adapter reads the session, tests a fake.
 pub trait PlayerSink {
     fn position(&self) -> f64;
+    /// Previously downloaded Up next artwork for a restart add.
+    fn queue_thumb(&self, _hash: &str) -> String { String::new() }
     fn duration(&self) -> f64;
     fn buffered_secs(&self) -> f64;
     fn is_playing(&self) -> bool;
@@ -245,6 +250,8 @@ pub struct Coordinator {
     /// The server boot instance of the last welcome (Dart's
     /// `sameServer` check for replaying `welcome.feed`).
     server_instance: String,
+    restart: Option<restart::Hold>,
+    restart_online: bool,
     /// Structured notice events queued by feed/chat/nudge/err
     /// frames, drained by the app each poll into the notifier
     /// policy (`State::handle_notice`): the toast/sound/attention
@@ -389,6 +396,8 @@ impl Coordinator {
             notices: Vec::new(),
             feed_log: Vec::new(),
             server_instance: String::new(),
+            restart: None,
+            restart_online: false,
             pending_media_note: None,
             feed_after: 0,
             last_ping_at: None,
@@ -617,6 +626,8 @@ impl Coordinator {
         match msg {
             ServerMsg::Welcome(welcome) => {
                 self.pending_resume = None;
+                self.restart_welcome(welcome, now_ms);
+                self.restart_online = true;
                 self.own_member_id = welcome.member_id.clone();
                 self.own_token = welcome.token.clone();
                 // The 1 s heartbeat starts at the welcome (Dart's
@@ -782,8 +793,7 @@ impl Coordinator {
         }
     }
 
-    /// A link event routed here wholesale (convenience for the app loop:
-    /// non-`Frame` events are ignored — the `Connection` owns them).
+    /// A close suspends pending restart offers until the next welcome.
     pub fn on_link_event(
         &mut self,
         event: &LinkEvent,
@@ -792,6 +802,10 @@ impl Coordinator {
     ) -> Vec<starsync_core::ClientMsg> {
         match event {
             LinkEvent::Frame(msg) => self.on_server_msg(msg, now_ms, sink),
+            LinkEvent::Closed { .. } => {
+                self.restart_online = false;
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -820,6 +834,11 @@ impl Coordinator {
     ) -> Vec<starsync_core::ClientMsg> {
         use starsync_core::ClientMsg;
 
+        if self.restart.is_some() && state.media.is_none() {
+            self.last_state = Some(state.clone());
+            return Vec::new();
+        }
+        let restored = self.land_restart(state, now_ms, sink);
         // Track our own standing as the server holds it (_trackSelf).
         if let Some(me) = state
             .members
@@ -845,7 +864,8 @@ impl Coordinator {
         // put up what the server asks of us, decide the continuation.
         // (The countdown and warm-preload are display/app concerns.)
         self.queue_prune(state, now_ms);
-        let mut queue_out = self.queue_on_state(state, now_ms);
+        let mut queue_out = restored;
+        queue_out.extend(self.queue_on_state(state, now_ms));
         queue_out.extend(self.resume_on_swap(state, now_ms));
 
         let server_now = self.clock.server_now(now_ms);
@@ -1385,6 +1405,17 @@ impl Coordinator {
         }
         if self.own_token.is_empty() {
             return out;
+        }
+
+        if self.restart.is_some() {
+            out.extend(self.restart_tick(now_ms, sink));
+            if self.restart.is_some() {
+                if self.last_ping_at.is_none_or(|t| now_ms - t >= 1_000) {
+                    self.last_ping_at = Some(now_ms);
+                    out.push(ClientMsg::Ping(starsync_core::PingMessage { client_ms: now_ms }));
+                }
+                return out;
+            }
         }
 
         // The Jellyfin watch/progress heartbeat (~1 s, Dart
@@ -2012,6 +2043,11 @@ impl Coordinator {
     }
 
     fn supersede_serving(&mut self) {
+        // A new user pick wins over the automatic offer, even if the
+        // restarted server reuses the previous media number.
+        if let Some(hold) = &mut self.restart {
+            hold.cancel();
+        }
         self.pending_resume = None;
         self.pending_origin = None;
         if self.serving_media_id.take().is_some() {
@@ -4333,6 +4369,227 @@ mod tests {
             by: by.to_owned(),
             by_name: "Me".to_owned(),
             ..starsync_core::QueueItem::default()
+        }
+    }
+
+    mod restart_cases {
+        use super::*;
+        use starsync_core::{QueueHow, QueueItem};
+
+        fn reboot(room: StateBroadcast) -> ServerMsg {
+            ServerMsg::Welcome(WelcomeMessage {
+                member_id: "m9".into(),
+                token: "new".into(),
+                instance: "boot2".into(),
+                state: Some(Box::new(room)),
+                ..Default::default()
+            })
+        }
+        fn empty() -> StateBroadcast {
+            let mut r = state(0, "held", 0.0, 0);
+            r.members = vec![member("m9", "Me", "in")];
+            r
+        }
+        fn with_queue() -> StateBroadcast {
+            let mut r = queue_state(vec![], None);
+            r.media.as_mut().unwrap().swap_by = Some("m1".into());
+            for (key, how, by) in [
+                ("direct", QueueHow::Direct, "m2"),
+                ("jf", QueueHow::Jellyfin, "m2"),
+                ("local", QueueHow::File, "m1"),
+                ("other", QueueHow::File, "m2"),
+                ("gone", QueueHow::Through, "m1"),
+                ("hidden", QueueHow::Server, "m1"),
+                ("auto", QueueHow::Jellyfin, "m1"),
+            ] {
+                let mut item = qitem(key, how, by);
+                item.key = key.into();
+                item.auto = key == "auto";
+                r.queue.push(item);
+            }
+            r
+        }
+        fn added(messages: &[ClientMsg]) -> Vec<&str> {
+            messages
+                .iter()
+                .filter_map(|m| {
+                    if let ClientMsg::Queue(q) = m {
+                        let item = q.item.as_ref().unwrap();
+                        assert!(item.by.is_empty() && item.id.is_empty());
+                        Some(item.key.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        }
+        fn begin(c: &mut Coordinator, sink: &mut FakePlayer, old: StateBroadcast) {
+            c.register_queue_local(
+                "local",
+                MediaOrigin::File {
+                    path: "/private/movie.mkv".into(),
+                },
+                t0() - 100_000,
+            );
+            c.on_server_msg(&ServerMsg::State(old), t0(), sink);
+            sink.position_v = 72.25;
+            c.on_server_msg(&reboot(empty()), t0() + 10, sink);
+            assert_eq!(sink.stops, 0);
+        }
+        #[test]
+        fn offline_waits_for_welcome_and_new_pick_preempts_offer() {
+            let mut c = welcomed();
+            let mut sink = FakePlayer::default();
+            begin(&mut c, &mut sink, with_queue());
+            c.on_link_event(&LinkEvent::Closed { detail: String::new(), code: None }, t0()+20, &mut sink);
+            assert!(c.tick(t0()+600, &mut sink).is_empty());
+            c.on_server_msg(&reboot(empty()), t0()+700, &mut sink);
+            assert!(matches!(c.tick(t0()+701, &mut sink).as_slice(), [ClientMsg::Swap(_)]));
+            let mut second = reboot(empty());
+            if let ServerMsg::Welcome(ref mut welcome) = second {
+                welcome.instance = "boot3".into();
+            }
+            c.on_server_msg(&second, t0()+800, &mut sink);
+            c.swap_file("/private/new", "new", 7);
+            assert!(!c.tick(t0()+2000, &mut sink).iter().any(|m| matches!(m, ClientMsg::Swap(_))));
+            let mut other = relay_state(2, 1, relay("m9", true), "new");
+            other.media.as_mut().unwrap().swap_by = Some("m9".into());
+            let out = c.on_server_msg(&ServerMsg::State(other), t0()+2100, &mut sink);
+            assert!(added(&out).is_empty());
+            assert_eq!(sink.opened.last().unwrap(), "/private/new");
+        }
+
+        #[test]
+        fn jellyfin_requires_linked_account_and_uses_only_ref() {
+            for linked in [false, true] {
+                let mut c = welcomed();
+                let mut sink = FakePlayer::default();
+                if linked { c.set_jellyfin_servers(vec!["s".into()]); }
+                let mut old = jellyfin_state(1, 9, "s", "ep");
+                old.media.as_mut().unwrap().swap_by = Some("m1".into());
+                begin(&mut c, &mut sink, old);
+                let out = c.tick(t0()+510, &mut sink);
+                if linked {
+                    assert!(matches!(out.as_slice(), [ClientMsg::Swap(s)] if s.media.url.is_none()
+                        && s.media.jellyfin.as_ref().unwrap().item_id == "ep" && s.restore.is_some()));
+                } else {
+                    assert!(out.is_empty());
+                }
+            }
+        }
+
+        #[test]
+        fn winner_offers_once_then_restores_queue_without_old_ids() {
+            let mut c = welcomed();
+            let mut sink = FakePlayer::default();
+            begin(&mut c, &mut sink, with_queue());
+            c.on_server_msg(&ServerMsg::State(empty()), t0() + 200, &mut sink);
+            assert!(c.tick(t0() + 509, &mut sink).is_empty());
+            let offer = c.tick(t0() + 510, &mut sink);
+            let [ClientMsg::Swap(swap)] = offer.as_slice() else {
+                panic!("{offer:?}")
+            };
+            let restore = swap.restore.as_ref().unwrap();
+            assert_eq!(
+                (restore.position, restore.transport.as_str()),
+                (72.25, "playing")
+            );
+            assert!(c.tick(t0() + 700, &mut sink).is_empty());
+            let mut room = empty();
+            room.media_id = 8;
+            let mut media = swap.media.clone();
+            media.swap_by = Some("m9".into());
+            room.media = Some(media);
+            room.position = 72.25;
+            let msg = ServerMsg::State(room);
+            let sent = c.on_server_msg(&msg, t0() + 800, &mut sink);
+            assert_eq!(added(&sent), ["direct", "jf", "local"]);
+            assert!(!serde_json::to_string(&sent).unwrap().contains("/private/"));
+            assert!(c.on_server_msg(&msg, t0() + 900, &mut sink).is_empty());
+            assert_eq!(sink.opened.len(), 1);
+            assert!(c.queue_local_origin("local").is_some());
+        }
+        #[test]
+        fn peer_wins_only_own_local_queue_items_return() {
+            let mut c = welcomed();
+            let mut sink = FakePlayer::default();
+            let mut old = with_queue();
+            old.media.as_mut().unwrap().swap_by = Some("m2".into());
+            begin(&mut c, &mut sink, old);
+            assert!(
+                !c.tick(t0() + 3009, &mut sink)
+                    .iter()
+                    .any(|m| matches!(m, ClientMsg::Swap(_)))
+            );
+            let mut room = queue_state(Vec::<QueueItem>::new(), None);
+            room.media.as_mut().unwrap().swap_by = Some("m8".into());
+            let sent = c.on_server_msg(&ServerMsg::State(room), t0() + 3010, &mut sink);
+            assert_eq!(added(&sent), ["local"]);
+            assert!(
+                !c.tick(t0() + 5000, &mut sink)
+                    .iter()
+                    .any(|m| matches!(m, ClientMsg::Swap(_)))
+            );
+        }
+        #[test]
+        fn file_reclaims_source_without_sending_path() {
+            let mut c = welcomed();
+            let mut sink = FakePlayer::default();
+            c.swap_file("/private/file.mkv", "file.mkv", 88);
+            let mut old = relay_state(1, 6, relay("m1", true), "file.mkv");
+            old.media.as_mut().unwrap().size = 88;
+            begin(&mut c, &mut sink, old);
+            c.take_source_actions();
+            let offer = c.tick(t0() + 510, &mut sink);
+            assert!(!serde_json::to_string(&offer).unwrap().contains("/private/"));
+            assert!(
+                matches!(offer.as_slice(),[ClientMsg::Swap(s)] if s.restore.is_some() && s.media.size==88)
+            );
+            let mut room = relay_state(1, 1, relay("m9", true), "file.mkv");
+            let media = room.media.as_mut().unwrap();
+            media.size = 88;
+            media.swap_by = Some("m9".into());
+            c.on_server_msg(&ServerMsg::State(room), t0() + 700, &mut sink);
+            assert!(matches!(
+                c.take_source_actions().as_slice(),
+                [SourceAction::Start {
+                    origin: MediaOrigin::File { .. },
+                    ..
+                }]
+            ));
+            assert_eq!(sink.opened.len(), 1);
+        }
+        #[test]
+        fn timeout_or_unrelated_media_drops_old_queue_and_player() {
+            for timeout in [true, false] {
+                let mut c = welcomed();
+                let mut sink = FakePlayer::default();
+                begin(&mut c, &mut sink, with_queue());
+                let out = if timeout {
+                    c.tick(t0() + 30_010, &mut sink)
+                } else {
+                    let mut next = queue_state(vec![], None);
+                    next.media.as_mut().unwrap().url = Some("https://example.org/different.mp4".into());
+                    c.on_server_msg(&ServerMsg::State(next), t0() + 100, &mut sink)
+                };
+                assert_eq!(sink.stops, 1);
+                assert!(c.restart.is_none());
+                assert!(
+                    !out.iter()
+                        .any(|m| matches!(m, ClientMsg::Swap(_) | ClientMsg::Queue(_)))
+                );
+            }
+        }
+        #[test]
+        fn guest_rebuilds_relay_even_when_media_number_repeats() {
+            let mut c = welcomed();
+            c.set_server_endpoint("127.0.0.1", 18084);
+            let mut sink = FakePlayer::default();
+            let old = relay_state(1, 1, relay("m2", true), "test.mkv");
+            c.on_server_msg(&ServerMsg::State(old.clone()), t0(), &mut sink);
+            c.on_server_msg(&reboot(old), t0() + 1, &mut sink);
+            assert_eq!(sink.opened.len(), 2);
+            assert!(sink.opened[1].contains("/new/1/"));
         }
     }
 

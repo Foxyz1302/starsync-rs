@@ -767,6 +767,7 @@ pub struct SessionSink<'a, B: SessionBackend = RealBackend<'a>> {
     pub(crate) page: PageRequest,
     resolved: Option<ResolvedMedia>,
     just_opened: bool,
+    pub(crate) queue_art: Option<&'a std::collections::HashMap<String, Vec<u8>>>,
     /// The dialled server's host:port; its own URLs open directly.
     server: Option<(String, u16)>,
     /// The Jellyfin playback machine, when this install has
@@ -791,6 +792,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
             resolved: None,
             just_opened: false,
             server: None,
+            queue_art: None,
             jellyfin,
             live_hint: false,
         }
@@ -865,6 +867,13 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
 }
 
 impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
+    fn queue_thumb(&self, hash: &str) -> String {
+        self.queue_art.and_then(|art| art.get(hash))
+            .filter(|b| b.len() <= starsync_core::constants::MAX_POSTER_BYTES as usize)
+            .map(|b| crate::state::settings::base64_encode(b))
+            .unwrap_or_default()
+    }
+
     fn position(&self) -> f64 {
         self.backend.position()
     }
