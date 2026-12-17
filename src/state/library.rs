@@ -373,6 +373,62 @@ fn consider_url(
     }
 }
 
+// -- library virtualization ranges ---------------------------------------
+//
+// The home rows' geometry, mirroring `view/library.rs` (headline
+// line, gap 4, card picture + text block, spacer 16; card gap 12).
+// Estimates carry a deliberate overscan (one row block vertically,
+// one card horizontally) so font-metric drift cannot unmount a
+// half-visible row. An unknown viewport (0 — before first layout)
+// reports everything visible: the first frame mounts/fetches all,
+// then the tracked ranges take over.
+
+pub(crate) const CARD_GAP: f32 = 12.0;
+pub(crate) const ROW_HEADLINE_H: f32 = 22.0;
+pub(crate) const ROW_BLOCK_GAP: f32 = 4.0;
+pub(crate) const ROW_SPACER_H: f32 = 16.0;
+/// Title+subtitle block under a card picture (pt5 + 13pt + gap1 +
+/// 12pt lines, rounded up).
+pub(crate) const CARD_TEXT_H: f32 = 40.0;
+/// Vertical overscan past the viewport edges (one poster block).
+pub(crate) const V_OVERSCAN: f32 = 360.0;
+
+pub(crate) fn card_block_h(thumb: bool) -> f32 {
+    (if thumb { 146.0 } else { 225.0 }) + CARD_TEXT_H
+}
+
+/// Total height of one home row block (headline + cards + spacer,
+/// internal gaps included).
+pub(crate) fn row_block_total_h(thumb: bool) -> f32 {
+    ROW_HEADLINE_H + ROW_BLOCK_GAP + card_block_h(thumb) + ROW_BLOCK_GAP + ROW_SPACER_H
+}
+
+/// Whether the row block at [block_y] intersects the page viewport
+/// `[view_y, view_y+view_h]` plus overscan. Unknown viewport
+/// (`view_h <= 0`) → visible.
+pub(crate) fn block_intersects(block_y: f32, block_h: f32, view_y: f32, view_h: f32) -> bool {
+    if view_h <= 0.0 {
+        return true;
+    }
+    block_y < view_y + view_h + V_OVERSCAN && block_y + block_h > view_y - V_OVERSCAN
+}
+
+/// Visible card index range `[start, end)` in a horizontal row:
+/// cards intersecting the row viewport `[x, x+w]` from [cell]
+/// (`[offset_x, offset_y, viewport_w, viewport_h]`) plus one card
+/// of overscan each side. Unknown width → everything.
+pub(crate) fn visible_card_range(count: usize, card_w: f32, cell: [f32; 4]) -> (usize, usize) {
+    if count == 0 || cell[2] <= 0.0 || card_w <= 0.0 {
+        return (0, count);
+    }
+    let pitch = card_w + CARD_GAP;
+    let x0 = cell[0];
+    let x1 = x0 + cell[2];
+    let start = (((x0 - pitch) / pitch).floor() as i64).clamp(0, count as i64) as usize;
+    let end = (((x1 + pitch) / pitch).ceil() as i64).clamp(0, count as i64) as usize;
+    (start, end.max(start))
+}
+
 // ---------------------------------------------------------------------
 // State
 
@@ -972,6 +1028,20 @@ impl State {
         self.images.get(url).filter(|img| img.is_ready() && img.error().is_none())
     }
 
+    /// The shared scroll tracker cell for [key] (see the
+    /// `library_scroll` field): `on_scroll_offset` closures write
+    /// `[offset_x, offset_y, viewport_w, viewport_h]` into it.
+    pub(crate) fn scroll_cell(&self, key: &str) -> Arc<std::sync::Mutex<[f32; 4]>> {
+        let mut map = self.library_scroll.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(key.to_owned())
+            .or_insert_with(|| Arc::new(std::sync::Mutex::new([0.0; 4])))
+            .clone()
+    }
+
+    pub(crate) fn scroll_values(&self, key: &str) -> [f32; 4] {
+        *self.scroll_cell(key).lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn request_posters(&mut self) -> bool {
         let Some(service) = self.jellyfin_service.clone() else { return false };
         if self.library_fake.is_some() {
@@ -982,13 +1052,43 @@ impl State {
         let mut wanted: Vec<(String, i64)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         if let Some(home) = &self.home {
-            for item in home.resume.iter().chain(home.next_up.iter()).take(16) {
-                consider_url(&snap, item, true, &mut seen, &self.images, &self.image_inflight, &mut wanted);
-            }
-            for (_, _, items) in &home.latest {
-                for item in items.iter().take(12) {
-                    consider_url(&snap, item, false, &mut seen, &self.images, &self.image_inflight, &mut wanted);
+            // Visible-range fetching (the owner finding: posters
+            // loaded past the visible area): only row blocks
+            // intersecting the page viewport (+overscan) queue
+            // fetches, and within a block only cards intersecting
+            // its horizontal viewport (+one card). Ranges come
+            // from the tracked scroll cells; unknown (first
+            // layout) falls back to everything, in row order.
+            let page = self.scroll_values("");
+            let (view_y, view_h) = (page[1], page[3]);
+            let mut y = 0.0f32;
+            let cont = self.continue_items();
+            if !cont.is_empty() {
+                let total = row_block_total_h(true);
+                if block_intersects(y, total, view_y, view_h) {
+                    let (s, e) = visible_card_range(cont.len(), 260.0, self.scroll_values("row-continue-cards"));
+                    for item in cont[s..e].iter() {
+                        consider_url(&snap, item, true, &mut seen, &self.images, &self.image_inflight, &mut wanted);
+                    }
                 }
+                y += total;
+            }
+            for (view_id, _, items) in home.latest.iter().take(3) {
+                let cards_list = latest_cards(items);
+                if cards_list.is_empty() {
+                    continue;
+                }
+                let thumb = home.views.iter().find(|v| &v.id == view_id).is_some_and(|v| v.collection_type.as_deref() == Some("homevideos"));
+                let total = row_block_total_h(thumb);
+                if block_intersects(y, total, view_y, view_h) {
+                    let w = if thumb { 260.0 } else { 150.0 };
+                    let key = format!("row-latest-{view_id}-cards");
+                    let (s, e) = visible_card_range(cards_list.len(), w, self.scroll_values(&key));
+                    for card in &cards_list[s..e] {
+                        consider_url(&snap, &card.display, thumb, &mut seen, &self.images, &self.image_inflight, &mut wanted);
+                    }
+                }
+                y += total;
             }
         }
         if let Some(d) = &self.details {
@@ -1142,5 +1242,56 @@ pub(crate) fn demo_fake_library() -> LibraryFake {
         details: DetailsData { item: series, seasons: vec![season], next: Some(ep.clone()) },
         episodes: vec![ep, ep2],
         ..LibraryFake::default()
+    }
+}
+
+#[cfg(test)]
+mod virtualization_tests {
+    use super::*;
+
+    #[test]
+    fn visible_card_range_covers_viewport_plus_overscan() {
+        // 10 poster cards (150 wide, pitch 162), viewport 500 wide at x=0:
+        // cards 0..4 intersect [0,500], plus one overscan card -> 0..5.
+        let (s, e) = visible_card_range(10, 150.0, [0.0, 0.0, 500.0, 600.0]);
+        assert_eq!(s, 0);
+        assert!(e >= 4 && e <= 6, "end near viewport edge + overscan: {e}");
+        // Scrolled to x=810 (card 5): range follows, start backs up
+        // by the overscan card, never underflows before 0.
+        let (s2, e2) = visible_card_range(10, 150.0, [810.0, 0.0, 500.0, 600.0]);
+        assert!(s2 >= 3 && s2 <= 5, "start near offset card: {s2}");
+        assert_eq!(e2, 10, "end clamps at count");
+        // Unknown viewport (first layout) mounts everything.
+        assert_eq!(visible_card_range(10, 150.0, [0.0; 4]), (0, 10));
+        assert_eq!(visible_card_range(0, 150.0, [0.0, 0.0, 500.0, 0.0]), (0, 0));
+        // Range is always well-formed.
+        for x in [0.0, 100.0, 1000.0, 5000.0] {
+            let (a, b) = visible_card_range(7, 260.0, [x, 0.0, 400.0, 300.0]);
+            assert!(a <= b && b <= 7, "well-formed at x={x}: {a}..{b}");
+        }
+    }
+
+    #[test]
+    fn block_intersects_with_overscan_and_unknown_viewport() {
+        // Viewport [600, 600+500], overscan 360: a block at y=0 h=240
+        // ends at 240 < 600-360=240 -> just outside (strict).
+        assert!(!block_intersects(0.0, 240.0, 600.0, 500.0));
+        assert!(block_intersects(0.0, 241.0, 600.0, 500.0));
+        // Block starting just below the viewport + overscan.
+        assert!(!block_intersects(600.0 + 500.0 + 360.0, 100.0, 600.0, 500.0));
+        assert!(block_intersects(600.0 + 500.0 + 359.0, 100.0, 600.0, 500.0));
+        // Unknown viewport height -> visible (first frame mounts all).
+        assert!(block_intersects(99999.0, 100.0, 0.0, 0.0));
+        assert!(block_intersects(0.0, row_block_total_h(true), 0.0, 500.0));
+    }
+
+    #[test]
+    fn scroll_cells_are_per_key_and_start_zeroed() {
+        let s = State::default();
+        assert_eq!(s.scroll_values(""), [0.0; 4]);
+        let cell = s.scroll_cell("row-continue-cards");
+        *cell.lock().unwrap() = [10.0, 20.0, 300.0, 400.0];
+        assert_eq!(s.scroll_values("row-continue-cards"), [10.0, 20.0, 300.0, 400.0]);
+        assert_eq!(s.scroll_values(""), [0.0; 4], "page cell untouched");
     }
 }

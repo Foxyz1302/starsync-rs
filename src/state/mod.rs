@@ -564,6 +564,13 @@ pub(crate) struct State {
     /// In-flight image jobs: generation -> URL.
     pub(crate) image_inflight: std::collections::HashMap<u64, String>,
     pub(crate) image_cache: Option<rune::ImageCache>,
+    /// Library scroll trackers by viewport key ("" = the rows
+    /// page, else a card row's key): `[offset_x, offset_y,
+    /// viewport_w, viewport_h]`, fed by `El::on_scroll_offset`
+    /// (the runebooru grid pattern — the callback cannot mutate
+    /// state, so it writes a shared cell). Drives poster-fetch
+    /// and card-mount virtualization (visible range + overscan).
+    pub(crate) library_scroll: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::Mutex<[f32; 4]>>>>>,
     /// Test seam: synchronous fake browse answers.
     pub(crate) library_fake: Option<Arc<LibraryFake>>,
     /// Marks landed (item id, played) — diagnostic/test record.
@@ -928,6 +935,7 @@ impl Default for State {
             image_order: std::collections::VecDeque::new(),
             image_inflight: std::collections::HashMap::new(),
             image_cache: Some(library::new_image_cache()),
+            library_scroll: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             library_fake: None,
             jf_marks: Vec::new(),
             link_text: TextEdit::new(""),

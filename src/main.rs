@@ -1362,6 +1362,10 @@ fn main() {
     .on_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
         s.on_focus_clock(focused, tx.clock());
     })
+    // Bounded decoded-poster residency (pin ImageCache GPU budget):
+    // 48 MiB resident heads + 96 MiB purgeable past that, so a long
+    // library never holds every poster's full decode.
+    .image_gpu_budget(Some(rune::GpuBudget { resident: 48 * 1024 * 1024, volatile: 96 * 1024 * 1024 }))
     .run();
     // Drain the settings persist worker so a toggle made just
     // before quit still lands (writes are off-thread now).
@@ -2467,6 +2471,34 @@ mod tests {
         tap(&mut rt, "settings-fold-picture-more");
         frames(&mut rt, 60);
         assert!(element_rect(&rt, body_key).is_none(), "settled closed again");
+    }
+
+    #[test]
+    fn library_card_titles_elide_to_card_width() {
+        // Dart MediaCard: title/sub maxLines 1 + ellipsis
+        // (cards.dart). Long English and CJK titles must elide
+        // inside the 150pt poster card, never overlap neighbors.
+        let mut fake = fake_library();
+        let mut en = jf_item("longen", "The Absolutely Unnecessarily Long English Title Of This Film", "Movie");
+        en.run_time_ticks = Some(90 * 60 * 10_000_000);
+        let mut cjk = jf_item("longcjk", "これはとても長い日本語のタイトルです横に広がって隣のカードと重なってはいけません", "Movie");
+        cjk.run_time_ticks = Some(90 * 60 * 10_000_000);
+        fake.home.resume = vec![];
+        fake.home.latest = vec![("view1".to_owned(), "Shows".to_owned(), vec![en, cjk])];
+        let mut rt = library_runtime(fake);
+        for id in ["longen", "longcjk"] {
+            let info = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(&format!("jf-card-title-{id}")))
+                .unwrap_or_else(|| panic!("title {id} mounted"));
+            assert!(info.rect[2] <= 150.0, "title {id} elides to card width: {:?}", info.rect);
+            assert!(info.truncate, "title {id} is in truncate mode");
+            assert!(info.text_cut, "title {id} actually elided: {:?}", info.rect);
+        }
+        // The card itself stays 150 wide (no neighbor overlap).
+        let card = element_rect(&rt, "jf-card-longen").expect("card mounted");
+        assert_eq!(card[2], 150.0);
     }
 
     #[test]

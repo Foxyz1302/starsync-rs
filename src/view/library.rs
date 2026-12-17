@@ -15,6 +15,16 @@ use crate::state::{LibrarySource, State};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::{primary, theme};
 
+/// An `on_scroll_offset` writer into the State scroll cell for
+/// [key] (the callback cannot mutate State directly).
+fn scroll_writer(s: &State, key: &str) -> impl Fn(rune::ScrollPos) + 'static {
+    let cell = s.scroll_cell(key);
+    move |pos: rune::ScrollPos| {
+        *cell.lock().unwrap_or_else(|e| e.into_inner()) =
+            [pos.offset[0], pos.offset[1], pos.viewport[0], pos.viewport[1]];
+    }
+}
+
 fn headline(t: &tok::Theme, label: &str, key: &str) -> El {
     text(label.to_owned())
         .key(key.to_owned())
@@ -250,16 +260,40 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool) -> El {
     let server_id = s.home_server.clone().unwrap_or_else(|| account_id.clone().unwrap_or_default());
     let mut rows = col().key("library-rows").w_full().gap(4.0).px(20.0).pb(24.0);
 
+    // Mount virtualization (same ranges as poster fetching in
+    // `request_posters`): row blocks outside the tracked page
+    // viewport (+overscan) collapse to a height spacer; cards
+    // outside their row's tracked horizontal viewport are
+    // replaced by width spacers so the scroll extent is exact.
+    // Unknown viewport (first layout) mounts everything.
+    use crate::state::library as lib_vis;
+    let page = s.scroll_values("");
+    let mut y = 0.0f32;
+
     let continue_items = s.continue_items();
     if !continue_items.is_empty() {
-        let mut cards = row().key("row-continue-cards").gap(12.0);
-        for item in &continue_items {
-            cards = cards.child(card_el(s, t, dark, item, item, None, true, &server_id));
+        let total = lib_vis::row_block_total_h(true);
+        if lib_vis::block_intersects(y, total, page[1], page[3]) {
+            let (start, end) = lib_vis::visible_card_range(continue_items.len(), 260.0, s.scroll_values("row-continue-cards"));
+            let mut cards = row().key("row-continue-cards").gap(12.0)
+                .on_scroll_offset(scroll_writer(s, "row-continue-cards"));
+            if start > 0 {
+                cards = cards.child(el().w(start as f32 * 272.0 - lib_vis::CARD_GAP).h(1.0).a11y_hidden());
+            }
+            for item in &continue_items[start..end] {
+                cards = cards.child(card_el(s, t, dark, item, item, None, true, &server_id));
+            }
+            if end < continue_items.len() {
+                cards = cards.child(el().w((continue_items.len() - end) as f32 * 272.0 - lib_vis::CARD_GAP).h(1.0).a11y_hidden());
+            }
+            rows = rows
+                .child(headline(t, "Continue", "row-continue-title"))
+                .child(cards.w_full().min_w(0.0).scroll_x())
+                .child(el().h(16.0).a11y_hidden());
+        } else {
+            rows = rows.child(el().h(total).a11y_hidden());
         }
-        rows = rows
-            .child(headline(t, "Continue", "row-continue-title"))
-            .child(cards.w_full().min_w(0.0).scroll_x())
-            .child(el().h(16.0).a11y_hidden());
+        y += total;
     }
 
     for (view_id, view_name, items) in home.latest.iter().take(3) {
@@ -268,14 +302,31 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool) -> El {
             continue;
         }
         let thumb = home.views.iter().find(|v| &v.id == view_id).is_some_and(|v| v.collection_type.as_deref() == Some("homevideos"));
-        let mut cards = row().key(format!("row-latest-{view_id}-cards")).gap(12.0);
-        for card in &cards_list {
-            cards = cards.child(card_el(s, t, dark, &card.item, &card.display, Some(card.subtitle.clone()), thumb, &server_id));
+        let total = lib_vis::row_block_total_h(thumb);
+        if lib_vis::block_intersects(y, total, page[1], page[3]) {
+            let row_key = format!("row-latest-{view_id}-cards");
+            let card_w = if thumb { 260.0 } else { 150.0 };
+            let pitch = card_w + lib_vis::CARD_GAP;
+            let (start, end) = lib_vis::visible_card_range(cards_list.len(), card_w, s.scroll_values(&row_key));
+            let mut cards = row().key(row_key.clone()).gap(12.0)
+                .on_scroll_offset(scroll_writer(s, &row_key));
+            if start > 0 {
+                cards = cards.child(el().w(start as f32 * pitch - lib_vis::CARD_GAP).h(1.0).a11y_hidden());
+            }
+            for card in &cards_list[start..end] {
+                cards = cards.child(card_el(s, t, dark, &card.item, &card.display, Some(card.subtitle.clone()), thumb, &server_id));
+            }
+            if end < cards_list.len() {
+                cards = cards.child(el().w((cards_list.len() - end) as f32 * pitch - lib_vis::CARD_GAP).h(1.0).a11y_hidden());
+            }
+            rows = rows
+                .child(headline(t, &format!("Latest in {view_name}"), &format!("row-latest-{view_id}-title")))
+                .child(cards.w_full().min_w(0.0).scroll_x())
+                .child(el().h(16.0).a11y_hidden());
+        } else {
+            rows = rows.child(el().h(total).a11y_hidden());
         }
-        rows = rows
-            .child(headline(t, &format!("Latest in {view_name}"), &format!("row-latest-{view_id}-title")))
-            .child(cards.w_full().min_w(0.0).scroll_x())
-            .child(el().h(16.0).a11y_hidden());
+        y += total;
     }
 
     if continue_items.is_empty() && home.latest.iter().all(|(_, _, i)| i.is_empty()) {
@@ -284,8 +335,9 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool) -> El {
         );
     }
 
-    // Bounded viewport (grow + min_h(0) chain — see settings.rs).
-    body.child(rows.grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }))
+    // Bounded viewport (grow + min_h(0) chain — see settings.rs),
+    // tracked for fetch/mount virtualization.
+    body.child(rows.grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).on_scroll_offset(scroll_writer(s, "")))
 }
 
 fn search_results(s: &State, t: &tok::Theme, dark: bool) -> El {
@@ -383,9 +435,11 @@ fn card_el(
         .on_press(move |s: &mut State| s.open_details(&server, &item_id))
         .child(poster)
         .child(
+            // Dart MediaCard: both lines maxLines 1 + ellipsis
+            // (cards.dart) — pin `.truncate()` is the same elision.
             col().w_full().gap(1.0).pt(5.0)
-                .child(text(title).key(format!("jf-card-title-{}", item.id)).font(TextStyle::new(13.0, 600.0)).color(t.text))
-                .child(text(sub).key(format!("jf-card-sub-{}", item.id)).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
+                .child(text(title).key(format!("jf-card-title-{}", item.id)).truncate().font(TextStyle::new(13.0, 600.0)).color(t.text))
+                .child(text(sub).key(format!("jf-card-sub-{}", item.id)).truncate().font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
         )
 }
 
@@ -1727,6 +1781,9 @@ fn file_row(
 
     let mut title_row = row().key(format!("row-title:{path}")).gap(8.0).items_center().child(
         text(title.to_owned())
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
             .font(TextStyle::new(13.0, 600.0))
             .color(if playing { prim } else { t.text }),
     );
@@ -1742,7 +1799,7 @@ fn file_row(
     }
     let mut texts = col().grow(1.0).min_w(0.0).gap(1.0)
         .child(title_row)
-        .child(text(subtitle.to_owned()).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary));
+        .child(text(subtitle.to_owned()).truncate().font(TextStyle::new(12.0, 400.0)).color(t.text_secondary));
     if progress > 0.01 {
         let p = progress.clamp(0.0, 1.0) as f32;
         texts = texts.child(
