@@ -3717,7 +3717,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         .on_wheel(|s: &mut State, ev: rune::WheelEvent, tx: &mut Tx| s.video_wheel(&ev, tx.clock()))
         .child(media);
 
-    if let Some(lines) = crate::danmaku::view(s) {
+    if let Some(lines) = crate::danmaku::view(s, dark) {
         stack = stack.child(lines);
     }
     if let Some(card) = start_card(s) {

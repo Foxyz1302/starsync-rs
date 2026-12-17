@@ -9908,7 +9908,7 @@ mod tests {
         assert!(rt.state.handle_notice(&chat, 0.));
         rt.frame(0.05);
         // The first frame starts just outside the right edge.
-        assert!(danmaku::view(&rt.state).is_some());
+        assert!(danmaku::view(&rt.state, true).is_some());
         rt.frame(1.0);
         assert!(rt.find("danmaku-0").is_some());
         assert!(rt.state.toasts.current().is_none());
@@ -9919,6 +9919,159 @@ mod tests {
         rt.state.toasts.clear();
         assert!(rt.state.handle_notice(&chat, 0.2));
         assert_eq!(rt.state.toasts.current().unwrap().text, "Bob: hello room");
+    }
+
+    #[test]
+    fn danmaku_suppressed_while_self_out_or_afk_and_falls_back_to_toasts() {
+        use starsync_core::ChatNotice;
+        use state::notify::NoticeEvent;
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.state.audio_flag = false;
+        rt.frame(0.01);
+        assert!(rt.state.video_size.0 > 0.0);
+        rt.state.settings.notify_style = starsync_core::settings_schema::NotifyStyle::Danmaku;
+        let chat = |text: &str| {
+            NoticeEvent::Chat(ChatNotice {
+                text: text.to_owned(),
+                from: "Bob".to_owned(),
+                from_id: "m2".to_owned(),
+                ..Default::default()
+            })
+        };
+        assert!(rt.state.handle_notice(&chat("still here"), 0.0));
+        rt.frame(0.05);
+        rt.frame(1.0);
+        assert!(rt.find("danmaku-0").is_some(), "full player flies while watching");
+        assert!(rt.state.toasts.current().is_none(), "no toast while flying");
+        // Set out: the layer clears and eligible notices fall back to toasts.
+        rt.update(|s, _tx| {
+            s.sync.as_mut().unwrap().coord.set_out_self(None);
+        });
+        rt.frame(0.05);
+        assert!(rt.find("danmaku").is_none(), "lines gone once out");
+        assert!(rt.state.toasts.current().is_none());
+        assert!(rt.state.handle_notice(&chat("while out"), 0.2));
+        assert_eq!(
+            rt.state.toasts.current().map(|t| t.text.as_str()),
+            Some("Bob: while out"),
+            "out falls back to the toast column"
+        );
+        rt.frame(0.05);
+        assert!(rt.find("danmaku").is_none());
+        // AFK counts as not watching too (Dart Presence.isOut = afk || out).
+        rt.state.toasts.clear();
+        rt.update(|s, _tx| {
+            let side = s.sync.as_mut().unwrap();
+            side.coord.join_self();
+            side.coord.set_afk_self();
+        });
+        rt.frame(0.05);
+        assert!(rt.state.handle_notice(&chat("while afk"), 0.3));
+        assert_eq!(
+            rt.state.toasts.current().map(|t| t.text.as_str()),
+            Some("Bob: while afk"),
+            "AFK also suppresses danmaku and shows the toast"
+        );
+        rt.frame(0.05);
+        assert!(rt.find("danmaku").is_none());
+        // Back in: the full player flies again and skips the toast column.
+        rt.state.toasts.clear();
+        rt.update(|s, _tx| {
+            s.sync.as_mut().unwrap().coord.join_self();
+        });
+        rt.frame(0.05);
+        assert!(rt.state.handle_notice(&chat("back in"), 0.4));
+        rt.frame(0.05);
+        rt.frame(1.0);
+        assert!(rt.find("danmaku-0").is_some(), "flies after joining back in");
+        assert!(rt.state.toasts.current().is_none());
+    }
+
+    #[test]
+    fn danmaku_preview_strip_plays_knobs_reset_and_rests() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(State::default(), view::view, (1280.0, 1400.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        tap(&mut rt, "tab-settings");
+        tap(&mut rt, "settings-notifications");
+        frames(&mut rt, 2);
+        tap(&mut rt, "settings-fold-notifications-more");
+        frames(&mut rt, 4);
+        assert!(rt.find("danmaku-preview-strip").is_some());
+        assert!(rt.find("danmaku-standin").is_some());
+        assert!(rt.find("danmaku-mock-top").is_some());
+        assert!(rt.find("danmaku-mock-bottom").is_some());
+        let label = |rt: &Runtime<State>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .and_then(|e| e.label)
+        };
+        assert_eq!(label(&rt, "danmaku-cross").as_deref(), Some("Crossing time"));
+        assert_eq!(label(&rt, "danmaku-cap").as_deref(), Some("At once"));
+        assert_eq!(label(&rt, "danmaku-band").as_deref(), Some("Lanes"));
+        assert_eq!(label(&rt, "danmaku-opacity").as_deref(), Some("Opacity"));
+        assert_eq!(label(&rt, "danmaku-size").as_deref(), Some("Size"));
+        assert_eq!(label(&rt, "danmaku-weight").as_deref(), Some("Boldness"));
+        assert_eq!(label(&rt, "danmaku-outline").as_deref(), Some("Outline"));
+        assert_eq!(label(&rt, "danmaku-avatars").as_deref(), Some("Avatars before the lines"));
+        assert_eq!(label(&rt, "danmaku-own").as_deref(), Some("Frame my own lines"));
+        assert_eq!(label(&rt, "danmaku-reset").as_deref(), Some("Reset look"));
+        assert_eq!(label(&rt, "danmaku-preview-play").as_deref(), Some("Play preview"));
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        for readout in ["8.0 s", "12 lines", "10–45 %", "92 %", "×1.00", "Semibold", "1.4 px"] {
+            assert!(texts.iter().any(|t| t == readout), "readout {readout} shown: {texts:?}");
+        }
+        let probe = rt.state.danmaku_preview_probe();
+        assert!(probe.0 && probe.1, "strip starts playing on mount");
+        assert!(probe.2 >= 1, "strip sent its opening sample");
+        rt.frame(0.05);
+        let probe = rt.state.danmaku_preview_probe();
+        assert!(probe.3 > 0, "sample lines fly in the strip");
+        assert!(rt.find("danmaku-preview-0").is_some());
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("danmaku-reset") && e.disabled));
+        // Moving a knob updates the look and replays the preview.
+        let ([sx, sy, sw, sh], _) = rt.presented("danmaku-size").expect("size knob presented");
+        rt.pointer_down(sx + sw * 0.5, sy + sh * 0.5);
+        rt.pointer_move(sx + sw * 0.8, sy + sh * 0.5);
+        rt.pointer_up(sx + sw * 0.8, sy + sh * 0.5);
+        frames(&mut rt, 2);
+        let moved = danmaku::DanmakuStyle::read(&rt.state.settings.danmaku_style);
+        assert!(moved.size > 1.2, "drag moved the Size knob: {}", moved.size);
+        assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("danmaku-reset") && e.disabled));
+        assert!(rt.state.danmaku_preview_probe().1);
+        // The Lanes range handle moves the nearest edge and keeps the band.
+        let ([bx, by, bw, bh], _) = rt.presented("danmaku-band").expect("band knob presented");
+        let px = bx + 7.0 + (bw - 14.0) * 0.7;
+        rt.pointer_down(px, by + bh * 0.5);
+        rt.pointer_move(px, by + bh * 0.5);
+        rt.pointer_up(px, by + bh * 0.5);
+        frames(&mut rt, 2);
+        let band = danmaku::DanmakuStyle::read(&rt.state.settings.danmaku_style);
+        assert!(band.band_bottom > 0.55, "band bottom dragged: {}", band.band_bottom);
+        assert!(band.band_bottom - band.band_top >= 0.05);
+        // Reset look restores every default and disables itself again.
+        tap(&mut rt, "danmaku-reset");
+        frames(&mut rt, 2);
+        assert_eq!(
+            danmaku::DanmakuStyle::read(&rt.state.settings.danmaku_style),
+            danmaku::DanmakuStyle::default()
+        );
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("danmaku-reset") && e.disabled));
+        // Resting (the 16 s timer is covered in the danmaku unit tests)
+        // shows Play preview, which resumes the sample stream.
+        rt.update(|s, _tx| s.danmaku_preview_force_rest());
+        frames(&mut rt, 1);
+        assert!(!rt.state.danmaku_preview_probe().1, "resting shows Play preview");
+        let before_play = rt.state.danmaku_preview_probe().2;
+        tap(&mut rt, "danmaku-preview-play");
+        let after = rt.state.danmaku_preview_probe();
+        assert!(after.1, "Play preview plays again");
+        assert!(after.2 > before_play, "Play preview sends a line at once");
     }
 
     #[test]
