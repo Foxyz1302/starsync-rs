@@ -1,7 +1,8 @@
 //! Horizontal drag-to-scroll state for the schedule board, adapted from
 //! runebooru's `grid/drag.rs` (windowed velocity, momentum on release,
-//! poll-clock decay). The board has no vertical drag: columns remain
-//! wheel/touch only (Dart removes the mouse from their drag devices).
+//! poll-clock decay). The board drags sideways only; in scroll mode day
+//! columns scroll vertically by wheel (Dart removes the mouse from their
+//! drag devices), and in wrap mode days widen into card columns instead.
 
 use std::collections::VecDeque;
 

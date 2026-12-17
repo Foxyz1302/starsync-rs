@@ -39,6 +39,19 @@ pub const REFRESH_SECS: f64 = 60.0;
 pub const NICHE_BELOW: u64 = 5000;
 pub const BOARD_COLUMNS: usize = 28;
 pub const BOARD_PAD_X: f32 = 20.0;
+pub const BOARD_PAD_TOP: f32 = 4.0;
+pub const BOARD_PAD_BOTTOM: f32 = 16.0;
+pub(super) const CARD_PAD_X: f32 = 8.0;
+pub(super) const CARD_WIDTH: f32 = COLUMN_WIDTH - CARD_PAD_X * 2.0;
+pub(super) const CARD_COL_GAP: f32 = COLUMN_GAP;
+pub(super) const CARD_GAP_NORMAL: f32 = 10.0;
+pub(super) const CARD_GAP_COMPACT: f32 = 6.0;
+pub(super) const CARD_H_NORMAL: f32 = 136.0;
+pub(super) const CARD_H_ACTION: f32 = 180.0;
+pub(super) const CARD_H_COMPACT: f32 = 60.0;
+pub(super) const DAY_HEADER_H: f32 = 35.5;
+pub(super) const DAY_BODY_PAD_BOTTOM: f32 = 10.0;
+pub(super) const WRAP_FALLBACK_VIEWPORT_H: f32 = 600.0;
 
 pub(super) fn board_content_width() -> f32 {
     BOARD_PAD_X * 2.0
@@ -48,6 +61,76 @@ pub(super) fn board_content_width() -> f32 {
 
 pub(super) fn board_max_offset(viewport_w: f32) -> f32 {
     (board_content_width() - viewport_w).max(0.0)
+}
+
+pub(super) fn card_height(compact: bool, has_action: bool) -> f32 {
+    if compact {
+        CARD_H_COMPACT
+    } else if has_action {
+        CARD_H_ACTION
+    } else {
+        CARD_H_NORMAL
+    }
+}
+
+pub(super) fn card_gap(compact: bool) -> f32 {
+    if compact {
+        CARD_GAP_COMPACT
+    } else {
+        CARD_GAP_NORMAL
+    }
+}
+
+/// Usable height for a wrapped day's card columns: the board viewport
+/// minus board vertical padding, the day header and the body's bottom
+/// padding. Keeps at least one full-height card available on tiny
+/// viewports.
+pub(super) fn wrap_avail_h(viewport_h: f32) -> f32 {
+    (viewport_h - BOARD_PAD_TOP - BOARD_PAD_BOTTOM - DAY_HEADER_H - DAY_BODY_PAD_BOTTOM)
+        .max(CARD_H_ACTION)
+}
+
+/// Greedy column-major packing of card heights into wrapped day columns.
+/// Fills the first column top-to-bottom, then starts the next column to
+/// the right. Returns item indices per column.
+pub(super) fn wrap_columns(heights: &[f32], gap: f32, avail_h: f32) -> Vec<Vec<usize>> {
+    if heights.is_empty() {
+        return Vec::new();
+    }
+    let mut cols: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut used = 0.0f32;
+    for (i, &h) in heights.iter().enumerate() {
+        let next = if cur.is_empty() { h } else { used + gap + h };
+        if !cur.is_empty() && next > avail_h + 0.01 {
+            cols.push(std::mem::take(&mut cur));
+            used = 0.0;
+        }
+        if !cur.is_empty() {
+            used += gap;
+        }
+        used += h;
+        cur.push(i);
+    }
+    if !cur.is_empty() {
+        cols.push(cur);
+    }
+    cols
+}
+
+pub(super) fn wrap_day_columns(heights: &[f32], compact: bool, avail_h: f32) -> usize {
+    if heights.is_empty() {
+        return 1;
+    }
+    wrap_columns(heights, card_gap(compact), avail_h).len().max(1)
+}
+
+/// Width of a wrapped day block with `cols` card columns; one column is
+/// the Flutter day-column width (252 pt), every extra column adds a
+/// 236 pt card column plus a 12 pt inner gap.
+pub(super) fn wrap_day_width(cols: usize) -> f32 {
+    let cols = cols.max(1);
+    CARD_PAD_X * 2.0 + CARD_WIDTH * cols as f32 + CARD_COL_GAP * (cols - 1) as f32
 }
 
 pub(super) fn day_column_key(day: NaiveDate) -> String {
@@ -129,6 +212,7 @@ pub struct Board {
     pub compact: bool,
     pub niche: bool,
     pub wrap: bool,
+    pub(super) board_h: f32,
     prefs_loaded: bool,
     prefs_path: Option<PathBuf>,
     pub filter: Filter,
@@ -181,6 +265,7 @@ impl Default for Board {
             compact: false,
             niche: false,
             wrap: false,
+            board_h: 0.0,
             prefs_loaded: false,
             prefs_path: None,
             filter: Filter::All,
@@ -305,46 +390,33 @@ pub(super) fn visible_columns(cell: [f32; 4], count: usize) -> Range<usize> {
     start.min(end)..end.max(start.min(end))
 }
 
-fn wrap_visible_columns(cell: [f32; 4], compact: bool, counts: &[usize]) -> Range<usize> {
-    let count = counts.len();
-    if count == 0 || cell[2] <= 0.0 || cell[3] <= 0.0 {
+/// Wrapped mode keeps the single horizontal board; each day block has
+/// its own width (one 252 pt column, or several card columns when the
+/// day overflows the board height). Return the day indices intersecting
+/// the horizontal viewport plus one column of overscan, walking the
+/// cumulative day widths.
+fn wrap_visible_columns(s: &State, cell: [f32; 4]) -> Range<usize> {
+    if cell[2] <= 0.0 {
         return 0..0;
     }
-    let avail = (cell[2] - BOARD_PAD_X * 2.0).max(COLUMN_WIDTH);
-    let per_row = (((avail + COLUMN_GAP) / (COLUMN_WIDTH + COLUMN_GAP)).floor() as usize).max(1);
-    let card_h = if compact { 60.0 } else { 180.0 };
-    let gap = if compact { 6.0 } else { 10.0 };
-    let view_top = cell[1];
-    let view_bottom = cell[1] + cell[3];
-    let margin = 120.0;
-    let mut y = 4.0;
-    let mut start = count;
+    let overscan = COLUMN_WIDTH;
+    let view_left = cell[0] - overscan;
+    let view_right = cell[0] + cell[2] + overscan;
+    let mut x = BOARD_PAD_X;
+    let mut start = BOARD_COLUMNS;
     let mut end = 0;
-    for row in 0..count.div_ceil(per_row) {
-        let mut height = 0.0f32;
-        for j in 0..per_row {
-            let idx = row * per_row + j;
-            if idx >= count {
-                break;
-            }
-            let n = counts[idx] as f32;
-            let col_h = 38.0
-                + if n == 0.0 {
-                    48.0
-                } else {
-                    n * card_h + (n - 1.0) * gap + 10.0
-                };
-            height = height.max(col_h);
+    for i in 0..BOARD_COLUMNS {
+        let right = x + s.schedule_wrap_day_width(i);
+        if right >= view_left && x <= view_right {
+            start = start.min(i);
+            end = end.max(i + 1);
         }
-        let top = y;
-        let bottom = y + height;
-        if bottom >= view_top - margin && top <= view_bottom + margin {
-            start = start.min(row * per_row);
-            end = end.max(((row + 1) * per_row).min(count));
+        x = right + COLUMN_GAP;
+        if x > view_right {
+            break;
         }
-        y = bottom + COLUMN_GAP;
     }
-    if start == count { 0..0 } else { start..end }
+    if start == BOARD_COLUMNS { 0..0 } else { start..end }
 }
 
 fn today_index(start: NaiveDate) -> i64 {
@@ -440,22 +512,25 @@ impl State {
 
     pub(crate) fn schedule_toggle_wrap(&mut self, tx: &mut rune::Tx) {
         let _ = self.schedule_prefs_load();
-        let b = &mut self.schedule;
-        b.wrap = !b.wrap;
-        b.drag.cancel_momentum();
-        if let Some(path) = b.prefs_path.clone() {
-            prefs::save(&path, prefs::SchedulePrefs { wrap: b.wrap });
+        self.schedule.wrap = !self.schedule.wrap;
+        self.schedule.drag.cancel_momentum();
+        if let Some(path) = self.schedule.prefs_path.clone() {
+            prefs::save(
+                &path,
+                prefs::SchedulePrefs {
+                    wrap: self.schedule.wrap,
+                },
+            );
         }
-        let today = Local::now().date_naive();
-        if b.wrap {
-            tx.scroll_to_instant("schedule-board", 0.0, 0.0);
-            tx.scroll_center_in_instant("schedule-board", day_head_key(today));
-        } else {
-            let x = today_index(b.start) as f32 * COLUMN_PITCH;
-            tx.scroll_to_instant("schedule-board", x, 0.0);
-        }
-        if b.snapshot.as_ref().is_some_and(|s| !s.entries.is_empty()) {
-            b.pending_jump = true;
+        let x = self.schedule_today_x();
+        tx.scroll_to_instant("schedule-board", x, 0.0);
+        if self
+            .schedule
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| !s.entries.is_empty())
+        {
+            self.schedule.pending_jump = true;
         }
     }
 
@@ -522,7 +597,67 @@ impl State {
     }
 
     pub(crate) fn schedule_today_x(&self) -> f32 {
-        today_index(self.schedule.start) as f32 * COLUMN_PITCH
+        let idx = today_index(self.schedule.start) as usize;
+        let mut x = 0.0;
+        for i in 0..idx {
+            let w = if self.schedule.wrap {
+                self.schedule_wrap_day_width(i)
+            } else {
+                COLUMN_WIDTH
+            };
+            x += w + COLUMN_GAP;
+        }
+        x
+    }
+
+    pub(super) fn wrap_viewport_h(&self) -> f32 {
+        if self.schedule.board_h > 0.0 {
+            self.schedule.board_h
+        } else {
+            WRAP_FALLBACK_VIEWPORT_H
+        }
+    }
+
+    fn schedule_wrap_day_heights(&self, day_index: usize) -> Vec<f32> {
+        let b = &self.schedule;
+        let day = b.start + Days::new(day_index as u64);
+        let Some(snap) = b.snapshot.as_ref() else {
+            return Vec::new();
+        };
+        let mut heights = Vec::new();
+        for e in &snap.entries {
+            if e.airing.time.with_timezone(&Local).date_naive() == day && b.visible(e) {
+                let action = self.schedule_action_for(e).0;
+                heights.push(card_height(b.compact, action != CardAction::None));
+            }
+        }
+        heights
+    }
+
+    pub(super) fn schedule_wrap_day_width(&self, day_index: usize) -> f32 {
+        let heights = self.schedule_wrap_day_heights(day_index);
+        let cols = wrap_day_columns(
+            &heights,
+            self.schedule.compact,
+            wrap_avail_h(self.wrap_viewport_h()),
+        );
+        wrap_day_width(cols)
+    }
+
+    pub(super) fn schedule_board_content_width(&self) -> f32 {
+        if !self.schedule.wrap {
+            return board_content_width();
+        }
+        let mut width = BOARD_PAD_X * 2.0
+            + BOARD_COLUMNS.saturating_sub(1) as f32 * COLUMN_GAP;
+        for i in 0..BOARD_COLUMNS {
+            width += self.schedule_wrap_day_width(i);
+        }
+        width
+    }
+
+    pub(super) fn schedule_max_offset(&self, viewport_w: f32) -> f32 {
+        (self.schedule_board_content_width() - viewport_w).max(0.0)
     }
 
     pub(crate) fn schedule_action_for(&self, e: &Entry) -> (CardAction, Option<&'static str>) {
@@ -572,7 +707,7 @@ impl State {
     ) {
         let cell = self.scroll_cell("schedule-board");
         let mut vals = *cell.lock().unwrap_or_else(|e| e.into_inner());
-        let max = board_max_offset(vals[2]);
+        let max = self.schedule_max_offset(vals[2]);
         if let Some(target) = self.schedule.drag.step(owner, drag, vals[0], max, tx) {
             vals[0] = target.clamp(0.0, max);
             *cell.lock().unwrap_or_else(|e| e.into_inner()) = vals;
@@ -582,7 +717,7 @@ impl State {
     fn schedule_tick_momentum(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
         let cell = self.scroll_cell("schedule-board");
         let mut vals = *cell.lock().unwrap_or_else(|e| e.into_inner());
-        let max = board_max_offset(vals[2]);
+        let max = self.schedule_max_offset(vals[2]);
         let Some(next) = self.schedule.drag.tick(now, vals[0], max) else {
             return false;
         };
@@ -649,29 +784,24 @@ impl State {
             let cell = self.scroll_cell("schedule-board");
             *cell.lock().unwrap_or_else(|e| e.into_inner())
         };
-        let b = &mut self.schedule;
-        if !b.pending_jump {
+        if !self.schedule.pending_jump {
             return false;
         }
-        let has_entries = b
+        let has_entries = self
+            .schedule
             .snapshot
             .as_ref()
             .is_some_and(|s| !s.entries.is_empty());
         if !has_entries {
-            b.pending_jump = false;
+            self.schedule.pending_jump = false;
             return false;
         }
         if vals[2] > 0.0 {
-            b.drag.cancel_momentum();
-            if b.wrap {
-                let today = Local::now().date_naive();
-                tx.scroll_center_in_instant("schedule-board", day_head_key(today));
-            } else {
-                let x = today_index(b.start) as f32 * COLUMN_PITCH;
-                tx.scroll_to_instant("schedule-board", x, 0.0);
-            }
+            let x = self.schedule_today_x();
+            self.schedule.drag.cancel_momentum();
+            tx.scroll_to_instant("schedule-board", x, 0.0);
             tx.wake_after(Duration::from_millis(16));
-            b.pending_jump = false;
+            self.schedule.pending_jump = false;
         } else {
             tx.wake_after(Duration::from_millis(16));
         }
@@ -1163,17 +1293,7 @@ impl State {
                 *c.lock().unwrap_or_else(|e| e.into_inner())
             };
             let cols = if self.schedule.wrap {
-                let mut counts = [0usize; BOARD_COLUMNS];
-                for e in &snapshot.entries {
-                    if !self.schedule.visible(e) {
-                        continue;
-                    }
-                    let diff = (e.airing.local_day() - self.schedule.start).num_days();
-                    if (0..BOARD_COLUMNS as i64).contains(&diff) {
-                        counts[diff as usize] += 1;
-                    }
-                }
-                wrap_visible_columns(cell, self.schedule.compact, &counts)
+                wrap_visible_columns(self, cell)
             } else {
                 visible_columns(cell, BOARD_COLUMNS)
             };

@@ -2112,6 +2112,13 @@ fn schedule_runtime() -> rune::Runtime<crate::state::State> {
 }
 
 fn wrap_runtime(width: f32) -> rune::Runtime<crate::state::State> {
+    wrap_runtime_with(width, |_| {})
+}
+
+fn wrap_runtime_with(
+    width: f32,
+    edit: impl FnOnce(&mut crate::state::State),
+) -> rune::Runtime<crate::state::State> {
     let env = rune::Env {
         system_dark: true,
         scale: 1.0,
@@ -2127,11 +2134,77 @@ fn wrap_runtime(width: f32) -> rune::Runtime<crate::state::State> {
     rt.update(|s, _| {
         demo(s);
         s.schedule.wrap = true;
+        edit(s);
     });
-    for _ in 0..40 {
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.update(|s, tx| {
+        let x = s.schedule_today_x();
+        tx.scroll_to_instant("schedule-board", x, 0.0);
+    });
+    for _ in 0..4 {
         rt.frame(1.0 / 60.0);
     }
     rt
+}
+
+fn at_local_day(day: chrono::NaiveDate, hour: u32) -> DateTime<Utc> {
+    Local
+        .from_local_datetime(&day.and_hms_opt(hour, 0, 0).expect("valid local time"))
+        .single()
+        .expect("unambiguous local time")
+        .with_timezone(&Utc)
+}
+
+fn demo_today_entries(s: &mut crate::state::State, take: usize) {
+    let today = Local::now().date_naive();
+    let snap = s.schedule.snapshot.as_mut().expect("demo snapshot");
+    snap.entries = snap
+        .entries
+        .iter()
+        .take(take)
+        .cloned()
+        .map(|mut e| {
+            e.airing.time = at_local_day(today, 9 + e.airing.anilist_id as u32);
+            e
+        })
+        .collect();
+}
+
+fn day_card_key(day: chrono::NaiveDate, col: usize) -> String {
+    format!(
+        "day-col-{}-{}-{}-{col}",
+        chrono::Datelike::year(&day),
+        chrono::Datelike::month(&day),
+        chrono::Datelike::day(&day)
+    )
+}
+
+fn day_cards_key(day: chrono::NaiveDate) -> String {
+    format!(
+        "schedule-cards-{}-{}-{}",
+        chrono::Datelike::year(&day),
+        chrono::Datelike::month(&day),
+        chrono::Datelike::day(&day)
+    )
+}
+
+fn element_scroll_axes(
+    rt: &rune::Runtime<crate::state::State>,
+    key: &str,
+) -> Option<[bool; 2]> {
+    rt.elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .map(|e| e.scroll_axes)
+}
+
+fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[0] + b[2] - 0.5
+        && b[0] < a[0] + a[2] - 0.5
+        && a[1] < b[1] + b[3] - 0.5
+        && b[1] < a[1] + a[3] - 0.5
 }
 
 fn element_rect(rt: &rune::Runtime<crate::state::State>, key: &str) -> Option<[f32; 4]> {
@@ -2562,156 +2635,387 @@ fn schedule_board_drag_from_compact_request_icon_scrolls_without_requesting() {
 }
 
 #[test]
-fn schedule_wrap_flows_columns_by_width_and_mounts_all_days() {
-    for (width, per_row) in [(1920.0_f32, 7_i64), (1280.0, 4), (900.0, 3)] {
-        let mut rt = wrap_runtime(width);
-        rt.update(|s, _| s.schedule.filter = Filter::All);
-        for _ in 0..4 {
-            rt.frame(1.0 / 60.0);
-        }
-        let start = rt.state.schedule.start;
-        let first = element_rect(&rt, &day_column_key(start))
-            .unwrap_or_else(|| panic!("first day mounted at {width}"));
-        for i in 0..BOARD_COLUMNS as i64 {
-            let key = day_column_key(start + Days::new(i as u64));
-            let r = element_rect(&rt, &key)
-                .unwrap_or_else(|| panic!("{key} not mounted at width {width}"));
+fn schedule_wrap_packs_day_cards_into_columns_without_inner_scroll() {
+    let mut rt = wrap_runtime_with(1280.0, |s| demo_today_entries(s, 5));
+    let today = Local::now().date_naive();
+    let start = rt.state.schedule.start;
+    assert!(rt.state.schedule.board_h > 0.0, "board height measured");
+    assert_eq!(
+        wrap_day_columns(
+            &[
+                CARD_H_ACTION,
+                CARD_H_NORMAL,
+                CARD_H_NORMAL,
+                CARD_H_NORMAL,
+                CARD_H_NORMAL
+            ],
+            false,
+            wrap_avail_h(rt.state.schedule.board_h),
+        ),
+        2,
+        "5 demo cards pack into 2 columns at 1280x720"
+    );
+    let day_rect = element_rect(&rt, &day_column_key(today)).expect("today day mounted");
+    assert!(
+        day_rect[2] > COLUMN_WIDTH + 100.0,
+        "today with 5 cards widens to card columns: {}",
+        day_rect[2]
+    );
+    assert!(
+        (day_rect[2] - wrap_day_width(2)).abs() < 1.0,
+        "today width {} vs two card columns {}",
+        day_rect[2],
+        wrap_day_width(2)
+    );
+    let col0 = element_rect(&rt, &day_card_key(today, 0)).expect("first card column");
+    let col1 = element_rect(&rt, &day_card_key(today, 1)).expect("second card column");
+    assert!(
+        rt.find(&day_card_key(today, 2)).is_none(),
+        "no third card column for 5 cards"
+    );
+    assert!(
+        (col0[2] - CARD_WIDTH).abs() < 1.0 && (col1[2] - CARD_WIDTH).abs() < 1.0,
+        "card columns keep 236pt card width: {col0:?} {col1:?}"
+    );
+    assert!(
+        (col1[0] - (col0[0] + CARD_WIDTH + CARD_COL_GAP)).abs() < 1.0,
+        "card columns separated by inner gap: {col0:?} {col1:?}"
+    );
+    assert!(
+        (col0[1] - col1[1]).abs() < 1.0,
+        "card columns top-aligned: {col0:?} {col1:?}"
+    );
+    let card_keys = [
+        "card-1-7", "card-2-3", "card-3-12", "card-4-4", "card-5-1",
+    ];
+    let cards: Vec<[f32; 4]> = card_keys
+        .iter()
+        .map(|k| element_rect(&rt, k).unwrap_or_else(|| panic!("{k} mounted")))
+        .collect();
+    assert!(
+        (cards[0][3] - CARD_H_ACTION).abs() < 0.75,
+        "action card height {} vs {}",
+        cards[0][3],
+        CARD_H_ACTION
+    );
+    assert!(
+        (cards[1][3] - CARD_H_NORMAL).abs() < 0.75,
+        "plain card height {} vs {}",
+        cards[1][3],
+        CARD_H_NORMAL
+    );
+    for (key, r) in card_keys.iter().zip(&cards) {
+        assert!(
+            r[0] >= day_rect[0] - 0.5
+                && r[0] + r[2] <= day_rect[0] + day_rect[2] + 0.5
+                && r[1] >= day_rect[1] - 0.5
+                && r[1] + r[3] <= day_rect[1] + day_rect[3] + 0.5,
+            "{key} clipped outside day: card {r:?} day {day_rect:?}"
+        );
+    }
+    for i in 0..cards.len() {
+        for j in (i + 1)..cards.len() {
             assert!(
-                (r[2] - COLUMN_WIDTH).abs() < 0.5,
-                "column width at {width}: {}",
-                r[2]
+                !rects_overlap(cards[i], cards[j]),
+                "cards overlap: {i} {:?} vs {j} {:?}",
+                cards[i],
+                cards[j]
             );
         }
-        for i in 1..per_row {
-            let r = element_rect(&rt, &day_column_key(start + Days::new(i as u64))).unwrap();
-            assert!(
-                (r[1] - first[1]).abs() < 0.5,
-                "width {width}: day {i} shares first row y {} vs {}",
-                r[1],
-                first[1]
-            );
-            assert!(r[0] > first[0], "width {width}: day {i} flows left to right");
-        }
-        let wrapped = element_rect(&rt, &day_column_key(start + Days::new(per_row as u64))).unwrap();
+    }
+    // Column-major: cards 1-3 fill column 0 down, cards 4-5 start column 1 at the top.
+    for idx in 0..3 {
+        let r = cards[idx];
         assert!(
-            wrapped[1] > first[1] + 10.0,
-            "width {width}: day {per_row} wraps to a new row y {} vs {}",
-            wrapped[1],
-            first[1]
+            r[0] >= col0[0] - 0.5 && r[0] + r[2] <= col0[0] + col0[2] + 0.5,
+            "card {idx} in column 0: {r:?} vs {col0:?}"
+        );
+    }
+    assert!(cards[1][1] > cards[0][1] + cards[0][3] - 0.5);
+    assert!(cards[2][1] > cards[1][1] + cards[1][3] - 0.5);
+    for idx in 3..5 {
+        let r = cards[idx];
+        assert!(
+            r[0] >= col1[0] - 0.5 && r[0] + r[2] <= col1[0] + col1[2] + 0.5,
+            "card {idx} in column 1: {r:?} vs {col1:?}"
+        );
+    }
+    assert!(
+        (cards[3][1] - cards[0][1]).abs() < 1.0,
+        "second column starts at the top: {:?} vs {:?}",
+        cards[3],
+        cards[0]
+    );
+    assert!(cards[4][1] > cards[3][1] + cards[3][3] - 0.5);
+
+    let cards_key = day_cards_key(today);
+    assert_eq!(
+        element_scroll_axes(&rt, &cards_key),
+        Some([false, false]),
+        "wrapped day cards have no inner vertical scroll"
+    );
+    assert_eq!(rt.state.scroll_values(&cards_key), [0.0; 4]);
+    assert_eq!(
+        element_scroll_axes(&rt, "schedule-board"),
+        Some([true, false]),
+        "board remains horizontal scroll"
+    );
+
+    let next_day = today + Days::new(1);
+    if next_day < start + Days::new(28) {
+        let next = element_rect(&rt, &day_column_key(next_day)).expect("neighbor day mounted");
+        assert!(
+            (next[2] - COLUMN_WIDTH).abs() < 1.0,
+            "empty neighbor keeps 252pt width: {}",
+            next[2]
         );
         assert!(
-            (wrapped[0] - first[0]).abs() < 0.5,
-            "width {width}: wrapped row starts at the left"
+            (next[0] - (day_rect[0] + day_rect[2] + COLUMN_GAP)).abs() < 1.0,
+            "neighbor follows widened day: {next:?} after {day_rect:?}"
         );
-        let today_idx = (Local::now().date_naive() - start).num_days();
-        let row_start = (today_idx / per_row) * per_row;
-        let row_end = (row_start + per_row - 1).min(BOARD_COLUMNS as i64 - 1);
-        let today_col = element_rect(&rt, &day_column_key(start + Days::new(today_idx as u64)))
-            .unwrap();
-        let mut natural = false;
-        for i in row_start..=row_end {
-            let r = element_rect(&rt, &day_column_key(start + Days::new(i as u64))).unwrap();
-            assert!(
-                (r[1] - today_col[1]).abs() < 0.5,
-                "width {width}: day {i} shares today's row top"
-            );
-            if (r[3] - today_col[3]).abs() > 1.0 {
-                natural = true;
-            }
-        }
         assert!(
-            natural,
-            "width {width}: wrap columns keep natural heights within a row"
-        );
-        for key in [
-            "card-1-7", "card-2-3", "card-3-12", "card-4-4", "card-6-2", "card-7-1",
-            "card-12-1",
-        ] {
-            assert!(
-                rt.find(key).is_some(),
-                "{key} rendered in wrap mode at width {width}"
-            );
-        }
-        let today = Local::now().date_naive();
-        let cards_key = format!(
-            "schedule-cards-{}-{}-{}",
-            chrono::Datelike::year(&today),
-            chrono::Datelike::month(&today),
-            chrono::Datelike::day(&today)
-        );
-        assert_eq!(
-            rt.scroll_max_f64(&cards_key),
-            rt.scroll_max_f64("schedule-board"),
-            "wrap cards share the single board viewport (no inner scroll)"
-        );
-        assert_eq!(
-            rt.scroll_offset_f64(&cards_key),
-            rt.scroll_offset_f64("schedule-board"),
-            "wrap cards have no inner scroll offset"
-        );
-        let cards = element_rect(&rt, &cards_key).expect("cards list laid out");
-        let card_h = element_rect(&rt, "card-1-7").expect("card laid out")[3];
-        assert!(
-            cards[3] >= card_h,
-            "wrap cards list grows naturally: list {} card {card_h}",
-            cards[3]
+            (next[1] - day_rect[1]).abs() < 1.0,
+            "neighbors share one horizontal strip: {next:?} {day_rect:?}"
         );
     }
 }
 
 #[test]
-fn schedule_wrap_scrolls_vertically_through_all_days_and_today_jumps() {
+fn schedule_wrap_single_card_day_keeps_252_width() {
+    let mut rt = wrap_runtime_with(1280.0, |s| demo_today_entries(s, 1));
+    let today = Local::now().date_naive();
+    let day_rect = element_rect(&rt, &day_column_key(today)).expect("today day mounted");
+    assert!(
+        (day_rect[2] - COLUMN_WIDTH).abs() < 1.0,
+        "single-card day stays 252pt: {}",
+        day_rect[2]
+    );
+    let col0 = element_rect(&rt, &day_card_key(today, 0)).expect("one card column");
+    assert!(
+        (col0[2] - CARD_WIDTH).abs() < 1.0,
+        "single card column keeps 236pt card width: {col0:?}"
+    );
+    assert!(
+        rt.find(&day_card_key(today, 1)).is_none(),
+        "single-card day has one card column"
+    );
+    let card = element_rect(&rt, "card-1-7").expect("single card mounted");
+    assert!(card[0] >= day_rect[0] - 0.5);
+    assert!(card[0] + card[2] <= day_rect[0] + day_rect[2] + 0.5);
+    assert_eq!(
+        element_scroll_axes(&rt, &day_cards_key(today)),
+        Some([false, false]),
+        "single-card wrapped day has no inner scroll"
+    );
+}
+
+#[test]
+fn schedule_wrap_compact_packs_more_cards_into_columns() {
+    let mut rt = wrap_runtime_with(1280.0, |s| {
+        let today = Local::now().date_naive();
+        let snap = s.schedule.snapshot.as_mut().expect("demo snapshot");
+        let base = snap.entries[0].clone();
+        let mut list = Vec::new();
+        for i in 0..10i64 {
+            let mut e = base.clone();
+            e.airing.anilist_id = 900 + i;
+            e.airing.episode = 1;
+            e.airing.title = format!("Compact {i}");
+            e.airing.time = at_local_day(today, 10 + i as u32);
+            e.kind = StatusKind::Missing;
+            e.reason = None;
+            e.last_searched = None;
+            e.watch = None;
+            e.jellyfin_series_id = None;
+            e.tracked = true;
+            list.push(e);
+        }
+        snap.entries = list;
+        s.schedule.compact = true;
+    });
+    let today = Local::now().date_naive();
+    let day_rect = element_rect(&rt, &day_column_key(today)).expect("today day mounted");
+    assert!(
+        day_rect[2] > COLUMN_WIDTH + 100.0,
+        "10 compact cards widen the day: {}",
+        day_rect[2]
+    );
+    assert!(
+        rt.find(&day_card_key(today, 1)).is_some(),
+        "compact day uses a second card column"
+    );
+    let card = element_rect(&rt, "card-900-1").expect("compact card mounted");
+    assert!(
+        (card[3] - CARD_H_COMPACT).abs() < 0.75,
+        "compact wrap card height {} vs {}",
+        card[3],
+        CARD_H_COMPACT
+    );
+    let col1 = element_rect(&rt, &day_card_key(today, 1)).expect("second compact column");
+    let col0 = element_rect(&rt, &day_card_key(today, 0)).expect("first compact column");
+    assert!(col1[0] > col0[0] + CARD_WIDTH);
+    let top_of_col1 = element_rect(&rt, "card-908-1").expect("9th card starts column 1");
+    let bottom_of_col0 = element_rect(&rt, "card-907-1").expect("8th card ends column 0");
+    assert!(
+        top_of_col1[0] >= col1[0] - 0.5 && top_of_col1[0] + top_of_col1[2] <= col1[0] + col1[2] + 0.5,
+        "9th compact card flows to column 1: {top_of_col1:?} {col1:?}"
+    );
+    assert!(
+        bottom_of_col0[0] >= col0[0] - 0.5 && bottom_of_col0[0] + bottom_of_col0[2] <= col0[0] + col0[2] + 0.5,
+        "8th compact card stays in column 0: {bottom_of_col0:?} {col0:?}"
+    );
+    assert!((top_of_col1[1] - card[1]).abs() < 1.0, "column 1 starts at top");
+    for i in 0..10 {
+        let r = element_rect(&rt, &format!("card-{}-1", 900 + i)).expect("compact card mounted");
+        assert!(
+            r[0] >= day_rect[0] - 0.5
+                && r[0] + r[2] <= day_rect[0] + day_rect[2] + 0.5
+                && r[1] >= day_rect[1] - 0.5
+                && r[1] + r[3] <= day_rect[1] + day_rect[3] + 0.5,
+            "compact card {i} clipped outside day: {r:?} day {day_rect:?}"
+        );
+    }
+    assert_eq!(
+        element_scroll_axes(&rt, &day_cards_key(today)),
+        Some([false, false]),
+        "compact wrapped day has no inner scroll"
+    );
+}
+
+#[test]
+fn schedule_wrap_scrolls_horizontally_and_today_jumps() {
     let mut rt = wrap_runtime(1280.0);
     let start = rt.state.schedule.start;
-    let (_, max_y) = rt
-        .scroll_max_f64("schedule-board")
-        .expect("wrap board scrolls");
-    assert!(max_y > 400.0, "wrap board overflows vertically: max_y={max_y}");
-    assert_eq!(rt.scroll_offset_f64("schedule-board").unwrap().1, 0.0);
+    let today = Local::now().date_naive();
+    let (max_x, max_y) = rt.scroll_max_f64("schedule-board").expect("board scrolls");
+    assert!(max_x > 0.0, "wrapped board scrolls horizontally: max_x={max_x}");
+    assert_eq!(max_y, 0.0, "wrapped board never scrolls vertically");
+    let today_x = f64::from(rt.state.schedule_today_x());
+    let (x0, y0) = rt.scroll_offset_f64("schedule-board").unwrap();
+    assert!((x0 - today_x).abs() < 1.0, "opened on wrapped today x {x0} vs {today_x}");
+    assert_eq!(y0, 0.0);
 
-    rt.wheel(640.0, 400.0, -200.0);
-    for _ in 0..40 {
+    // Horizontal wheel and drag move the board sideways, never vertically.
+    rt.wheel_xy(600.0, 360.0, -200.0, 0.0);
+    for _ in 0..12 {
         rt.frame(1.0 / 60.0);
     }
-    let (_, y_wheel) = rt.scroll_offset_f64("schedule-board").unwrap();
-    assert!(y_wheel > 20.0, "wheel scrolled wrap board down: {y_wheel}");
+    let (x_wheel, y_wheel) = rt.scroll_offset_f64("schedule-board").unwrap();
+    assert!(x_wheel > x0 + 10.0, "wheel moved wrapped board sideways: {x0} -> {x_wheel}");
+    assert_eq!(y_wheel, 0.0);
 
-    rt.update(|_, tx| tx.scroll_to_instant("schedule-board", 0.0, 100000.0));
-    for _ in 0..4 {
+    rt.update(|_, tx| tx.scroll_to_instant("schedule-board", 100000.0, 0.0));
+    for _ in 0..8 {
         rt.frame(1.0 / 60.0);
     }
-    let (_, y_bottom) = rt.scroll_offset_f64("schedule-board").unwrap();
+    let (x_end, y_end) = rt.scroll_offset_f64("schedule-board").unwrap();
+    assert_eq!(y_end, 0.0);
+    let vals = rt.state.scroll_values("schedule-board");
+    let want_end = f64::from(rt.state.schedule_max_offset(vals[2]));
     assert!(
-        (y_bottom - f64::from(max_y)).abs() < 2.0,
-        "bottom offset {y_bottom} vs max {max_y}"
+        (x_end - want_end).abs() < 2.0,
+        "horizontal max matches widened day widths: {x_end} vs {want_end}"
     );
-    let last = element_rect(&rt, &day_column_key(start + Days::new(27))).unwrap();
+    let last = element_rect(&rt, &day_column_key(start + Days::new(27)))
+        .expect("last day mounted at right end");
     let board_rect = element_rect(&rt, "schedule-board").unwrap();
     assert!(
-        last[1] + last[3] > board_rect[1] && last[1] < board_rect[1] + board_rect[3],
-        "last day visible at bottom: last {last:?} board {board_rect:?}"
+        last[0] + last[2] > board_rect[0] && last[0] < board_rect[0] + board_rect[2],
+        "last day visible at the right end: last {last:?} board {board_rect:?}"
+    );
+
+    rt.update(|_, tx| tx.scroll_to_instant("schedule-board", 0.0, 0.0));
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    tap_key(&mut rt, "schedule-today");
+    for _ in 0..240 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (x_today, y_today) = rt.scroll_offset_f64("schedule-board").unwrap();
+    let today_x = f64::from(rt.state.schedule_today_x());
+    assert!(
+        (x_today - today_x).abs() < 2.0,
+        "Today jumped horizontally to wrapped today: {x_today} vs {today_x}"
+    );
+    assert_eq!(y_today, 0.0);
+    let today_col = element_rect(&rt, &day_column_key(today)).unwrap();
+    assert!(
+        (today_col[0] - BOARD_PAD_X).abs() < 1.5,
+        "today column at the board inset: {today_col:?}"
+    );
+}
+
+#[test]
+fn schedule_wrap_today_x_accounts_for_widened_preceding_days() {
+    let mut rt = wrap_runtime_with(1280.0, |s| {
+        let today = Local::now().date_naive();
+        let start = today - Days::new(3);
+        let snap = s.schedule.snapshot.as_mut().expect("demo snapshot");
+        s.schedule.start = start;
+        snap.from = start;
+        let base = snap.entries[0].clone();
+        let mut list = Vec::new();
+        for i in 0..5i64 {
+            let mut e = base.clone();
+            e.airing.anilist_id = 500 + i;
+            e.airing.episode = 1;
+            e.airing.title = format!("Wide {i}");
+            e.airing.time = at_local_day(start, 10 + i as u32);
+            e.kind = StatusKind::Missing;
+            e.tracked = true;
+            e.watch = None;
+            e.jellyfin_series_id = None;
+            list.push(e);
+        }
+        snap.entries = list;
+    });
+    let today = Local::now().date_naive();
+    let start = today - Days::new(3);
+    let expected = wrap_day_width(2)
+        + COLUMN_GAP
+        + 2.0 * (COLUMN_WIDTH + COLUMN_GAP);
+    let today_x = rt.state.schedule_today_x();
+    assert!(
+        (today_x - expected).abs() < 1.0,
+        "today x uses widened preceding day: {today_x} vs {expected}"
+    );
+    assert!(
+        today_x > 3.0 * COLUMN_PITCH,
+        "today x exceeds uniform pitch when a preceding day widens: {today_x}"
+    );
+
+    rt.update(|_, tx| tx.scroll_to_instant("schedule-board", 0.0, 0.0));
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    let wide = element_rect(&rt, &day_column_key(start)).expect("start day mounted");
+    assert!((wide[2] - wrap_day_width(2)).abs() < 1.0, "start day widened: {wide:?}");
+    let next = element_rect(&rt, &day_column_key(start + Days::new(1))).unwrap();
+    assert!(
+        (next[0] - (wide[0] + wide[2] + COLUMN_GAP)).abs() < 1.0,
+        "next day follows widened start day: {next:?} after {wide:?}"
     );
 
     tap_key(&mut rt, "schedule-today");
-    for _ in 0..300 {
+    for _ in 0..240 {
         rt.frame(1.0 / 60.0);
     }
-    let (_, y_today) = rt.scroll_offset_f64("schedule-board").unwrap();
+    let (x, y) = rt.scroll_offset_f64("schedule-board").unwrap();
     assert!(
-        y_today < y_bottom - 20.0,
-        "Today jumped up the wrap board: {y_bottom} -> {y_today}"
+        (x - f64::from(expected)).abs() < 2.0,
+        "Today scrolled to widened-accounted x: {x} vs {expected}"
     );
-    let today = Local::now().date_naive();
-    let head = element_rect(&rt, &day_head_key(today)).unwrap();
-    let board_rect = element_rect(&rt, "schedule-board").unwrap();
+    assert_eq!(y, 0.0);
+    let today_col = element_rect(&rt, &day_column_key(today)).unwrap();
     assert!(
-        head[1] >= board_rect[1] - 1.0 && head[1] <= board_rect[1] + board_rect[3],
-        "today header in view: head {head:?} board {board_rect:?}"
+        (today_col[0] - BOARD_PAD_X).abs() < 1.5,
+        "today column aligned at board inset: {today_col:?}"
     );
 }
 
 #[test]
-fn schedule_wrap_toggle_persists_across_restart() {
+fn schedule_wrap_toggle_persists_and_restores_scroll_layout() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("schedule_prefs.json");
     let mut rt = schedule_runtime();
@@ -2722,7 +3026,15 @@ fn schedule_wrap_toggle_persists_across_restart() {
         s.schedule.wrap = false;
     });
     rt.frame(0.0);
-    let today_x = f64::from(rt.state.schedule_today_x());
+    let default_today_x = f64::from(rt.state.schedule_today_x());
+    let today = Local::now().date_naive();
+    let cards_key = day_cards_key(today);
+    assert_eq!(
+        element_scroll_axes(&rt, &cards_key),
+        Some([false, true]),
+        "default day cards have their own vertical scroll"
+    );
+
     tap_key(&mut rt, "schedule-wrap");
     assert!(rt.state.schedule.wrap, "Wrap chip turns wrap on");
     assert!(super::prefs::load(&path).wrap, "wrap choice persisted");
@@ -2731,17 +3043,24 @@ fn schedule_wrap_toggle_persists_across_restart() {
     }
     let (wrap_x, wrap_y) = rt.scroll_offset_f64("schedule-board").unwrap();
     let wrap_max = rt.scroll_max_f64("schedule-board").unwrap_or((0.0, 0.0));
-    let start = rt.state.schedule.start;
-    let first_day = element_rect(&rt, &day_column_key(start)).unwrap();
+    let wrap_today_x = f64::from(rt.state.schedule_today_x());
     assert!(
-        wrap_max.1 > 0.0,
-        "wrap board scrolls vertically: max {wrap_max:?} offset ({wrap_x}, {wrap_y})"
+        (wrap_x - wrap_today_x).abs() < 2.0,
+        "wrap toggle lands on wrapped today x: {wrap_x} vs {wrap_today_x}"
     );
+    assert_eq!(wrap_y, 0.0);
+    assert_eq!(wrap_max.1, 0.0, "wrap board has no vertical scroll");
+    let today_col = element_rect(&rt, &day_column_key(today)).unwrap();
     assert!(
-        (first_day[0] - 20.0).abs() < 1.0,
-        "wrap columns start at the board inset after switching: {first_day:?}"
+        (today_col[0] - BOARD_PAD_X).abs() < 1.5,
+        "today column at board inset in wrap: {today_col:?}"
     );
-    assert!(wrap_y.is_finite());
+    assert_eq!(
+        element_scroll_axes(&rt, &cards_key),
+        Some([false, false]),
+        "wrapped day cards have no inner scroll"
+    );
+
     tap_key(&mut rt, "schedule-wrap");
     assert!(!rt.state.schedule.wrap, "Wrap chip turns wrap off");
     assert!(!super::prefs::load(&path).wrap, "scroll choice persisted");
@@ -2749,15 +3068,26 @@ fn schedule_wrap_toggle_persists_across_restart() {
         rt.frame(1.0 / 60.0);
     }
     let (scroll_x, scroll_y) = rt.scroll_offset_f64("schedule-board").unwrap();
-    let today = Local::now().date_naive();
+    assert!(
+        (scroll_x - default_today_x).abs() < 2.0 && scroll_y == 0.0,
+        "returning to scroll mode lands on today: ({scroll_x}, {scroll_y}) vs {default_today_x}"
+    );
     let today_col = element_rect(&rt, &day_column_key(today)).unwrap();
     assert!(
-        (scroll_x - today_x).abs() < 2.0 && scroll_y.is_finite(),
-        "returning to scroll mode lands on today: ({scroll_x}, {scroll_y}) vs {today_x}"
+        (today_col[0] - BOARD_PAD_X).abs() < 1.5,
+        "today column at board inset after switching back: {today_col:?}"
     );
+    assert_eq!(
+        element_scroll_axes(&rt, &cards_key),
+        Some([false, true]),
+        "default Flutter-identical day scroll restored"
+    );
+    let (_, cards_max_y) = rt
+        .scroll_max_f64(&cards_key)
+        .expect("restored day list scrolls");
     assert!(
-        (today_col[0] - 20.0).abs() < 1.0,
-        "today column at the board inset after switching back: {today_col:?}"
+        cards_max_y > 0.0,
+        "restored default today list overflows vertically: max_y={cards_max_y}"
     );
 
     super::prefs::save(&path, super::prefs::SchedulePrefs { wrap: true });
@@ -2772,8 +3102,15 @@ fn schedule_wrap_toggle_persists_across_restart() {
     rt2.update(|s, _| loaded = s.schedule_prefs_load());
     assert!(loaded, "persisted choice applied");
     assert!(rt2.state.schedule.wrap, "wrap survives restart");
-    rt2.frame(1.0 / 60.0);
+    for _ in 0..8 {
+        rt2.frame(1.0 / 60.0);
+    }
     assert!(rt2.find("card-1-7").is_some());
+    assert_eq!(
+        element_scroll_axes(&rt2, &day_cards_key(today)),
+        Some([false, false]),
+        "restored wrap layout has no inner scroll"
+    );
 }
 
 #[test]
@@ -2813,12 +3150,144 @@ fn schedule_wrap_keeps_filters_compact_actions_requests_and_menu() {
     assert!(rt.find("schedule-menu").is_some());
     tap_key(&mut rt, "schedule-menu-queue");
     assert!(rt.find("schedule-menu").is_none());
+    rt.update(|s, _| {
+        s.schedule.chooser = Some(Chooser {
+            index: 0,
+            title: "The Midnight Observatory".into(),
+            hits: vec![SearchHit {
+                anidb_id: 77,
+                title: "Close Enough".into(),
+                anilist_id: None,
+                series_id: None,
+            }],
+        });
+    });
+    rt.frame(0.0);
+    assert!(rt.find("anidb-choose").is_some());
+    tap_key(&mut rt, "anidb-cancel");
+    assert!(rt.find("anidb-choose").is_none());
     tap_key(&mut rt, "schedule-filter-jellyfin");
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
     }
     assert!(rt.find("card-7-1").is_none());
     assert!(rt.state.schedule.wrap, "filter and compact keep wrap on");
+}
+
+#[test]
+fn schedule_wrap_drag_from_play_button_scrolls_without_playing() {
+    let mut rt = wrap_runtime_with(1280.0, |s| demo_today_entries(s, 5));
+    let (board_x, _) = rt.scroll_offset_f64("schedule-board").unwrap();
+    let (px, py) = rt.find("action-1-7").expect("Play button mounted in wrap");
+    drag_left(&mut rt, px, py, 6);
+    let (board_after, _) = rt.scroll_offset_f64("schedule-board").unwrap();
+    assert!(
+        board_after > board_x + 80.0,
+        "drag from wrap Play scrolled the board: {board_x} -> {board_after}"
+    );
+    assert!(
+        rt.state.toasts.current().is_none(),
+        "drag from wrap Play did not play: {:?}",
+        rt.state.toasts.current().map(|t| t.text.as_str())
+    );
+    rt.update(|s, tx| {
+        let x = s.schedule_today_x();
+        tx.scroll_to_instant("schedule-board", x, 0.0);
+    });
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    tap_key(&mut rt, "action-1-7");
+    assert_eq!(
+        rt.state.toasts.current().map(|t| t.text.as_str()),
+        Some("Demo: playing episode"),
+        "plain Play click still fires in wrap mode"
+    );
+}
+
+#[test]
+fn schedule_wrap_recomputes_columns_on_resize() {
+    let mut rt = wrap_runtime_with(1280.0, |s| demo_today_entries(s, 5));
+    let today = Local::now().date_naive();
+    let day_rect = element_rect(&rt, &day_column_key(today)).expect("today day mounted");
+    assert!(
+        (day_rect[2] - wrap_day_width(2)).abs() < 1.0,
+        "1280x720 packs 5 cards into 2 columns: {day_rect:?}"
+    );
+    assert!(rt.find(&day_card_key(today, 1)).is_some());
+
+    rt.set_viewport((1280.0, 1000.0), 1.0);
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.schedule.board_h > 700.0, "taller board measured: {}", rt.state.schedule.board_h);
+    let tall = element_rect(&rt, &day_column_key(today)).expect("today day mounted after grow");
+    assert!(
+        (tall[2] - COLUMN_WIDTH).abs() < 1.0,
+        "taller viewport fits all 5 cards in one 252pt column: {tall:?}"
+    );
+    assert!(
+        rt.find(&day_card_key(today, 1)).is_none(),
+        "extra card column removed after growing"
+    );
+    let single_col = element_rect(&rt, &day_card_key(today, 0)).expect("single column");
+    assert!((single_col[2] - CARD_WIDTH).abs() < 1.0);
+    let last = element_rect(&rt, "card-5-1").expect("last card mounted");
+    assert!(
+        last[1] >= single_col[1] && last[1] + last[3] <= tall[1] + tall[3] + 0.5,
+        "last card fits the single column in tall viewport: {last:?} day {tall:?}"
+    );
+
+    rt.set_viewport((1280.0, 600.0), 1.0);
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    let short = element_rect(&rt, &day_column_key(today)).expect("today day mounted after shrink");
+    assert!(
+        (short[2] - wrap_day_width(3)).abs() < 1.0,
+        "shorter viewport needs 3 card columns: {short:?}"
+    );
+    assert!(
+        rt.find(&day_card_key(today, 2)).is_some(),
+        "5 mixed cards need 3 columns on a 600pt window"
+    );
+    let col2 = element_rect(&rt, &day_card_key(today, 2)).expect("third column");
+    assert!(col2[0] >= short[0] && col2[0] + col2[2] <= short[0] + short[2] + 0.5);
+    for k in ["card-1-7", "card-2-3", "card-3-12", "card-4-4", "card-5-1"] {
+        let r = element_rect(&rt, k).unwrap_or_else(|| panic!("{k} mounted"));
+        assert!(
+            r[0] >= short[0] - 0.5
+                && r[0] + r[2] <= short[0] + short[2] + 0.5
+                && r[1] >= short[1] - 0.5
+                && r[1] + r[3] <= short[1] + short[3] + 0.5,
+            "{k} clipped after shrink: {r:?} day {short:?}"
+        );
+    }
+}
+
+#[test]
+fn schedule_wrap_prefetch_uses_visible_day_range() {
+    let mut rt = wrap_runtime(1280.0);
+    rt.update(|_, tx| tx.scroll_to_instant("schedule-board", 0.0, 0.0));
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    let vals = rt.state.scroll_values("schedule-board");
+    assert!(vals[2] > 0.0);
+    let range = wrap_visible_columns(&rt.state, vals);
+    assert_eq!(range.start, 0, "starts at visible first day: {range:?}");
+    assert!(
+        range.end > 0 && range.end < BOARD_COLUMNS,
+        "visible day range is bounded, not all 28 days: {range:?}"
+    );
+    rt.update(|_, tx| tx.scroll_to_instant("schedule-board", 100000.0, 0.0));
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    let vals = rt.state.scroll_values("schedule-board");
+    let range = wrap_visible_columns(&rt.state, vals);
+    assert_eq!(range.end, BOARD_COLUMNS, "reaches last day at the end: {range:?}");
+    assert!(range.start > 0, "drops early days at the end: {range:?}");
 }
 
 #[test]

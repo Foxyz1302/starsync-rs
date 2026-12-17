@@ -1,9 +1,12 @@
 //! The Schedule tab: Dart `schedule/ui/schedule_page.dart`,
 //! `schedule_card.dart` and `requests_sheet.dart` geometry and states.
-//! Centred header toolbar over a horizontally scrolling board of 252 pt
-//! day columns (12 pt gap), each independently scrolling its cards
-//! vertically; cards carry poster/time/watch marks, status line and one
-//! full-width action.
+//! Centred header toolbar over a horizontally scrolling board of 28
+//! day columns (252 pt day width, 12 pt gap). Scroll mode gives each
+//! day its own vertical card scroll exactly like Flutter. Wrap mode
+//! keeps the same horizontal board but packs a day's cards column-major
+//! into extra card columns inside that day so they fit the board height
+//! without an inner vertical scroll; widened day blocks stay in sequence
+//! on the horizontal strip.
 
 use super::{
     day_column_key, day_head_key,
@@ -439,7 +442,7 @@ fn header(s: &State, t: &tok::Theme, dark: bool) -> El {
             dark,
             |s: &mut State, tx: &mut Tx| s.schedule_toggle_wrap(tx),
         )
-        .help("Wrap days into rows instead of scrolling sideways"),
+        .help("Wrap each day's cards into extra columns instead of scrolling"),
     );
     if b.filter == Filter::All {
         wrap = wrap.child(filter_chip(
@@ -464,13 +467,8 @@ fn header(s: &State, t: &tok::Theme, dark: bool) -> El {
             .cursor(rune::Cursor::Pointer)
             .on_press(|s: &mut State, tx: &mut Tx| {
                 s.schedule.drag.cancel_momentum();
-                if s.schedule.wrap {
-                    let today = Local::now().date_naive();
-                    tx.scroll_center_in("schedule-board", day_head_key(today));
-                } else {
-                    let x = s.schedule_today_x();
-                    tx.scroll_to_x("schedule-board", x);
-                }
+                let x = s.schedule_today_x();
+                tx.scroll_to_x("schedule-board", x);
             })
             .child(
                 row()
@@ -827,18 +825,18 @@ fn card(
     let badge = status_badge(e, now);
 
     if b.compact {
-        let mut root = row()
-            .key(card_key)
-            .w_full()
-            .radius(10.0)
-            .fill(t.card)
-            .clip_rounded(10.0)
-            .padding(6.0)
-            .gap(8.0)
-            .items_center();
-        if !b.wrap {
-            root = schedule_drag(root, DragOwner::Card);
-        }
+        let mut root = schedule_drag(
+            row()
+                .key(card_key)
+                .w_full()
+                .radius(10.0)
+                .fill(t.card)
+                .clip_rounded(10.0)
+                .padding(6.0)
+                .gap(8.0)
+                .items_center(),
+            DragOwner::Card,
+        );
         if tap {
             root = root.cursor(rune::Cursor::Pointer).on_press(move |s: &mut State, tx: &mut Tx| {
                 s.schedule_action(index, ActionMode::PlayOrPutUp, tx.clock());
@@ -924,17 +922,17 @@ fn card(
         return root;
     }
 
-    let mut root = col()
-        .key(card_key)
-        .w_full()
-        .radius(12.0)
-        .fill(t.card)
-        .clip_rounded(12.0)
-        .padding(8.0)
-        .gap(8.0);
-    if !b.wrap {
-        root = schedule_drag(root, DragOwner::Card);
-    }
+    let mut root = schedule_drag(
+        col()
+            .key(card_key)
+            .w_full()
+            .radius(12.0)
+            .fill(t.card)
+            .clip_rounded(12.0)
+            .padding(8.0)
+            .gap(8.0),
+        DragOwner::Card,
+    );
     if tap {
         root = root.cursor(rune::Cursor::Pointer).on_press(move |s: &mut State, tx: &mut Tx| {
             s.schedule_action(index, ActionMode::PlayOrPutUp, tx.clock());
@@ -1015,7 +1013,6 @@ fn day_column(
     dark: bool,
     index: usize,
     today: NaiveDate,
-    wrap: bool,
 ) -> El {
     let b = &s.schedule;
     let day = b.start + chrono::Days::new(index as u64);
@@ -1035,9 +1032,34 @@ fn day_column(
                 .collect()
         })
         .unwrap_or_default();
+    let now = Local::now();
+    let wrap = b.wrap;
+    let cols = if wrap && !items.is_empty() {
+        let heights: Vec<f32> = items
+            .iter()
+            .map(|(_, e)| {
+                let has_action = s.schedule_action_for(e).0 != CardAction::None;
+                card_height(b.compact, has_action)
+            })
+            .collect();
+        wrap_columns(
+            &heights,
+            card_gap(b.compact),
+            wrap_avail_h(s.wrap_viewport_h()),
+        )
+    } else {
+        Vec::new()
+    };
+    let day_width = if wrap {
+        wrap_day_width(cols.len())
+    } else {
+        COLUMN_WIDTH
+    };
     let mut column = col()
         .key(day_column_key(day))
-        .w(COLUMN_WIDTH)
+        .w(day_width)
+        .h_full()
+        .min_h(0.0)
         .radius(14.0)
         .clip_rounded(14.0)
         .fill(if is_today {
@@ -1045,9 +1067,6 @@ fn day_column(
         } else {
             t.card.alpha(0.5)
         });
-    if !wrap {
-        column = column.h_full().min_h(0.0);
-    }
     if is_today {
         column = column.border(1.0, prim.alpha(0.5));
     }
@@ -1081,19 +1100,49 @@ fn day_column(
         );
     }
     column = column.child(head);
-    let mut body = el().w_full().opacity(if past { 0.85 } else { 1.0 });
-    if !wrap {
-        body = body.grow(1.0).min_h(0.0);
-    }
+    let mut body = el()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .opacity(if past { 0.85 } else { 1.0 });
     if items.is_empty() {
-        if wrap {
-            body = body.py(14.0);
-        }
         body = body.center().child(
             text("—")
                 .font(TextStyle::new(14.0, 400.0))
                 .color(t.text_secondary),
         );
+    } else if wrap {
+        let mut grid = row()
+            .key(format!(
+                "schedule-cards-{}-{}-{}",
+                day.year(),
+                day.month(),
+                day.day()
+            ))
+            .w_full()
+            .pl(CARD_PAD_X)
+            .pr(CARD_PAD_X)
+            .pb(DAY_BODY_PAD_BOTTOM)
+            .gap(CARD_COL_GAP)
+            .items_start();
+        for (c, col_items) in cols.iter().enumerate() {
+            let mut card_col = col()
+                .key(format!(
+                    "day-col-{}-{}-{}-{c}",
+                    day.year(),
+                    day.month(),
+                    day.day()
+                ))
+                .w(CARD_WIDTH)
+                .gap(card_gap(b.compact))
+                .items_start();
+            for &pos in col_items {
+                let (idx, e) = items[pos];
+                card_col = card_col.child(card(s, t, dark, idx, e, now));
+            }
+            grid = grid.child(card_col);
+        }
+        body = body.child(grid);
     } else {
         let mut list = col()
             .key(format!(
@@ -1103,27 +1152,27 @@ fn day_column(
                 day.day()
             ))
             .w_full()
-            .pl(8.0)
-            .pr(8.0)
-            .pb(10.0)
-            .gap(if b.compact { 6.0 } else { 10.0 });
-        if !wrap {
-            list = list
-                .h_full()
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false });
-        }
-        let now = Local::now();
+            .h_full()
+            .min_h(0.0)
+            .pl(CARD_PAD_X)
+            .pr(CARD_PAD_X)
+            .pb(DAY_BODY_PAD_BOTTOM)
+            .gap(card_gap(b.compact))
+            .scroll(ScrollSpec { stick_bottom: false });
         for (idx, e) in items {
             list = list.child(card(s, t, dark, idx, e, now));
         }
         body = body.child(list);
     }
-    let column = column.child(body);
-    if wrap {
-        column
+    schedule_drag(column.child(body), DragOwner::Column)
+}
+
+fn board_layout(s: &mut State, r: [f32; 4], tx: &mut Tx) {
+    let h = r[3];
+    if (s.schedule.board_h - h).abs() < 0.5 {
+        tx.live_only();
     } else {
-        schedule_drag(column, DragOwner::Column)
+        s.schedule.board_h = h;
     }
 }
 
@@ -1205,42 +1254,17 @@ fn board_view(s: &State, t: &tok::Theme, dark: bool) -> El {
     }
     let today = Local::now().date_naive();
     let theme_val = *t;
-    if s.schedule.wrap {
-        let mut cols = row()
-            .key("schedule-columns")
-            .w_full()
-            .min_w(0.0)
-            .gap(COLUMN_GAP)
-            .flex_wrap()
-            .items_start()
-            .align_content(rune::AlignContent::Start);
-        for i in 0..BOARD_COLUMNS {
-            cols = cols.child(day_column(s, t, dark, i, today, true));
-        }
-        return col()
-            .key("schedule-board")
-            .w_full()
-            .min_w(0.0)
-            .grow(1.0)
-            .min_h(0.0)
-            .pl(BOARD_PAD_X)
-            .pr(BOARD_PAD_X)
-            .pt(4.0)
-            .pb(16.0)
-            .scroll(ScrollSpec { stick_bottom: false })
-            .on_scroll_offset(scroll_writer(s))
-            .child(cols);
-    }
-    let board = row()
+    let wrap = s.schedule.wrap;
+    let mut board = row()
         .key("schedule-board")
         .w_full()
         .min_w(0.0)
         .grow(1.0)
         .min_h(0.0)
-        .pl(20.0)
-        .pr(20.0)
-        .pt(4.0)
-        .pb(16.0)
+        .pl(BOARD_PAD_X)
+        .pr(BOARD_PAD_X)
+        .pt(BOARD_PAD_TOP)
+        .pb(BOARD_PAD_BOTTOM)
         .scroll_x()
         .claims_drag_axis(true)
         .drag_threshold(4.0)
@@ -1264,27 +1288,32 @@ fn board_view(s: &State, t: &tok::Theme, dark: bool) -> El {
             }
             let cell = s.scroll_cell("schedule-board");
             let vals = *cell.lock().unwrap_or_else(|e| e.into_inner());
-            let max = board_max_offset(vals[2]);
+            let max = s.schedule_max_offset(vals[2]);
             let target = (vals[0] - ev.dx).clamp(0.0, max);
             tx.scroll_to("schedule-board", target, 0.0);
             true
-        })
-        .child(
-            row()
-                .key("schedule-columns")
-                .h_full()
-                .min_h(0.0)
-                .gap(COLUMN_GAP)
-                .virtual_cols(
-                    28,
-                    COLUMN_WIDTH,
-                    |s: &State, i: usize| -> Cow<'_, str> {
-                        let day = s.schedule.start + chrono::Days::new(i as u64);
-                        Cow::Owned(day_column_key(day))
-                    },
-                    move |s: &State, i: usize| day_column(s, &theme_val, dark, i, today, false),
-                ),
+        });
+    if wrap {
+        board = board.on_layout_tx(board_layout);
+    }
+    let mut cols = row()
+        .key("schedule-columns")
+        .h_full()
+        .min_h(0.0)
+        .gap(COLUMN_GAP)
+        .virtual_cols(
+            BOARD_COLUMNS,
+            COLUMN_WIDTH,
+            |s: &State, i: usize| -> Cow<'_, str> {
+                let day = s.schedule.start + chrono::Days::new(i as u64);
+                Cow::Owned(day_column_key(day))
+            },
+            move |s: &State, i: usize| day_column(s, &theme_val, dark, i, today),
         );
+    if wrap {
+        cols = cols.virtual_row_heights(|s: &State, i: usize| s.schedule_wrap_day_width(i));
+    }
+    board = board.child(cols);
     board
 }
 
