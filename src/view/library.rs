@@ -1076,7 +1076,7 @@ fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
     use crate::state::library::{BrowseRoute, LibrarySort, card_block_h};
     let prim = primary(dark);
     let page = match s.browse_page() {
-        Some(p) => p.clone(),
+        Some(p) => p,
         None => return el().key("library-browse-empty").a11y_hidden(),
     };
     let _ = BrowseRoute::Home;
@@ -1202,36 +1202,33 @@ fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
     let loaded_rows = page.items.len().div_ceil(cols.max(1));
     let cell_key = format!("browse:{}", page.folder.id);
     let cell = s.scroll_values(&cell_key);
-    let mut grid = col().key("browse-grid").w_full().gap(lib_vis::CARD_GAP);
-    let mut y = 0.0f32;
-    for r in 0..shown_rows.max(loaded_rows) {
-        if crate::state::library::block_intersects(y, pitch, cell[1], cell[3]) {
-            let mut line = row().key(format!("browse-row-{r}")).w_full().gap(12.0);
-            for c in 0..cols {
-                let idx = r * cols + c;
-                if idx < page.items.len() {
-                    let item = &page.items[idx];
-                    line = line.child(card_el(s, t, dark, item, item, None, thumb, &server_id));
-                } else if idx < total {
-                    line = line.child(
-                        col().key(format!("browse-skeleton-{}", idx)).w(card_w)
-                            .child(
-                                el().w(card_w).h(card_h).radius(8.0)
-                                    .fill(t.control_track.alpha(0.6))
-                                    .a11y_hidden(),
-                            )
-                            .child(el().h(crate::state::library::CARD_TEXT_H).a11y_hidden()),
-                    );
-                }
+    let rows = shown_rows.max(loaded_rows);
+    let range = lib_vis::grid_rows(rows, pitch, cell[1], cell[3]);
+    let inner = windowed_rows(rows, pitch, range, |r| {
+        let mut line = row().key(format!("browse-row-{r}")).w_full().gap(12.0);
+        for c in 0..cols {
+            let idx = r * cols + c;
+            if idx < page.items.len() {
+                let item = &page.items[idx];
+                line = line.child(card_el(s, t, dark, item, item, None, thumb, &server_id));
+            } else if idx < total {
+                line = line.child(
+                    col().key(format!("browse-skeleton-{}", idx)).w(card_w)
+                        .child(
+                            el().w(card_w).h(card_h).radius(8.0)
+                                .fill(t.control_track.alpha(0.6))
+                                .a11y_hidden(),
+                        )
+                        .child(el().h(crate::state::library::CARD_TEXT_H).a11y_hidden()),
+                );
             }
-            grid = grid.child(line);
-        } else {
-            grid = grid.child(
-                el().key(format!("browse-row-spacer-{r}")).h(card_block_h(thumb)).a11y_hidden(),
-            );
         }
-        y += pitch;
-    }
+        line
+    });
+    // Scroll offsets update outside State. A moving content rect
+    // schedules the view rebuild even when no poster finishes loading.
+    let grid = col().key("browse-grid").w_full()
+        .child(inner.key("browse-content").on_layout(|_: &mut State, _| {}));
     body = body.child(
         grid.grow(1.0).min_h(0.0).pb(lib_vis::LIBRARY_PAD_BOTTOM)
             .scroll(ScrollSpec { stick_bottom: false })
@@ -3254,6 +3251,9 @@ fn files_main(s: &State, t: &tok::Theme, dark: bool, narrow: bool, inner_w: f32)
         }
     }
     body.scroll(ScrollSpec { stick_bottom: false })
+        .on_layout(|s: &mut State, rect| {
+            *s.scroll_cell("files-main").lock().unwrap_or_else(|e| e.into_inner()) = rect;
+        })
 }
 
 fn section_header(t: &tok::Theme, title: &str, count: Option<usize>, key: &str) -> El {
@@ -3271,7 +3271,14 @@ fn files_library_content(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibra
     // The grouped count rules (Dart's `_Library.videos` is the scans'
     // total; the two agree whenever scans are the library's source —
     // the grouped count also covers demo-seeded libraries).
-    let videos = lib.files().len().max(scan_videos);
+    let videos = if scan_videos > 0 {
+        scan_videos
+    } else {
+        lib.movies.len() + lib.other.len() + lib.shows.iter().map(|show| {
+            show.extras.len() + show.movies.len()
+                + show.seasons.iter().map(|season| season.episodes.len()).sum::<usize>()
+        }).sum::<usize>()
+    };
     let mut parts: Vec<String> = Vec::new();
     let mut first = format!("{} {}", videos, if videos == 1 { "video" } else { "videos" });
     if !lib.shows.is_empty() {
@@ -3449,37 +3456,65 @@ fn poster_cols(inner_w: f32) -> usize {
     ((inner_w / 170.0).floor() as i64).clamp(2, 12) as usize
 }
 
-fn poster_grid(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, inner_w: f32, kind: PosterKind) -> El {
-    let cols = poster_cols(inner_w);
-    let card_w = (inner_w - 12.0 * (cols - 1) as f32) / cols as f32;
-    let mut grid = col().key(match kind {
-        PosterKind::Shows => "files-shows-grid",
-        PosterKind::Movies => "files-movies-grid",
-    }).w_full().gap(12.0);
-    let cards: Vec<El> = match kind {
-        PosterKind::Shows => lib
-            .shows
-            .iter()
-            .map(|show| show_card(s, t, dark, lib, show, card_w))
-            .collect(),
-        PosterKind::Movies => lib
-            .movies
-            .iter()
-            .map(|movie| movie_card(s, t, dark, movie, card_w))
-            .collect(),
-    };
-    for (ri, chunk) in cards.chunks(cols).enumerate() {
-        let prefix = match kind {
-            PosterKind::Shows => "show",
-            PosterKind::Movies => "movie",
-        };
-        let mut line = row().key(format!("{prefix}-grid-row-{ri}")).w_full().gap(12.0);
-        for card in chunk {
-            line = line.child(card.clone());
-        }
-        grid = grid.child(line);
+/// Each omitted run occupies exactly the same space as its rows,
+/// including internal gaps. The column supplies the boundary gaps.
+fn windowed_rows(
+    rows: usize,
+    pitch: f32,
+    range: std::ops::Range<usize>,
+    mut build: impl FnMut(usize) -> El,
+) -> El {
+    let gap = lib_vis::CARD_GAP;
+    let mut grid = col().w_full().gap(gap);
+    let spacer = |count: usize| el().h(count as f32 * pitch - gap).a11y_hidden();
+    if range.start > 0 {
+        grid = grid.child(spacer(range.start));
+    }
+    for r in range.clone() {
+        grid = grid.child(build(r).h(pitch - gap));
+    }
+    if range.end < rows {
+        grid = grid.child(spacer(rows - range.end));
     }
     grid
+}
+
+fn files_grid(
+    s: &State,
+    key: &'static str,
+    prefix: &str,
+    count: usize,
+    cols: usize,
+    image_h: f32,
+    mut card: impl FnMut(usize) -> El,
+) -> El {
+    // Measure each section independently. Wrapped notices and expanded
+    // hidden-file lists above it change the origin of its first row.
+    let viewport = s.scroll_values("files-main");
+    let section = s.scroll_values(key);
+    let pitch = image_h + lib_vis::CARD_TEXT_H + lib_vis::CARD_GAP;
+    let rows = count.div_ceil(cols);
+    let range = lib_vis::grid_rows(rows, pitch, viewport[1] - section[1], viewport[3]);
+    windowed_rows(rows, pitch, range, |r| {
+        let mut line = row().key(format!("{prefix}-{r}")).w_full().gap(lib_vis::CARD_GAP);
+        for i in r * cols..((r + 1) * cols).min(count) {
+            line = line.child(card(i));
+        }
+        line
+    }).key(key).on_layout(move |s: &mut State, rect| {
+        *s.scroll_cell(key).lock().unwrap_or_else(|e| e.into_inner()) = rect;
+    })
+}
+
+fn poster_grid(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, inner_w: f32, kind: PosterKind) -> El {
+    let cols = poster_cols(inner_w);
+    let w = (inner_w - lib_vis::CARD_GAP * (cols - 1) as f32) / cols as f32;
+    match kind {
+        PosterKind::Shows => files_grid(s, "files-shows-grid", "show-grid-row", lib.shows.len(), cols, w * 1.5,
+            |i| show_card(s, t, dark, lib, &lib.shows[i], w)),
+        PosterKind::Movies => files_grid(s, "files-movies-grid", "movie-grid-row", lib.movies.len(), cols, w * 1.5,
+            |i| movie_card(s, t, dark, &lib.movies[i], w)),
+    }
 }
 
 fn poster_image_el(s: &State, t: &tok::Theme, file: Option<&LocalEpisode>, w: f32, h: f32) -> El {
@@ -3677,21 +3712,8 @@ fn movie_card(s: &State, t: &tok::Theme, dark: bool, movie: &LocalEpisode, card_
 fn other_grid(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, inner_w: f32) -> El {
     let cols = ((inner_w / 240.0).floor() as i64).clamp(2, 8) as usize;
     let card_w = (inner_w - 12.0 * (cols - 1) as f32) / cols as f32;
-    let mut grid = col().key("files-other-grid").w_full().gap(12.0);
-    let cards: Vec<El> = lib
-        .other
-        .iter()
-        .enumerate()
-        .map(|(i, v)| video_card(s, t, dark, v, card_w, i))
-        .collect();
-    for (ri, chunk) in cards.chunks(cols).enumerate() {
-        let mut line = row().key(format!("other-row-{ri}")).w_full().gap(12.0);
-        for card in chunk {
-            line = line.child(card.clone());
-        }
-        grid = grid.child(line);
-    }
-    grid
+    files_grid(s, "files-other-grid", "other-row", lib.other.len(), cols, card_w * 9.0 / 16.0,
+        |i| video_card(s, t, dark, &lib.other[i], card_w, i))
 }
 
 fn video_card(s: &State, t: &tok::Theme, dark: bool, video: &LocalEpisode, card_w: f32, index: usize) -> El {

@@ -4568,6 +4568,46 @@ mod tests {
     }
 
     #[test]
+    fn virtual_grids_follow_the_viewport_without_changing_content_height() {
+        for local in [true, false] {
+            let mut state = State::default();
+            let (viewport, content, first, prefix) = if local {
+                scene_files_demo(&mut state);
+                let videos: Vec<_> = (0..500).map(|i| {
+                    starsync_core::library::LocalFile::new(format!("/demo/Film {i:05} (2023).mkv"), 123, 0)
+                }).collect();
+                state.files_libs.insert(state::files::LIBRARY_PLACE_KEY.to_owned(),
+                    starsync_core::library::group_local(&videos, &["/demo".into()]));
+                ("files-main", "files-movies-grid", "movie-grid-row-0", "movie-grid-row-")
+            } else {
+                scene_library_demo(&mut state);
+                let fake = std::sync::Arc::make_mut(state.library_fake.as_mut().unwrap());
+                fake.browse = (0..500).map(|i| jf_item(&format!("id{i}"), &format!("Film {i}"), "Movie")).collect();
+                let view = fake.home.views[1].clone();
+                state.open_top_library(view, Some("name"));
+                ("browse-grid", "browse-content", "browse-row-0", "browse-row-")
+            };
+            let mut rt = seeded_library_runtime(state, 1280.0, 720.0);
+            rt.set_wheel_glide(false);
+            let height = key_rect(&rt, content)[3];
+            assert!(height > 10000.0);
+            key_rect(&rt, first);
+            for delta in [-2500.0, 2500.0] {
+                rt.wheel(600.0, 410.0, delta);
+                frames(&mut rt, 10);
+                let y = rt.scroll_offset_f64(viewport).unwrap().1;
+                assert_eq!(y > 1000.0, delta < 0.0, "{viewport} offset {y}");
+                assert_eq!(element_rect(&rt, first).is_some(), delta > 0.0, "{viewport}");
+                let rows: Vec<_> = rt.elements().into_iter()
+                    .filter(|e| e.key.as_ref().is_some_and(|k| k.starts_with(prefix))).collect();
+                assert!((1..10).contains(&rows.len()));
+                assert!(rows.iter().any(|e| e.rect[1] < 720.0 && e.rect[1] + e.rect[3] > 200.0));
+                assert!((key_rect(&rt, content)[3] - height).abs() < 1.0);
+            }
+        }
+    }
+
+    #[test]
     fn library_search_and_browse_grids_fit_pane_width_with_chat() {
         let mut state = State::default();
         scene_library_chat(&mut state);
