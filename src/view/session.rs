@@ -1171,7 +1171,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             }
         })
         .on_pointer_move_local(|s: &mut State, p: PointerEvent, tx: &mut Tx| {
-            s.note_pointer(tx.clock());
+            s.note_pointer(tx.clock(), p.window_x, p.window_y);
             if s.seek_width > 0.0 {
                 s.timeline_hover = Some((p.x / s.seek_width).clamp(0.0, 1.0));
                 tx.instant();
@@ -1370,6 +1370,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                 let cx = w * hf;
                 let left = (cx - tip_w / 2.0).clamp(4.0, (w - tip_w - 4.0).max(4.0));
                 let mut tip = col().key("minimal-hover-tip")
+                    .w(tip_w)
                     .px(10.0)
                     .py(5.0)
                     .radius(8.0)
@@ -1380,12 +1381,14 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                     tip = tip.child(
                         text(chapter_title)
                             .key("minimal-hover-chapter")
+                            .truncate()
                             .font(TextStyle::new(13.0, 600.0))
                             .color(WHITE),
                     );
                     tip = tip.child(
                         text(fmt_time(at))
                             .key("minimal-hover-time")
+                            .truncate()
                             .font(TextStyle::new(13.0, 400.0))
                             .color(dim()),
                     );
@@ -1393,6 +1396,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                     tip = tip.child(
                         text(tip_text)
                             .key("minimal-hover-time")
+                            .truncate()
                             .font(TextStyle::new(13.0, 400.0))
                             .color(WHITE),
                     );
@@ -1408,9 +1412,13 @@ fn status_pill(s: &State) -> Option<El> {
     let (line, detail) = s.status_text_detail()?;
     // Main text, then the muted detail under it when there is one
     // (Dart player_status.dart:303-310: 11.5 px white60).
-    let mut texts = col().key("player-status-texts").child(
+    // Dart caps the status pill (player_status.dart: maxWidth
+    // 560, both lines maxLines 1 + ellipsis): an error carrying a
+    // full relay URL must elide, never overflow the window.
+    let mut texts = col().key("player-status-texts").max_w(560.0).child(
         text(line)
             .key("player-status")
+            .truncate()
             .font(TextStyle::new(13.0, 400.0))
             .color(WHITE),
     );
@@ -1418,6 +1426,7 @@ fn status_pill(s: &State) -> Option<El> {
         texts = texts.child(
             text(detail)
                 .key("player-status-detail")
+                .truncate()
                 .font(TextStyle::new(11.5, 500.0))
                 .color(WHITE.alpha(0.6)),
         );

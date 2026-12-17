@@ -488,6 +488,9 @@ pub(crate) struct State {
     pub(crate) probe_stash: Vec<(u64, crate::media::ProbeOutcome)>,
     /// `Tx::clock` of the last pointer move over the session screen.
     pub(crate) last_pointer_at: Option<f64>,
+    /// Window coords of the last stamped pointer move (the
+    /// auto-hide re-stamp threshold reference).
+    pub(crate) last_pointer_pos: Option<(f32, f32)>,
     pub(crate) fullscreen: bool,
     /// Last fullscreen value actually applied via `Tx` (polled).
     pub(crate) fullscreen_applied: bool,
@@ -864,6 +867,7 @@ impl Default for State {
             live_back_at_live_cached: false,
             seek_width: 0.0,
             last_pointer_at: None,
+            last_pointer_pos: None,
             transport_visible: true,
             chapters: Vec::new(),
             tracks: Vec::new(),
@@ -4089,12 +4093,24 @@ impl State {
         self.fullscreen = false;
     }
 
-    /// Pointer moved over the session screen: chrome shows now and
-    /// the 3 s auto-hide clock restarts (polled in `poll`).
-    pub(crate) fn note_pointer(&mut self, clock: f64) {
+    /// Pointer activity restarts the 3 s auto-hide clock — but
+    /// only on a real move (>2pt from the last stamped position,
+    /// window coords): the root move handler otherwise re-stamps
+    /// on synthetic moves the runtime delivers while the pointer
+    /// is stationary (layout churn under a resting cursor), which
+    /// was why the controls never hid in windowed use. Real
+    /// pointer use anywhere is also AFK-watch activity.
+    pub(crate) fn note_pointer(&mut self, clock: f64, x: f32, y: f32) {
+        let moved = match self.last_pointer_pos {
+            None => true,
+            Some((lx, ly)) => (x - lx).hypot(y - ly) > 2.0,
+        };
+        if !moved {
+            return;
+        }
+        self.last_pointer_pos = Some((x, y));
         self.last_pointer_at = Some(clock);
         self.transport_visible = true;
-        // Any pointer use anywhere is activity (auto sit-out).
         self.mark_input_clock(clock);
     }
 

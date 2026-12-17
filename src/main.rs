@@ -350,6 +350,16 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             s.apply_sub_pos_to(session);
         }
     }
+    // Wake at the auto-hide deadline so the bar hides on time
+    // even when no frames are being produced.
+    if s.transport_visible && !s.paused {
+        if let Some(at) = s.last_pointer_at {
+            let left = at + 3.0 - now;
+            if left > 0.0 {
+                tx.wake_after(Duration::from_secs_f64(left.min(3.0)));
+            }
+        }
+    }
     if s.fullscreen != s.fullscreen_applied {
         tx.set_full_screen(s.fullscreen);
         s.fullscreen_applied = s.fullscreen;
@@ -3773,6 +3783,45 @@ mod tests {
         assert!(thumb[0] >= bar[0] - 0.5 && thumb[0] + thumb[2] <= bar[0] + bar[2] + 0.5, "thumb inside the bar: thumb {thumb:?} bar {bar:?}");
         assert_eq!(thumb[2], 10.0, "r5 thumb is 10pt across");
         assert_eq!(thumb[3], 10.0);
+    }
+
+    #[test]
+    fn transport_auto_hides_after_3s_of_still_pointer() {
+        // Owner finding: controls never hid windowed. Static logic
+        // was sound; synthetic root move deliveries re-stamped the
+        // clock continuously. Re-stamps now require a >2pt real
+        // move (note_pointer). Runtime proof: move -> advance 3.5s
+        // of frames while playing -> hidden; repeated stationary
+        // moves don't re-stamp; a real move shows again; paused
+        // never hides.
+        let mut rt = session_runtime();
+        rt.state.paused = false;
+        frames(&mut rt, 2);
+        assert!(rt.state.transport_visible);
+        rt.pointer_move(480.0, 300.0);
+        rt.frame(0.0);
+        assert!(rt.state.transport_visible, "move shows chrome");
+        // Stationary synthetic re-deliveries at the same spot must
+        // not extend the deadline.
+        for _ in 0..10 {
+            rt.frame(0.1);
+            rt.pointer_move(480.0, 300.0);
+            rt.frame(0.0);
+        }
+        assert!(rt.state.transport_visible, "still within 3s");
+        for _ in 0..25 {
+            rt.frame(0.1);
+        }
+        assert!(!rt.state.transport_visible, "hidden after 3.5s still");
+        rt.pointer_move(500.0, 300.0);
+        rt.frame(0.0);
+        assert!(rt.state.transport_visible, "a real 20pt move shows chrome again");
+        // Paused: chrome stays.
+        rt.update(|s, _tx| s.paused = true);
+        for _ in 0..40 {
+            rt.frame(0.1);
+        }
+        assert!(rt.state.transport_visible, "paused keeps chrome up");
     }
 
     #[test]

@@ -188,8 +188,8 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(t.bg)
-        .on_pointer_move_local(|s: &mut State, _p, tx: &mut rune::Tx| {
-            s.note_pointer(tx.clock());
+        .on_pointer_move_local(|s: &mut State, p, tx: &mut rune::Tx| {
+            s.note_pointer(tx.clock(), p.window_x, p.window_y);
         })
         .on_any_press(|s: &mut State, _b, _e, tx: &mut rune::Tx| {
             // Any pointer use anywhere is activity (auto sit-out).
