@@ -810,7 +810,7 @@ impl JellyfinClient {
 
 /// A snapshot of one linked account for worker jobs. Carries the
 /// token — never logged, redacted in `Debug`.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AccountSnap {
     pub server_id: String,
     pub base_url: String,

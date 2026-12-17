@@ -261,7 +261,7 @@ fn setup(s: &mut State, waker: Waker) {
         eprintln!(
             "starsync: audio={audio} (headless_tooling={headless}, STARSYNC_NO_AUDIO={no_audio_env})"
         );
-        let options = SessionOptions { audio, live: false };
+        let options = SessionOptions { audio, ..Default::default() };
         match Session::open_exported(source, Vec::new(), target, waker.clone(), options) {
             Ok(mut session) => {
                 session.set_render_cap(!s.settings.screen_res_video);
@@ -558,6 +558,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             coord.set_auto_advance(s.settings.auto_advance);
             let backend = RealBackend {
                 session: &mut session_slot,
+                preload: &mut s.preload,
                 target,
                 waker: waker.clone(),
                 audio: *audio,
@@ -626,6 +627,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
         s.session = session_slot;
+        s.poll_preload(target);
         s.sync_chat_seen();
         // Relay-source side: the env put-up fires once online; the
         // coordinator's serve/stop actions drive the source
@@ -6312,7 +6314,7 @@ mod tests {
             Vec::new(),
             (640, 360),
             waker,
-            mpv_session::SessionOptions { audio: false, live: false },
+            mpv_session::SessionOptions::silent(),
         ) {
             Ok(s) => s,
             Err(e) => {

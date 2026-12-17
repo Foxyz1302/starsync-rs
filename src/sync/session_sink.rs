@@ -102,6 +102,7 @@ pub trait SessionBackend {
 /// The real backend: the shell's session slot, opened exported.
 pub struct RealBackend<'a> {
     pub session: &'a mut Option<Session>,
+    pub(crate) preload: &'a mut crate::state::preload::QueuePreload,
     pub target: (u32, u32),
     pub waker: Waker,
     pub audio: bool,
@@ -167,14 +168,18 @@ impl SessionBackend for RealBackend<'_> {
         // Raw destination: the session fits its render size itself
         // (capped, or screen-size when sharp video is on).
         let target = self.target;
-        let options = SessionOptions { audio: self.audio, live: self.live };
-        match Session::open_exported(
-            load.to_owned(),
-            headers.to_vec(),
-            target,
-            self.waker.clone(),
-            options,
-        ) {
+        let options = SessionOptions { audio: self.audio, live: self.live, start_paused: false };
+        let prepared = self.preload.promote(load, headers, self.live);
+        let opened = match prepared {
+            Some(mut session) => {
+                session.set_target(target);
+                Ok(session)
+            }
+            None => Session::open_exported(
+                load.to_owned(), headers.to_vec(), target, self.waker.clone(), options,
+            ),
+        };
+        match opened {
             Ok(mut session) => {
                 session.set_render_cap(!self.sharp);
                 session.set_sub_scale(self.sub_scale);
@@ -345,6 +350,8 @@ pub struct JellyfinPlayback {
 }
 
 impl JellyfinPlayback {
+    pub(crate) fn resolving_own(&self) -> bool { self.pending.is_some() }
+
     pub fn new(
         service: JellyfinService,
         accounts: Arc<Mutex<AccountsStore>>,
