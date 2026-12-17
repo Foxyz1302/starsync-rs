@@ -337,6 +337,61 @@ pub(crate) struct FoldAnim {
 /// Dart `easeTime` (motion.dart:9).
 pub(crate) const FOLD_DURATION_SECS: f64 = 0.32;
 
+/// Dart `outputResizeDelay` (video_view.dart:30): how long the video
+/// view's pixel size must hold before the render target follows it.
+/// A window drag reports new sizes many times a second, and each
+/// target change reallocates mpv's export pool and re-imports its
+/// buffers; while the drag runs, Rune's `SurfaceFit::Fit` scales the
+/// last exported frame smoothly.
+pub(crate) const OUTPUT_RESIZE_DELAY_SECS: f64 = 0.120;
+
+/// What the poll should do with the render target this frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum TargetStep {
+    /// The settled target is unchanged; nothing to send.
+    Idle,
+    /// Send this target to the session now.
+    Apply((u32, u32)),
+    /// No call yet; wake the poll after this many seconds.
+    Wait(f64),
+}
+
+/// Dart `VideoOutputSizer` (video_view.dart:36-101) on the poll clock:
+/// the first valid view size applies at once, then a changed size
+/// applies only after it has held for the resize delay.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct RenderTargetSettle {
+    initialized: bool,
+    last: (u32, u32),
+    due: Option<f64>,
+}
+
+impl RenderTargetSettle {
+    pub(crate) fn request(&mut self, now: f64, requested: (u32, u32)) -> TargetStep {
+        if requested.0 >= 2 && requested.1 >= 2 {
+            if !self.initialized {
+                self.initialized = true;
+                self.last = requested;
+                self.due = None;
+                return TargetStep::Apply(requested);
+            }
+            if requested != self.last {
+                self.last = requested;
+                self.due = Some(now + OUTPUT_RESIZE_DELAY_SECS);
+                return TargetStep::Wait(OUTPUT_RESIZE_DELAY_SECS);
+            }
+        }
+        match self.due {
+            Some(due) if now >= due => {
+                self.due = None;
+                TargetStep::Apply(self.last)
+            }
+            Some(due) => TargetStep::Wait((due - now).max(0.0)),
+            None => TargetStep::Idle,
+        }
+    }
+}
+
 pub(crate) struct State {
     pub(crate) session: Option<Session>,
     pub(crate) page_request: crate::sync::session_sink::PageRequest,
@@ -355,6 +410,7 @@ pub(crate) struct State {
     pub(crate) status: String,
     pub(crate) danmaku: crate::danmaku::Overlay,
     pub(crate) video_size: (f32, f32),
+    pub(crate) render_target_settle: RenderTargetSettle,
     pub(crate) last_sample: f64,
     pub(crate) sync: Option<SyncSide>,
     /// Chat lines accumulated for the next slice's panel (the buffer
@@ -995,6 +1051,7 @@ impl Default for State {
             // 0 until the surface's on_layout reports: a stale
             // guessed size here fed the render fit at startup.
             video_size: (0.0, 0.0),
+            render_target_settle: Default::default(),
             last_sample: 0.0,
             sync: None,
             chat_count: 0,
@@ -5879,5 +5936,71 @@ mod tests {
         assert!(!config_address_valid("cfg.example.com"));
         assert!(!config_address_valid("ftp://x.example"));
         assert!(!config_address_valid("https://"));
+    }
+
+    #[test]
+    fn render_target_settle_first_size_applies_at_once_and_unchanged_is_idle() {
+        let mut settle = RenderTargetSettle::default();
+        // Before layout the view size is zero: ignored, not a first send.
+        assert_eq!(settle.request(0.0, (0, 0)), TargetStep::Idle);
+        assert_eq!(settle.request(0.016, (1280, 720)), TargetStep::Apply((1280, 720)));
+        assert_eq!(settle.request(0.032, (1280, 720)), TargetStep::Idle);
+        // Tiny sizes are ignored like zero (mpv export needs >= 2 px).
+        assert_eq!(settle.request(0.048, (1, 720)), TargetStep::Idle);
+        assert_eq!(settle.request(0.064, (1280, 720)), TargetStep::Idle);
+    }
+
+    #[test]
+    fn render_target_settle_debounces_a_window_drag_to_the_final_size() {
+        let mut settle = RenderTargetSettle::default();
+        assert_eq!(settle.request(0.0, (1280, 720)), TargetStep::Apply((1280, 720)));
+        let mut now = 0.0;
+        let mut last = (1280, 720);
+        // A drag reports a new even pixel size each frame (~16 ms) for
+        // half a second: each change waits the full delay and nothing
+        // applies mid-drag.
+        for step in 1..=30 {
+            now += 0.016;
+            last = (1280 + step * 4, 720 + step * 2);
+            assert_eq!(
+                settle.request(now, last),
+                TargetStep::Wait(OUTPUT_RESIZE_DELAY_SECS),
+                "drag tick {step} debounces"
+            );
+        }
+        // After the drag ends, frames tick toward the deadline; the
+        // settled size lands at the delay and then idles.
+        let settled_now = now;
+        now += 0.100;
+        let TargetStep::Wait(remaining) = settle.request(now, last) else {
+            panic!("still waiting before the delay elapses");
+        };
+        assert!((remaining - 0.020).abs() < 1e-9, "remaining {remaining}");
+        now = settled_now + OUTPUT_RESIZE_DELAY_SECS - 1e-6;
+        assert!(matches!(settle.request(now, last), TargetStep::Wait(_)));
+        now = settled_now + OUTPUT_RESIZE_DELAY_SECS;
+        assert_eq!(settle.request(now, last), TargetStep::Apply(last));
+        assert_eq!(settle.request(now + 0.016, last), TargetStep::Idle);
+    }
+
+    #[test]
+    fn render_target_settle_restarts_on_a_new_size_and_keeps_last_valid_when_minimized() {
+        let mut settle = RenderTargetSettle::default();
+        assert_eq!(settle.request(0.0, (1280, 720)), TargetStep::Apply((1280, 720)));
+        assert_eq!(settle.request(0.016, (1400, 760)), TargetStep::Wait(OUTPUT_RESIZE_DELAY_SECS));
+        // A new size mid-delay postpones the deadline.
+        assert_eq!(settle.request(0.080, (1500, 800)), TargetStep::Wait(OUTPUT_RESIZE_DELAY_SECS));
+        match settle.request(0.190, (1500, 800)) {
+            TargetStep::Wait(remaining) => {
+                assert!((remaining - 0.010).abs() < 1e-9, "remaining {remaining}");
+            }
+            other => panic!("expected a wait, got {other:?}"),
+        }
+        // Window minimized to zero before the deadline: the pending
+        // valid target still applies at its deadline, never (0, 0).
+        assert_eq!(settle.request(0.201, (0, 0)), TargetStep::Apply((1500, 800)));
+        assert_eq!(settle.request(0.216, (1500, 800)), TargetStep::Idle);
+        // Restored to the same size: still applied, idle.
+        assert_eq!(settle.request(0.232, (1500, 800)), TargetStep::Idle);
     }
 }

@@ -3348,6 +3348,19 @@ fn swap_bar(s: &State, t: &tok::Theme, vw: f32) -> El {
         )
 }
 
+/// Record the video area's laid-out size for render-target sizing and
+/// chrome placement. A report of the same size (a move, or a pure
+/// display-scale change) changes nothing the view reads, so it says
+/// live-only instead of costing an extra view commit.
+fn report_video_layout(s: &mut State, r: [f32; 4], tx: &mut Tx) {
+    let size = (r[2], r[3]);
+    if s.video_size == size {
+        tx.live_only();
+    } else {
+        s.video_size = size;
+    }
+}
+
 pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
     let t = crate::view::theme(dark);
     let (win_w, win_h) = cx.window_size();
@@ -3377,18 +3390,14 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                     .key("video")
                     .w_full()
                     .h_full()
-                    .on_layout(|s: &mut State, r: [f32; 4]| {
-                        s.video_size = (r[2], r[3]);
-                    })
+                    .on_layout_tx(report_video_layout)
                     .native_surface(surface, SurfaceFit::Fit)
             } else if let Some(pixels) = session.pixels() {
                 el()
                     .key("video")
                     .w_full()
                     .h_full()
-                    .on_layout(|s: &mut State, r: [f32; 4]| {
-                        s.video_size = (r[2], r[3]);
-                    })
+                    .on_layout_tx(report_video_layout)
                     .pixels_fit(pixels, SurfaceFit::Fit)
             } else {
                 el().w_full().h_full().center().child(text("loading…").font(type_::BODY).color(t.text_secondary))
@@ -3416,9 +3425,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         .grow(1.0)
         .cursor(if visible { rune::Cursor::Default } else { rune::Cursor::Hidden })
         .fill(Color::BLACK)
-        .on_layout(|s: &mut State, r: [f32; 4]| {
-            s.video_size = (r[2], r[3]);
-        })
+        .on_layout_tx(report_video_layout)
         // Right button on the video: the ⋯ menu (GUIDE; Dart's
         // video menu holds BRB/skip/Out — ours is the same menu).
         // Primary: the double-click-to-fullscreen detector (single

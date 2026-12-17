@@ -30,7 +30,7 @@ use mpv_session::{Session, SessionOptions};
 use rune::{AppSpec, Tx, Waker};
 use starsync_core::InviteLink;
 
-use state::{State, SyncSide, refresh_status, toggle_mute};
+use state::{State, SyncSide, TargetStep, refresh_status, toggle_mute};
 use sync::link::{Link, WsLink};
 use sync::session_sink::{RealBackend, SessionSink};
 use sync::{ConnIntent, ConnectParams, Connection, IdentityStore};
@@ -436,15 +436,30 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     let mut player_error_diag: Option<String> = None;
     let mut shader_log_diag: Option<String> = None;
+    let scale = tx.scale();
+    let target = (
+        (s.video_size.0 * scale).round().max(0.0) as u32,
+        (s.video_size.1 * scale).round().max(0.0) as u32,
+    );
+    let target_step = if s.session.is_some() {
+        Some(s.render_target_settle.request(now, target))
+    } else {
+        s.render_target_settle = Default::default();
+        None
+    };
     if let Some(session) = &mut s.session {
-        let scale = tx.scale();
-        // Raw destination: the session fits its render size itself
-        // (capped, or screen-size when sharp video is on).
-        let target = (
-            (s.video_size.0 * scale).round().max(0.0) as u32,
-            (s.video_size.1 * scale).round().max(0.0) as u32,
-        );
-        session.set_target(target);
+        // Resize settle (Dart `VideoOutputSizer`): the first valid
+        // target goes straight to mpv; a drag only retargets once the
+        // final size holds for the delay, then the wake lands it.
+        if let Some(step) = target_step {
+            match step {
+                TargetStep::Apply(size) => session.set_target(size),
+                TargetStep::Wait(seconds) => {
+                    tx.wake_after(Duration::from_secs_f64(seconds.max(0.0)));
+                }
+                TargetStep::Idle => {}
+            }
+        }
         if session.poll() {
             changed = true;
         }
@@ -540,11 +555,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.sync.is_some() {
         let clock_now = now;
         let now = sync::now_ms();
-        let scale = tx.scale();
-        let target = (
-            (s.video_size.0 * scale).round().max(0.0) as u32,
-            (s.video_size.1 * scale).round().max(0.0) as u32,
-        );
         let mut session_slot = s.session.take();
         let mut out_msgs: Vec<starsync_core::ClientMsg> = std::mem::take(&mut s.pending_out);
         let sub_pos_now = s.current_sub_pos();
