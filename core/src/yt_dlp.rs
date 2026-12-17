@@ -219,30 +219,9 @@ fn fragments_of(f: &serde_json::Map<String, Value>) -> Option<Vec<YtDlpFragment>
     Some(out)
 }
 
-/// Minimal RFC 3986 reference resolution against [base] for the
-/// fragment shapes yt-dlp emits (absolute URLs, absolute paths and
-/// sibling-relative file names).
+/// Match Uri.resolve for parent paths, queries and CDN-relative fragments.
 fn resolve_reference(base: &str, path: &str) -> Option<String> {
-    if scheme_of(path).is_some() {
-        return Some(path.to_owned());
-    }
-    let scheme = scheme_of(base)?;
-    let after = base.split("://").nth(1)?;
-    let (authority, base_path) = match after.find('/') {
-        Some(i) => (&after[..i], &after[i..]),
-        None => (after, ""),
-    };
-    if let Some(abs) = path.strip_prefix("//") {
-        return Some(format!("{scheme}://{abs}"));
-    }
-    if path.starts_with('/') {
-        return Some(format!("{scheme}://{authority}{path}"));
-    }
-    let dir: &str = match base_path.rfind('/') {
-        Some(i) => &base_path[..=i],
-        None => "/",
-    };
-    Some(format!("{scheme}://{authority}{dir}{path}"))
+    url::Url::parse(path).or_else(|_| url::Url::parse(base)?.join(path)).ok().map(Into::into)
 }
 
 /// A format a relay plays as one of a media's tracks: `kind` is

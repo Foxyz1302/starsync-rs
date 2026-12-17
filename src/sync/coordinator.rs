@@ -2073,8 +2073,13 @@ impl Coordinator {
             url: url.to_owned(),
             tracks: tracks.to_vec(),
         });
-        let kinds: Vec<String> = tracks.iter().map(|t| t.kind.clone()).collect();
-        let specs = MediaOrigin::swap_track_specs_for_kinds(&kinds);
+        let specs = if tracks.len() == 1 && tracks[0].pieces.is_none() {
+            Vec::new()
+        } else {
+            tracks.iter().map(|t| starsync_core::RelayTrackSpec::new(
+                if t.kind == "audio" { "audio" } else { "video" }, t.pieces.is_some()
+            )).collect()
+        };
         vec![ClientMsg::Swap(starsync_core::SwapIntent {
             media: starsync_core::Media {
                 name: name.to_owned(),
@@ -4052,6 +4057,23 @@ mod tests {
     }
 
     #[test]
+    fn single_playlist_swap_declares_pieces_without_the_location() {
+        let mut c = welcomed();
+        let base = url::Url::parse("https://cdn.example/video.m3u8").unwrap();
+        let pieces = starsync_core::relay_pieces::parse_hls_playlist(
+            "#EXTM3U\n#EXTINF:3,\nseg.ts\n#EXT-X-ENDLIST", &base,
+        ).unwrap();
+        let track = starsync_core::LinkTrackSource {
+            kind: "video".into(), url: base.into(), headers: vec![],
+            chunk_size: None, known_size: None, pieces: Some(std::sync::Arc::new(pieces)),
+        };
+        let out = c.swap_link_relayed("https://site/watch", "Page", 0, &[track]);
+        let msg = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(msg["media"]["relay"]["tracks"], json!([{"kind":"video","as":"pieces"}]));
+        assert!(!msg.to_string().contains("cdn.example"));
+    }
+
+    #[test]
     fn link_swap_relayed_emits_tracks_shape_and_claim_starts_serving() {
         // Dart swapLink through-me (session_coordinator.dart:1714-1716):
         // {name, size=sum, relay:{tracks:[video,audio]}} and no url;
@@ -4064,6 +4086,7 @@ mod tests {
             headers: vec![("User-Agent".to_owned(), "UA".to_owned())],
             chunk_size: None,
             known_size: Some(50),
+            pieces: None,
         };
         let tracks = vec![
             track("video", "https://cdn/v.m4s"),
@@ -4244,6 +4267,7 @@ mod tests {
                     headers: Vec::new(),
                     chunk_size: None,
                     known_size: Some(42),
+                    pieces: None,
                 }],
             },
             t0(),

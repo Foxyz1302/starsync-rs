@@ -3673,7 +3673,7 @@ mod tests {
                 headers: vec![],
                 chunk_size: None,
                 size: Some(10),
-                is_pieces: false,
+                pieces: None,
             }],
         };
         rt.state.preview_opener = Some(Box::new(
@@ -3774,7 +3774,7 @@ mod tests {
                     headers: vec![],
                     chunk_size: None,
                     size: Some(10),
-                    is_pieces: false,
+                    pieces: None,
                 }],
             },
         ));
@@ -7500,7 +7500,7 @@ mod tests {
                     headers: vec![],
                     chunk_size: None,
                     size: Some(10),
-                    is_pieces: false,
+                    pieces: None,
                 }],
             },
         ));
@@ -7570,7 +7570,7 @@ mod tests {
                     headers: vec![],
                     chunk_size: None,
                     size: None,
-                    is_pieces: false,
+                    pieces: None,
                 }],
             },
         ));
@@ -7631,7 +7631,7 @@ mod tests {
                         headers: vec![],
                         chunk_size: None,
                         size: Some(42),
-                        is_pieces: false,
+                        pieces: None,
                     }],
                 },
             ));
@@ -7696,7 +7696,7 @@ mod tests {
                     headers: vec![],
                     chunk_size: None,
                     size: Some(42),
-                    is_pieces: false,
+                    pieces: None,
                 }],
             },
         ));
