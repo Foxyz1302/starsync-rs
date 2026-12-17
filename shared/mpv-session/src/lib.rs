@@ -407,26 +407,6 @@ impl Session {
         }
     }
 
-    /// Issue an mpv command through the backend (escape hatch for
-    /// commands the typed transport does not cover). `Err` is mpv's
-    /// error text.
-    pub fn command(&self, name: &str, args: &[&str]) -> Result<(), String> {
-        match &self.0 {
-            Backend::Exported(session) => session.command(name, args),
-            Backend::Sw(session) => session.command(name, args),
-        }
-    }
-
-    /// Add an external subtitle track (`sub-add <url> <flags> <title>
-    /// <lang>`). Flags `"auto"` selects only when no subtitle track is
-    /// selected yet — the Flutter app's page-subtitle rule.
-    pub fn add_subtitle(&self, url: &str, flags: &str, title: &str, lang: &str) -> Result<(), String> {
-        match &self.0 {
-            Backend::Exported(session) => session.add_subtitle(url, flags, title, lang),
-            Backend::Sw(session) => session.add_subtitle(url, flags, title, lang),
-        }
-    }
-
     /// Subtitle size (mpv `sub-scale`, 1 = as the file has them):
     /// applies live and to each new player (Dart `SubScaleSetting`).
     pub fn set_sub_scale(&self, scale: f64) {
@@ -1188,99 +1168,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert!(shader_err.is_some(), "broken shader surfaces via take_shader_error");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Page-subtitle `sub-add` on a real silent software session: a
-    /// lavfi clip plus an external srt; the track appears with the
-    /// given title/language and selecting it sticks. Skips when
-    /// ffmpeg or the sw backend is unavailable.
-    #[test]
-    fn external_subtitle_adds_track_and_is_selectable() {
-        let dir = std::env::temp_dir().join(format!("mpv-session-subs-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        if std::fs::create_dir_all(&dir).is_err() {
-            eprintln!("skipping: temp dir unavailable");
-            return;
-        }
-        let srt = dir.join("external.srt");
-        if std::fs::write(&srt, "1\n00:00:00,500 --> 00:00:02,500\nExternal line\n").is_err() {
-            eprintln!("skipping: srt write failed");
-            return;
-        }
-        let clip = dir.join("clip.mp4");
-        let status = std::process::Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-f", "lavfi", "-i", "testsrc=size=64x32:rate=10:duration=3",
-                "-c:v", "mpeg4", "-pix_fmt", "yuv420p",
-            ])
-            .arg(&clip)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        if !matches!(status, Ok(s) if s.success()) {
-            eprintln!("skipping: ffmpeg unavailable or clip generation failed");
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        }
-        let waker: Waker = Arc::new(|| {});
-        let mut session = match Session::open_sw(
-            clip.to_string_lossy().into_owned(),
-            Vec::new(),
-            (64, 64),
-            waker,
-            SessionOptions::silent(),
-        ) {
-            Ok(session) => session,
-            Err(e) => {
-                eprintln!("skipping: sw backend unavailable: {e}");
-                let _ = std::fs::remove_dir_all(&dir);
-                return;
-            }
-        };
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while Instant::now() < deadline {
-            session.poll();
-            if session.duration().unwrap_or(0.0) > 0.0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(session.duration().unwrap_or(0.0) > 0.0, "clip duration known");
-        session
-            .add_subtitle(&srt.to_string_lossy(), "auto", "Spanish", "spa")
-            .expect("sub-add accepted");
-        let mut sub_id = None;
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline {
-            session.poll();
-            let tracks = session.tracks();
-            if let Some(sub) = tracks
-                .iter()
-                .find(|t| t.ty == TrackKind::Sub && t.external && t.lang == "spa")
-            {
-                assert_eq!(sub.title, "Spanish");
-                sub_id = Some(sub.id);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let sub_id = sub_id.expect("external subtitle track appeared");
-        session.select_track(TrackKind::Sub, Some(sub_id));
-        let deadline = Instant::now() + Duration::from_secs(4);
-        loop {
-            session.poll();
-            if session.current_track_ids().1 == Some(sub_id) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "external subtitle selection stuck");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(session
-            .tracks()
-            .iter()
-            .any(|t| t.id == sub_id && t.ty == TrackKind::Sub && t.selected));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

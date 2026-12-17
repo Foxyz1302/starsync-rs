@@ -25,16 +25,11 @@
 //! media extension is not handed to yt-dlp.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use mpv_session::{Session, SessionOptions};
 use rune::Waker;
-use starsync_core::{JellyfinRef, ResolvedMedia, YtDlpSubtitle};
-
-/// How long page subtitles wait for mpv to report a duration before
-/// giving up (Dart `media_pipeline.dart:255`, friend
-/// `media_pipeline.rs:125` `SUBTITLE_WAIT`).
-const SUBTITLE_WAIT: Duration = Duration::from_secs(30);
+use starsync_core::{JellyfinRef, ResolvedMedia};
 
 use super::coordinator::PlayerSink;
 use crate::jellyfin::{
@@ -74,11 +69,6 @@ pub trait SessionBackend {
     /// [subtitles_off] `true` turns subtitles off. `None` fields
     /// without off keep the player's choice. Default: no-op.
     fn set_track_ids(&mut self, _aid: Option<i64>, _sid: Option<i64>, _subtitles_off: bool) {}
-    /// Add an external subtitle track (`sub-add <url> <flags> <title>
-    /// <lang>`). Default: no-op success (fakes that don't care).
-    fn add_subtitle(&mut self, _url: &str, _flags: &str, _title: &str, _lang: &str) -> Result<(), String> {
-        Ok(())
-    }
     // -- live streams --------------------------------------------------
     /// The stream time of the player's 0 (`demuxer-start-time`).
     fn stream_start(&self) -> Option<f64> {
@@ -218,13 +208,6 @@ impl SessionBackend for RealBackend<'_> {
             } else if let Some(sid) = sid {
                 session.set_subtitle_track(Some(sid));
             }
-        }
-    }
-
-    fn add_subtitle(&mut self, url: &str, flags: &str, title: &str, lang: &str) -> Result<(), String> {
-        match self.session.as_ref() {
-            Some(session) => session.add_subtitle(url, flags, title, lang),
-            None => Err("no session open".to_owned()),
         }
     }
 
@@ -695,17 +678,6 @@ impl JellyfinPlayback {
     }
 }
 
-/// Page subtitles waiting for the opened media to demux: attach once
-/// the player reports a duration, give up after [`SUBTITLE_WAIT`],
-/// drop on any newer open/stop by generation (Dart `_addSubtitles`,
-/// media_pipeline.dart:254; friend `add_subtitles`,
-/// media_pipeline.rs:4364).
-struct PendingSubtitles {
-    generation: u64,
-    items: Vec<YtDlpSubtitle>,
-    deadline: Instant,
-}
-
 /// Borrowing adapter over the shell's session slot and the media
 /// opener. Constructed per sync drain; lives only for the drain.
 pub struct SessionSink<'a, B: SessionBackend = RealBackend<'a>> {
@@ -716,7 +688,6 @@ pub struct SessionSink<'a, B: SessionBackend = RealBackend<'a>> {
     generation: u64,
     pending: Option<u64>,
     resolved: Option<ResolvedMedia>,
-    pending_subtitles: Option<PendingSubtitles>,
     just_opened: bool,
     /// The dialled server's host:port; its own URLs open directly.
     server: Option<(String, u16)>,
@@ -741,7 +712,6 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
             generation: 0,
             pending: None,
             resolved: None,
-            pending_subtitles: None,
             just_opened: false,
             server: None,
             jellyfin,
@@ -793,7 +763,6 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
                     self.pending = None;
                     let load = media.load.clone();
                     let headers = media.headers.clone();
-                    let subtitles = media.subtitles.clone();
                     let resolved_live = media.is_live;
                     self.resolved = Some(media);
                     self.backend.set_live(self.live_hint || resolved_live);
@@ -801,11 +770,6 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
                         Ok(()) => {
                             self.opened = true;
                             self.just_opened = true;
-                            self.pending_subtitles = (!subtitles.is_empty()).then(|| PendingSubtitles {
-                                generation: self.generation,
-                                items: subtitles,
-                                deadline: Instant::now() + SUBTITLE_WAIT,
-                            });
                         }
                         Err(error) => {
                             self.pending_error = Some(error);
@@ -816,43 +780,6 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
                     self.pending = None;
                     self.pending_error = Some(text);
                 }
-            }
-        }
-    }
-
-    /// Attach pending page subtitles once the media is in (duration
-    /// known): `sub-add <url> auto <title-or-lang> <lang>`. Failures
-    /// are warnings, never the media's error; a superseded generation
-    /// or the deadline drops them unattached.
-    fn poll_subtitles(&mut self) {
-        self.poll_subtitles_at(Instant::now());
-    }
-
-    fn poll_subtitles_at(&mut self, now: Instant) {
-        let Some(pending) = &self.pending_subtitles else {
-            return;
-        };
-        if pending.generation != self.generation {
-            self.pending_subtitles = None;
-            return;
-        }
-        if self.backend.duration() <= 0.0 {
-            if now >= pending.deadline {
-                self.pending_subtitles = None;
-            }
-            return;
-        }
-        let Some(pending) = self.pending_subtitles.take() else {
-            return;
-        };
-        for subtitle in pending.items {
-            let title = if subtitle.name.is_empty() {
-                subtitle.lang.clone()
-            } else {
-                subtitle.name.clone()
-            };
-            if let Err(error) = self.backend.add_subtitle(&subtitle.url, "auto", &title, &subtitle.lang) {
-                eprintln!("starsync: subtitle {}: {error}", subtitle.lang);
             }
         }
     }
@@ -895,7 +822,6 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         self.generation += 1;
         self.pending = None;
         self.resolved = None;
-        self.pending_subtitles = None;
         self.just_opened = false;
         if let Some(jf) = self.jellyfin.as_deref_mut() {
             jf.supersede(&self.backend);
@@ -937,7 +863,6 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         self.generation += 1;
         self.pending = None;
         self.resolved = None;
-        self.pending_subtitles = None;
         self.just_opened = false;
         if let Some(jf) = self.jellyfin.as_deref_mut() {
             jf.supersede(&self.backend);
@@ -954,7 +879,6 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
 
     fn poll_pending(&mut self) {
         self.apply_pending();
-        self.poll_subtitles();
         if let Some(jf) = self.jellyfin.as_deref_mut() {
             let outcome = jf.poll(&mut self.backend);
             if outcome.opened_now {
@@ -983,7 +907,6 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         self.generation += 1;
         self.pending = None;
         self.resolved = None;
-        self.pending_subtitles = None;
         self.just_opened = false;
         // A Jellyfin item is never a live stream.
         self.backend.set_live(false);

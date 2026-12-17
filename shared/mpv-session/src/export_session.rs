@@ -355,17 +355,6 @@ impl ExportSession {
         let _ = self.engine.set_property(name, value);
     }
 
-    /// Issue an mpv command; `Err` is mpv's error text.
-    pub fn command(&self, name: &str, args: &[&str]) -> Result<(), String> {
-        self.engine.command(name, args).map_err(|e| e.to_string())
-    }
-
-    /// Add an external subtitle track (`sub-add <url> <flags> <title>
-    /// <lang>`).
-    pub fn add_subtitle(&self, url: &str, flags: &str, title: &str, lang: &str) -> Result<(), String> {
-        self.command("sub-add", &[url, flags, title, lang])
-    }
-
     /// Reopen the current source from the top (mpv `loadfile` of
     /// its own `path` property; Dart `reloadVideo`). Best-effort.
     pub fn reload(&self) -> bool {
