@@ -950,6 +950,14 @@ impl ConnectSettings {
         self.persist();
     }
 
+    /// Record the version whose What's-new card was shown (or
+    /// installed fresh) and the notes it carried.
+    pub fn set_whats_new_seen(&mut self, version: &str, notes: &str) {
+        self.whats_new_seen = version.to_owned();
+        self.whats_new_notes = notes.to_owned();
+        self.persist();
+    }
+
     pub fn set_update_channel(&mut self, channel: &str) {
         if channel == "dev" || channel == "stable" {
             self.update_channel = channel.to_owned();

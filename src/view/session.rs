@@ -1705,7 +1705,263 @@ pub(crate) fn out_card(s: &State, dark: bool, compact: bool) -> Option<El> {
     Some(card.child(inner))
 }
 
+/// The waiting lines' people (Dart `isWaitLine` + `StatusLine.who`):
+/// someone is BRB (you among them or not). Returns the line text,
+/// the who members (you first), and whether you are among them.
+fn wait_line_facts(s: &State) -> Option<(String, Vec<starsync_core::Member>, bool)> {
+    let side = s.sync.as_ref()?;
+    let state = side.coord.last_state()?;
+    let hold = state.hold.as_ref()?;
+    if hold.brb.is_empty() {
+        return None;
+    }
+    let self_id = side.coord.own_member_id();
+    let mut who: Vec<starsync_core::Member> = Vec::new();
+    let mut self_brb = false;
+    for id in &hold.brb {
+        if let Some(m) = state.members.iter().find(|m| &m.id == id) {
+            if m.id == self_id && !self_id.is_empty() {
+                self_brb = true;
+            }
+            who.push(m.clone());
+        }
+    }
+    if who.is_empty() {
+        return None;
+    }
+    if self_brb {
+        who.sort_by_key(|m| usize::from(m.id != self_id));
+    }
+    // Dart's BRB line text (status.dart:339-349), computed here
+    // rather than via the pill's status chain (a reconnecting
+    // connection would mask the wait).
+    let mut names: Vec<String> = Vec::new();
+    if self_brb {
+        names.push("you".to_owned());
+    }
+    for m in &who {
+        if !(self_brb && m.id == self_id) {
+            names.push(m.name.clone());
+        }
+    }
+    let joined = crate::state::player::name_list(&names);
+    let text = if state.wants_play() {
+        format!("Waiting for {joined}")
+    } else {
+        format!("Paused · waiting for {joined}")
+    };
+    Some((text, who, self_brb))
+}
+
+/// The centre waiting card (Dart `WaitCard`, shell/wait_card.dart):
+/// the line as a title, who the group waits for large (64px) with
+/// name + "BRB · ago", the keys; a Space hold sweeps a fill across
+/// it and swaps the keys. Shown per the waiting-display setting:
+/// Centre card always with a wait line; the fading card only with
+/// the controls up or a hold in progress.
+fn wait_card(s: &State, dark: bool, controls_visible: bool) -> Option<El> {
+    use starsync_core::{HoldKind, settings_schema::WaitDisplay};
+    let (line_text, who, self_brb) = wait_line_facts(s)?;
+    let hold = s.space.hold();
+    let shown = match s.settings.wait_display {
+        WaitDisplay::Pill => false,
+        WaitDisplay::Card => true,
+        WaitDisplay::FadingCard => controls_visible || hold.is_some(),
+    };
+    if !shown {
+        return None;
+    }
+    let now_ms = crate::sync::now_ms();
+    let ago = |m: &starsync_core::Member| -> String {
+        match m.since.as_deref().and_then(starsync_core::parse_iso8601_utc_ms) {
+            None => "now".to_owned(),
+            Some(at) => {
+                let d = now_ms - at;
+                if d < 60_000 {
+                    "now".to_owned()
+                } else if d < 3_600_000 {
+                    format!("{} min", d / 60_000)
+                } else {
+                    format!("{} h", d / 3_600_000)
+                }
+            }
+        }
+    };
+    // Keys: the hold's swap once held >= 150ms (Dart `holdKeysFor`),
+    // else the line's own.
+    let others_brb: Vec<starsync_core::Member> = who
+        .iter()
+        .filter(|m| Some(m.id.as_str()) != s.sync.as_ref().map(|side| side.coord.own_member_id()).as_deref())
+        .cloned()
+        .collect();
+    let keys: Vec<(String, String)> = match hold {
+        Some(h) if h.held_ms >= 150 => match h.kind {
+            HoldKind::Brb => vec![
+                ("Keep holding".to_owned(), "BRB".to_owned()),
+                (
+                    "Let go".to_owned(),
+                    if h.was_playing { "just pause" } else { "play" }.to_owned(),
+                ),
+            ],
+            HoldKind::ContinueWithout => {
+                let names = crate::state::player::name_list(
+                    &others_brb.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
+                );
+                if h.tap_still {
+                    vec![
+                        ("Let go".to_owned(), if h.self_brb { "I'm back" } else { "BRB too" }.to_owned()),
+                        ("Keep holding".to_owned(), format!("continue without {names}")),
+                    ]
+                } else {
+                    vec![
+                        ("Keep holding".to_owned(), format!("continue without {names}")),
+                        ("Let go".to_owned(), "keep waiting".to_owned()),
+                    ]
+                }
+            }
+        },
+        _ => {
+            if self_brb {
+                let mut k = vec![("Space".to_owned(), "I'm back".to_owned())];
+                if !others_brb.is_empty() {
+                    k.push(("Hold Space".to_owned(), "continue without".to_owned()));
+                }
+                k
+            } else {
+                vec![
+                    ("Space".to_owned(), "BRB too".to_owned()),
+                    ("Hold Space".to_owned(), "continue without".to_owned()),
+                ]
+            }
+        }
+    };
+    let _ = &others_brb;
+    let mut people = row().gap(8.0).items_start().justify_center();
+    for member in who.iter().take(4) {
+        let is_self = s
+            .sync
+            .as_ref()
+            .is_some_and(|side| member.id == side.coord.own_member_id() && !member.id.is_empty());
+        let image = member.avatar_hash.as_deref().and_then(|h| s.member_avatar(h));
+        let relay_source = String::new();
+        people = people.child(
+            col().w(88.0).items_center().gap(7.0)
+                .child(crate::view::party::avatar_el(
+                    format!("wait-avatar-{}", member.id),
+                    &member.name,
+                    crate::view::party::member_color(member),
+                    image,
+                    member.presence_parsed(),
+                    member.gone(),
+                    member.error.is_some(),
+                    false,
+                    s.settings.avatar_circle,
+                    64.0,
+                    member.host,
+                    false,
+                    false,
+                ))
+                .child(
+                    text(if is_self { "You".to_owned() } else { member.name.clone() })
+                        .w_full()
+                        .truncate()
+                        .font(TextStyle::new(13.5, 400.0))
+                        .color(Color::WHITE),
+                )
+                .child(
+                    text(format!("BRB · {}", ago(member)))
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(Color::WHITE.alpha(0.54)),
+                ),
+        );
+        let _ = relay_source;
+    }
+    let more = who.len().saturating_sub(4);
+    if more > 0 {
+        people = people.child(
+            el().key("wait-more")
+                .size(64.0, 64.0)
+                .mx(12.0)
+                .radius(if s.settings.avatar_circle { 32.0 } else { 14.0 })
+                .fill(Color::WHITE.alpha(0.12))
+                .center()
+                .child(text(format!("+{more}")).font(TextStyle::new(18.0, 700.0)).color(Color::WHITE.alpha(0.7))),
+        );
+    }
+    let mut inner = col().w_full().items_center().gap(12.0)
+        .child(
+            text(line_text)
+                .key("wait-card-title")
+                .w_full()
+                .wrap()
+                .font(TextStyle::new(17.0, 700.0).lh(20.4))
+                .color(Color::WHITE),
+        )
+        .child(people);
+    if !keys.is_empty() {
+        let mut hints = row().gap(14.0).items_center().justify_center();
+        for (key, label) in &keys {
+            hints = hints.child(
+                row().gap(6.0).items_center()
+                    .child(
+                        el().key(format!("wait-key-{key}"))
+                            .px(6.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .border(1.0, Color::WHITE.alpha(0.65))
+                            .child(text(key.clone()).font(TextStyle::new(11.0, 600.0)).color(Color::WHITE)),
+                    )
+                    .child(text(label.clone()).font(TextStyle::new(12.0, 400.0)).color(Color::WHITE.alpha(0.85))),
+            );
+        }
+        inner = inner.child(hints);
+    }
+    let mut card = el().key("wait-card")
+        .w_full()
+        .max_w(560.0)
+        .radius(20.0)
+        .clip_rounded(20.0)
+        .backdrop_blur(rune::BackdropBlur::new(16.0))
+        .fill(menu_glass())
+        .border(0.5, border_color())
+        .pl(19.0)
+        .pr(19.0)
+        .pt(15.0)
+        .pb(14.0)
+        .child(inner);
+    // The hold fill sweeps across the card (Dart `HoldFill`).
+    if let Some(h) = &hold {
+        let p = (h.progress as f32).clamp(0.0, 1.0);
+        if p > 0.0 {
+            card = card.child(
+                row().absolute(0.0, 0.0).w_full().h_full().a11y_hidden()
+                    .child(el().grow(p).h_full().fill(Color::WHITE.alpha(0.10)))
+                    .child(el().grow((1.0 - p).max(0.0001)).h_full()),
+            );
+        }
+    }
+    Some(
+        el().key("wait-display-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(crate::view::argb(0x47000000))
+            .a11y_hidden()
+            .child(
+                row().w_full().h_full().justify_center().items_center().padding(16.0)
+                    .child(card),
+            ),
+    )
+}
+
 fn status_pill(s: &State) -> Option<El> {
+    // A waiting card shows the waiting itself (player_status.dart):
+    // in Card/FadingCard modes the pill drops the wait line.
+    if s.settings.wait_display != starsync_core::settings_schema::WaitDisplay::Pill
+        && wait_line_facts(s).is_some()
+    {
+        return None;
+    }
     let (line, detail) = s.status_text_detail()?;
     // Main text, then the muted detail under it when there is one
     // (Dart player_status.dart:303-310: 11.5 px white60).
@@ -3206,6 +3462,11 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                     .child(card),
             );
         }
+    }
+
+    // The waiting display card (Centre card / fading card modes).
+    if let Some(card) = wait_card(s, dark, visible) {
+        stack = stack.child(card);
     }
 
     // Status pill (centre above the bottom cluster) and the action

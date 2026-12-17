@@ -112,6 +112,137 @@ pub(crate) fn library_view(s: &State, dark: bool, win_w: f32) -> El {
     root
 }
 
+/// One way in on the welcome band (Dart `WayCard`, welcome.dart):
+/// a tinted icon tile, title and caption; the primary way is
+/// filled. Hover scale (Dart 1.015) has no cheap Rune twin here.
+fn way_card(
+    s: &State,
+    t: &tok::Theme,
+    dark: bool,
+    key: &'static str,
+    glyph: &'static str,
+    title: &str,
+    caption: &str,
+    primary_card: bool,
+    press: fn(&mut State, &mut Tx),
+) -> El {
+    let prim = primary(dark);
+    let _ = s;
+    el().key(key)
+        .role("button")
+        .label(title.to_owned())
+        .focusable(true)
+        .w_full()
+        .padding(12.0)
+        .pr(14.0)
+        .radius(14.0)
+        .fill(if primary_card { prim } else { t.control_track })
+        .cursor(rune::Cursor::Pointer)
+        .on_press(press)
+        .child(
+            row().w_full().gap(12.0).items_start()
+                .child(
+                    el().size(36.0, 36.0)
+                        .radius(10.0)
+                        .fill(if primary_card { Color::WHITE.alpha(0.18) } else { prim.alpha(0.14) })
+                        .center()
+                        .child(icon_text(glyph, 20.0, if primary_card { Color::WHITE } else { prim })),
+                )
+                .child(
+                    col().grow(1.0).min_w(0.0).gap(2.0)
+                        .child(text(title.to_owned()).w_full().truncate().font(TextStyle::new(13.0, 700.0)).color(if primary_card { Color::WHITE } else { t.text }))
+                        .child(
+                            text(caption.to_owned())
+                                .w_full()
+                                .wrap()
+                                .max_lines(2)
+                                .font(TextStyle::new(12.0, 400.0).lh(15.6))
+                                .color(if primary_card { Color::WHITE.alpha(0.72) } else { t.text_secondary }),
+                        ),
+                ),
+        )
+}
+
+/// The first-run welcome band (Dart `WelcomeBand`, welcome.dart):
+/// the app name + tagline + three ways in (Join a friend first).
+/// Wide windows put the ways beside the name (>=980); narrower
+/// stacks them under (row >=520, else a column).
+fn welcome_band(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
+    let prim = primary(dark);
+    let hero = row().gap(14.0).items_center()
+        .child(
+            el().key("welcome-icon")
+                .size(52.0, 52.0)
+                .radius(14.0)
+                .fill(prim.alpha(0.18))
+                .center()
+                .child(icon_text(glyphs::PLAY, 26.0, prim)),
+        )
+        .child(
+            col().gap(2.0)
+                .child(text("Starsync").key("welcome-name").font(TextStyle::new(20.0, 700.0).lh(22.0)).color(t.text))
+                .child(text("Watch together, in sync").font(type_::BODY).color(t.text_secondary))
+                .child(
+                    el().key("welcome-dismiss")
+                        .role("button")
+                        .label("Don't show again".to_owned())
+                        .focusable(true)
+                        .py(2.0)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut State| s.settings.dismiss_welcome())
+                        .child(text("Don't show again").font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
+                ),
+        );
+    let ways = [
+        way_card(s, t, dark, "way-join", glyphs::LOG_IN, "Join a friend", "Got an invite from a friend? Join with it. Nothing to set up.", true, |s: &mut State, _tx: &mut Tx| {
+            s.open_join_popover();
+        }),
+        way_card(s, t, dark, "way-invite", glyphs::USER_PLUS, "Invite friends", "You have the video. Copy an invite; friends join you and watch it with you.", false, |s: &mut State, tx: &mut Tx| {
+            s.invite_pressed(tx);
+        }),
+        way_card(s, t, dark, "way-watch", glyphs::USER, "Watch on your own", "Just you: play anything below. Invite friends any time.", false, |s: &mut State, _tx: &mut Tx| {
+            s.library_source = crate::state::LibrarySource::Files;
+        }),
+    ];
+    let inner_w = (win_w - 40.0).max(1.0);
+    let content = if inner_w >= 940.0 {
+        row().w_full().gap(20.0).items_start()
+            .child(row().w(280.0).child(hero))
+            .child(
+                row().grow(1.0).gap(10.0).items_start()
+                    .child(el().grow(1.0).child(ways[0].clone()))
+                    .child(el().grow(1.0).child(ways[1].clone()))
+                    .child(el().grow(1.0).child(ways[2].clone())),
+            )
+    } else if inner_w >= 520.0 {
+        col().w_full().gap(12.0)
+            .child(hero)
+            .child(
+                row().w_full().gap(10.0).items_start()
+                    .child(el().grow(1.0).child(ways[0].clone()))
+                    .child(el().grow(1.0).child(ways[1].clone()))
+                    .child(el().grow(1.0).child(ways[2].clone())),
+            )
+    } else {
+        col().w_full().gap(8.0)
+            .child(hero)
+            .child(ways[0].clone())
+            .child(ways[1].clone())
+            .child(ways[2].clone())
+    };
+    // `ways` elements moved above in the wide branches; silence the
+    // unused tail in the narrow-column branch by construction.
+    let _ = &ways;
+    row().key("welcome-band").w_full().px(20.0).pt(16.0).child(
+        el().w_full()
+            .padding(14.0)
+            .radius(18.0)
+            .fill(prim.alpha(0.08))
+            .border(1.0, t.separator.alpha(0.4))
+            .child(content),
+    )
+}
+
 fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
     let account_id = s.library_account_id();
     let has_account = account_id.is_some() || s.library_fake.is_some();
@@ -203,6 +334,12 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
 
     if s.browse_page().is_some() {
         return body.child(browse_page_view(s, t, dark, win_w));
+    }
+
+    // First-run welcome band (Dart `WelcomeBand`, welcome.dart):
+    // no account, no recents, not dismissed — the three ways in.
+    if !s.settings.welcome_dismissed && !has_account && s.settings.recents.is_empty() {
+        body = body.child(welcome_band(s, t, dark, win_w));
     }
 
     if !has_account {

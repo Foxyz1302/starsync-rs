@@ -224,7 +224,7 @@ fn media_ref_title(media: &Media) -> Option<(String, Option<String>)> {
 
 /// "Bob", "Bob and Mika", "Bob, Mika and Cleo", "Bob, Mika and 3 more"
 /// (Dart `nameList`, status.dart:174-178).
-fn name_list(names: &[String]) -> String {
+pub(crate) fn name_list(names: &[String]) -> String {
     match names.len() {
         0 => String::new(),
         1 => names[0].clone(),

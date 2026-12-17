@@ -458,6 +458,9 @@ pub(crate) struct State {
     /// First-join name prompt open (Dart `askYourName`): a dial with
     /// no stored name waits here; OK saves + dials, Cancel drops it.
     pub(crate) name_prompt_open: bool,
+    /// The What's-new card open (first start after an update, or
+    /// Settings → About reopening it).
+    pub(crate) whatsnew_open: bool,
     pub(crate) name_prompt_text: TextEdit,
     pub(crate) name_prompt_focused: bool,
     /// Members' names by id, kept after they leave (Dart
@@ -986,6 +989,7 @@ impl Default for State {
             selected_member: None,
             members_open: false,
             name_prompt_open: false,
+            whatsnew_open: false,
             name_prompt_text: TextEdit::new(""),
             name_prompt_focused: false,
             member_names: std::collections::HashMap::new(),
@@ -2091,6 +2095,19 @@ impl State {
         self.name_prompt_open = false;
         self.name_prompt_focused = false;
         self.connect_from_join();
+    }
+
+    /// The bundled release notes (docs/CHANGELOG.md at build time;
+    /// the manifest fetch is updater-deferred).
+    pub(crate) fn whats_new_notes() -> &'static str {
+        include_str!("../../docs/CHANGELOG.md")
+    }
+
+    /// Close What's new, remembering this version as seen.
+    pub(crate) fn dismiss_whats_new(&mut self) {
+        self.whatsnew_open = false;
+        let notes = Self::whats_new_notes().to_owned();
+        self.settings.set_whats_new_seen(crate::sync::APP_VERSION, &notes);
     }
 
     /// Name prompt Cancel/Esc/scrim: drop the waiting join (the

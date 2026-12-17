@@ -409,6 +409,29 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         );
     }
+    // What's new (Dart `showWhatsNew`): a centred dimmed card on
+    // the first start after an update (or from About). Dismissing
+    // records the seen version.
+    if s.whatsnew_open {
+        root = root.child(
+            el().key("whatsnew-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .child(
+                    el().key("whatsnew-scrim")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .fill(rune::Color::BLACK.alpha(0.26))
+                        .on_press(|s: &mut State| s.dismiss_whats_new()),
+                )
+                .child(
+                    row().w_full().h_full().justify_center().items_center().padding(16.0)
+                        .child(whats_new_card(s, &t, dark)),
+                ),
+        );
+    }
     // First-join name prompt (Dart `askYourName`): a centred,
     // dimmed card over everything; OK saves + dials.
     if s.name_prompt_open {
@@ -498,6 +521,93 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
     }
     window_corners(root, cx)
+}
+
+/// The What's-new card (Dart `WhatsNewCard`, minimal form): the
+/// bundled notes for this version, Close records it seen. The
+/// manifest highlights/changes sections are updater-deferred.
+fn whats_new_card(s: &State, t: &Theme, dark: bool) -> El {
+    let prim = primary(dark);
+    let mut body = col().key("whatsnew-body").w_full().min_h(0.0).grow(1.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false });
+    for line in State::whats_new_notes().lines() {
+        let line = line.trim_end();
+        if line.is_empty() || line == "# Starsync changelog" {
+            continue;
+        }
+        if let Some(heading) = line.strip_prefix("## ") {
+            body = body.child(
+                text(heading.to_owned())
+                    .key("whatsnew-version")
+                    .w_full()
+                    .font(rune::TextStyle::new(16.0, 700.0))
+                    .color(t.text),
+            );
+        } else if let Some(heading) = line.strip_prefix("### ") {
+            body = body.child(
+                text(heading.to_owned())
+                    .w_full()
+                    .wrap()
+                    .font(rune::TextStyle::new(14.0, 600.0))
+                    .color(t.text),
+            );
+        } else if let Some(item) = line.strip_prefix("- ") {
+            body = body.child(
+                row().w_full().gap(8.0).items_start()
+                    .child(crate::view::icons::icon_text(crate::view::icons::glyphs::STAR, 12.0, argb(0xFFD2B6FF)))
+                    .child(
+                        text(item.to_owned())
+                            .w_full()
+                            .wrap()
+                            .font(rune::TextStyle::new(13.0, 400.0).lh(17.0))
+                            .color(t.text),
+                    ),
+            );
+        } else {
+            body = body.child(
+                text(line.to_owned())
+                    .w_full()
+                    .wrap()
+                    .font(rune::TextStyle::new(13.0, 400.0).lh(17.0))
+                    .color(t.text_secondary),
+            );
+        }
+    }
+    col().key("whatsnew-card")
+        .w(520.0)
+        .max_w(560.0)
+        .h(520.0)
+        .padding(20.0)
+        .gap(12.0)
+        .radius(18.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(0.0, 8.0, rune::Color::BLACK.alpha(0.4))
+        .role("dialog")
+        .modal(true, |s: &mut State| s.dismiss_whats_new())
+        .child(text("Starsync").font(rune::TextStyle::new(11.0, 600.0)).color(t.text_secondary))
+        .child(
+            text(format!("What's new in {}", crate::sync::APP_VERSION))
+                .key("whatsnew-title")
+                .font(rune::TextStyle::new(20.0, 700.0))
+                .color(t.text),
+        )
+        .child(body)
+        .child(
+            row().w_full().justify_end().child(
+                el().key("whatsnew-close")
+                    .role("button")
+                    .label("Close".to_owned())
+                    .focusable(true)
+                    .px(16.0)
+                    .py(8.0)
+                    .radius(8.0)
+                    .fill(prim)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(|s: &mut State| s.dismiss_whats_new())
+                    .child(text("Close").font(type_::LABEL).color(rune::Color::WHITE)),
+            ),
+        )
 }
 
 /// The handoff card (Dart `HandoffCard`): icon + title/detail, then

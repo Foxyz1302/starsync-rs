@@ -176,6 +176,15 @@ fn setup(s: &mut State, waker: Waker) {
     // `cfg(test)` builds never open a device — sfx.rs).
     s.audio_flag = audio;
     s.settings = state::ConnectSettings::load_default();
+    // What's new (Dart `WhatsNew`): a fresh install records the
+    // version silently; a different seen version opens the card
+    // once on this first start.
+    if s.settings.whats_new_seen.is_empty() {
+        let notes = State::whats_new_notes().to_owned();
+        s.settings.set_whats_new_seen(crate::sync::APP_VERSION, &notes);
+    } else if s.settings.whats_new_seen != crate::sync::APP_VERSION {
+        s.whatsnew_open = true;
+    }
     if let Some(dir) = s.settings.dir() {
         s.diag_file =
             state::diag::DiagFile::open(dir.join("logs").join("starsync.log"));
@@ -803,6 +812,10 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.name_prompt_cancel();
             return true;
         }
+        if s.whatsnew_open {
+            s.dismiss_whats_new();
+            return true;
+        }
         if s.members_open {
             s.members_open = false;
             return true;
@@ -1107,6 +1120,10 @@ fn scene_online_room(s: &mut State) {
     s.media_opened = true;
     s.video_size = (1280.0, 660.0);
 }
+
+/// Demo seed for `--scene welcome-demo` (parity-2): the default
+/// newcomer state (no account, no recents) — the welcome band.
+fn scene_welcome_demo(_s: &mut State) {}
 
 /// Demo seed for `--scene members-card` (parity-2).
 fn scene_members_card(s: &mut State) {
@@ -1766,6 +1783,7 @@ fn main() {
             ("details-demo", scene_details_demo),
             ("episode-page", scene_episode_page),
             ("link-demo", scene_link_demo),
+            ("welcome-demo", scene_welcome_demo),
             ("members-card", scene_members_card),
             ("out-card", scene_out_card),
             ("player-panel", scene_player_panel),
@@ -4376,6 +4394,95 @@ mod tests {
         // broadcast echo in the seed; the local flag flipped).
         assert!(!rt.state.self_is_out(), "join flips own presence back in");
         assert!(rt.find("out-card").is_none(), "card gone once in");
+    }
+
+    #[test]
+    fn wait_card_variants_follow_the_setting() {
+        use starsync_core::settings_schema::WaitDisplay;
+        // Bob is BRB in this seed: a wait line is up.
+        let mut rt = online_runtime(&RecordingLink::default());
+        frames(&mut rt, 4);
+        assert!(rt.find("session-screen").is_some(), "player up");
+        assert!(rt.find("wait-card").is_none(), "pill is the default: no card");
+        // Centre card: card mounts, pill drops the wait line.
+        rt.update(|s, _tx| {
+            s.settings.set_wait_display(WaitDisplay::Card);
+        });
+        frames(&mut rt, 3);
+        assert!(rt.find("wait-card").is_some(), "centre card mounted");
+        let title = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("wait-card-title"))
+            .and_then(|e| e.text.as_deref())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(title.contains("Bob"), "card names who is waited for: {title}");
+        assert!(rt.find("player-status-pill").is_none(), "pill suppressed in card mode");
+        // Fading card with controls up: also shown.
+        rt.update(|s, _tx| {
+            s.settings.set_wait_display(WaitDisplay::FadingCard);
+            s.transport_visible = true;
+        });
+        frames(&mut rt, 3);
+        assert!(rt.find("wait-card").is_some(), "fading card shown with controls up");
+        // Controls hidden + no hold: the fading card is gone.
+        // (Advance past the 3s auto-hide so poll's own visibility
+        // clock settles hidden rather than re-showing.)
+        rt.update(|s, tx| {
+            s.paused = false;
+            s.last_pointer_at = Some(tx.clock() - 10.0);
+        });
+        frames(&mut rt, 30);
+        assert!(!rt.state.transport_visible, "controls settled hidden");
+        assert!(rt.find("wait-card").is_none(), "fading card hides with the controls");
+        // Back to Pill: pill speaks again, no card.
+        rt.update(|s, _tx| {
+            s.settings.set_wait_display(WaitDisplay::Pill);
+            s.transport_visible = true;
+        });
+        frames(&mut rt, 3);
+        assert!(rt.find("wait-card").is_none(), "pill mode: no card");
+    }
+
+    #[test]
+    fn welcome_band_shows_for_newcomers_and_dismisses() {
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(State::default(), view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        frames(&mut rt, 6);
+        assert!(rt.find("welcome-band").is_some(), "band for a newcomer (no account, no recents)");
+        assert!(rt.find("way-join").is_some(), "Join a friend way");
+        assert!(rt.find("way-invite").is_some(), "Invite friends way");
+        assert!(rt.find("way-watch").is_some(), "Watch on your own way");
+        tap(&mut rt, "welcome-dismiss");
+        frames(&mut rt, 3);
+        assert!(rt.state.settings.welcome_dismissed, "dismissal persisted");
+        assert!(rt.find("welcome-band").is_none(), "band gone after dismissal");
+    }
+
+    #[test]
+    fn whats_new_card_dismiss_persists_seen_version() {
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(State::default(), view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        rt.update(|s, _tx| {
+            s.whatsnew_open = true;
+        });
+        frames(&mut rt, 3);
+        assert!(rt.find("whatsnew-card").is_some(), "what's-new card mounted");
+        assert!(rt.find("whatsnew-close").is_some(), "close mounted");
+        tap(&mut rt, "whatsnew-close");
+        frames(&mut rt, 3);
+        assert!(!rt.state.whatsnew_open, "card closed");
+        assert_eq!(
+            rt.state.settings.whats_new_seen,
+            crate::sync::APP_VERSION,
+            "seen version recorded"
+        );
+        assert!(!rt.state.settings.whats_new_notes.is_empty(), "notes stored with the seen version");
     }
 
     #[test]

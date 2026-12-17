@@ -1053,6 +1053,11 @@ fn about_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
         text(format!("Version {}", crate::sync::APP_VERSION)).font(TextStyle::new(14.0, 400.0)).color(t.text_secondary),
     );
     body = body.child(muted_text("Signed updates are not available in this build.", t));
+    body = body.child(
+        row().w_full().child(action_button("about-whats-new", "What's new", false, t, dark, |s: &mut State, _tx: &mut Tx| {
+            s.whatsnew_open = true;
+        })),
+    );
     body = body.child(el().h(12.0).a11y_hidden());
     body = body.child(
         row().w_full().gap(8.0).items_center()
