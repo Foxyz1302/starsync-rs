@@ -659,9 +659,19 @@ pub(crate) struct State {
     /// First-join name prompt open (Dart `askYourName`): a dial with
     /// no stored name waits here; OK saves + dials, Cancel drops it.
     pub(crate) name_prompt_open: bool,
-    /// The What's-new card open (first start after an update, or
-    /// Settings → About reopening it).
+    /// The What's-new card open (first start after an update, band's
+    /// What's new, or Settings → About reopening it).
     pub(crate) whatsnew_open: bool,
+    /// The card's notes (from the signed manifest; no bundled changelog).
+    pub(crate) whats_new_notes: crate::update::ReleaseNotes,
+    /// Small overline over the card title (`None`: the app name).
+    pub(crate) whats_new_overline: Option<String>,
+    /// The card offers Update and restart (band's What's new).
+    pub(crate) whatsnew_install: bool,
+    /// "All changes" unfolded.
+    pub(crate) whatsnew_all: bool,
+    /// The first-start after-update card due once the player is free.
+    pub(crate) whatsnew_due: Option<crate::update::ReleaseNotes>,
     pub(crate) name_prompt_text: TextEdit,
     pub(crate) name_prompt_focused: bool,
     /// Members' names by id, kept after they leave (Dart
@@ -1343,6 +1353,11 @@ impl Default for State {
             color_hex_focused: false,
             name_prompt_open: false,
             whatsnew_open: false,
+            whats_new_notes: Default::default(),
+            whats_new_overline: None,
+            whatsnew_install: false,
+            whatsnew_all: false,
+            whatsnew_due: None,
             name_prompt_text: TextEdit::new(""),
             name_prompt_focused: false,
             member_names: std::collections::HashMap::new(),
@@ -2533,17 +2548,10 @@ impl State {
         self.connect_from_join();
     }
 
-    /// The bundled release notes (docs/CHANGELOG.md at build time;
-    /// the manifest fetch is updater-deferred).
-    pub(crate) fn whats_new_notes() -> &'static str {
-        include_str!("../../docs/CHANGELOG.md")
-    }
-
-    /// Close What's new, remembering this version as seen.
+    /// Close What's new (the due card recorded its version seen when it
+    /// opened, Dart `WhatsNew.shown`).
     pub(crate) fn dismiss_whats_new(&mut self) {
-        self.whatsnew_open = false;
-        let notes = Self::whats_new_notes().to_owned();
-        self.settings.set_whats_new_seen(crate::sync::APP_VERSION, &notes);
+        self.close_whats_new();
     }
 
     /// Name prompt Cancel/Esc/scrim: drop the waiting join (the
@@ -2822,6 +2830,16 @@ impl State {
         self.home_name = TextEdit::new(&recent.name);
         self.home_address = TextEdit::new(&recent.address);
         self.home_password = TextEdit::new(&recent.password);
+    }
+
+    /// A version-gate refusal where this app is the older one: the join
+    /// card offers "Check for the update" (`VersionGateRefused.youUpdate`).
+    pub(crate) fn join_update_offer(&self) -> bool {
+        matches!(
+            self.sync.as_ref().map(|side| side.conn.state()),
+            Some(crate::sync::ConnState::Refused { code, message })
+                if code == "version" && message.contains("you need to update")
+        )
     }
 
     /// Plain-words status for the home screen: connection state (plus

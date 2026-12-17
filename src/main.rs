@@ -183,15 +183,6 @@ fn setup(s: &mut State, waker: Waker) {
     s.settings = state::ConnectSettings::load_default();
     s.identification.load(s.settings.dir());
     s.queue_library_art();
-    // What's new (Dart `WhatsNew`): a fresh install records the
-    // version silently; a different seen version opens the card
-    // once on this first start.
-    if s.settings.whats_new_seen.is_empty() {
-        let notes = State::whats_new_notes().to_owned();
-        s.settings.set_whats_new_seen(crate::sync::APP_VERSION, &notes);
-    } else if s.settings.whats_new_seen != crate::sync::APP_VERSION {
-        s.whatsnew_open = true;
-    }
     if let Some(dir) = s.settings.dir() {
         s.diag_file =
             state::diag::DiagFile::open(dir.join("logs").join("starsync.log"));
@@ -210,6 +201,10 @@ fn setup(s: &mut State, waker: Waker) {
     s.space.timing = s.settings.space_timing();
     s.hwdec_custom_text = rune::TextEdit::new(&s.settings.hwdec_custom.clone());
     s.config_address_text = rune::TextEdit::new(&s.settings.config_address.clone());
+    // Update flow (Dart AppGraph/AppShell): What's new from the signed
+    // manifest, automatic check on open and every four hours (skipped by
+    // headless tooling).
+    s.start_update_flow(headless);
     s.env_name = std::env::var("STARSYNC_NAME").ok().filter(|v| !v.trim().is_empty());
     s.env_color = std::env::var("STARSYNC_COLOR").ok().filter(|v| !v.trim().is_empty());
     s.party_name = rune::TextEdit::new(&s.settings.name.clone());
@@ -341,7 +336,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.animated();
     }
     let mut changed = fold_animating;
-    changed |= s.updater.poll();
+    if s.poll_updater(now, tx) {
+        changed = true;
+    }
     let mut status_dirty = false;
     // Shell surfaces: toast expiry + clipboard settlements run
     // whether or not a sync session is up.
@@ -946,6 +943,14 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.name_prompt_open {
             s.name_prompt_cancel();
+            return true;
+        }
+        if s.updater.go_back_confirm.is_some() {
+            s.stay_on_test_build();
+            return true;
+        }
+        if s.updater.dialog_open {
+            s.close_update_dialog();
             return true;
         }
         if s.whatsnew_open {
@@ -2141,6 +2146,144 @@ fn scene_settings_updates(s: &mut State) {
     s.settings_open_folds.push("updates-more");
 }
 
+fn demo_update_release(
+    version: &str,
+    protocol: u64,
+    notes: &str,
+    changes: Option<crate::update::ReleaseChanges>,
+    highlights: &[&str],
+) -> crate::update::Release {
+    crate::update::Release {
+        version: version.parse().expect("demo version"),
+        protocol,
+        notes: notes.to_owned(),
+        changes,
+        highlights: highlights.iter().map(|item| (*item).to_owned()).collect(),
+        url: format!("https://example.org/starsync-rs-{version}-linux-x64"),
+        digest: "ab".repeat(32),
+        bytes: 12_582_912,
+        bundle: None,
+    }
+}
+
+fn demo_update_notes() -> crate::update::ReleaseNotes {
+    crate::update::ReleaseNotes {
+        version: crate::sync::APP_VERSION.to_owned(),
+        notes: "Chat, relay".to_owned(),
+        changes: Some(crate::update::ReleaseChanges {
+            added: vec![
+                "Danmaku style notifications".to_owned(),
+                "Bilibili style chat box".to_owned(),
+            ],
+            changed: vec!["A cleaner mini player".to_owned()],
+            fixed: vec!["Optimized relay".to_owned(), "Various bug fixes".to_owned()],
+        }),
+        highlights: vec!["Danmaku over the video".to_owned(), "Chat in the player".to_owned()],
+    }
+}
+
+fn demo_available_status(required: bool) -> crate::update::UpdateStatus {
+    crate::update::UpdateStatus {
+        phase: crate::update::UpdatePhase::Available,
+        manifest: Some(demo_update_release(
+            "0.2.0",
+            if required { 18 } else { 17 },
+            "Faster relay and a cleaner mini player",
+            Some(crate::update::ReleaseChanges {
+                added: vec!["Danmaku over the video".to_owned(), "Chat in the player".to_owned()],
+                changed: vec!["A cleaner mini player".to_owned()],
+                fixed: vec!["Optimized relay".to_owned(), "Various bug fixes".to_owned()],
+            }),
+            &["Danmaku over the video", "Chat in the player"],
+        )),
+        progress: None,
+        error: None,
+        refused: false,
+        can_install: true,
+    }
+}
+
+/// `--scene update-band`: an available update band over the library
+/// (never over a playing video).
+fn scene_update_band(s: &mut State) {
+    scene_library_demo(s);
+    s.updater.status = demo_available_status(false);
+}
+
+/// `--scene update-required`: a newer-protocol required update (error band,
+/// no Later).
+fn scene_update_required(s: &mut State) {
+    scene_library_demo(s);
+    s.updater.status = demo_available_status(true);
+}
+
+/// `--scene update-failed`: a refused install error with Retry/Later.
+fn scene_update_failed(s: &mut State) {
+    scene_library_demo(s);
+    s.updater.status = crate::update::UpdateStatus {
+        phase: crate::update::UpdatePhase::Failed,
+        manifest: demo_available_status(false).manifest,
+        progress: None,
+        error: Some("Update refused: the download does not match its checksum".to_owned()),
+        refused: true,
+        can_install: true,
+    };
+}
+
+/// `--scene update-dialog`: Settings → Updates → Show update card.
+fn scene_update_dialog(s: &mut State) {
+    scene_update_band(s);
+    s.updater.dialog_open = true;
+}
+
+/// `--scene update-go-back`: channel downgrade confirmation dialog.
+fn scene_update_go_back(s: &mut State) {
+    scene_settings(s, state::SettingsSection::Updates);
+    s.settings_open_folds.push("updates-more");
+    s.settings.update_channel = "dev".to_owned();
+    s.updater.current_version = Some("1.4.0-dev.3".to_owned());
+    s.updater.go_back_confirm = Some(demo_update_release(
+        "1.3.2",
+        17,
+        "",
+        None,
+        &[],
+    ));
+}
+
+/// `--scene whats-new`: the manifest-driven What's new card (highlights
+/// first, All changes folded).
+fn scene_whats_new(s: &mut State) {
+    scene_library_demo(s);
+    s.show_whats_new(demo_update_notes(), Some("Starsync RS · updated".to_owned()), false);
+}
+
+/// `--scene whats-new-all`: the same card with All changes unfolded.
+fn scene_whats_new_all(s: &mut State) {
+    scene_whats_new(s);
+    s.whatsnew_all = true;
+}
+
+/// `--scene whats-new-offer`: the band's What's new card with Update and
+/// restart.
+fn scene_whats_new_offer(s: &mut State) {
+    scene_update_band(s);
+    s.open_whats_new_offer();
+}
+
+/// `--scene settings-updates-available`: Updates page with an offered update
+/// (status line, Show update, Check now, channel + config under More).
+fn scene_settings_updates_available(s: &mut State) {
+    scene_settings_updates(s);
+    s.updater.status = demo_available_status(false);
+}
+
+/// `--scene profile-card-update`: the profile card footer update label.
+fn scene_profile_card_update(s: &mut State) {
+    scene_profile_card(s);
+    s.updater.status = demo_available_status(false);
+}
+
 fn scene_settings_help(s: &mut State) {
     scene_settings(s, state::SettingsSection::Help);
 }
@@ -2253,6 +2396,14 @@ fn main() {
         }
         return;
     }
+    // `--upgrade` / `--check-update` (Dart main + `runUpgrade`): check or
+    // install the signed release and exit without opening a window.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--upgrade" || arg == "--check-update") {
+        let check_only = !args.iter().any(|arg| arg == "--upgrade");
+        let code = update::run_upgrade(update::UpgradeOptions::app(check_only));
+        std::process::exit(code);
+    }
     // Single instance first (Dart `InstanceLock.claim` at the top of
     // its main): a second start hands its invite (or a bare focus
     // request) to the running app over the socket and ends here,
@@ -2339,6 +2490,16 @@ fn main() {
             ("settings-library", scene_settings_library),
             ("settings-zen", scene_settings_zen),
             ("settings-updates", scene_settings_updates),
+            ("settings-updates-available", scene_settings_updates_available),
+            ("update-band", scene_update_band),
+            ("update-required", scene_update_required),
+            ("update-failed", scene_update_failed),
+            ("update-dialog", scene_update_dialog),
+            ("update-go-back", scene_update_go_back),
+            ("whats-new", scene_whats_new),
+            ("whats-new-all", scene_whats_new_all),
+            ("whats-new-offer", scene_whats_new_offer),
+            ("profile-card-update", scene_profile_card_update),
             ("settings-help", scene_settings_help),
             ("shot-overlay", scene_shot_overlay),
             ("mini-player", scene_mini_player),
@@ -6945,19 +7106,30 @@ mod tests {
         rt.poll = Some(poll);
         rt.frame(0.0);
         rt.update(|s, _tx| {
-            s.whatsnew_open = true;
+            let notes = crate::update::ReleaseNotes {
+                version: crate::sync::APP_VERSION.to_owned(),
+                notes: "Fixes".to_owned(),
+                changes: Some(crate::update::ReleaseChanges {
+                    added: vec!["New".to_owned()],
+                    ..Default::default()
+                }),
+                highlights: vec!["A highlight".to_owned()],
+            };
+            s.settings.set_whats_new_notes(&notes.to_json().to_string());
+            s.settings.whats_new_seen = "0.0.1".to_owned();
+            s.start_update_flow(true);
         });
         frames(&mut rt, 3);
-        assert!(rt.find("whatsnew-card").is_some(), "what's-new card mounted");
-        assert!(rt.find("whatsnew-close").is_some(), "close mounted");
-        tap(&mut rt, "whatsnew-close");
-        frames(&mut rt, 3);
-        assert!(!rt.state.whatsnew_open, "card closed");
+        assert!(rt.find("whats-new-card").is_some(), "what's-new card mounted");
+        assert!(rt.find("whats-new-close").is_some(), "close mounted");
         assert_eq!(
             rt.state.settings.whats_new_seen,
             crate::sync::APP_VERSION,
-            "seen version recorded"
+            "seen version recorded when the due card opens"
         );
+        tap(&mut rt, "whats-new-close");
+        frames(&mut rt, 3);
+        assert!(!rt.state.whatsnew_open, "card closed");
         assert!(!rt.state.settings.whats_new_notes.is_empty(), "notes stored with the seen version");
     }
 
@@ -7019,7 +7191,16 @@ mod tests {
         assert!(rt.find("updates-check-now").is_some(), "Updates page mounts");
         rt.state.config_address_text = rune::TextEdit::new("http://example.invalid/config");
         tap(&mut rt, "updates-check-now");
-        assert!(rt.state.updater.message.contains("HTTPS"));
+        assert!(
+            rt.state
+                .updater
+                .last_check
+                .as_deref()
+                .unwrap_or("")
+                .contains("HTTPS"),
+            "invalid config address rejected: {:?}",
+            rt.state.updater.last_check
+        );
         assert!(!rt.state.updater.busy());
         assert_eq!(rt.state.settings.recents.len(), 1, "recents data untouched");
     }
@@ -11782,5 +11963,707 @@ mod tests {
         rt.pointer_up(x + w * 0.5, y + h * 0.5);
         rt.frame(0.0);
         assert!(rt.state.live_scrub.is_none(), "release clears the preview");
+    }
+
+    // -- Update flow (Dart UpdateController/UpdateBar/WhatsNew) ---------
+
+    fn update_test_release(
+        version: &str,
+        protocol: u64,
+        notes: &str,
+        changes: Option<crate::update::ReleaseChanges>,
+        highlights: &[&str],
+    ) -> crate::update::Release {
+        crate::update::Release {
+            version: version.parse().unwrap(),
+            protocol,
+            notes: notes.to_owned(),
+            changes,
+            highlights: highlights.iter().map(|h| (*h).to_owned()).collect(),
+            url: format!("https://example.org/starsync-rs-{version}"),
+            digest: "ab".repeat(32),
+            bytes: 64,
+            bundle: None,
+        }
+    }
+
+    fn update_runtime(state: State) -> Runtime<State> {
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(state, view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn wait_update_rt(rt: &mut Runtime<State>, what: &str, mut pred: impl FnMut(&Runtime<State>) -> bool) {
+        for _ in 0..400 {
+            if pred(rt) {
+                return;
+            }
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("update wait timed out: {what}");
+    }
+
+    fn element_text(rt: &Runtime<State>, key: &str) -> Option<String> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.text)
+    }
+
+    fn element_label(rt: &Runtime<State>, key: &str) -> Option<String> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.label)
+    }
+
+    fn any_text(rt: &Runtime<State>, needle: &str) -> bool {
+        rt.elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .any(|text| text.contains(needle))
+    }
+
+    #[test]
+    fn update_auto_check_periodic_and_manual_check_work() {
+        use std::sync::{Arc, Mutex};
+        let checks = Arc::new(Mutex::new(Vec::<(crate::update::UpdateChannel, String)>::new()));
+        let log = checks.clone();
+        let mut state = State::default();
+        state.updater.current_version = Some("1.0.0".to_owned());
+        state.updater.exe = Some("/tmp/starsync-rs".to_owned());
+        state.updater.root_override = Some(Some(std::path::PathBuf::from("/tmp/starsync-root")));
+        state.updater.periodic_every = 120.0;
+        state.updater.auto_check_enabled = true;
+        state.updater.test_check = Some(Arc::new(move |channel, mirror| {
+            log.lock().unwrap().push((channel, mirror.to_owned()));
+            Ok(update_test_release(
+                "1.1.0",
+                17,
+                "Notes line",
+                Some(crate::update::ReleaseChanges {
+                    added: vec!["One".to_owned()],
+                    ..Default::default()
+                }),
+                &[],
+            ))
+        }));
+        let mut rt = update_runtime(state);
+        wait_update_rt(&mut rt, "auto check lands", |rt| {
+            rt.state.updater.status.phase == crate::update::UpdatePhase::Available
+        });
+        assert_eq!(checks.lock().unwrap().len(), 1, "one check on open");
+        assert_eq!(rt.state.updater.last_check.as_deref(), Some("Update v1.1.0 available"));
+        assert_eq!(rt.state.updater.latest.as_ref().unwrap().version.to_string(), "1.1.0");
+        assert!(rt.state.updater.status.can_install, "packaged root detected");
+        assert_eq!(rt.state.updater.check_state, crate::update::UpdateCheckState::Done);
+
+        // Manual Check now runs another check.
+        rt.update(|s, _tx| s.check_now_update());
+        wait_update_rt(&mut rt, "manual check lands", |rt| {
+            checks.lock().unwrap().len() == 2
+                && rt.state.updater.check_state == crate::update::UpdateCheckState::Done
+        });
+
+        // The four-hour timer wakes the next check on the frame clock.
+        rt.frame(130.0);
+        wait_update_rt(&mut rt, "periodic check lands", |rt| {
+            checks.lock().unwrap().len() == 3
+                && rt.state.updater.check_state == crate::update::UpdateCheckState::Done
+        });
+    }
+
+    #[test]
+    fn update_channel_switch_drops_stale_results() {
+        use std::sync::{Arc, Mutex};
+        let checks = Arc::new(Mutex::new(Vec::<crate::update::UpdateChannel>::new()));
+        let log = checks.clone();
+        let mut state = State::default();
+        state.updater.current_version = Some("1.0.0".to_owned());
+        state.settings.update_channel = "dev".to_owned();
+        state.updater.exe = Some("/tmp/starsync-rs".to_owned());
+        state.updater.root_override = Some(Some(std::path::PathBuf::from("/tmp/starsync-root")));
+        state.updater.test_check = Some(Arc::new(move |channel, _mirror| {
+            log.lock().unwrap().push(channel);
+            if channel == crate::update::UpdateChannel::Dev {
+                std::thread::sleep(Duration::from_millis(120));
+                Ok(update_test_release("2.0.0-dev.1", 17, "dev", None, &[]))
+            } else {
+                Ok(update_test_release("2.0.0", 17, "stable", None, &[]))
+            }
+        }));
+        let mut rt = update_runtime(state);
+        // Start the dev check and immediately switch channel: reset drops
+        // the dev receiver so its late result cannot land.
+        rt.update(|s, _tx| {
+            s.check_updates();
+            s.choose_update_channel("stable");
+        });
+        wait_update_rt(&mut rt, "stable check lands", |rt| {
+            rt.state.updater.latest.as_ref().is_some_and(|r| r.version.to_string() == "2.0.0")
+        });
+        std::thread::sleep(Duration::from_millis(180));
+        frames(&mut rt, 3);
+        assert_eq!(rt.state.settings.update_channel, "stable");
+        assert_eq!(
+            rt.state.updater.latest.as_ref().unwrap().version.to_string(),
+            "2.0.0",
+            "stale dev result dropped"
+        );
+        assert_eq!(
+            rt.state.updater.status.manifest.as_ref().unwrap().version.to_string(),
+            "2.0.0"
+        );
+        assert_eq!(checks.lock().unwrap().len(), 2, "both workers ran; only the new one landed");
+    }
+
+    #[test]
+    fn update_stable_behind_asks_before_going_back_and_installs_on_confirm() {
+        use std::sync::{Arc, Mutex};
+        let installs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let installs_log = installs.clone();
+        let mut state = State::default();
+        state.updater.current_version = Some("1.4.0-dev.3".to_owned());
+        state.settings.update_channel = "dev".to_owned();
+        state.updater.exe = Some("/tmp/starsync-rs".to_owned());
+        state.updater.root_override = Some(Some(std::path::PathBuf::from("/tmp/starsync-root")));
+        state.updater.test_stable = Some(Arc::new(|| {
+            Some(update_test_release("1.3.2", 17, "Stable release", None, &[]))
+        }));
+        state.updater.test_check = Some(Arc::new(|_ch, _mirror| {
+            Ok(update_test_release("1.3.2", 17, "Stable release", None, &[]))
+        }));
+        state.updater.test_install = Some(Arc::new(move |release, _root, _exe, _progress| {
+            installs_log.lock().unwrap().push(release.version.to_string());
+            Ok(crate::update::Installed { bundle: true, backup: None })
+        }));
+        let mut rt = update_runtime(state);
+        rt.update(|s, _tx| s.choose_update_channel("stable"));
+        wait_update_rt(&mut rt, "go-back dialog", |rt| {
+            rt.state.updater.go_back_confirm.is_some()
+        });
+        frames(&mut rt, 3);
+        assert!(rt.find("update-go-back-dialog").is_some());
+        assert_eq!(
+            element_text(&rt, "update-go-back-title").as_deref(),
+            Some("Go back to stable 1.3.2?")
+        );
+        assert!(rt.find("stay-on-test-build").is_some());
+        assert!(rt.find("go-back-to-stable").is_some());
+        assert_eq!(rt.state.settings.update_channel, "stable");
+
+        // Stay: dialog closes and the normal check runs (nothing offered).
+        tap(&mut rt, "stay-on-test-build");
+        wait_update_rt(&mut rt, "stay runs check", |rt| {
+            rt.state.updater.go_back_confirm.is_none()
+                && rt.state.updater.check_state == crate::update::UpdateCheckState::Done
+                && rt
+                    .state
+                    .updater
+                    .last_check
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("older than this test build")
+        });
+        assert_eq!(rt.state.updater.status.phase, crate::update::UpdatePhase::Idle);
+        assert!(installs.lock().unwrap().is_empty());
+
+        // Ask again and go back: installs the older stable release.
+        rt.update(|s, _tx| {
+            s.settings.update_channel = "dev".to_owned();
+            s.choose_update_channel("stable");
+        });
+        wait_update_rt(&mut rt, "second go-back dialog", |rt| {
+            rt.state.updater.go_back_confirm.is_some()
+        });
+        frames(&mut rt, 2);
+        tap(&mut rt, "go-back-to-stable");
+        wait_update_rt(&mut rt, "go-back installs", |rt| {
+            rt.state.updater.status.phase == crate::update::UpdatePhase::Restarting
+        });
+        assert_eq!(installs.lock().unwrap().as_slice(), ["1.3.2"]);
+        assert!(
+            rt.state.settings.whats_new_notes.contains("Stable release"),
+            "notes kept for the first start after restart"
+        );
+    }
+
+    #[test]
+    fn update_band_states_actions_and_whats_new_offer() {
+        let mut state = State::default();
+        state.updater.current_version = Some("0.1.0".to_owned());
+        state.updater.status = demo_available_status(false);
+        let mut rt = update_runtime(state);
+        frames(&mut rt, 2);
+        assert!(rt.find("update-bar").is_some(), "band mounted");
+        assert_eq!(
+            element_text(&rt, "update-title").as_deref(),
+            Some("Starsync RS 0.2.0 is ready")
+        );
+        assert!(rt.find("whats-new-preview").is_some(), "highlights preview instead of notes");
+        assert!(rt.find("update-whats-new").is_some());
+        assert!(rt.find("update-later").is_some());
+        assert_eq!(
+            element_label(&rt, "update-install").as_deref(),
+            Some("Update and restart")
+        );
+        tap(&mut rt, "update-whats-new");
+        frames(&mut rt, 2);
+        assert!(rt.find("whats-new-card").is_some(), "band What's new card");
+        assert_eq!(
+            element_text(&rt, "whats-new-title").as_deref(),
+            Some("What's new in 0.2.0")
+        );
+        assert!(rt.find("whats-new-install").is_some(), "offered version installs from the card");
+        assert!(rt.find("whats-new-all").is_some());
+        tap(&mut rt, "whats-new-close");
+        frames(&mut rt, 2);
+        assert!(rt.find("whats-new-card").is_none());
+        tap(&mut rt, "update-later");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.updater.status.phase, crate::update::UpdatePhase::Idle);
+        assert!(rt.find("update-bar").is_none(), "Later hides until next check");
+
+        // Required update: no Later, cannot dismiss.
+        rt.update(|s, _tx| s.updater.status = demo_available_status(true));
+        frames(&mut rt, 2);
+        assert!(rt.find("update-bar").is_some());
+        assert!(rt.find("update-later").is_none(), "required update has no Later");
+        assert_eq!(
+            element_text(&rt, "update-title").as_deref(),
+            Some("Starsync RS 0.2.0 is required to join servers on it")
+        );
+        assert!(rt.find("update-whats-new").is_some());
+        assert!(rt.find("update-install").is_some());
+
+        // Failed install: error text and Retry.
+        rt.update(|s, _tx| {
+            s.updater.status = crate::update::UpdateStatus {
+                phase: crate::update::UpdatePhase::Failed,
+                manifest: demo_available_status(false).manifest,
+                progress: None,
+                error: Some("Update refused: the download does not match its checksum".to_owned()),
+                refused: true,
+                can_install: true,
+            };
+        });
+        frames(&mut rt, 2);
+        assert_eq!(
+            element_text(&rt, "update-title").as_deref(),
+            Some("Update to Starsync RS 0.2.0 failed")
+        );
+        let detail = element_text(&rt, "update-detail").unwrap_or_default();
+        assert!(detail.contains("does not match its checksum"), "{detail}");
+        assert_eq!(element_label(&rt, "update-install").as_deref(), Some("Retry"));
+        assert!(rt.find("update-later").is_some());
+
+        // Not a packaged install: the band explains manual update, no button.
+        rt.update(|s, _tx| {
+            s.updater.status = crate::update::UpdateStatus {
+                phase: crate::update::UpdatePhase::Available,
+                manifest: demo_available_status(false).manifest,
+                can_install: false,
+                ..Default::default()
+            };
+        });
+        frames(&mut rt, 2);
+        assert_eq!(
+            element_text(&rt, "update-title").as_deref(),
+            Some("This copy of Starsync RS is older than the latest release (0.2.0)")
+        );
+        assert!(rt.find("update-install").is_none());
+        assert!(rt.find("update-later").is_some());
+    }
+
+    #[test]
+    fn update_band_never_over_full_player_while_video_plays() {
+        let mut rt = session_runtime();
+        rt.frame(0.0);
+        rt.update(|s, _tx| {
+            s.updater.status = demo_available_status(false);
+            s.local_play = Some(state::files::LocalPlay {
+                path: "/demo/anime/ShowA/Ep01.mkv".to_owned(),
+                title: "Ep01".to_owned(),
+                watch: starsync_core::WatchSession::new(),
+                runtime: 100.0,
+                resume_pending: None,
+                at_end: false,
+            });
+            s.player_mode_field = state::PlayerMode::Full;
+        });
+        frames(&mut rt, 2);
+        assert!(rt.find("update-bar").is_none(), "off the full player while playing");
+        // Minimised: the band is back.
+        rt.update(|s, _tx| s.player_mode_field = state::PlayerMode::Mini);
+        frames(&mut rt, 2);
+        assert!(rt.find("update-bar").is_some(), "mini player shows the band");
+        // Full player, video finished: the band is back too.
+        rt.update(|s, _tx| {
+            s.player_mode_field = state::PlayerMode::Full;
+            s.position = 100.0;
+            if let Some(play) = s.local_play.as_mut() {
+                play.at_end = true;
+            }
+        });
+        frames(&mut rt, 2);
+        assert!(rt.find("update-bar").is_some(), "finished video shows the band");
+        // Fullscreen hides it with the strip.
+        rt.update(|s, _tx| {
+            s.position = 0.0;
+            if let Some(play) = s.local_play.as_mut() {
+                play.at_end = false;
+            }
+            s.fullscreen = true;
+        });
+        frames(&mut rt, 2);
+        assert!(rt.find("update-bar").is_none(), "fullscreen hides the band");
+    }
+
+    #[test]
+    fn whats_new_card_manifest_sections_all_changes_and_about() {
+        let mut state = State::default();
+        state.settings.whats_new_notes = demo_update_notes().to_json().to_string();
+        state.show_whats_new(demo_update_notes(), Some("Starsync RS · updated".to_owned()), false);
+        let mut rt = update_runtime(state);
+        frames(&mut rt, 2);
+        assert!(rt.find("whats-new-card").is_some());
+        assert_eq!(
+            element_text(&rt, "whats-new-title"),
+            Some(format!("What's new in {}", sync::APP_VERSION))
+        );
+        assert_eq!(
+            element_text(&rt, "whats-new-overline").as_deref(),
+            Some("STARSYNC RS · UPDATED")
+        );
+        assert!(any_text(&rt, "Danmaku over the video"), "highlight shown first");
+        assert!(rt.find("whats-new-all").is_some(), "All changes folded");
+        assert!(rt.find("whats-new-added").is_none());
+        assert!(rt.find("whats-new-fixed").is_none());
+        tap(&mut rt, "whats-new-all");
+        frames(&mut rt, 2);
+        assert!(rt.find("whats-new-all").is_none());
+        assert!(rt.find("whats-new-added").is_some());
+        assert!(rt.find("whats-new-changed").is_some());
+        assert!(rt.find("whats-new-fixed").is_some());
+        assert!(any_text(&rt, "Optimized relay"));
+        assert_eq!(element_label(&rt, "whats-new-close").as_deref(), Some("Nice"));
+        tap(&mut rt, "whats-new-close");
+        frames(&mut rt, 2);
+        assert!(rt.find("whats-new-card").is_none());
+
+        // Notes-only old manifest: one paragraph, no sections or All changes.
+        rt.update(|s, _tx| {
+            s.show_whats_new(
+                crate::update::ReleaseNotes {
+                    version: sync::APP_VERSION.to_owned(),
+                    notes: "Fixes Windows closing by itself.".to_owned(),
+                    changes: None,
+                    highlights: Vec::new(),
+                },
+                None,
+                false,
+            );
+        });
+        frames(&mut rt, 2);
+        assert!(any_text(&rt, "Fixes Windows closing by itself."));
+        assert!(rt.find("whats-new-all").is_none());
+        assert!(rt.find("whats-new-added").is_none());
+        rt.update(|s, _tx| s.dismiss_whats_new());
+
+        // No highlights, many items: first four, then All changes.
+        let many = crate::update::ReleaseChanges {
+            fixed: (0..6).map(|i| format!("Fix number {i}")).collect(),
+            ..Default::default()
+        };
+        rt.update(move |s, _tx| {
+            s.show_whats_new(
+                crate::update::ReleaseNotes {
+                    version: sync::APP_VERSION.to_owned(),
+                    notes: String::new(),
+                    changes: Some(many),
+                    highlights: Vec::new(),
+                },
+                None,
+                false,
+            );
+        });
+        frames(&mut rt, 2);
+        assert!(any_text(&rt, "Fix number 0"));
+        assert!(!any_text(&rt, "Fix number 5"), "past the first four while folded");
+        assert!(rt.find("whats-new-all").is_some());
+        tap(&mut rt, "whats-new-all");
+        frames(&mut rt, 2);
+        assert!(any_text(&rt, "Fix number 5"));
+        assert!(rt.find("whats-new-fixed").is_some());
+        rt.update(|s, _tx| s.dismiss_whats_new());
+
+        // About shows the current version's kept notes button.
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut state = State::default();
+        state.settings.whats_new_notes = demo_update_notes().to_json().to_string();
+        state.tab = state::ShellTab::Settings;
+        state.settings_section = state::SettingsSection::Help;
+        let mut rt = Runtime::new(state, view::view, (1280.0, 1600.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        frames(&mut rt, 2);
+        assert_eq!(
+            element_label(&rt, "about-whats-new"),
+            Some(format!("What's new in {}", sync::APP_VERSION))
+        );
+    }
+
+    #[test]
+    fn settings_updates_page_show_dialog_channel_and_config_help() {
+        use std::sync::{Arc, Mutex};
+        let checks = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = checks.clone();
+        let mut state = State::default();
+        state.updater.current_version = Some("1.0.0".to_owned());
+        state.updater.exe = Some("/tmp/starsync-rs".to_owned());
+        state.updater.root_override = Some(Some(std::path::PathBuf::from("/tmp/starsync-root")));
+        state.updater.status = crate::update::UpdateStatus {
+            phase: crate::update::UpdatePhase::Available,
+            manifest: Some(update_test_release("2.0.0", 17, "Release notes", None, &[])),
+            can_install: true,
+            ..Default::default()
+        };
+        state.updater.test_check = Some(Arc::new(move |_ch, mirror| {
+            log.lock().unwrap().push(mirror.to_owned());
+            Ok(update_test_release("1.0.0", 17, "", None, &[]))
+        }));
+        state.tab = state::ShellTab::Settings;
+        state.settings_section = state::SettingsSection::Updates;
+        state.settings_open_folds.push("updates-more");
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(state, view::view, (1280.0, 1200.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        frames(&mut rt, 2);
+        assert!(rt.find("updates-panel").is_some());
+        assert_eq!(element_text(&rt, "update-status").as_deref(), Some("Update v2.0.0 available"));
+        assert!(rt.find("updates-show").is_some(), "Show update offered");
+        assert!(rt.find("updates-check-now").is_some());
+        assert!(any_text(&rt, "Checked when the app opens and every few hours; nothing installs without asking."));
+        assert!(any_text(&rt, "A mirror of where Starsync finds its updates, tried first."));
+        assert!(rt.find("update-channel-stable").is_some());
+        assert!(rt.find("update-channel-dev").is_some());
+        assert!(rt.find("config-address").is_some());
+
+        // Show update dialog: UpdateBanner card with Later/Update and restart.
+        tap(&mut rt, "updates-show");
+        frames(&mut rt, 2);
+        assert!(rt.find("update-dialog-layer").is_some());
+        assert!(rt.find("update-banner").is_some());
+        assert_eq!(
+            element_text(&rt, "update-banner-title").as_deref(),
+            Some("Update available: v2.0.0")
+        );
+        assert!(any_text(&rt, "Release notes"));
+        assert!(rt.find("update-banner-later").is_some());
+        assert!(rt.find("update-banner-install").is_some());
+        tap(&mut rt, "update-banner-later");
+        frames(&mut rt, 2);
+        assert!(rt.find("update-dialog-layer").is_none(), "dialog closes when card goes idle");
+        assert_eq!(rt.state.updater.status.phase, crate::update::UpdatePhase::Idle);
+        assert!(rt.find("updates-show").is_none());
+        assert_eq!(element_text(&rt, "update-status").as_deref(), Some("Not checked yet"));
+
+        // Channel buttons change the setting and re-check.
+        tap(&mut rt, "update-channel-dev");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.settings.update_channel, "dev");
+        wait_update_rt(&mut rt, "dev channel check", |rt| {
+            rt.state.updater.last_check.as_deref() == Some("Up to date")
+        });
+        assert_eq!(checks.lock().unwrap().len(), 1);
+        tap(&mut rt, "update-channel-stable");
+        wait_update_rt(&mut rt, "stable channel check", |rt| {
+            checks.lock().unwrap().len() == 2
+        });
+        assert_eq!(rt.state.settings.update_channel, "stable");
+        // Check now works and invalid config address is rejected with HTTPS wording.
+        rt.update(|s, _tx| {
+            s.config_address_text = rune::TextEdit::new("http://example.invalid/config");
+        });
+        tap(&mut rt, "updates-check-now");
+        frames(&mut rt, 2);
+        assert!(
+            rt.state.updater.last_check.as_deref().unwrap_or("").contains("HTTPS"),
+            "{:?}",
+            rt.state.updater.last_check
+        );
+        assert!(!rt.state.updater.busy());
+    }
+
+    #[test]
+    fn update_install_progress_error_retry_and_restart_state() {
+        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_in = calls.clone();
+        let mut state = State::default();
+        state.updater.current_version = Some("1.0.0".to_owned());
+        state.updater.exe = Some("/tmp/starsync-rs".to_owned());
+        state.updater.root_override = Some(Some(std::path::PathBuf::from("/tmp/starsync-root")));
+        state.updater.status = crate::update::UpdateStatus {
+            phase: crate::update::UpdatePhase::Available,
+            manifest: Some(update_test_release("2.0.0", 17, "New notes", None, &[])),
+            can_install: true,
+            ..Default::default()
+        };
+        let progress_seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let progress_log = progress_seen.clone();
+        state.updater.test_install = Some(Arc::new(move |_m, _root, _exe, progress| {
+            let call = calls_in.fetch_add(1, Ordering::SeqCst);
+            progress(10);
+            progress_log.lock().unwrap().push(10);
+            std::thread::sleep(Duration::from_millis(60));
+            progress(100);
+            progress_log.lock().unwrap().push(100);
+            std::thread::sleep(Duration::from_millis(60));
+            if call == 0 {
+                Err("Update refused: the download does not match its checksum")
+            } else {
+                Ok(crate::update::Installed { bundle: true, backup: None })
+            }
+        }));
+        let mut rt = update_runtime(state);
+        rt.update(|s, _tx| s.install_update());
+        wait_update_rt(&mut rt, "download progress", |rt| {
+            rt.state.updater.status.phase == crate::update::UpdatePhase::Downloading
+                && rt.state.updater.status.progress == Some(0.1)
+        });
+        wait_update_rt(&mut rt, "applying phase", |rt| {
+            rt.state.updater.status.phase == crate::update::UpdatePhase::Applying
+        });
+        wait_update_rt(&mut rt, "failed phase", |rt| {
+            rt.state.updater.status.phase == crate::update::UpdatePhase::Failed
+        });
+        assert!(rt.state.updater.status.refused);
+        assert!(rt
+            .state
+            .updater
+            .status
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("does not match its checksum"));
+        frames(&mut rt, 2);
+        assert_eq!(element_label(&rt, "update-install").as_deref(), Some("Retry"));
+        assert!(rt.find("update-bar").is_some(), "error band stays for retry");
+
+        // Retry succeeds, keeps the notes and reaches Restarting.
+        tap(&mut rt, "update-install");
+        wait_update_rt(&mut rt, "restarting phase", |rt| {
+            rt.state.updater.status.phase == crate::update::UpdatePhase::Restarting
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(rt.state.settings.whats_new_notes.contains("New notes"));
+        assert_eq!(progress_seen.lock().unwrap().as_slice(), &[10, 100, 10, 100]);
+        frames(&mut rt, 2);
+        assert_eq!(
+            element_text(&rt, "update-title").as_deref(),
+            Some("Restarting into Starsync RS 2.0.0…")
+        );
+    }
+
+    #[test]
+    fn update_check_now_joins_one_already_in_flight() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_in = calls.clone();
+        let mut state = State::default();
+        state.updater.current_version = Some("1.0.0".to_owned());
+        state.updater.exe = Some("/tmp/starsync-rs".to_owned());
+        state.updater.root_override = Some(None);
+        state.updater.test_check = Some(Arc::new(move |_ch, _mirror| {
+            calls_in.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(60));
+            Ok(update_test_release("1.1.0", 17, "notes", None, &[]))
+        }));
+        let mut rt = update_runtime(state);
+        rt.update(|s, _tx| {
+            s.check_now_update();
+            s.check_now_update();
+        });
+        wait_update_rt(&mut rt, "joined check lands", |rt| {
+            rt.state.updater.status.phase == crate::update::UpdatePhase::Available
+                && rt.state.updater.check_state == crate::update::UpdateCheckState::Done
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "second Check now joins the flight");
+    }
+
+    #[test]
+    fn profile_footer_update_label_uses_updater_state() {
+        let mut state = State::default();
+        state.settings.name = "Bob".to_owned();
+        state.settings.profile_color = "#009688".to_owned();
+        state.updater.status = crate::update::UpdateStatus {
+            phase: crate::update::UpdatePhase::Available,
+            manifest: Some(update_test_release("2.0.0", 17, "", None, &[])),
+            can_install: true,
+            ..Default::default()
+        };
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(state, view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        tap(&mut rt, "strip-profile");
+        frames(&mut rt, 2);
+        assert_eq!(
+            element_label(&rt, "profile-link-updates").as_deref(),
+            Some("Update to 2.0.0")
+        );
+        assert!(any_text(&rt, "new"), "new pill on the update link");
+    }
+
+    #[test]
+    fn join_version_gate_you_update_offers_check_for_the_update() {
+        use std::sync::{Arc, Mutex};
+        let rec = RecordingLink::default();
+        let mut state = State::default();
+        state.join_address = rune::TextEdit::new("127.0.0.1");
+        state.join_port = rune::TextEdit::new("18083");
+        state.settings.name = "Rune".to_owned();
+        state.settings.profile_color = "#673ab7".to_owned();
+        state.inject_link = Some(Box::new(rec.clone()));
+        let checked = Arc::new(Mutex::new(0usize));
+        let checked_in = checked.clone();
+        state.updater.current_version = Some("1.0.0".to_owned());
+        state.updater.exe = Some("/tmp/starsync-rs".to_owned());
+        state.updater.root_override = Some(Some(std::path::PathBuf::from("/tmp/starsync-root")));
+        state.updater.test_check = Some(Arc::new(move |_ch, _mirror| {
+            *checked_in.lock().unwrap() += 1;
+            Ok(update_test_release("2.0.0", 17, "Update", None, &[]))
+        }));
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(state, view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        tap(&mut rt, "strip-join");
+        frames(&mut rt, 4);
+        tap(&mut rt, "join-submit");
+        frames(&mut rt, 6);
+        rec.push(sync::link::LinkEvent::Refused {
+            code: "version".to_owned(),
+            message: "The server runs Starsync 2.0.0 — you need to update".to_owned(),
+        });
+        frames(&mut rt, 4);
+        assert!(rt.find("join-error").is_some());
+        assert!(rt.find("join-update").is_some(), "offer to check for the update");
+        tap(&mut rt, "join-update");
+        wait_update_rt(&mut rt, "version gate check runs", |rt| {
+            rt.state.updater.status.phase == crate::update::UpdatePhase::Available
+        });
+        assert_eq!(*checked.lock().unwrap(), 1);
+        assert!(rt.find("update-bar").is_some(), "band appears with the update");
     }
 }

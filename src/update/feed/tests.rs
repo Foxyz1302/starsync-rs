@@ -62,27 +62,31 @@ fn stable_dev_precedence_and_no_reinstallation() {
         &signer,
         manifest("1.0.1-dev.10", "dev"),
     );
-    let check = |dev, current: &str| {
+    let check = |channel, current: &str| {
         check_with(
             |url, _| files.get(url).cloned().ok_or(MISSING),
             &key,
             "linux-x64",
             current,
-            dev,
+            channel,
             "",
         )
         .unwrap()
     };
-    assert!(check(false, "1.0.0+local").is_none());
+    let same = check(UpdateChannel::Stable, "1.0.0+local");
+    assert_eq!(same.version.to_string(), "1.0.0");
+    assert!(!is_newer_version("1.0.0+local", &same.version));
     assert_eq!(
-        check(false, "1.0.0-dev.1").unwrap().version.to_string(),
+        check(UpdateChannel::Stable, "1.0.0-dev.1").version.to_string(),
         "1.0.0"
     );
     assert_eq!(
-        check(true, "1.0.1-dev.9").unwrap().version.to_string(),
+        check(UpdateChannel::Dev, "1.0.1-dev.9").version.to_string(),
         "1.0.1-dev.10"
     );
-    assert!(check(true, "1.0.1").is_none());
+    let older = check(UpdateChannel::Dev, "1.0.1");
+    assert_eq!(older.version.to_string(), "1.0.1-dev.10");
+    assert!(!is_newer_version("1.0.1", &older.version));
     // A Windows-only prerelease must not hide an eligible Linux stable build.
     let mut other = manifest("2.0.0-dev.1", "dev");
     other["assets"] = json!({"windows-x64":"https://example.org/app.exe"});
@@ -97,10 +101,9 @@ fn stable_dev_precedence_and_no_reinstallation() {
         &key,
         "linux-x64",
         "0.9.0",
-        true,
+        UpdateChannel::Dev,
         "",
     )
-    .unwrap()
     .unwrap();
     assert_eq!(selected.version.to_string(), "1.0.0");
 }
@@ -138,15 +141,15 @@ fn mirror_cannot_introduce_an_unsigned_feed() {
             &key,
             "linux-x64",
             "1.0.0",
-            false,
+            UpdateChannel::Stable,
             mirror,
         )
     };
-    assert_eq!(check(&files).unwrap().unwrap().version.to_string(), "2.0.0");
+    assert_eq!(check(&files).unwrap().version.to_string(), "2.0.0");
     files.remove(&format!("{url}.sig"));
     assert_eq!(check(&files).unwrap_err(), REFUSED);
     files.get_mut(mirror).unwrap().push(b' ');
-    assert_eq!(check(&files).unwrap().unwrap().version.to_string(), "3.0.0");
+    assert_eq!(check(&files).unwrap().version.to_string(), "3.0.0");
 }
 #[test]
 fn reject_wrong_platform_channel_insecure_or_unbounded_asset() {
@@ -212,9 +215,15 @@ fn publisher_tool_to_verified_install() {
     let key = String::from_utf8(signed.stdout).unwrap();
     let get =
         |url: &str, _| fs::read(output.join(url.rsplit('/').next().unwrap())).map_err(|_| MISSING);
-    let release = check_with(get, key.trim(), "linux-x64", "1.1.0", false, "")
-        .unwrap()
-        .unwrap();
+    let release = check_with(
+        get,
+        key.trim(),
+        "linux-x64",
+        "1.1.0",
+        UpdateChannel::Stable,
+        "",
+    )
+    .unwrap();
     let data = get(&release.url, 0).unwrap();
     let backup = crate::update::install::install(&dest, &release, &data[..], |_| {}).unwrap();
     assert_eq!(fs::read(&dest).unwrap(), fs::read(&source).unwrap());

@@ -26,10 +26,12 @@ pub(crate) mod settings;
 pub(crate) mod settings_party;
 
 use leaf_ui::toast_pill;
-use rune::tok::{Theme, type_};
+use rune::tok::{self, Theme, type_};
 use rune::{Curve, Cx, Easing, El, Transition, col, el, row, text};
 
 use crate::state::{ShellTab, State};
+use crate::update::{ChangeKind, ReleaseNotes, UpdatePhase};
+use crate::view::icons::glyphs;
 
 /// Flutter's one shell curve `fastEaseInToSlowEaseOut`
 /// (`shell/motion.dart:8`, `easeTime` 320 ms), as a Rune cubic-bezier
@@ -153,6 +155,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let compact = win_w < STRIP_COMPACT_BELOW;
     let insets = cx.chrome_insets();
 
+    let band_h = update_band_height(s);
     // The tab body width (Dart `_playerLayer(area)`): the window minus
     // the chat dock only while chat is actually open. The details dock
     // does not reserve — the mini overlays it. The Library view gets
@@ -172,7 +175,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Dart AppShell: `if (!_fullscreen) PartyStrip(...)`, and the
     // strip is the 60 pt band above the body — fullscreen hands the
     // whole window to the body (session_player fills it).
-    let body_h = (win_h - if s.fullscreen { 0.0 } else { 60.0 }).max(1.0);
+    let body_h = (win_h - if s.fullscreen { 0.0 } else { 60.0 } - band_h).max(1.0);
     // Fade-through approximation: 360 ms fade + 0.985 scale, keyed by
     // what the body shows (motion.dart:20-54; two-phase dead-time not
     // replicable at this pin).
@@ -247,6 +250,12 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_key_preview(session::playback_preview);
     if !s.fullscreen {
         root = root.child(party::party_strip(s, &t, dark, compact, insets.leading, insets.trailing));
+    }
+    // Update band across the top of the window (Dart UpdateBar in
+    // AppShell): between the strip and the body, never over the full
+    // player while a video is on or in fullscreen.
+    if let Some(band) = update_band(s, &t, dark) {
+        root = root.child(band);
     }
     root = root.child(body_row);
     // Join popover: dim barrier + card at the strip's bottom-right
@@ -373,15 +382,15 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(
             el().key("details-float")
                 .w(400.0)
-                .h((win_h - 76.0).max(200.0))
-                .absolute(body_w - 408.0, 68.0)
+                .h((win_h - 76.0 - band_h).max(200.0))
+                .absolute(body_w - 408.0, 68.0 + band_h)
                 .child(details::details_panel(s, &t, dark, true)),
         );
     }
     // Join offer: floating top-centre card over the body.
     if let Some(offer) = join::offer_card(s, &t, dark, win_w) {
         let card_w = 560.0f32.min((win_w - 32.0).max(240.0));
-        root = root.child(offer.absolute(((win_w - card_w) / 2.0).max(8.0), 72.0));
+        root = root.child(offer.absolute(((win_w - card_w) / 2.0).max(8.0), 72.0 + band_h));
     }
     // Ctrl+V handoff card (Dart HandoffCard): what to do with the
     // pasted link/file; Esc or the scrim dismisses.
@@ -407,8 +416,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     // What's new (Dart `showWhatsNew`): a centred dimmed card on
-    // the first start after an update (or from About). Dismissing
-    // records the seen version.
+    // the first start after an update (or from About / the band).
     if s.whatsnew_open {
         root = root.child(
             el().key("whatsnew-layer")
@@ -426,7 +434,53 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )
                 .child(
                     row().w_full().h_full().justify_center().items_center().padding(16.0)
-                        .child(whats_new_card(s, &t, dark)),
+                        .child(whats_new_card(s, &t, dark, win_w, win_h)),
+                ),
+        );
+    }
+    // Settings → Updates → Show update (Dart showUpdateDialog with
+    // UpdateBanner inside).
+    if s.updater.dialog_open {
+        root = root.child(
+            el().key("update-dialog-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .child(
+                    el().key("update-dialog-scrim")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .fill(rune::Color::BLACK.alpha(0.54))
+                        .cursor(rune::Cursor::Default)
+                        .on_press(|s: &mut State| s.close_update_dialog()),
+                )
+                .child(
+                    row().w_full().h_full().justify_center().items_center().padding(16.0)
+                        .child(update_dialog_card(s, &t, dark)),
+                ),
+        );
+    }
+    // Channel downgrade confirmation (Dart AlertDialog "Go back to
+    // stable X?").
+    if s.updater.go_back_confirm.is_some() {
+        root = root.child(
+            el().key("update-go-back-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .child(
+                    el().key("update-go-back-scrim")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .fill(rune::Color::BLACK.alpha(0.54))
+                        .cursor(rune::Cursor::Default)
+                        .on_press(|s: &mut State| s.stay_on_test_build()),
+                )
+                .child(
+                    row().w_full().h_full().justify_center().items_center().padding(16.0)
+                        .child(go_back_dialog(s, &t, dark)),
                 ),
         );
     }
@@ -589,92 +643,634 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     window_corners(root, cx)
 }
 
-/// The What's-new card (Dart `WhatsNewCard`, minimal form): the
-/// bundled notes for this version, Close records it seen. The
-/// manifest highlights/changes sections are updater-deferred.
-fn whats_new_card(s: &State, t: &Theme, dark: bool) -> El {
-    let prim = primary(dark);
-    let mut body = col().key("whatsnew-body").w_full().min_h(0.0).grow(1.0)
-        .scroll(rune::ScrollSpec { stick_bottom: false });
-    for line in State::whats_new_notes().lines() {
-        let line = line.trim_end();
-        if line.is_empty() || line == "# Starsync changelog" {
-            continue;
-        }
-        if let Some(heading) = line.strip_prefix("## ") {
-            body = body.child(
-                text(heading.to_owned())
-                    .key("whatsnew-version")
-                    .w_full()
-                    .font(rune::TextStyle::new(16.0, 700.0))
-                    .color(t.text),
-            );
-        } else if let Some(heading) = line.strip_prefix("### ") {
-            body = body.child(
-                text(heading.to_owned())
-                    .w_full()
-                    .wrap()
-                    .font(rune::TextStyle::new(14.0, 600.0))
-                    .color(t.text),
-            );
-        } else if let Some(item) = line.strip_prefix("- ") {
-            body = body.child(
-                row().w_full().gap(8.0).items_start()
-                    .child(crate::view::icons::icon_text(crate::view::icons::glyphs::STAR, 12.0, argb(0xFFD2B6FF)))
-                    .child(
-                        text(item.to_owned())
-                            .w_full()
-                            .wrap()
-                            .font(rune::TextStyle::new(13.0, 400.0).lh(17.0))
-                            .color(t.text),
-                    ),
-            );
+fn update_container(alert: bool, dark: bool) -> (rune::Color, rune::Color) {
+    if dark {
+        if alert {
+            (argb(0xFF93000A), argb(0xFFFFDAD6))
         } else {
-            body = body.child(
-                text(line.to_owned())
-                    .w_full()
-                    .wrap()
-                    .font(rune::TextStyle::new(13.0, 400.0).lh(17.0))
-                    .color(t.text_secondary),
+            (argb(0xFF4F378B), argb(0xFFEADDFF))
+        }
+    } else if alert {
+        (argb(0xFFFFDAD6), argb(0xFF410002))
+    } else {
+        (argb(0xFFEADDFF), argb(0xFF21005D))
+    }
+}
+
+fn text_button(key: &str, label: &str, color: rune::Color, press: impl Fn(&mut State, &mut rune::Tx) + 'static) -> El {
+    el().key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .px(10.0)
+        .py(6.0)
+        .radius(8.0)
+        .cursor(rune::Cursor::Pointer)
+        .hover(interaction::HOVER)
+        .on_press(press)
+        .child(text(label.to_owned()).font(type_::LABEL).color(color))
+}
+
+fn filled_button(key: &str, label: &str, _t: &tok::Theme, dark: bool, press: impl Fn(&mut State, &mut rune::Tx) + 'static) -> El {
+    el().key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .px(14.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(primary(dark))
+        .cursor(rune::Cursor::Pointer)
+        .hover(interaction::HOVER)
+        .on_press(press)
+        .child(text(label.to_owned()).font(type_::LABEL).color(rune::Color::WHITE))
+}
+
+fn tonal_button(key: &str, label: &str, t: &tok::Theme, press: impl Fn(&mut State, &mut rune::Tx) + 'static) -> El {
+    el().key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .px(14.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(t.control_track)
+        .cursor(rune::Cursor::Pointer)
+        .hover(interaction::HOVER)
+        .on_press(press)
+        .child(text(label.to_owned()).font(type_::LABEL).color(t.text))
+}
+
+fn linear_progress(fraction: Option<f32>, color: rune::Color, track: rune::Color) -> El {
+    let f = fraction.unwrap_or(0.35).clamp(0.0, 1.0);
+    row().w_full().h(4.0).radius(2.0).fill(track).clip_rounded(2.0)
+        .child(el().grow(f.max(0.0001)).h_full().fill(color).a11y_hidden())
+        .child(el().grow((1.0 - f).max(0.0001)).h_full().a11y_hidden())
+}
+
+fn update_band_height(s: &State) -> f32 {
+    let status = &s.updater.status;
+    let Some(manifest) = status.manifest.as_ref() else {
+        return 0.0;
+    };
+    if status.phase == UpdatePhase::Idle
+        || s.fullscreen
+        || (s.player_mode() == crate::state::PlayerMode::Full && s.update_watching_video())
+    {
+        return 0.0;
+    }
+    let second_line = match status.phase {
+        UpdatePhase::Downloading | UpdatePhase::Applying | UpdatePhase::Restarting => false,
+        UpdatePhase::Failed => status.error.as_ref().is_some_and(|e| !e.is_empty()),
+        UpdatePhase::Available | UpdatePhase::Idle => {
+            manifest.notes().told() || !manifest.notes.trim().is_empty()
+        }
+    };
+    if second_line { 52.0 } else { 36.0 }
+}
+
+fn whats_new_preview(notes: &ReleaseNotes, lead: Option<&str>, color: rune::Color) -> El {
+    let items = notes.preview(3);
+    let mut line = String::new();
+    if let Some(lead) = lead.filter(|lead| !lead.is_empty()) {
+        line.push_str(lead);
+        line.push_str("  ·  ");
+    }
+    for (index, (_, item)) in items.iter().enumerate() {
+        if index > 0 {
+            line.push_str("   ");
+        }
+        line.push_str(item);
+    }
+    row().key("whats-new-preview").w_full().gap(4.0).items_center()
+        .child(crate::view::icons::icon_text(glyphs::SPARKLES, 13.0, color.alpha(0.85)))
+        .child(
+            text(line)
+                .key("whats-new-preview-text")
+                .min_w(0.0)
+                .font(rune::TextStyle::new(12.0, 400.0))
+                .color(color.alpha(0.85))
+                .max_lines(1),
+        )
+}
+
+/// The update band across the top of the window (Dart `UpdateBar`): the
+/// offered version's title, highlights/notes preview, What's new, Later,
+/// Update and restart / Retry, or download/install/restart progress.
+/// `None` when idle or over the full player while a video is on.
+fn update_band(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
+    let status = &s.updater.status;
+    let manifest = status.manifest.as_ref()?;
+    if status.phase == UpdatePhase::Idle {
+        return None;
+    }
+    if s.fullscreen
+        || (s.player_mode() == crate::state::PlayerMode::Full && s.update_watching_video())
+    {
+        return None;
+    }
+    let required = manifest.is_required();
+    let alert = required || status.phase == UpdatePhase::Failed;
+    let (bg, fg) = update_container(alert, dark);
+    let current = s.updater.current_version();
+    let behind = if crate::update::is_dev_build(&current) {
+        None
+    } else {
+        Some(format!("You are running {current}"))
+    };
+    let notes = manifest.notes();
+    let told = notes.told();
+    let mut preview = false;
+    let title: String;
+    let mut detail = String::new();
+    match status.phase {
+        UpdatePhase::Downloading => {
+            title = format!(
+                "Downloading Starsync RS {}… {}%",
+                manifest.version,
+                (status.progress.unwrap_or(0.0) * 100.0).round() as i32
             );
+        }
+        UpdatePhase::Applying => {
+            title = format!("Installing Starsync RS {}…", manifest.version);
+        }
+        UpdatePhase::Restarting => {
+            title = format!("Restarting into Starsync RS {}…", manifest.version);
+        }
+        UpdatePhase::Failed => {
+            title = format!("Update to Starsync RS {} failed", manifest.version);
+            detail = status.error.clone().unwrap_or_default();
+        }
+        UpdatePhase::Available | UpdatePhase::Idle => {
+            if !status.can_install {
+                title = format!(
+                    "This copy of Starsync RS is older than the latest release ({})",
+                    manifest.version
+                );
+                detail = "Download the new release and replace this folder by hand".to_owned();
+            } else if required {
+                title = format!(
+                    "Starsync RS {} is required to join servers on it",
+                    manifest.version
+                );
+                detail = manifest.notes.clone();
+                preview = told;
+            } else {
+                title = format!("Starsync RS {} is ready", manifest.version);
+                detail = manifest.notes.clone();
+                preview = told;
+            }
+            detail = [behind.as_deref().unwrap_or(""), detail.as_str()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
         }
     }
-    col().key("whatsnew-card")
-        .w(520.0)
+    let busy = matches!(
+        status.phase,
+        UpdatePhase::Downloading | UpdatePhase::Applying | UpdatePhase::Restarting
+    );
+    let mut bar = row().key("update-bar").w_full().pl(16.0).pr(12.0).py(8.0).gap(12.0).items_center().fill(bg);
+    if busy {
+        let pct = status
+            .progress
+            .map(|p| format!("{}", (p * 100.0).round() as i32))
+            .unwrap_or_default();
+        let mut ring = el().key("update-progress-ring").size(18.0, 18.0).radius(9.0)
+            .fill(fg.alpha(0.22)).center();
+        if let Some(p) = status.progress {
+            ring = ring.child(text(pct).font(rune::TextStyle::new(7.0, 600.0)).color(fg));
+        }
+        bar = bar.child(ring);
+    } else {
+            bar = bar.child(crate::view::icons::icon_text(glyphs::CLOUD_DOWNLOAD, 20.0, fg));
+    }
+    let mut texts = col().grow(1.0).min_w(0.0).gap(2.0)
+        .child(
+            text(title)
+                .key("update-title")
+                .min_w(0.0)
+                .font(rune::TextStyle::new(13.5, 600.0))
+                .color(fg)
+                .max_lines(1),
+        );
+    if preview {
+        texts = texts.child(whats_new_preview(&notes, behind.as_deref(), fg));
+    } else if !detail.is_empty() {
+        texts = texts.child(
+            text(detail)
+                .key("update-detail")
+                .min_w(0.0)
+                .font(rune::TextStyle::new(12.0, 400.0))
+                .color(fg.alpha(0.82))
+                .max_lines(1),
+        );
+    }
+    bar = bar.child(texts);
+    if !busy {
+        let mut actions = row().gap(4.0).items_center();
+        if told || !manifest.notes.trim().is_empty() {
+            let sorted = row().gap(4.0).items_center()
+                .child(crate::view::icons::icon_text(crate::view::icons::glyphs::SPARKLES, 16.0, fg))
+                .child(text("What's new").font(type_::LABEL).color(fg));
+            actions = actions.child(
+                el().key("update-whats-new")
+                    .role("button")
+                    .label("What's new".to_owned())
+                    .focusable(true)
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .hover(interaction::HOVER)
+                    .on_press(|s: &mut State, _tx: &mut rune::Tx| s.open_whats_new_offer())
+                    .child(sorted),
+            );
+        }
+        if !required {
+            actions = actions.child(text_button("update-later", "Later", fg, |s, _tx| {
+                s.dismiss_update();
+            }));
+        }
+        if status.can_install {
+            actions = actions.child(filled_button(
+                "update-install",
+                if status.phase == UpdatePhase::Failed { "Retry" } else { "Update and restart" },
+                t,
+                dark,
+                |s, _tx| s.install_update(),
+            ));
+        }
+        bar = bar.child(actions);
+    }
+    Some(bar)
+}
+
+/// The Show-update dialog's card (Dart `UpdateBanner`): title, required
+/// explanation, notes, then phase specific progress/error/actions.
+fn update_dialog_card(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let status = &s.updater.status;
+    let Some(manifest) = status.manifest.as_ref() else {
+        return col().key("update-dialog").w(420.0).padding(8.0);
+    };
+    let required = manifest.is_required();
+    let (card_bg, _) = if required { update_container(true, dark) } else { update_container(false, dark) };
+    let banner_bg = if required { card_bg } else { t.card };
+    let title = if required {
+        format!("Required update: v{}", manifest.version)
+    } else {
+        format!("Update available: v{}", manifest.version)
+    };
+    let mut lines = col().w_full().gap(4.0)
+        .child(text(title).key("update-banner-title").font(rune::TextStyle::new(14.0, 600.0)).color(t.text));
+    if required {
+        lines = lines.child(
+            text("Servers on the new version use a newer protocol — this version cannot join them.")
+                .font(rune::TextStyle::new(12.0, 400.0))
+                .color(t.text)
+                .wrap(),
+        );
+    }
+    if !manifest.notes.trim().is_empty() {
+        lines = lines.child(
+            text(manifest.notes.clone())
+                .key("update-banner-notes")
+                .font(rune::TextStyle::new(12.0, 400.0))
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+    lines = lines.child(el().h(4.0).a11y_hidden());
+    let actions = |retry: bool| -> El {
+        let mut row_el = row().w_full().justify_end().gap(8.0).items_center();
+        if !required {
+            row_el = row_el.child(text_button("update-banner-later", "Later", t.text, |s, _tx| {
+                s.dismiss_update();
+            }));
+        }
+        row_el = row_el.child(filled_button(
+            "update-banner-install",
+            if retry { "Retry" } else { "Update and restart" },
+            t,
+            dark,
+            |s, _tx| s.install_update(),
+        ));
+        row_el
+    };
+    let body: Option<El> = match status.phase {
+        UpdatePhase::Downloading => {
+            let progress = status.progress.unwrap_or(0.0) as f32;
+            Some(
+                col().w_full().gap(4.0)
+                    .child(linear_progress(Some(progress), primary(dark), t.control_track))
+                    .child(text(format!(
+                        "Downloading… {}%",
+                        (status.progress.unwrap_or(0.0) * 100.0).round() as i32
+                    )).font(rune::TextStyle::new(12.0, 400.0)).color(t.text)),
+            )
+        }
+        UpdatePhase::Applying => Some(
+            col().w_full().gap(4.0)
+                .child(linear_progress(None, primary(dark), t.control_track))
+                .child(text("Installing…").font(rune::TextStyle::new(12.0, 400.0)).color(t.text)),
+        ),
+        UpdatePhase::Restarting => Some(
+            text("Restarting…").font(rune::TextStyle::new(12.0, 400.0)).color(t.text),
+        ),
+        UpdatePhase::Failed => Some(
+            col().w_full().gap(8.0)
+                .child(
+                    text(format!("Update failed: {}", status.error.clone().unwrap_or_default()))
+                        .font(rune::TextStyle::new(12.0, 400.0))
+                        .color(t.text)
+                        .wrap(),
+                )
+                .child(actions(true)),
+        ),
+        UpdatePhase::Available => {
+            if !status.can_install {
+                Some(
+                    text("Not a packaged install — download the new release and replace this folder by hand.")
+                        .font(rune::TextStyle::new(12.0, 400.0))
+                        .color(t.text)
+                        .wrap(),
+                )
+            } else {
+                Some(actions(false))
+            }
+        }
+        UpdatePhase::Idle => None,
+    };
+    if let Some(body) = body {
+        lines = lines.child(body);
+    }
+    col().key("update-dialog")
+        .w(420.0)
+        .max_w(460.0)
+        .padding(8.0)
+        .radius(16.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(0.0, 8.0, rune::Color::BLACK.alpha(0.4))
+        .role("dialog")
+        .modal(true, |s: &mut State| s.close_update_dialog())
+        .child(
+            col().key("update-banner")
+                .w_full()
+                .padding(12.0)
+                .gap(0.0)
+                .radius(12.0)
+                .fill(banner_bg)
+                .child(lines),
+        )
+}
+
+fn go_back_dialog(s: &State, t: &tok::Theme, _dark: bool) -> El {
+    let Some(manifest) = s.updater.go_back_confirm.as_ref() else {
+        return col().key("update-go-back-dialog").w(440.0);
+    };
+    let current = s.updater.current_version();
+    col().key("update-go-back-dialog")
+        .w(440.0)
+        .max_w(520.0)
+        .padding(24.0)
+        .gap(14.0)
+        .radius(20.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(0.0, 8.0, rune::Color::BLACK.alpha(0.4))
+        .role("dialog")
+        .modal(true, |s: &mut State| s.stay_on_test_build())
+        .child(
+            text(format!("Go back to stable {}?", manifest.version))
+                .key("update-go-back-title")
+                .font(rune::TextStyle::new(18.0, 600.0))
+                .color(t.text)
+                .wrap(),
+        )
+        .child(
+            text(format!(
+                "This is test build {current}, newer than the latest release. Going back installs {} and restarts the app. Or stay on this build: the next release newer than it is offered as usual.",
+                manifest.version
+            ))
+            .key("update-go-back-message")
+            .font(rune::TextStyle::new(13.0, 400.0))
+            .color(t.text_secondary)
+            .wrap(),
+        )
+        .child(
+            row().w_full().justify_end().gap(8.0).items_center()
+                .child(text_button(
+                    "stay-on-test-build",
+                    "Stay on this build",
+                    t.text,
+                    |s, _tx| s.stay_on_test_build(),
+                ))
+                .child(text_button(
+                    "go-back-to-stable",
+                    &format!("Go back to {}", manifest.version),
+                    t.text,
+                    |s, _tx| s.confirm_go_back(),
+                )),
+        )
+}
+
+fn change_color(kind: ChangeKind) -> rune::Color {
+    match kind {
+        ChangeKind::Added => argb(0xFF7EE0A6),
+        ChangeKind::Changed => argb(0xFF8DB8FF),
+        ChangeKind::Fixed => argb(0xFFFFC772),
+    }
+}
+
+fn change_glyph(kind: ChangeKind) -> &'static str {
+    match kind {
+        ChangeKind::Added => glyphs::SPARKLES,
+        ChangeKind::Changed => glyphs::REFRESH,
+        ChangeKind::Fixed => glyphs::CHECK,
+    }
+}
+
+fn change_item(kind: Option<ChangeKind>, item: &str, t: &tok::Theme) -> El {
+    let (glyph, color, strong) = match kind {
+        Some(kind) => (change_glyph(kind), change_color(kind), false),
+        None => (glyphs::STAR, argb(0xFFD2B6FF), true),
+    };
+    row().w_full().py(4.0).gap(10.0).items_start()
+        .child(
+            el().size(16.0, 16.0).radius(8.0).fill(color.alpha(0.16)).center()
+                .child(crate::view::icons::icon_text(glyph, 12.0, color)),
+        )
+        .child(
+            text(item.to_owned())
+                .w_full()
+                .wrap()
+                .font(rune::TextStyle::new(if strong { 14.0 } else { 13.5 }, if strong { 500.0 } else { 400.0 }).lh(19.0))
+                .color(t.text),
+        )
+}
+
+/// The What's new card (Dart `WhatsNewCard`): highlights first, then
+/// "All changes (N)" unfolds the manifest's Added / Changed / Fixed
+/// sections (or the whole short list at once). Notes-only manifests show
+/// one paragraph.
+fn whats_new_card(s: &State, t: &Theme, dark: bool, win_w: f32, win_h: f32) -> El {
+    let notes = &s.whats_new_notes;
+    let changes = notes.changes.as_ref();
+    let highlights = &notes.highlights;
+    let folded = notes.folded() && !s.whatsnew_all;
+    let muted = t.text_secondary;
+    let card_w = (win_w - 32.0).min(460.0).max(280.0);
+    let card_max_h = (win_h - 64.0).min(620.0).max(240.0);
+    let mut body = col().key("whats-new-list").w_full().min_h(0.0)
+        .max_h((card_max_h - 170.0).max(120.0))
+        .pl(18.0).pr(18.0).pt(14.0).pb(4.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false });
+    if !highlights.is_empty() {
+        for item in highlights {
+            body = body.child(change_item(None, item, t));
+        }
+        body = body.child(el().h(10.0).a11y_hidden());
+    }
+    if let Some(changes) = changes {
+        if folded {
+            if highlights.is_empty() {
+                for (kind, item) in changes.top(ReleaseNotes::FIRST_ITEMS) {
+                    body = body.child(change_item(Some(kind), &item, t));
+                }
+            }
+                    body = body.child(
+                el().key("whats-new-all")
+                    .role("button")
+                    .label(format!("All changes ({})", changes.len()))
+                    .focusable(true)
+                    .px(0.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .hover(interaction::HOVER)
+                    .on_press(|s: &mut State, _tx: &mut rune::Tx| s.toggle_whats_new_all())
+                    .child(
+                        row().gap(4.0).items_center()
+                            .child(crate::view::icons::icon_text(glyphs::CHEVRON_DOWN, 18.0, muted))
+                            .child(
+                                text(format!("All changes ({})", changes.len()))
+                                    .font(type_::LABEL)
+                                    .color(muted),
+                            ),
+                    ),
+            );
+            body = body.child(el().h(6.0).a11y_hidden());
+        } else {
+            for kind in ChangeKind::ALL {
+                let items = changes.of(kind);
+                if items.is_empty() {
+                    continue;
+                }
+                let color = change_color(kind);
+                body = body.child(
+                    row().w_full().key(format!("whats-new-{}", kind.name())).pt(4.0).pb(6.0).items_center()
+                        .child(
+                            row().gap(4.0).items_center().px(8.0).py(3.0).radius(999.0)
+                                .fill(color.alpha(0.14))
+                                .border(0.5, color.alpha(0.28))
+                                .child(crate::view::icons::icon_text(change_glyph(kind), 14.0, color))
+                                .child(text(kind.label().to_owned()).font(rune::TextStyle::new(12.0, 700.0)).color(color))
+                                .child(text(items.len().to_string()).font(rune::TextStyle::new(11.5, 400.0)).color(color.alpha(0.7))),
+                        ),
+                );
+                for item in items {
+                    body = body.child(change_item(Some(kind), item, t));
+                }
+                body = body.child(el().h(10.0).a11y_hidden());
+            }
+        }
+    } else if highlights.is_empty() {
+        body = body.child(
+            text(notes.notes.clone())
+                .w_full()
+                .wrap()
+                .font(rune::TextStyle::new(13.5, 400.0).lh(19.5))
+                .color(t.text),
+        );
+    }
+
+    let mut card = col().key("whats-new-card")
+        .w(card_w)
         .max_w(560.0)
-        .h(520.0)
-        .padding(20.0)
-        .gap(12.0)
-        .radius(18.0)
+        .max_h(card_max_h)
+        .radius(16.0)
         .fill(t.card)
         .border(1.0, t.card_border)
         .shadow(0.0, 8.0, rune::Color::BLACK.alpha(0.4))
         .role("dialog")
         .modal(true, |s: &mut State| s.dismiss_whats_new())
-        .child(text("Starsync").font(rune::TextStyle::new(11.0, 600.0)).color(t.text_secondary))
         .child(
-            text(format!("What's new in {}", crate::sync::APP_VERSION))
-                .key("whatsnew-title")
-                .font(rune::TextStyle::new(20.0, 700.0))
-                .color(t.text),
-        )
-        .child(body)
-        .child(
-            row().w_full().justify_end().child(
-                el().key("whatsnew-close")
-                    .role("button")
-                    .label("Close".to_owned())
-                    .focusable(true)
-                    .px(16.0)
-                    .py(8.0)
-                    .radius(8.0)
-                    .fill(prim)
-                    .cursor(rune::Cursor::Pointer)
-                    .hover(interaction::HOVER)
-                    .on_press(|s: &mut State| s.dismiss_whats_new())
-                    .child(text("Close").font(type_::LABEL).color(rune::Color::WHITE)),
+            row().w_full().pl(18.0).pr(8.0).pt(16.0).gap(12.0).items_start()
+                .child(
+                    el().size(40.0, 40.0).radius(12.0).fill(primary(dark)).center()
+                        .child(crate::view::icons::icon_text(crate::view::icons::glyphs::SPARKLES, 22.0, rune::Color::WHITE)),
+                )
+                .child(
+                    col().grow(1.0).min_w(0.0).gap(2.0)
+                        .child(
+                            text((s.whats_new_overline.clone().unwrap_or_else(|| "Starsync RS".to_owned())).to_uppercase())
+                                .key("whats-new-overline")
+                                .font(rune::TextStyle::new(10.5, 700.0))
+                                .color(primary(dark)),
+                        )
+                        .child(
+                            text(format!("What's new in {}", notes.version))
+                                .key("whats-new-title")
+                                .font(rune::TextStyle::new(18.0, 700.0))
+                                .color(t.text),
+                        ),
+                )
+                .child(
+                    el().key("whats-new-close-x")
+                        .role("button")
+                        .label("Close".to_owned())
+                        .focusable(true)
+                        .px(8.0)
+                        .py(6.0)
+                        .radius(8.0)
+                        .cursor(rune::Cursor::Pointer)
+                        .hover(interaction::HOVER)
+                        .on_press(|s: &mut State, _tx: &mut rune::Tx| s.dismiss_whats_new())
+                        .child(crate::view::icons::icon_text(crate::view::icons::glyphs::CLOSE, 18.0, muted)),
+                ),
+        );
+    if changes.is_some() && highlights.is_empty() && !notes.notes.trim().is_empty() {
+        card = card.child(
+            el().pl(18.0).pr(18.0).pt(10.0).child(
+                text(notes.notes.clone())
+                    .w_full()
+                    .wrap()
+                    .font(rune::TextStyle::new(13.0, 400.0).lh(18.0))
+                    .color(muted),
             ),
-        )
+        );
+    }
+    card = card
+        .child(el().pt(12.0).w_full().child(el().h(1.0).w_full().fill(t.separator).a11y_hidden()))
+        .child(body)
+        .child(el().w_full().child(el().h(1.0).w_full().fill(t.separator).a11y_hidden()));
+    let mut footer = row().w_full().justify_end().items_center().gap(8.0).pl(12.0).pr(12.0).py(10.0);
+    if s.whatsnew_install {
+        footer = footer
+            .child(text_button("whats-new-close", "Close", t.text, |s, _tx| s.dismiss_whats_new()))
+            .child(filled_button(
+                "whats-new-install",
+                "Update and restart",
+                t,
+                dark,
+                |s, _tx| s.install_from_whats_new(),
+            ));
+    } else {
+        footer = footer.child(tonal_button("whats-new-close", "Nice", t, |s, _tx| s.dismiss_whats_new()));
+    }
+    card.child(footer)
 }
 
 /// The handoff card (Dart `HandoffCard`): icon + title/detail, then

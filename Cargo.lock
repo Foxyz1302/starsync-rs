@@ -3466,12 +3466,14 @@ dependencies = [
  "starsync-core",
  "starsync-server",
  "starsync-server-core",
+ "tar",
  "tempfile",
  "tokio",
  "tungstenite 0.30.0",
  "ureq",
  "url",
  "which",
+ "zip",
 ]
 
 [[package]]

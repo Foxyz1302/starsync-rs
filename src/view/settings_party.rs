@@ -937,12 +937,25 @@ fn about_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
     body = body.child(
         text(format!("Version {}", crate::sync::APP_VERSION)).font(TextStyle::new(14.0, 400.0)).color(t.text_secondary),
     );
-    body = body.child(muted_text("Check signed releases in Settings → Updates.", t));
     body = body.child(
-        row().w_full().child(action_button("about-whats-new", "What's new", false, t, dark, |s: &mut State, _tx: &mut Tx| {
-            s.whatsnew_open = true;
-        })),
+        text(s.updater.status_line())
+            .key("about-update-status")
+            .font(TextStyle::new(13.0, 400.0))
+            .color(t.text_secondary)
+            .wrap(),
     );
+    if let Some(notes) = s.whats_new_current() {
+        body = body.child(
+            row().w_full().child(action_button(
+                "about-whats-new",
+                &format!("What's new in {}", notes.version),
+                false,
+                t,
+                dark,
+                |s: &mut State, _tx: &mut Tx| s.open_whats_new_current(),
+            )),
+        );
+    }
     body = body.child(el().h(12.0).a11y_hidden());
     body = body.child(
         row().w_full().gap(8.0).items_center()
