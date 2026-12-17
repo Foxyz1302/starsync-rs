@@ -3414,6 +3414,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "fs2",
+ "httparse",
  "image",
  "leaf-pasteboard",
  "leaf-ui",

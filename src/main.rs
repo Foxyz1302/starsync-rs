@@ -482,6 +482,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 player_error_diag = Some(diag_line);
             }
         }
+        if let Some(bili) = s.page_request.bili.as_mut() {
+            changed |= bili.poll(session);
+            if bili.busy() || session.subtitles_pending() {
+                tx.wake_after(Duration::from_millis(100));
+            }
+        }
         s.paused = session.is_paused();
         if s.last_sample <= 0.0 || now - s.last_sample >= 0.25 {
             s.last_sample = now;
@@ -631,6 +637,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let opened = sink.take_opened();
             s.page_request = std::mem::take(&mut sink.page);
             drop(sink);
+            if session_slot.is_none() {
+                s.page_request.bili = None;
+            }
             if opened || session_slot.is_none() {
                 s.pending_track_pick = None;
             }

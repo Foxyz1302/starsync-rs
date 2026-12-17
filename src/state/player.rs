@@ -693,6 +693,11 @@ impl State {
     /// (session_coordinator.dart:2012-2026: the series key is the
     /// own-account item's series, when there is one).
     pub(crate) fn pick_track(&mut self, kind: mpv_session::TrackKind, id: Option<i64>) {
+        if kind == mpv_session::TrackKind::Sub {
+            if let Some(bili) = &mut self.page_request.bili {
+                bili.cancel();
+            }
+        }
         let ready = match &mut self.session {
             Some(session) => {
                 session.select_track(kind, id);

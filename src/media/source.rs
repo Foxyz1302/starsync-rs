@@ -167,8 +167,11 @@ impl HttpRangeSource {
     /// A text answer is not a media file. `None` when the probe
     /// cannot tell — the serving side then fails its start in
     /// plain words rather than guessing from dump metadata.
-    fn probe_len(&self) -> Option<u64> {
+    pub(super) fn probe_len(&self, require_ranges: bool) -> Option<u64> {
         let (status, headers) = self.open_head("bytes=0-0").ok()?;
+        if require_ranges && status != 206 {
+            return None;
+        }
         let header = |name: &str| {
             headers
                 .iter()
@@ -248,18 +251,24 @@ impl HttpRangeSource {
     }
 
     /// One range GET's body for [start]..=[end]: ranged bytes on a
-    /// 206, the whole resource on a 200 (any other status fails as
+    /// 206, the requested prefix on a 200 (any other status fails as
     /// Dart's `UpstreamHttpException`, relay.dart:139-143).
-    fn get_range(&self, start: u64, end: u64) -> Result<RangeBody, String> {
+    fn get_range(&self, start: u64, end: u64, want: usize) -> Result<RangeBody, String> {
         let range = format!("bytes={start}-{end}");
         let mut resp = self.request(&range)?;
         let status = resp.status().as_u16();
         if status != 200 && status != 206 {
             return Err(format!("upstream HTTP {status}"));
         }
+        // Never buffer a whole movie when an origin ignores Range.
+        if status == 200 && start != 0 {
+            return Err("upstream ignores Range".to_owned());
+        }
+        let limit = if status == 200 { want as u64 } else { end - start + 1 };
         let mut body = Vec::new();
         resp.body_mut()
             .as_reader()
+            .take(limit)
             .read_to_end(&mut body)
             .map_err(|e| format!("upstream ended early: {e}"))?;
         if status == 200 {
@@ -287,7 +296,7 @@ impl ByteSource for HttpRangeSource {
     fn len(&self) -> Option<u64> {
         let mut slot = self.size.lock().ok()?;
         if slot.is_none() {
-            *slot = Some(self.probe_len());
+            *slot = Some(self.probe_len(false));
         }
         (*slot).flatten()
     }
@@ -301,15 +310,12 @@ impl ByteSource for HttpRangeSource {
         let mut pos = start;
         while pos <= end_inclusive {
             let last = (pos + self.chunk_size - 1).min(end_inclusive);
-            match self.get_range(pos, last)? {
+            match self.get_range(pos, last, want)? {
                 RangeBody::Full(body) => {
                     // Dart (relay.dart:169-182): a 200 is the whole
                     // file from 0 — take what was asked in this one
                     // answer; at any later offset the upstream is
                     // ignoring Range and the pull fails.
-                    if pos > 0 {
-                        return Err("upstream ignores Range".to_owned());
-                    }
                     if body.len() < want {
                         return Err("upstream ended early".to_owned());
                     }
@@ -461,6 +467,38 @@ mod tests {
         head.lines()
             .find(|l| l.to_ascii_lowercase().starts_with(&format!("{name}:")))
             .map(|l| l.split_once(':').unwrap().1.trim())
+    }
+
+    #[test]
+    fn bili_split_streams_require_bounded_ranges_and_their_own_headers() {
+        let origin = stub(|head| {
+            let role = if head.starts_with("GET /video ") { "video" } else { "audio" };
+            let (range, body) = match header_value(head, "range") {
+                Some("bytes=0-0") => ("0-0", "0"),
+                Some("bytes=2-5") => ("2-5", "2345"),
+                _ => return b"HTTP/1.1 403 Forbidden\r\n\r\n".to_vec(),
+            };
+            if header_value(head, "x-stream") != Some(role) {
+                return b"HTTP/1.1 403 Forbidden\r\n\r\n".to_vec();
+            }
+            format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}/10\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+        });
+        let dump = serde_json::json!({"requested_formats":[
+            {"url":origin.url("/video"), "protocol":"http", "http_headers":{"X-Stream":"video"}},
+            {"url":origin.url("/audio"), "protocol":"http", "http_headers":{"X-Stream":"audio"}}
+        ]});
+        let mut media = starsync_core::ResolvedMedia::from_dump(&dump).unwrap();
+        let _playback = crate::media::bili::Playback::prepare(&dump, &mut media);
+        assert!(media.load.starts_with("edl://") && media.headers.is_empty());
+        let streams: Vec<_> = media.load.split(";!new_stream;").collect();
+        assert_eq!(streams.len(), 2);
+        for part in streams {
+            let url = part.rsplit('%').next().unwrap();
+            assert!(url.starts_with("http://127.0.0.1:"));
+            let mut resp = ureq::get(url).header("Range", "bytes=2-5").call().unwrap();
+            assert_eq!(resp.status(), 206);
+            assert_eq!(resp.body_mut().read_to_string().unwrap(), "2345");
+        }
     }
 
     #[test]
