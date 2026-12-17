@@ -4400,6 +4400,84 @@ mod tests {
     }
 
     #[test]
+    fn afk_minimised_while_playing_sends_out_minimised() {
+        // The AppSpec hooks (main.rs `on_visibility`/`on_focus`) land
+        // in `on_visibility_clock`, which stamps the watch; the poll
+        // tick turns minimised-while-playing into Out (`minimised`).
+        // This drives that adapter + tick in the app (not just the
+        // core watch): playing room, company present, own presence In.
+        use starsync_core::{ClientMsg, Presence, PresenceReason, AFK_MINIMISED_MS};
+        let rec = RecordingLink::default();
+        let mut rt = live_runtime(&rec, 0.0, 0.0);
+        fn refresh_online(rt: &mut Runtime<State>) {
+            let wall = sync::now_ms();
+            let welcome = starsync_core::ServerMsg::Welcome(starsync_core::WelcomeMessage {
+                token: "tok".to_owned(),
+                member_id: "m1".to_owned(),
+                instance: "boot".to_owned(),
+                resumed: true,
+                ..starsync_core::WelcomeMessage::default()
+            });
+            let pong = starsync_core::ServerMsg::Pong(starsync_core::PongMessage {
+                client_ms: wall,
+                server_ms: wall,
+            });
+            let mut sink = sync::coordinator::FakePlayer::default();
+            let side = rt.state.sync.as_mut().unwrap();
+            side.conn.on_event(&sync::link::LinkEvent::Frame(welcome.clone()), wall);
+            side.coord.on_server_msg(&welcome, wall, &mut sink);
+            side.conn.on_event(&sync::link::LinkEvent::Frame(pong.clone()), wall);
+            side.coord.on_server_msg(&pong, wall, &mut sink);
+            assert!(side.conn.state().online(), "re-welcomed online");
+        }
+        refresh_online(&mut rt);
+        rt.frame(0.5);
+        // The visibility hook's adapter: not visible = minimised.
+        rt.state.on_visibility_clock(false, 100.0);
+        assert_eq!(
+            rt.state.window_activity,
+            starsync_core::WindowActivity::Minimised,
+            "hook adapter stamps the window activity"
+        );
+        refresh_online(&mut rt);
+        // One guard-short tick: no step yet.
+        assert!(
+            !rt.state.tick_afk_at(100_000 + AFK_MINIMISED_MS - 1_000),
+            "minimised guard not reached"
+        );
+        // At the guard while the group plays: Out (`minimised`).
+        assert!(
+            rt.state.tick_afk_at(100_000 + AFK_MINIMISED_MS),
+            "minimised while playing steps out"
+        );
+        assert_eq!(
+            rt.state.sync.as_ref().unwrap().coord.own_presence(),
+            Presence::Out
+        );
+        rt.frame(0.0);
+        let sent = rec.sent();
+        assert!(
+            sent.iter().any(|m| matches!(
+                m, ClientMsg::Presence(p) if p.state == Presence::Out
+                    && p.reason == Some(PresenceReason::Minimised)
+            )),
+            "out/minimised presence sent: {sent:?}"
+        );
+        // Coming visible again does not by itself rejoin or resend
+        // (Space/Join does): the watch stays quiet while Out.
+        rt.state.on_visibility_clock(true, 800.0);
+        refresh_online(&mut rt);
+        assert!(!rt.state.tick_afk_at(800_000), "no step while out");
+        rt.frame(0.0);
+        let resent = rec
+            .sent()
+            .iter()
+            .filter(|m| matches!(m, ClientMsg::Presence(p) if p.state == Presence::Out))
+            .count();
+        assert_eq!(resent, 1, "exactly one out presence went out");
+    }
+
+    #[test]
     fn afk_idle_sends_afk_then_input_after_guard_sends_back() {
         use starsync_core::{ClientMsg, Member, Presence, StateBroadcast};
         let rec = RecordingLink::default();
