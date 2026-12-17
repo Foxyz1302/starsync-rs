@@ -836,21 +836,51 @@ pub(crate) fn image_backoff_active(failed: &HashMap<String, ImageFailure>, url: 
 // then the tracked ranges take over.
 
 pub(crate) const CARD_GAP: f32 = 12.0;
-/// Horizontal gutter of every Library body (left and right) and of
-/// the floating bar's side margin.
+/// Horizontal gutter of every Library body (left and right).
 pub(crate) const LIBRARY_PAD_X: f32 = 20.0;
 pub(crate) const LIBRARY_PAD_BOTTOM: f32 = 32.0;
-/// Floating library bar geometry: `[BAR_TOP_MARGIN]` above, the glass
-/// bar's height (two rows for Jellyfin, the source segment alone for
-/// Link/Files), `[BAR_CONTENT_GAP]` before the first content row at
-/// rest. The content scroll areas get the matching top inset so the
-/// first row is never hidden and scrolls beneath the glass.
+/// Floating glass bar geometry (see `view::library_bar`): a centred
+/// capsule capped at [LIBRARY_BAR_MAX_W] inside the pane gutters. A
+/// wide Jellyfin pane puts source/chips and server/search/refresh on
+/// one compact row; narrower panes (including chat-open) stack them
+/// into two compact rows. Link/Files show the source segment alone in
+/// a shrink-wrapped pill. Content scroll areas get the matching top
+/// inset so the first row is clear at rest and scrolls beneath glass.
 pub(crate) const BAR_TOP_MARGIN: f32 = 12.0;
-pub(crate) const BAR_HEIGHT_JELLYFIN: f32 = 104.0;
-pub(crate) const BAR_HEIGHT_SIMPLE: f32 = 60.0;
 pub(crate) const BAR_CONTENT_GAP: f32 = 12.0;
-pub(crate) const JELLYFIN_TOP_INSET: f32 = BAR_TOP_MARGIN + BAR_HEIGHT_JELLYFIN + BAR_CONTENT_GAP;
-pub(crate) const SIMPLE_TOP_INSET: f32 = BAR_TOP_MARGIN + BAR_HEIGHT_SIMPLE + BAR_CONTENT_GAP;
+pub(crate) const LIBRARY_BAR_MAX_W: f32 = 1100.0;
+pub(crate) const LIBRARY_BAR_SINGLE_ROW_MIN_PANE: f32 = 1160.0;
+pub(crate) const LIBRARY_BAR_RADIUS: f32 = 20.0;
+pub(crate) const LIBRARY_BAR_PAD_X: f32 = 10.0;
+pub(crate) const LIBRARY_BAR_PAD_Y: f32 = 8.0;
+pub(crate) const LIBRARY_BAR_ROW_GAP: f32 = 6.0;
+pub(crate) const LIBRARY_BAR_ROW_H: f32 = 40.0;
+pub(crate) const LIBRARY_BAR_SEARCH_H: f32 = 36.0;
+pub(crate) const LIBRARY_BAR_SINGLE_H: f32 = LIBRARY_BAR_PAD_Y * 2.0 + LIBRARY_BAR_ROW_H;
+pub(crate) const LIBRARY_BAR_STACKED_H: f32 =
+    LIBRARY_BAR_PAD_Y * 2.0 + LIBRARY_BAR_ROW_H + LIBRARY_BAR_ROW_GAP + LIBRARY_BAR_SEARCH_H;
+pub(crate) const LIBRARY_BAR_SIMPLE_H: f32 = LIBRARY_BAR_SINGLE_H;
+
+pub(crate) fn library_bar_single_row(pane_w: f32) -> bool {
+    pane_w >= LIBRARY_BAR_SINGLE_ROW_MIN_PANE
+}
+
+pub(crate) fn library_bar_width(pane_w: f32) -> f32 {
+    (pane_w - 2.0 * LIBRARY_PAD_X).max(1.0).min(LIBRARY_BAR_MAX_W)
+}
+
+pub(crate) fn library_bar_height(pane_w: f32) -> f32 {
+    if library_bar_single_row(pane_w) { LIBRARY_BAR_SINGLE_H } else { LIBRARY_BAR_STACKED_H }
+}
+
+pub(crate) fn jellyfin_top_inset(pane_w: f32) -> f32 {
+    BAR_TOP_MARGIN + library_bar_height(pane_w) + BAR_CONTENT_GAP
+}
+
+pub(crate) fn simple_top_inset() -> f32 {
+    BAR_TOP_MARGIN + LIBRARY_BAR_SIMPLE_H + BAR_CONTENT_GAP
+}
+
 /// Title row above a home section. Fixed height so the rendered rows
 /// and the virtualization math share one exact block height.
 pub(crate) const ROW_HEADLINE_H: f32 = 26.0;
@@ -3550,7 +3580,12 @@ impl State {
             // (+one card), like Dart's lazily built MediaRow children.
             let page = self.scroll_values("");
             let (view_y, view_h) = (page[1], page[3]);
-            let mut y = if self.library_status_banner_shown() { 0.0 } else { JELLYFIN_TOP_INSET };
+            let pane_w = if page[2] > 0.0 {
+                page[2] + 2.0 * LIBRARY_PAD_X
+            } else {
+                LIBRARY_BAR_SINGLE_ROW_MIN_PANE
+            };
+            let mut y = if self.library_status_banner_shown() { 0.0 } else { jellyfin_top_inset(pane_w) };
             let cont = self.continue_items();
             if !cont.is_empty() {
                 let total = row_block_total_h(true);

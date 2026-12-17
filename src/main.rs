@@ -1222,6 +1222,83 @@ fn scene_library_demo(s: &mut State) {
     s.library_fake = Some(std::sync::Arc::new(state::library::demo_fake_library()));
 }
 
+/// Snap seed: the library demo with bright synthetic posters behind
+/// the glass bar (contrast verification for the frosted bar). Tags
+/// every demo item with a demo primary image and preloads bright
+/// images under the demo account's URL keys (`http://demo.local:8096`,
+/// the fixture account in the snap's XDG_DATA_HOME). Without that
+/// account the scene still renders the placeholder library.
+fn scene_library_bright(s: &mut State) {
+    use starsync_core::{ImageRef, ImageType, JellyfinItem};
+    const DEMO_BASE: &str = "http://demo.local:8096";
+    fn tag(item: &mut JellyfinItem) {
+        item.image_tags.insert(ImageType::Primary.api_name().to_owned(), "demo".to_owned());
+        item.primary_image_aspect_ratio = Some(16.0 / 9.0);
+    }
+    let mut fake = state::library::demo_fake_library();
+    for it in &mut fake.home.resume { tag(it); }
+    for it in &mut fake.home.next_up { tag(it); }
+    for it in &mut fake.home.recently_played { tag(it); }
+    for (_, _, items) in &mut fake.home.latest { for it in items { tag(it); } }
+    for it in &mut fake.browse { tag(it); }
+    let mut refs: Vec<(String, ImageRef)> = Vec::new();
+    let items = fake.home.resume.iter()
+        .chain(fake.home.next_up.iter())
+        .chain(fake.home.recently_played.iter())
+        .chain(fake.home.latest.iter().flat_map(|(_, _, list)| list.iter()));
+    for it in items {
+        let Some(ref_) = it.image(ImageType::Primary) else { continue };
+        if !refs.iter().any(|(id, _)| id == &it.id) {
+            refs.push((it.id.clone(), ref_));
+        }
+    }
+    let cache = state::library::new_image_cache();
+    for (id, ref_) in &refs {
+        let image = cache.load_scaled(demo_bright_art_png(id), 260.0, 1.0);
+        for step in [160_i64, 240, 320, 480, 640, 960] {
+            let url = crate::jellyfin::client::JellyfinClient::image_url_for(
+                DEMO_BASE, ref_, Some(step), None, state::library::IMAGE_QUALITY,
+            );
+            s.insert_image(url, image.clone());
+        }
+    }
+    s.library_fake = Some(std::sync::Arc::new(fake));
+}
+
+/// A generated bright, saturated "poster" (colorful gradient + white
+/// highlights) so glass readability is judged over bright artwork.
+fn demo_bright_art_png(id: &str) -> Vec<u8> {
+    use image::ImageEncoder as _;
+    let seed = id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b)));
+    let hue0 = (seed % 360) as f32 / 360.0;
+    let img = image::RgbaImage::from_fn(240, 150, |x, y| {
+        let fx = x as f32 / 240.0;
+        let fy = y as f32 / 150.0;
+        let hue = (hue0 + fx * 0.55 + fy * 0.25) % 1.0;
+        let k = (hue * 6.0).floor();
+        let f = hue * 6.0 - k;
+        let (r, g, b) = match k as i32 {
+            0 => (1.0, f, 0.0),
+            1 => (1.0 - f, 1.0, 0.0),
+            2 => (0.0, 1.0, f),
+            3 => (0.0, 1.0 - f, 1.0),
+            4 => (f, 0.0, 1.0),
+            _ => (1.0, 0.0, 1.0 - f),
+        };
+        let wave = ((x as f32 * 0.11 + y as f32 * 0.06).sin() * 0.5 + 0.5) * 70.0;
+        let dx = fx - 0.5;
+        let dy = fy - 0.5;
+        let halo = if dx * dx + dy * dy < 0.055 { 150.0 } else { 0.0 };
+        let px = |v: f32| (v * 205.0 + wave + halo).clamp(0.0, 255.0) as u8;
+        image::Rgba([px(r), px(g), px(b), 255])
+    });
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(img.as_raw(), 240, 150, image::ExtendedColorType::Rgba8)
+        .expect("bright art encodes");
+    out
+}
+
 /// Owner screenshot reproduction: populated Jellyfin library (Home
 /// Videos/Movies/Shows) with chat open (340 pt dock) at 1280x720.
 fn scene_library_chat(s: &mut State) {
@@ -2468,6 +2545,7 @@ fn main() {
         scenes: &[
             ("join-popover", scene_join_popover),
             ("library-demo", scene_library_demo),
+            ("library-bright", scene_library_bright),
             ("library-chat", scene_library_chat),
             ("details-demo", scene_details_demo),
             ("details-action-error", scene_details_action_error),
@@ -4383,14 +4461,22 @@ mod tests {
 
     #[test]
     fn library_floating_bar_is_frosted_and_inset_clears_content() {
-        let mut rt = library_runtime(fake_library());
+        let mut fake = fake_library();
+        // A second Latest row gives the page scroll headroom to push cards
+        // beneath the (now shorter) single-row bar.
+        fake.home.latest.push((
+            "view2".to_owned(),
+            "More".to_owned(),
+            vec![jf_item("movie2", "Second Film", "Movie")],
+        ));
+        let mut rt = library_runtime(fake);
         let screen = key_rect(&rt, "library-screen");
         let bar = key_rect(&rt, "library-floating-bar");
         assert_eq!(screen, [0.0, 60.0, 1280.0, 660.0]);
-        assert!((bar[0] - 20.0).abs() <= 0.5, "bar side margin 20: {bar:?}");
+        assert!((bar[0] - 90.0).abs() <= 0.5, "bar capped at 1100 and centred at 1280: {bar:?}");
         assert!((bar[1] - 72.0).abs() <= 0.5, "bar top margin 12 below the strip: {bar:?}");
-        assert!((bar[2] - 1240.0).abs() <= 0.5, "bar spans the content gutters: {bar:?}");
-        assert!((bar[3] - 104.0).abs() <= 0.5, "two-row Jellyfin glass bar: {bar:?}");
+        assert!((bar[2] - 1100.0).abs() <= 0.5, "bar capped to the capsule width: {bar:?}");
+        assert!((bar[3] - 56.0).abs() <= 0.5, "single-row Jellyfin glass bar: {bar:?}");
         let info = rt
             .elements()
             .into_iter()
@@ -4398,17 +4484,25 @@ mod tests {
             .expect("bar element");
         assert_eq!(info.backdrop_blur, 16.0, "frosted glass sigma 16");
         let alpha = info.effective_fill.unwrap_or(info.fill).a;
-        assert!((alpha - 0.62).abs() < 1e-3, "glass fill alpha ~0.62: {alpha}");
-        assert!(info.radius >= 18.0, "rounded glass: radius {}", info.radius);
+        assert!((alpha - 0.80).abs() < 1e-3, "glass fill alpha ~0.80: {alpha}");
+        assert!((info.radius - 20.0).abs() < 0.5, "rounded glass: radius {}", info.radius);
         for key in [
             "library-header", "library-source", "library-header-chips",
             "library-browser-header", "library-server", "library-search", "library-refresh",
         ] {
             assert_inside(key_rect(&rt, key), bar, key);
         }
+        let search = key_rect(&rt, "library-search");
+        assert!(search[2] <= 300.0, "wide search is capped, not a giant empty bar: {search:?}");
+        assert!(search[2] >= 180.0, "wide search stays usable: {search:?}");
         // First content row starts clear below the bar at rest.
-        let first_card = key_rect(&rt, "jf-card-ep9");
+        let first_title = key_rect(&rt, "row-continue-title");
         let bar_bottom = bar[1] + bar[3];
+        assert!(
+            first_title[1] >= bar_bottom + 8.0,
+            "Continue title clear of the floating bar: title {first_title:?} bar bottom {bar_bottom}"
+        );
+        let first_card = key_rect(&rt, "jf-card-ep9");
         assert!(
             first_card[1] >= bar_bottom + 8.0,
             "first card clear of the floating bar: card {first_card:?} bar bottom {bar_bottom}"
@@ -4428,18 +4522,27 @@ mod tests {
             "scrolled content passes beneath the glass: card {scrolled_card:?} bar bottom {bar_bottom}"
         );
         assert!((key_rect(&rt, "library-floating-bar")[1] - bar[1]).abs() <= 0.5, "bar stays pinned");
-        // Link/Files use the single-row glass bar and their own matching inset.
+        // Link/Files use a compact shrink-wrapped pill centred over the pane.
         tap(&mut rt, "source-link");
         frames(&mut rt, 30);
         let link_bar = key_rect(&rt, "library-floating-bar");
-        assert!((link_bar[3] - 60.0).abs() <= 0.5, "single-row bar for Link: {link_bar:?}");
+        assert!((link_bar[3] - 56.0).abs() <= 0.5, "single-row pill for Link: {link_bar:?}");
+        assert!(
+            (200.0..=320.0).contains(&link_bar[2]),
+            "Link pill hugs its source segment: {link_bar:?}"
+        );
+        assert!(
+            ((link_bar[0] + link_bar[2] / 2.0) - 640.0).abs() <= 0.5,
+            "Link pill centred over the pane: {link_bar:?}"
+        );
+        assert_inside(key_rect(&rt, "library-source"), link_bar, "library-source");
         let link_info = rt
             .elements()
             .into_iter()
             .find(|e| e.key.as_deref() == Some("library-floating-bar"))
             .expect("link bar");
         assert_eq!(link_info.backdrop_blur, 16.0);
-        assert!((link_info.effective_fill.unwrap_or(link_info.fill).a - 0.62).abs() < 1e-3);
+        assert!((link_info.effective_fill.unwrap_or(link_info.fill).a - 0.80).abs() < 1e-3);
         let link_title = key_rect(&rt, "link-title");
         assert!(
             link_title[1] >= link_bar[1] + link_bar[3] + 8.0,
@@ -4448,8 +4551,106 @@ mod tests {
     }
 
     #[test]
+    fn library_floating_bar_ultrawide_caps_and_narrow_stacks() {
+        use state::library::{jellyfin_top_inset, LIBRARY_BAR_MAX_W};
+        // Ultrawide 2048: one compact centred capsule; search capped.
+        let mut state = State::default();
+        scene_library_demo(&mut state);
+        let mut rt = seeded_library_runtime(state, 2048.0, 720.0);
+        let bar = key_rect(&rt, "library-floating-bar");
+        assert!((bar[2] - LIBRARY_BAR_MAX_W).abs() <= 0.5, "ultrawide bar capped: {bar:?}");
+        assert!(
+            (bar[0] - (2048.0 - LIBRARY_BAR_MAX_W) / 2.0).abs() <= 0.5,
+            "ultrawide bar centred over the pane: {bar:?}"
+        );
+        assert!((bar[1] - 72.0).abs() <= 0.5 && (bar[3] - 56.0).abs() <= 0.5, "single-row bar: {bar:?}");
+        let search = key_rect(&rt, "library-search");
+        assert!(search[2] <= 300.0 && search[2] >= 180.0, "search capped on ultrawide: {search:?}");
+        for key in [
+            "library-header", "library-source", "source-jellyfin", "source-link", "source-files",
+            "library-header-chips", "library-view0", "library-view1", "library-view2",
+            "library-browser-header", "library-server", "library-search", "library-refresh",
+        ] {
+            assert_inside(key_rect(&rt, key), bar, key);
+        }
+        let header = key_rect(&rt, "library-header");
+        let browser = key_rect(&rt, "library-browser-header");
+        assert!(
+            browser[0] >= header[0] + header[2] - 0.5,
+            "wide layout puts source/chips and browser controls side by side: {header:?} {browser:?}"
+        );
+        let title = key_rect(&rt, "row-continue-title");
+        let card = key_rect(&rt, "jf-card-cont1");
+        assert!(
+            title[1] >= bar[1] + bar[3] + 8.0 && card[1] >= bar[1] + bar[3] + 8.0,
+            "ultrawide first row clear of bar: title {title:?} card {card:?} bar {bar:?}"
+        );
+        // 720: two compact stacked rows filling the pane gutters; inset matches.
+        let mut state = State::default();
+        scene_library_demo(&mut state);
+        let mut rt = seeded_library_runtime(state, 720.0, 720.0);
+        let bar = key_rect(&rt, "library-floating-bar");
+        assert_eq!(bar, [20.0, 72.0, 680.0, 98.0], "720 stacked bar");
+        let header = key_rect(&rt, "library-header");
+        let browser = key_rect(&rt, "library-browser-header");
+        assert!(
+            browser[1] >= header[1] + header[3] - 0.5,
+            "720 stacks header and browser rows: {header:?} {browser:?}"
+        );
+        for key in [
+            "library-source", "source-jellyfin", "source-link", "source-files",
+            "library-header-chips", "library-server", "library-search", "library-refresh",
+        ] {
+            assert_inside(key_rect(&rt, key), bar, key);
+        }
+        let search = key_rect(&rt, "library-search");
+        assert!(search[2] <= 420.0, "stacked search capped at 420: {search:?}");
+        let title = key_rect(&rt, "row-continue-title");
+        assert!(
+            title[1] >= bar[1] + bar[3] + 8.0,
+            "720 first row clears the stacked bar: title {title:?} bar {bar:?}"
+        );
+        let card = key_rect(&rt, "jf-card-cont1");
+        assert!(
+            (card[1] - (60.0 + jellyfin_top_inset(720.0) + 26.0 + 4.0)).abs() <= 0.6,
+            "720 rows follow the stacked inset: {card:?}"
+        );
+        // 560: below 620 the source labels hide, all controls stay inside the bar.
+        let mut state = State::default();
+        scene_library_demo(&mut state);
+        let mut rt = seeded_library_runtime(state, 560.0, 720.0);
+        let bar = key_rect(&rt, "library-floating-bar");
+        assert_eq!(bar, [20.0, 72.0, 520.0, 98.0], "560 stacked bar");
+        let source = key_rect(&rt, "library-source");
+        assert!(source[2] < 160.0, "icon-only source segment at 560: {source:?}");
+        for key in [
+            "source-jellyfin", "source-link", "source-files", "library-server",
+            "library-search", "library-refresh",
+        ] {
+            assert_inside(key_rect(&rt, key), bar, key);
+        }
+        let title = key_rect(&rt, "row-continue-title");
+        assert!(
+            title[1] >= bar[1] + bar[3] + 8.0,
+            "560 first row clears the stacked bar: title {title:?} bar {bar:?}"
+        );
+        // 360: ultra-narrow still keeps every control inside the bar.
+        let mut state = State::default();
+        scene_library_demo(&mut state);
+        let mut rt = seeded_library_runtime(state, 360.0, 720.0);
+        let bar = key_rect(&rt, "library-floating-bar");
+        assert_eq!(bar, [20.0, 72.0, 320.0, 98.0], "360 stacked bar");
+        for key in [
+            "source-jellyfin", "source-link", "source-files", "library-server",
+            "library-search", "library-refresh",
+        ] {
+            assert_inside(key_rect(&rt, key), bar, key);
+        }
+    }
+
+    #[test]
     fn library_rows_with_chat_use_body_width_and_never_overlap() {
-        use state::library::{row_block_stride_h, JELLYFIN_TOP_INSET, ROW_BLOCK_GAP, ROW_HEADLINE_H};
+        use state::library::{jellyfin_top_inset, row_block_stride_h, ROW_BLOCK_GAP, ROW_HEADLINE_H};
         let mut state = State::default();
         scene_library_chat(&mut state);
         let mut rt = seeded_library_runtime(state, 1280.0, 720.0);
@@ -4459,8 +4660,9 @@ mod tests {
         assert_eq!(screen, [0.0, 60.0, 940.0, 660.0], "Library body is window minus chat");
         let content_right = screen[0] + screen[2] - 20.0;
         let bar = key_rect(&rt, "library-floating-bar");
-        assert!((bar[0] - 20.0).abs() <= 0.5 && (bar[0] + bar[2] - content_right).abs() <= 0.5, "bar in pane: {bar:?}");
+        assert_eq!(bar, [20.0, 72.0, 900.0, 98.0], "stacked bar fills the 940 pt pane gutter");
         assert!(bar[0] + bar[2] <= chat[0] + 0.5, "bar never covers chat");
+        let bar_bottom = bar[1] + bar[3];
         // Horizontal rows use the pane content width (940 - 40 = 900).
         for key in [
             "row-continue-cards", "row-continue-cards-wrap",
@@ -4479,9 +4681,14 @@ mod tests {
             .expect("row scroll");
         assert!(row_clips.clips, "horizontal row viewport clips at the content edge");
         // Rendered blocks follow the exact virtualization geometry.
-        let start = 60.0 + JELLYFIN_TOP_INSET;
+        let start = 60.0 + jellyfin_top_inset(940.0);
         let continue_wrap = key_rect(&rt, "row-continue-cards-wrap");
         assert!((continue_wrap[1] - (start + ROW_HEADLINE_H + ROW_BLOCK_GAP)).abs() <= 0.6);
+        let continue_title = key_rect(&rt, "row-continue-title");
+        assert!(
+            continue_title[1] >= bar_bottom + 8.0,
+            "chat-open Continue title clear of the stacked bar: {continue_title:?} bar {bar:?}"
+        );
         let v0_head = key_rect(&rt, "row-latest-view0-head");
         assert!((v0_head[1] - (start + row_block_stride_h(true))).abs() <= 0.6, "thumb row stride: {v0_head:?}");
         let v0_wrap = key_rect(&rt, "row-latest-view0-cards-wrap");
@@ -4518,7 +4725,15 @@ mod tests {
         let rt = seeded_library_runtime(state, 1280.0, 720.0);
         let chat = key_rect(&rt, "chat-panel");
         let bar = key_rect(&rt, "library-floating-bar");
-        assert!((bar[0] + bar[2] - 920.0).abs() <= 0.5, "Link bar stops at the pane gutter: {bar:?}");
+        assert!((bar[3] - 56.0).abs() <= 0.5, "compact Link pill: {bar:?}");
+        assert!(
+            (200.0..=320.0).contains(&bar[2]),
+            "Link pill hugs its source segment instead of spanning the pane: {bar:?}"
+        );
+        assert!(
+            ((bar[0] + bar[2] / 2.0) - 470.0).abs() <= 0.5,
+            "Link pill centred over the 940 pt pane: {bar:?}"
+        );
         assert!(bar[0] + bar[2] <= chat[0] + 0.5);
         let inner = key_rect(&rt, "link-inner");
         assert!((inner[0] - 80.0).abs() <= 0.5 && (inner[2] - 780.0).abs() <= 0.5, "centered 780 column in 940 pane: {inner:?}");
@@ -4547,7 +4762,11 @@ mod tests {
         assert_eq!(main, [260.0, 60.0, 680.0, 660.0], "main fills pane minus sidebar");
         let sidebar = key_rect(&rt, "files-sidebar");
         let bar = key_rect(&rt, "library-floating-bar");
-        assert!((bar[3] - 60.0).abs() <= 0.5);
+        assert!((bar[3] - 56.0).abs() <= 0.5, "compact Files pill: {bar:?}");
+        assert!(
+            (200.0..=320.0).contains(&bar[2]) && ((bar[0] + bar[2] / 2.0) - 470.0).abs() <= 0.5,
+            "Files pill is a compact centred capsule in the pane: {bar:?}"
+        );
         let place_library = key_rect(&rt, "place-library");
         assert!(
             place_library[1] >= bar[1] + bar[3] + 8.0,

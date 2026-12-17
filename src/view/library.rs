@@ -19,7 +19,7 @@ use crate::view::{primary, theme};
 
 /// An `on_scroll_offset` writer into the State scroll cell for
 /// [key] (the callback cannot mutate State directly).
-fn scroll_writer(s: &State, key: &str) -> impl Fn(rune::ScrollPos) + 'static {
+pub(crate) fn scroll_writer(s: &State, key: &str) -> impl Fn(rune::ScrollPos) + 'static {
     let cell = s.scroll_cell(key);
     move |pos: rune::ScrollPos| {
         *cell.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -106,7 +106,6 @@ fn paged_horizontal_row(
             el().key(format!("{key}-{}", if left { "prev" } else { "next" }))
                 .role("button")
                 .label(if left { "Previous" } else { "Next" }.to_owned())
-                .help(if left { "Previous" } else { "Next" }.to_owned())
                 .focusable(true)
                 .absolute(if left { 0.0 } else { (viewport_w - 40.0).max(0.0) }, ((card_h - crate::state::library::CARD_TEXT_H - 40.0) / 2.0).max(0.0))
                 .size(40.0, 40.0)
@@ -140,240 +139,7 @@ fn headline(t: &tok::Theme, label: &str, key: &str) -> El {
         .color(t.text)
 }
 
-fn segment(
-    s: &State,
-    t: &tok::Theme,
-    dark: bool,
-    source: LibrarySource,
-    label: &str,
-    glyph: &str,
-    show_label: bool,
-) -> El {
-    let selected = s.library_source == source;
-    let key = match source {
-        LibrarySource::Jellyfin => "source-jellyfin",
-        LibrarySource::Link => "source-link",
-        LibrarySource::Files => "source-files",
-    };
-    let prim = primary(dark);
-    let mut inner = row()
-        .gap(if show_label { 6.0 } else { 0.0 })
-        .items_center()
-        .child(icon_text(glyph, 16.0, if selected { prim } else { t.text_secondary }));
-    if show_label {
-        inner = inner.child(
-            text(label.to_owned())
-                .font(TextStyle::new(13.0, if selected { 600.0 } else { 500.0 }))
-                .color(if selected { prim } else { t.text_secondary }),
-        );
-    }
-    let mut seg_el = el().key(key)
-        .role("button")
-        .label(label.to_owned())
-        .focusable(true)
-        .a11y_selected(selected)
-        .px(12.0)
-        .py(7.0)
-        .radius(9.0)
-        .fill(if selected { prim.alpha(0.22) } else { Color::TRANSPARENT });
-    if !show_label {
-        // Dart library_tab.dart:224 (tooltip only while the segment is icon-only).
-        seg_el = seg_el.help(label.to_owned());
-    }
-    seg_el
-        .cursor(rune::Cursor::Pointer)
-        .hover(ix::HOVER)
-        .on_press(move |s: &mut State| s.library_source = source)
-        .child(inner)
-}
-
-/// Floating frosted-glass library bar: the approved runebooru-style
-/// deviation from the solid Flutter header block. It is pinned over
-/// the Library body with 20 pt side margins and 12 pt top margin;
-/// content scroll areas carry the matching top inset so the first row
-/// sits clear at rest and scrolls beneath the glass.
-pub(crate) const LIBRARY_BAR_BLUR_SIGMA: f32 = 16.0;
-pub(crate) const LIBRARY_BAR_FILL_ALPHA: f32 = 0.62;
-const LIBRARY_BAR_RADIUS: f32 = 20.0;
-const LIBRARY_BAR_PAD_X: f32 = 12.0;
-const LIBRARY_BAR_PAD_Y: f32 = 10.0;
-const LIBRARY_BAR_ROW_GAP: f32 = 8.0;
-const LIBRARY_BAR_FROST_SATURATION: f32 = 0.75;
-const LIBRARY_BAR_FROST_BRIGHTNESS: f32 = 0.9;
-
-fn library_bar_frost() -> rune::BackdropBlur {
-    rune::BackdropBlur::new(LIBRARY_BAR_BLUR_SIGMA)
-        .saturate(LIBRARY_BAR_FROST_SATURATION)
-        .brightness(LIBRARY_BAR_FROST_BRIGHTNESS)
-}
-
-fn library_source_segment(
-    s: &State,
-    t: &tok::Theme,
-    dark: bool,
-    show_labels: bool,
-) -> El {
-    el().key("library-source")
-        .radius(12.0)
-        .fill(t.control_track)
-        .padding(3.0)
-        .child(
-            row().gap(2.0)
-                .child(segment(s, t, dark, LibrarySource::Jellyfin, "Jellyfin", glyphs::SERVER, show_labels))
-                .child(segment(s, t, dark, LibrarySource::Link, "Link", glyphs::LINK, show_labels))
-                .child(segment(s, t, dark, LibrarySource::Files, "Files", glyphs::FOLDER, show_labels)),
-        )
-}
-
-/// Row one of the glass bar: source segment + (Jellyfin) library chips.
-fn library_header_row(
-    s: &State,
-    t: &tok::Theme,
-    dark: bool,
-    show_labels: bool,
-) -> El {
-    let mut header = row()
-        .key("library-header")
-        .w_full()
-        .h(40.0)
-        .gap(12.0)
-        .items_center()
-        .child(library_source_segment(s, t, dark, show_labels));
-    if s.library_source == LibrarySource::Jellyfin {
-        header = header.child(el().grow(1.0).min_w(0.0).child(library_header_chips(s, t, dark)));
-    }
-    header
-}
-
-/// Jellyfin server selector + search + refresh row, inside the glass bar.
-fn library_browser_header_row(s: &State, t: &tok::Theme) -> El {
-    let (server_label, expired, has_account, offline) = jellyfin_server_info(s);
-    let dot = if expired {
-        Color { r: 0.95, g: 0.4, b: 0.4, a: 1.0 }
-    } else if offline {
-        Color { r: 0.95, g: 0.6, b: 0.2, a: 1.0 }
-    } else {
-        Color { r: 0.3, g: 0.85, b: 0.5, a: 1.0 }
-    };
-    row()
-        .key("library-browser-header")
-        .w_full()
-        .h(36.0)
-        .gap(10.0)
-        .items_center()
-        .child(
-            el().key("library-server")
-                .role("button")
-                .label(if server_label.is_empty() { "Jellyfin server".to_owned() } else { server_label.clone() })
-                .focusable(true)
-                .px(10.0)
-                .py(7.0)
-                .radius(8.0)
-                .fill(t.control_track)
-                .cursor(rune::Cursor::Pointer)
-                .hover(ix::HOVER)
-                .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
-                .on_press(|s: &mut State, _tx: &mut Tx| {
-                    let (x, y) = s.menu_anchor;
-                    s.open_context_menu(x, y, crate::state::menu::MenuKind::Servers);
-                })
-                .child(
-                    row().gap(7.0).items_center()
-                        .child(el().key("library-server-dot").size(8.0, 8.0).radius(4.0).fill(if has_account { dot } else { t.text_secondary }).a11y_hidden())
-                        .child(text(if server_label.is_empty() { "No server".to_owned() } else { server_label.clone() }).key("library-server-name").font(type_::LABEL).color(t.text))
-                        .child(icon_text(glyphs::CHEVRON_DOWN, 14.0, t.text_secondary)),
-                ),
-        )
-        .child(
-            el().grow(1.0).min_w(0.0).child(
-                row().w_full().gap(8.0).items_center()
-                    .child(icon_text(glyphs::SEARCH, 16.0, t.text_secondary))
-                    .child(
-                        text_input(&s.library_search, type_::BODY)
-                            .key("library-search")
-                            .w_full()
-                            .label("Search".to_owned())
-                            .placeholder("Search  ( / )".to_owned(), t.text_secondary)
-                            .color(t.text)
-                            .h(36.0)
-                            .py(9.0)
-                            .px(4.0)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .radius(8.0)
-                            .fill(t.control_track)
-                            .single_line()
-                            .on_edit(|s: &mut State| &mut s.library_search)
-                            .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_library_search()),
-                    )
-                    .child(if s.library_search.text.is_empty() {
-                        el().a11y_hidden()
-                    } else {
-                        el().key("search-clear")
-                            .role("button")
-                            .label("Clear (Esc)".to_owned())
-                            .help("Clear (Esc)".to_owned())
-                            .focusable(true)
-                            .size(28.0, 28.0)
-                            .radius(8.0)
-                            .cursor(rune::Cursor::Pointer)
-                            .hover(ix::HOVER)
-                            .center()
-                            .on_press(|s: &mut State| s.clear_library_search())
-                            .child(icon_text(glyphs::CLOSE, 15.0, t.text_secondary))
-                    }),
-            ),
-        )
-        .child(
-            el().key("library-refresh")
-                .role("button")
-                .label("Refresh".to_owned())
-                .help("Refresh".to_owned())
-                .focusable(true)
-                .px(9.0)
-                .py(7.0)
-                .radius(8.0)
-                .fill(t.control_track)
-                .cursor(rune::Cursor::Pointer)
-                .hover(ix::HOVER)
-                .on_press(|s: &mut State| s.refresh_library())
-                .child(icon_text(glyphs::REFRESH, 16.0, t.text)),
-        )
-}
-
-fn floating_library_bar(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
-    let jellyfin = s.library_source == LibrarySource::Jellyfin;
-    let show_labels = pane_w >= 620.0;
-    let height = if jellyfin {
-        lib_vis::BAR_HEIGHT_JELLYFIN
-    } else {
-        lib_vis::BAR_HEIGHT_SIMPLE
-    };
-    let mut bar = col()
-        .key("library-floating-bar")
-        .pin(
-            Some(lib_vis::LIBRARY_PAD_X),
-            Some(lib_vis::BAR_TOP_MARGIN),
-            Some(lib_vis::LIBRARY_PAD_X),
-            None,
-        )
-        .h(height)
-        .px(LIBRARY_BAR_PAD_X)
-        .py(LIBRARY_BAR_PAD_Y)
-        .gap(LIBRARY_BAR_ROW_GAP)
-        .radius(LIBRARY_BAR_RADIUS)
-        .backdrop_blur(library_bar_frost())
-        .fill(t.card.alpha(LIBRARY_BAR_FILL_ALPHA))
-        .border(1.0, t.card_border.alpha(0.65))
-        .shadow(2.0, 14.0, Color::BLACK.alpha(0.35))
-        .child(library_header_row(s, t, dark, show_labels));
-    if jellyfin {
-        bar = bar.child(library_browser_header_row(s, t));
-    }
-    bar
-}
-
-fn jellyfin_server_info(s: &State) -> (String, bool, bool, bool) {
+pub(crate) fn jellyfin_server_info(s: &State) -> (String, bool, bool, bool) {
     let account_id = s.library_account_id();
     let has_account = account_id.is_some() || s.library_fake.is_some();
     let (server_label, expired) = match (&s.jellyfin_accounts, &account_id) {
@@ -419,7 +185,7 @@ pub(crate) fn library_view(s: &State, dark: bool, body_w: f32) -> El {
         .h_full()
         .fill(t.bg)
         .child(body_el)
-        .child(floating_library_bar(s, &t, dark, pane_w));
+        .child(super::library_bar::floating_library_bar(s, &t, dark, pane_w));
     if s.library_source == LibrarySource::Files {
         root = root.child(super::identification::dialogs(s, &t, dark));
     }
@@ -445,7 +211,6 @@ fn way_card(
     el().key(key)
         .role("button")
         .label(title.to_owned())
-        .help(title.to_owned())
         .focusable(true)
         .w_full()
         .padding(12.0)
@@ -504,7 +269,6 @@ fn welcome_band(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inset: f
                     el().key("welcome-dismiss")
                         .role("button")
                         .label("Don't show again".to_owned())
-                        .help("Don't show again".to_owned())
                         .focusable(true)
                         .py(2.0)
                         .cursor(rune::Cursor::Pointer)
@@ -564,81 +328,6 @@ fn welcome_band(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inset: f
     )
 }
 
-/// The Library header's library chips (Dart `_LibraryChips`,
-/// library_tab.dart:389-440): the current server's video libraries as
-/// ChoiceChips in a horizontal scroll row; the open library is
-/// selected and a second click pops back to Home.
-fn library_header_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
-    use crate::state::library::BrowseRoute;
-    let prim = primary(dark);
-    let account = s.library_account_id();
-    if account.is_none() && s.library_fake.is_none() {
-        return el().key("library-header-chips-empty").h(40.0);
-    }
-    let views: Vec<JellyfinItem> = s
-        .home
-        .as_ref()
-        .map(|home| home.views.clone())
-        .unwrap_or_default();
-    let open_id: Option<String> = if s.browse_stack.len() > 1 {
-        match &s.browse_stack[1] {
-            BrowseRoute::Library(page) => Some(page.folder.id.clone()),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let mut chips = row()
-        .key("library-header-chips")
-        .w_full()
-        .min_w(0.0)
-        .h(40.0)
-        .gap(8.0)
-        .items_center()
-        .scroll_x()
-        .on_scroll_offset(scroll_writer(s, "header-chips"));
-    for view in views {
-        let glyph = match view.collection_type.as_deref() {
-            Some("movies") => glyphs::FILM,
-            Some("tvshows") => glyphs::TV,
-            Some("boxsets") => glyphs::LIBRARY,
-            Some("homevideos") => glyphs::VIDEO,
-            _ => glyphs::FOLDER,
-        };
-        let selected = open_id.as_deref() == Some(view.id.as_str());
-        let folder = view.clone();
-        chips = chips.child(
-            with_row_drag(el().key(format!("library-{}", view.id))
-                .role("button")
-                .label(view.name.clone())
-                .focusable(true)
-                .a11y_selected(selected)
-                .px(10.0)
-                .py(6.0)
-                .gap(6.0)
-                .items_center()
-                .radius(16.0)
-                .fill(if selected { prim.alpha(0.25) } else { t.control_track })
-                .cursor(rune::Cursor::Pointer)
-                .hover(ix::HOVER)
-                .on_press(move |s: &mut State| {
-                    if selected {
-                        s.browse_pop_to(0);
-                    } else {
-                        s.open_top_library(folder.clone(), None);
-                    }
-                })
-                .child(
-                    row().gap(6.0).items_center()
-                        .child(icon_text(glyph, 16.0, if selected { prim } else { t.text_secondary }))
-                        .child(text(view.name.clone()).font(type_::LABEL).color(if selected { prim } else { t.text })),
-                ),
-            "library-header-chips",
-        ));
-    }
-    chips
-}
-
 /// No server linked: what plays with nothing set up (Files, Link),
 /// then Jellyfin as an optional extra whose sign-in opens in place
 /// (Dart `NoJellyfinPanel`, welcome.dart:215-350).
@@ -696,7 +385,6 @@ fn no_jellyfin_panel(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_ins
                 el().key("jellyfin-link")
                     .role("button")
                     .label("Link a server".to_owned())
-                    .help("Link a server".to_owned())
                     .focusable(true)
                     .px(10.0)
                     .py(6.0)
@@ -742,7 +430,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
     // Content top inset matches the floating bar space so the first
     // row is clear at rest; when the status banner is visible it owns
     // the inset instead and the content starts right beneath it.
-    let mut content_top = lib_vis::JELLYFIN_TOP_INSET;
+    let mut content_top = lib_vis::jellyfin_top_inset(pane_w);
     if has_account && (expired || offline_error.is_some()) {
         let (glyph, text_line, action_label) = if expired {
             (
@@ -763,7 +451,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
             Color { r: 0.9, g: 0.5, b: 0.1, a: 0.35 }
         };
         body = body.child(
-            row().key("jf-status-banner").w_full().px(lib_vis::LIBRARY_PAD_X).pt(lib_vis::JELLYFIN_TOP_INSET).pb(8.0).child(
+            row().key("jf-status-banner").w_full().px(lib_vis::LIBRARY_PAD_X).pt(lib_vis::jellyfin_top_inset(pane_w)).pb(8.0).child(
                 row().w_full().px(12.0).py(6.0).radius(8.0).gap(8.0).items_center().fill(fill)
                     .child(icon_text(glyph, 18.0, t.text))
                     .child(text(text_line).key("jf-status-text").grow(1.0).min_w(0.0).wrap().font(type_::BODY).color(t.text))
@@ -771,7 +459,6 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                         el().key("jf-status-action")
                             .role("button")
                             .label(action_label.to_owned())
-                            .help(action_label.to_owned())
                             .focusable(true)
                             .px(12.0)
                             .py(6.0)
@@ -827,7 +514,6 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                         el().key("library-retry")
                             .role("button")
                             .label("Retry".to_owned())
-                            .help("Retry".to_owned())
                             .focusable(true)
                             .px(12.0)
                             .py(7.0)
@@ -968,7 +654,6 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                 el().key(format!("hide-rereleases-{view_id}"))
                     .role("button")
                     .label("Hide re-releases in Latest".to_owned())
-                    .help("Hide re-releases in Latest".to_owned())
                     .focusable(true)
                     .a11y_selected(hide)
                     .px(8.0)
@@ -1051,7 +736,6 @@ fn browse_crumbs(s: &State, t: &tok::Theme) -> El {
             el().key("library-back")
                 .role("button")
                 .label("Back (Esc)".to_owned())
-                .help("Back (Esc)".to_owned())
                 .focusable(true)
                 .px(7.0)
                 .py(5.0)
@@ -1093,13 +777,11 @@ fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                 .color(t.text_secondary),
         );
     }
-    let sort_tip = format!("Sort: {}", page.sort.label());
     toolbar = toolbar
         .child(
             el().key("library-sort")
                 .role("button")
-                .label(sort_tip.clone())
-                .help(sort_tip)
+                .label(format!("Sort: {}", page.sort.label()))
                 .focusable(true)
                 .px(10.0)
                 .py(6.0)
@@ -1125,7 +807,6 @@ fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
             el().key("library-direction")
                 .role("button")
                 .label(dir_label.to_owned())
-                .help(dir_label.to_owned())
                 .focusable(true)
                 .px(8.0)
                 .py(6.0)
@@ -1161,7 +842,6 @@ fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                     el().key("browse-retry")
                         .role("button")
                         .label("Retry".to_owned())
-                        .help("Retry".to_owned())
                         .focusable(true)
                         .px(10.0)
                         .py(5.0)
@@ -1246,7 +926,6 @@ fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                     el().key("browse-retry-tail")
                         .role("button")
                         .label("Retry".to_owned())
-                        .help("Retry".to_owned())
                         .focusable(true)
                         .px(10.0)
                         .py(5.0)
@@ -1326,7 +1005,6 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                     el().key("series-retry")
                         .role("button")
                         .label("Retry".to_owned())
-                        .help("Retry".to_owned())
                         .focusable(true)
                         .px(10.0)
                         .py(5.0)
@@ -1452,7 +1130,6 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
     let mut next_btn = el().key("series-next")
         .role("button")
         .label(next_label.clone())
-        .help(next_label.clone())
         .focusable(true)
         .px(14.0)
         .py(8.0)
@@ -1483,7 +1160,6 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
         el().key("series-add-queue")
             .role("button")
             .label("Add to queue".to_owned())
-            .help("Add to queue")
             .focusable(true)
             .px(9.0)
             .py(8.0)
@@ -1508,7 +1184,6 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
         el().key(if played { "series-mark-unwatched" } else { "series-mark-watched" })
             .role("button")
             .label(if played { "Mark show unwatched".to_owned() } else { "Mark show watched".to_owned() })
-            .help(if played { "Mark show unwatched" } else { "Mark show watched" })
             .focusable(true)
             .px(9.0)
             .py(8.0)
@@ -1528,7 +1203,6 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
         el().key("series-more")
             .role("button")
             .label("More".to_owned())
-            .help("More")
             .focusable(true)
             .px(9.0)
             .py(8.0)
@@ -1551,7 +1225,6 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
             el().key("series-remove-continue")
                 .role("button")
                 .label("Remove from Continue".to_owned())
-                .help("Remove from Continue")
                 .focusable(true)
                 .px(9.0)
                 .py(8.0)
@@ -1598,9 +1271,6 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
             .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
                 s.open_jellyfin_menu_at(p.x, p.y, &season_server, season_menu.clone());
             });
-        if let Some(n) = season.user_data.unplayed_item_count {
-            chip = chip.help(format!("{n} unwatched"));
-        }
         if season.user_data.played {
             chip = chip.child(icon_text(glyphs::CHECK, 14.0, if selected { prim } else { t.text_secondary }));
         }
@@ -1626,7 +1296,6 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
             el().key(if season_played { "season-mark-unwatched" } else { "season-mark-watched" })
                 .role("button")
                 .label(if season_played { "Mark season unwatched".to_owned() } else { "Mark season watched".to_owned() })
-                .help(if season_played { "Mark season unwatched" } else { "Mark season watched" })
                 .focusable(true)
                 .px(9.0)
                 .py(6.0)
@@ -1646,7 +1315,6 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
             el().key("season-more")
                 .role("button")
                 .label("More".to_owned())
-                .help("More")
                 .focusable(true)
                 .px(9.0)
                 .py(6.0)
@@ -1683,7 +1351,6 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                     el().key("series-episodes-retry")
                         .role("button")
                         .label("Retry".to_owned())
-                        .help("Retry".to_owned())
                         .focusable(true)
                         .px(10.0)
                         .py(5.0)
@@ -1884,7 +1551,6 @@ fn search_results(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inset:
                     el().key("search-retry")
                         .role("button")
                         .label("Retry".to_owned())
-                        .help("Retry".to_owned())
                         .focusable(true)
                         .px(12.0)
                         .py(6.0)
@@ -2046,7 +1712,6 @@ fn link_mode_card(s: &State, t: &tok::Theme, dark: bool, mode: starsync_core::Li
     el().key(key)
         .role("button")
         .label(mode.label().to_owned())
-        .help(mode.label().to_owned())
         .a11y_selected(selected)
         .focusable(true)
         .w_full()
@@ -2086,7 +1751,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
     // The centred 780 column (Dart: SingleChildScrollView padding
     // 24/32, ConstrainedBox maxWidth 780).
     let mut inner = col().key("link-inner").w_full().max_w(780.0).px(24.0)
-        .pt(lib_vis::SIMPLE_TOP_INSET).pb(lib_vis::LIBRARY_PAD_BOTTOM)
+        .pt(lib_vis::simple_top_inset()).pb(lib_vis::LIBRARY_PAD_BOTTOM)
         .child(
             row().w_full().justify_center().child(
                 el().key("link-hero-icon")
@@ -2133,7 +1798,6 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
     let paste_btn = el().key("link-paste")
         .role("button")
         .label("Paste".to_owned())
-        .help("Paste")
         .focusable(true)
         .size(56.0, 56.0)
         .radius(16.0)
@@ -2161,7 +1825,6 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
     let mut put_btn = el().key("link-open")
         .role("button")
         .label(put_label.to_owned())
-        .help(put_label.to_owned())
         .focusable(true)
         .disabled(!put_enabled)
         .h(56.0)
@@ -2192,8 +1855,6 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
         let mut q = el().key("link-add-queue")
             .role("button")
             .label("Add to queue".to_owned())
-            .help("Plays after what is on now (right-click a recent link for Play next)")
-            .help_delay(0.6)
             .focusable(true)
             .disabled(!q_enabled)
             .h(56.0)
@@ -2269,7 +1930,6 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                 el().key("link-retry")
                     .role("button")
                     .label("Retry".to_owned())
-                    .help("Retry")
                     .focusable(true)
                     .px(10.0)
                     .py(5.0)
@@ -2352,7 +2012,6 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                         el().key("link-preview-retry")
                             .role("button")
                             .label("Retry".to_owned())
-                            .help("Retry")
                             .focusable(true)
                             .px(10.0)
                             .py(5.0)
@@ -2402,7 +2061,6 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
             el().key("link-other-ways")
                 .role("button")
                 .label("Other ways".to_owned())
-                .help("Other ways")
                 .focusable(true)
                 .px(8.0)
                 .py(4.0)
@@ -2513,8 +2171,6 @@ fn recent_link_card(
     el().key(format!("link-recent-{index}"))
         .role("button")
         .label(link.title.clone())
-        .help(link.url.clone())
-        .help_delay(0.6)
         .focusable(true)
         .w(card_w)
         .radius(12.0)
@@ -2531,7 +2187,6 @@ fn recent_link_card(
                         el().key(format!("link-recent-remove-{index}"))
                             .role("button")
                             .label("Remove".to_owned())
-                            .help("Remove")
                             .focusable(true)
                             .absolute(card_w - 30.0, 6.0)
                             .size(24.0, 24.0)
@@ -2861,7 +2516,7 @@ fn files_sidebar(s: &State, t: &tok::Theme, dark: bool) -> El {
         .w(SIDEBAR_WIDTH)
         .h_full()
         .px(lib_vis::LIBRARY_PAD_X)
-        .pt(lib_vis::SIMPLE_TOP_INSET)
+        .pt(lib_vis::simple_top_inset())
         .pb(lib_vis::LIBRARY_PAD_BOTTOM)
         .gap(2.0)
         .child(place_row(
@@ -2890,7 +2545,6 @@ fn files_sidebar(s: &State, t: &tok::Theme, dark: bool) -> El {
         let remove_btn = el().key(format!("folder-remove-{index}"))
             .role("button")
             .label("Remove folder".to_owned())
-            .help("Remove folder")
             .focusable(true)
             .px(6.0)
             .py(4.0)
@@ -2917,7 +2571,6 @@ fn files_sidebar(s: &State, t: &tok::Theme, dark: bool) -> El {
             el().key("files-add-folder")
                 .role("button")
                 .label("Add folder".to_owned())
-                .help("Add folder")
                 .focusable(true)
                 .px(10.0)
                 .py(7.0)
@@ -2937,7 +2590,6 @@ fn files_sidebar(s: &State, t: &tok::Theme, dark: bool) -> El {
             el().key("files-browse")
                 .role("button")
                 .label("Browse…".to_owned())
-                .help("Browse…")
                 .focusable(true)
                 .w_full()
                 .px(12.0)
@@ -3008,7 +2660,6 @@ fn files_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
                     el().key(format!("folder-chip-remove-{index}"))
                         .role("button")
                         .label("Remove folder".to_owned())
-                        .help("Remove folder")
                         .focusable(true)
                         .px(4.0)
                         .py(4.0)
@@ -3025,7 +2676,6 @@ fn files_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
             el().key("files-add-folder-chip")
                 .role("button")
                 .label("Folder".to_owned())
-                .help("Folder")
                 .focusable(true)
                 .px(10.0)
                 .py(5.0)
@@ -3042,7 +2692,6 @@ fn files_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
             el().key("files-browse-chip")
                 .role("button")
                 .label("Browse…".to_owned())
-                .help("Browse…")
                 .focusable(true)
                 .px(10.0)
                 .py(5.0)
@@ -3090,7 +2739,6 @@ fn add_folder_button(_t: &tok::Theme, dark: bool) -> El {
     el().key("files-empty-add")
         .role("button")
         .label("Add folder".to_owned())
-        .help("Add folder")
         .focusable(true)
         .px(14.0)
         .py(8.0)
@@ -3143,7 +2791,6 @@ fn files_notices(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .child(el().key("files-error-close")
                         .role("button")
                         .label("Dismiss".to_owned())
-                        .help("Dismiss")
                         .focusable(true)
                         .px(6.0)
                         .py(4.0)
@@ -3194,7 +2841,7 @@ fn files_main(s: &State, t: &tok::Theme, dark: bool, narrow: bool, inner_w: f32)
         .min_w(0.0)
         .grow(1.0)
         .px(lib_vis::LIBRARY_PAD_X)
-        .pt(lib_vis::SIMPLE_TOP_INSET)
+        .pt(lib_vis::simple_top_inset())
         .pb(lib_vis::LIBRARY_PAD_BOTTOM);
     if narrow {
         body = body.w_full();
@@ -3321,7 +2968,6 @@ fn files_library_content(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibra
             el().key("files-toggle-hidden")
                 .role("button")
                 .label(if s.files_show_hidden { "Hide them".to_owned() } else { "Show some".to_owned() })
-                .help(if s.files_show_hidden { "Hide them" } else { "Show some" })
                 .focusable(true)
                 .px(8.0)
                 .py(4.0)
@@ -3334,7 +2980,6 @@ fn files_library_content(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibra
     let mut rescan = el().key("files-rescan")
         .role("button")
         .label(if scanning { "Scanning…".to_owned() } else { "Rescan".to_owned() })
-        .help(if scanning { "Scanning…" } else { "Rescan" })
         .focusable(true)
         .px(10.0)
         .py(6.0)
@@ -3565,10 +3210,6 @@ fn show_card(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, show: &L
             );
     }
     let show_key = show.key.clone();
-    let show_title_tip = s
-        .identification
-        .show_match(show)
-        .map_or_else(|| show.title.clone(), |m| m.entry.title.clone());
     let show_key_menu = show.key.clone();
     let next_menu = next.as_ref().map(|n| {
         let path = n.episode.path().to_owned();
@@ -3583,7 +3224,6 @@ fn show_card(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, show: &L
         .key(format!("showcard:{}", show.key))
         .role("button")
         .label(show.title.clone())
-        .help(show_title_tip)
         .focusable(true)
         .a11y_selected(playing)
         .w(card_w)
@@ -3655,7 +3295,6 @@ fn movie_card(s: &State, t: &tok::Theme, dark: bool, movie: &LocalEpisode, card_
         .key(format!("moviecard:{}", movie.path()))
         .role("button")
         .label(title.clone())
-        .help(title.clone())
         .focusable(true)
         .a11y_selected(playing)
         .w(card_w)
@@ -3754,7 +3393,6 @@ fn video_card(s: &State, t: &tok::Theme, dark: bool, video: &LocalEpisode, card_
         .key(format!("videocard:{}", video.path()))
         .role("button")
         .label(clean_title(&video.parsed))
-        .help(clean_title(&video.parsed))
         .focusable(true)
         .a11y_selected(playing)
         .w(card_w)
@@ -3805,7 +3443,6 @@ fn files_show_page(
         el().key("show-back")
             .role("button")
             .label(back_label.clone())
-            .help(back_label.clone())
             .focusable(true)
             .px(10.0)
             .py(6.0)
@@ -3941,7 +3578,6 @@ fn files_show_page(
     let mut play_btn = el().key("show-next")
         .role("button")
         .label(next_label.clone())
-        .help(next_label.clone())
         .focusable(true)
         .px(14.0)
         .py(8.0)
@@ -3965,7 +3601,6 @@ fn files_show_page(
     let wrong_btn = el().key("show-wrong-show")
         .role("button")
         .label("Wrong show?".to_owned())
-        .help("Wrong show?")
         .focusable(true)
         .px(14.0)
         .py(8.0)
@@ -3980,7 +3615,6 @@ fn files_show_page(
     let numbers_btn = el().key("show-episode-numbers")
         .role("button")
         .label("Episode numbers…".to_owned())
-        .help("Episode numbers…")
         .focusable(true)
         .px(14.0)
         .py(8.0)
@@ -4223,7 +3857,6 @@ fn file_row(
         .key(format!("filerow:{path}"))
         .role("button")
         .label(title.to_owned())
-        .help(title.to_owned())
         .focusable(true)
         .a11y_selected(playing)
         .w_full()
@@ -4275,7 +3908,6 @@ fn file_row(
             el().key(rk)
                 .role("button")
                 .label("Remove from recent".to_owned())
-                .help("Remove from recent")
                 .focusable(true)
                 .px(6.0)
                 .py(4.0)
