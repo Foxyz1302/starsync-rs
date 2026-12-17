@@ -103,6 +103,30 @@ scroll/overflow sweep of every tab body and panel.
   Audit Dart cursor handling in source vs pin cursor APIs;
   implement differences in the fix slice.
 
+## Addendum #4 (owner windowed run, post-9b)
+
+- **Join autoplays while group is paused**: on join/open, video
+  starts playing despite held/paused state. Suspect race: mpv
+  autoplays on load, paused transport applies after (or first-state
+  diff vs `None` skips transport). Fix: open paused always in sync
+  contexts, apply transport after seek lands (Dart pipeline order);
+  test with fake sink + real silent mpv (position must not advance
+  while held).
+- **Missing hover effects + tooltips**: Material hover state layers
+  and tooltips (icon buttons everywhere) absent. Implement per
+  Dart/Material defaults (hover bg transitions, tooltip texts +
+  delays from Dart sources).
+- **FPS feel persists** (slightly better after 9b pacing fix, not
+  smooth): runebooru on older pin is perfectly smooth — could be
+  pin regression or debug-build overhead. Next slice measures:
+  debug vs release frame times (packaged release binary), scroll/
+  transition cadence in Runtime probes, then fixes pacing if real.
+- **Cursor leaving video doesn't instantly hide UI**: moving onto
+  the top bar/other chrome should hide player controls immediately
+  (Dart hover-region exit), ours only times out 3s after last move
+  anywhere. Stamp hide clock only from moves inside the video
+  area; leaving the area hides per Dart `frame.dart` rules.
+
 ## Addendum (owner windowed run #3, same evening)
 
 After the handshake fix the owner joined the real server (3 members)
