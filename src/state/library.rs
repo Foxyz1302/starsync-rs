@@ -3887,4 +3887,326 @@ mod image_pipeline_tests {
         assert_eq!(transient[&gone].attempts, 1);
         assert!(!image_backoff_active(&transient, &gone, t0 + IMAGE_RETRY_MS));
     }
+
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct ImageStub {
+        addr: std::net::SocketAddr,
+        image_hits: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ImageStub {
+        fn start(image_status: u16) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let image_hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let hits = Arc::clone(&image_hits);
+            let stop_thread = Arc::clone(&stop);
+            // Tiny valid JPEG so decode works if the engine reaches it.
+            let rgb = image::RgbImage::from_pixel(8, 8, image::Rgb([200, 10, 10]));
+            let mut jpeg: Vec<u8> = Vec::new();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                std::io::Cursor::new(&mut jpeg),
+                85,
+            );
+            encoder
+                .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+                .unwrap();
+            let join = std::thread::spawn(move || {
+                while !stop_thread.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            let _ = reader.read_line(&mut line);
+                            loop {
+                                let mut h = String::new();
+                                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                                    break;
+                                }
+                            }
+                            let target = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                            let path = target.split('?').next().unwrap_or("");
+                            let (status, content_type, body): (u16, &str, Vec<u8>) =
+                                if path.contains("/Images/") {
+                                    hits.fetch_add(1, Ordering::SeqCst);
+                                    if image_status == 200 {
+                                        (200, "image/jpeg", jpeg.clone())
+                                    } else {
+                                        (image_status, "text/plain", b"nope".to_vec())
+                                    }
+                                } else if path.ends_with("/Items/m1") {
+                                    (200, "application/json", b"{\"Id\":\"m1\",\"Name\":\"m1\",\"Type\":\"Movie\"}".to_vec())
+                                } else {
+                                    (200, "application/json", b"{\"Items\":[],\"TotalRecordCount\":0,\"StartIndex\":0}".to_vec())
+                                };
+                            let reason = if status == 200 { "OK" } else { "Error" };
+                            let head = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&body);
+                            let _ = stream.flush();
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                image_hits,
+                stop,
+                join: Some(join),
+            }
+        }
+
+        fn stop(mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn test_item(id: &str, tag: &str) -> JellyfinItem {
+        let mut item = JellyfinItem::default();
+        item.id = id.to_owned();
+        item.name = id.to_owned();
+        item.item_type = "Movie".to_owned();
+        item.image_tags.insert("Primary".to_owned(), tag.to_owned());
+        item
+    }
+
+    fn test_home(items: Vec<JellyfinItem>) -> HomeData {
+        HomeData {
+            views: vec![],
+            resume: vec![],
+            next_up: vec![],
+            recently_played: vec![],
+            latest: vec![("lib1".to_owned(), "Movies".to_owned(), items)],
+        }
+    }
+
+    fn test_state(base_url: &str, home: HomeData) -> (State, crate::jellyfin::JellyfinService) {
+        let mut s = State::default();
+        let mut store = crate::jellyfin::AccountsStore::ephemeral();
+        store.upsert(crate::jellyfin::JellyfinAccount {
+            server_id: "srv1".to_owned(),
+            server_name: "S".to_owned(),
+            server_version: String::new(),
+            urls: vec![base_url.to_owned()],
+            user_id: "u".to_owned(),
+            user_name: "me".to_owned(),
+            user_image_tag: None,
+            token: "T".to_owned(),
+            expired: false,
+        });
+        s.jellyfin_accounts = Some(Arc::new(std::sync::Mutex::new(store)));
+        let service = crate::jellyfin::JellyfinService::new(Arc::new(|| {}));
+        s.jellyfin_service = Some(service.clone());
+        s.home = Some(home);
+        s.home_server = Some("srv1".to_owned());
+        s.render_scale = 1.0;
+        (s, service)
+    }
+
+    fn pump_images(s: &mut State, service: &crate::jellyfin::JellyfinService) {
+        for (generation, result) in service.poll_images() {
+            s.apply_image_result(generation, result, 1.0);
+        }
+    }
+
+    fn wait_image_landed(s: &mut State, service: &crate::jellyfin::JellyfinService, url: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            pump_images(s, service);
+            if s.images.contains_key(url) && s.image_inflight.is_empty() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "image landed: {url}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn wait_failure_recorded(s: &mut State, service: &crate::jellyfin::JellyfinService, url: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            pump_images(s, service);
+            if s.image_failed_at.contains_key(url) && s.image_inflight.is_empty() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "failure recorded: {url}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn landed_images_survive_navigation_tabs_refresh_and_decode_eviction() {
+        let stub = ImageStub::start(200);
+        let item = test_item("m1", "tag1");
+        let home = test_home(vec![item.clone()]);
+        let base = format!("http://{}", stub.addr);
+        let (mut s, service) = test_state(&base, home.clone());
+        let poster_url = s.card_image_url("srv1", &item, false).unwrap();
+        assert!(poster_url.contains("maxWidth=160"), "{poster_url}");
+        assert!(s.request_posters());
+        wait_image_landed(&mut s, &service, &poster_url);
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 1, "poster fetched once");
+        assert!(s.image_bytes.contains_key(&poster_url));
+
+        // Open details for the same item: one banner URL (new width
+        // step) is requested once; closing/reopening it refetches nothing.
+        s.details = Some(DetailsState {
+            server_id: "srv1".to_owned(),
+            item: item.clone(),
+            series: None,
+            seasons: vec![],
+            episodes: vec![],
+            next: None,
+            target_id: None,
+            season_id: None,
+            loading: false,
+            error: None,
+            last_tap: None,
+        });
+        let banner_url = s.details_banner_url().unwrap();
+        assert!(banner_url.contains("maxWidth=480"), "{banner_url}");
+        assert!(s.request_posters());
+        wait_image_landed(&mut s, &service, &banner_url);
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 2, "banner fetched once");
+
+        s.details = None;
+        assert!(!s.request_posters(), "home poster cached");
+        s.details = Some(DetailsState {
+            server_id: "srv1".to_owned(),
+            item: item.clone(),
+            series: None,
+            seasons: vec![],
+            episodes: vec![],
+            next: None,
+            target_id: None,
+            season_id: None,
+            loading: false,
+            error: None,
+            last_tap: None,
+        });
+        assert!(!s.request_posters(), "reopened details banner cached");
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 2);
+
+        // Tab switches and library-source switches keep the cache.
+        s.select_tab(crate::state::ShellTab::Schedule);
+        assert!(!s.request_posters());
+        s.select_tab(crate::state::ShellTab::Library);
+        s.library_source = LibrarySource::Files;
+        assert!(!s.request_posters());
+        s.library_source = LibrarySource::Link;
+        assert!(!s.request_posters());
+        s.library_source = LibrarySource::Jellyfin;
+        assert!(!s.request_posters());
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 2, "tab/source switches refetched nothing");
+
+        // Refresh drops the browse memo/reloads details but keeps
+        // landed images: neither poster nor banner is fetched again.
+        s.refresh_library();
+        s.home = Some(home);
+        s.home_server = Some("srv1".to_owned());
+        let _ = s.request_posters();
+        assert_eq!(
+            stub.image_hits.load(Ordering::SeqCst),
+            2,
+            "refresh did not refetch successful images"
+        );
+
+        // Simulate the decoded cache evicting the poster while raw
+        // bytes remain: request_posters re-decodes locally, no HTTP.
+        s.images.remove(&poster_url);
+        assert!(s.request_posters(), "evicted decode rebuilt from cached bytes");
+        assert!(s.images.contains_key(&poster_url));
+        std::thread::sleep(Duration::from_millis(20));
+        pump_images(&mut s, &service);
+        assert_eq!(
+            stub.image_hits.load(Ordering::SeqCst),
+            2,
+            "decode eviction did not refetch over HTTP"
+        );
+
+        drop(s);
+        drop(service);
+        stub.stop();
+    }
+
+    #[test]
+    fn failed_image_is_not_retried_every_poll_or_forever() {
+        let stub = ImageStub::start(404);
+        let item = test_item("missing", "tag1");
+        let home = test_home(vec![item]);
+        let base = format!("http://{}", stub.addr);
+        let (mut s, service) = test_state(&base, home);
+        let url = s.card_image_url("srv1", &test_item("missing", "tag1"), false).unwrap();
+        assert!(s.request_posters());
+        wait_failure_recorded(&mut s, &service, &url);
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 1, "one attempt");
+        // A permanent 404 is not re-enqueued on repeated polls.
+        for _ in 0..20 {
+            assert!(!s.request_posters(), "permanent failure stays suppressed");
+            pump_images(&mut s, &service);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 1, "no repeated wave");
+        assert!(s.image_inflight.is_empty());
+        // Explicit refresh clears the negative cache: one more bounded
+        // try, then suppressed again.
+        let item = test_item("missing", "tag1");
+        let home = test_home(vec![item]);
+        s.refresh_library();
+        s.home = Some(home);
+        s.home_server = Some("srv1".to_owned());
+        assert!(s.request_posters(), "refresh retried the failed URL once");
+        wait_failure_recorded(&mut s, &service, &url);
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 2);
+        for _ in 0..5 {
+            assert!(!s.request_posters());
+        }
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 2);
+        drop(s);
+        drop(service);
+        stub.stop();
+    }
+
+    #[test]
+    fn transient_image_failure_respects_backoff_between_attempts() {
+        let stub = ImageStub::start(503);
+        let item = test_item("flaky", "tag1");
+        let home = test_home(vec![item.clone()]);
+        let base = format!("http://{}", stub.addr);
+        let (mut s, service) = test_state(&base, home);
+        let url = s.card_image_url("srv1", &item, false).unwrap();
+        assert!(s.request_posters());
+        wait_failure_recorded(&mut s, &service, &url);
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 1);
+        // Inside the 10 s backoff repeated polls enqueue nothing.
+        for _ in 0..10 {
+            assert!(!s.request_posters());
+            pump_images(&mut s, &service);
+        }
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 1, "no retry hot-loop during backoff");
+        let failure = s.image_failed_at.get(&url).copied().expect("failure recorded");
+        assert_eq!(failure.attempts, 1);
+        assert!(failure.retry_at_ms > crate::sync::now_ms());
+        drop(s);
+        drop(service);
+        stub.stop();
+    }
 }

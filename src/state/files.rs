@@ -829,24 +829,82 @@ mod tests {
     struct OneFrameGrabber;
     impl ThumbGrabber for OneFrameGrabber {
         fn grab(&mut self, _path: &str) -> Option<GrabbedPoster> {
-            let rgb = image::RgbImage::from_pixel(32, 24, image::Rgb([10, 200, 10]));
-            let mut out: Vec<u8> = Vec::new();
-            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
-                std::io::Cursor::new(&mut out),
-                85,
-            );
-            encoder
-                .encode(
-                    rgb.as_raw(),
-                    rgb.width(),
-                    rgb.height(),
-                    image::ExtendedColorType::Rgb8,
-                )
-                .ok()?;
-            Some(GrabbedPoster {
-                jpeg: out,
-                duration_ms: 90_000,
-            })
+            jpeg_frame(10, 200, 10)
+        }
+    }
+
+    struct CountingGrabber {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        frame: bool,
+    }
+    impl ThumbGrabber for CountingGrabber {
+        fn grab(&mut self, _path: &str) -> Option<GrabbedPoster> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.frame.then(|| jpeg_frame(10, 200, 10)).flatten()
+        }
+    }
+
+    fn jpeg_frame(r: u8, g: u8, b: u8) -> Option<GrabbedPoster> {
+        let rgb = image::RgbImage::from_pixel(32, 24, image::Rgb([r, g, b]));
+        let mut out: Vec<u8> = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+            std::io::Cursor::new(&mut out),
+            85,
+        );
+        encoder
+            .encode(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .ok()?;
+        Some(GrabbedPoster {
+            jpeg: out,
+            duration_ms: 90_000,
+        })
+    }
+
+    fn temp_thumb_cache(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "starsync-state-thumbs-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn files_state(
+        dir: std::path::PathBuf,
+        scan: FolderScan,
+        grabber: Box<dyn ThumbGrabber>,
+    ) -> State {
+        let mut s = State::default();
+        s.library_source = LibrarySource::Files;
+        s.settings.folders = vec!["/lib".to_owned()];
+        let mut fake = HashMap::new();
+        fake.insert("/lib".to_owned(), scan);
+        s.files_scan_fake = Some(Arc::new(Mutex::new(fake)));
+        let waker: rune::Waker = Arc::new(|| {});
+        s.thumb_service = Some(crate::files::ThumbService::new(
+            dir,
+            grabber,
+            waker,
+        ));
+        s
+    }
+
+    fn scan_of(paths: &[&str]) -> FolderScan {
+        FolderScan {
+            videos: paths
+                .iter()
+                .map(|p| starsync_core::library::LocalFile::new(*p, 10, 7))
+                .collect(),
+            ..FolderScan::default()
         }
     }
 
@@ -907,6 +965,231 @@ mod tests {
         );
         // Dekeyed by path; the library rebuilt from the fake scan.
         assert!(s.files_library().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_thumb_is_remembered_without_rerequesting_forever() {
+        let dir = temp_thumb_cache("failed");
+        let path = "/lib/Broken - 01.mkv";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut s = files_state(
+            dir.clone(),
+            scan_of(&[path]),
+            Box::new(CountingGrabber {
+                calls: Arc::clone(&calls),
+                frame: false,
+            }),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !s.thumbs.get(path).is_some_and(|t| t.failed) {
+            s.poll_files(1.0);
+            assert!(std::time::Instant::now() < deadline, "remembered failure landed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let svc = s.thumb_service.as_ref().unwrap();
+        assert_eq!(svc.request_count(), 1, "one job for the file");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "one grab");
+        assert!(s.thumb_for(path).is_none(), "failed thumb has no entry for UI");
+        assert_eq!(s.thumb_duration_ms(path), None);
+        // Further polls must not re-enqueue the remembered failure.
+        for _ in 0..20 {
+            s.poll_files(1.0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(
+            s.thumb_service.as_ref().unwrap().request_count(),
+            1,
+            "no repeated requests for a remembered failure"
+        );
+        assert!(s.thumbs_inflight.is_empty());
+        // Reopening with a fresh state/service reads the remembered
+        // failure from disk once and does not grab again either.
+        let calls2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut reopened = files_state(
+            dir.clone(),
+            scan_of(&[path]),
+            Box::new(CountingGrabber {
+                calls: Arc::clone(&calls2),
+                frame: false,
+            }),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !reopened.thumbs.get(path).is_some_and(|t| t.failed) {
+            reopened.poll_files(1.0);
+            assert!(std::time::Instant::now() < deadline, "reopen failure landed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(reopened.thumb_service.as_ref().unwrap().request_count(), 1);
+        assert_eq!(calls2.load(std::sync::atomic::Ordering::SeqCst), 0, "disk failure remembered, no re-grab");
+        for _ in 0..5 {
+            reopened.poll_files(1.0);
+        }
+        assert_eq!(reopened.thumb_service.as_ref().unwrap().request_count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_thumb_persists_reopen_and_rescan_without_regenerating() {
+        let dir = temp_thumb_cache("reopen");
+        let path = "/lib/Show - 01.mkv";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut s = files_state(
+            dir.clone(),
+            scan_of(&[path]),
+            Box::new(CountingGrabber {
+                calls: Arc::clone(&calls),
+                frame: true,
+            }),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while s.thumb_image(path).is_none() {
+            s.poll_files(1.0);
+            assert!(std::time::Instant::now() < deadline, "poster landed and decoded");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 1);
+        // Explicit rescan of an unchanged file keeps the cached thumb.
+        s.files_lib_dirty = true;
+        s.poll_files(1.0);
+        for _ in 0..5 {
+            s.poll_files(1.0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 1, "rescan reuses unchanged thumb");
+        // Reopen: new state/service over the same disk cache.
+        let calls2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut reopened = files_state(
+            dir.clone(),
+            scan_of(&[path]),
+            Box::new(CountingGrabber {
+                calls: Arc::clone(&calls2),
+                frame: true,
+            }),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.thumb_image(path).is_none() {
+            reopened.poll_files(1.0);
+            assert!(std::time::Instant::now() < deadline, "reopened poster decoded");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            calls2.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "reopen reads the disk cache without grabbing"
+        );
+        assert_eq!(reopened.thumb_service.as_ref().unwrap().request_count(), 1);
+        assert_eq!(reopened.thumb_duration_ms(path), Some(90_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn many_thumbs_do_not_loop_after_shared_image_cache_eviction() {
+        let dir = temp_thumb_cache("many");
+        let names: Vec<String> = (0..130)
+            .map(|i| format!("/lib/Show {i:03} - 01.mkv"))
+            .collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut s = files_state(
+            dir.clone(),
+            scan_of(&refs),
+            Box::new(CountingGrabber {
+                calls: Arc::clone(&calls),
+                frame: true,
+            }),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            s.poll_files(1.0);
+            let known = s.thumbs.values().filter(|t| !t.failed).count();
+            if known == names.len() && names.iter().all(|p| s.thumb_image(p).is_some()) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "all {} thumbs landed and decoded (have {known})",
+                names.len()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), names.len());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), names.len());
+        // Old code re-requested evicted thumb images every poll; the
+        // per-entry image keeps them and no loop may appear.
+        for _ in 0..10 {
+            s.poll_files(1.0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(
+            s.thumb_service.as_ref().unwrap().request_count(),
+            names.len(),
+            "no repeated requests after 130 > old 128 cache cap"
+        );
+        assert!(names.iter().all(|p| s.thumb_image(p).is_some()), "all thumbs stay decoded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbs_are_not_requested_off_the_files_tab() {
+        let dir = temp_thumb_cache("offtab");
+        let path = "/lib/Show - 01.mkv";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut s = files_state(
+            dir.clone(),
+            scan_of(&[path]),
+            Box::new(CountingGrabber {
+                calls: Arc::clone(&calls),
+                frame: true,
+            }),
+        );
+        s.select_tab(ShellTab::Schedule);
+        for _ in 0..10 {
+            s.poll_files(1.0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 0, "off-tab starts no thumb work");
+        assert!(s.thumbs_inflight.is_empty());
+        s.select_tab(ShellTab::Library);
+        s.poll_files(1.0);
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 1, "Files tab requests once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rescan_retries_a_remembered_failure_once() {
+        let dir = temp_thumb_cache("rescanfail");
+        let path = "/lib/Broken - 01.mkv";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut s = files_state(
+            dir.clone(),
+            scan_of(&[path]),
+            Box::new(CountingGrabber {
+                calls: Arc::clone(&calls),
+                frame: false,
+            }),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !s.thumbs.get(path).is_some_and(|t| t.failed) {
+            s.poll_files(1.0);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 1);
+        s.rescan_files_place();
+        for _ in 0..5 {
+            s.poll_files(1.0);
+            if s.thumbs.get(path).is_some_and(|t| t.failed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 2, "explicit rescan retries once");
+        for _ in 0..5 {
+            s.poll_files(1.0);
+        }
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 2, "then remembered again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
