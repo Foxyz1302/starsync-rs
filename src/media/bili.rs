@@ -4,6 +4,7 @@ mod reader;
 mod translate;
 use mpv_session::{ExternalSubtitle, Session};
 use serde_json::Value;
+use starsync_core::captions::Captions;
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -48,9 +49,44 @@ fn file(text: &str) -> Result<NamedTempFile> {
     Ok(f)
 }
 
+// Prepare the optional room payload alongside the mpv file on the worker.
+// A track outside the wire limits is still valid for private playback.
+struct Translation {
+    file: NamedTempFile,
+    snapshot: Option<Captions>,
+}
+
+fn translation(text: &str) -> Result<Translation> {
+    Ok(Translation {
+        file: file(text)?,
+        snapshot: snapshot(0, text),
+    })
+}
+
+pub(crate) fn snapshot(media_id: i64, srt: &str) -> Option<Captions> {
+    fn ms(s: &str) -> Option<u64> {
+        let mut parts = s.split([':', ',']);
+        let mut number = || parts.next()?.parse::<u64>().ok();
+        let (h, m, s, ms) = (number()?, number()?, number()?, number()?);
+        (h < 100 && m < 60 && s < 60 && ms < 1000).then(|| ((h * 60 + m) * 60 + s) * 1000 + ms)
+    }
+    let mut c = Captions {
+        media_id,
+        from_id: String::new(),
+        cues: vec![],
+    };
+    for block in srt.trim().split("\n\n") {
+        let mut lines = block.lines();
+        let (start, end) = lines.nth(1)?.split_once(" --> ")?;
+        c.cues
+            .push((ms(start)?, ms(end)?, lines.collect::<Vec<_>>().join(" ")));
+    }
+    (c.valid() && !c.cues.is_empty()).then_some(c)
+}
+
 struct Job {
     progress: Arc<AtomicUsize>,
-    result: mpsc::Receiver<Result<(NamedTempFile, bool)>>,
+    result: mpsc::Receiver<Result<(Translation, bool)>>,
 }
 #[derive(Default)]
 pub(crate) struct Playback {
@@ -64,6 +100,7 @@ pub(crate) struct Playback {
     model: String,
     translated: Option<tempfile::TempPath>,
     revision: u64,
+    snapshot: Option<Captions>,
     complete: bool,
     attaching: bool,
     error: Option<&'static str>,
@@ -149,7 +186,10 @@ impl Playback {
                     .iter()
                     .any(|s| language(&s.lang) == Some("eng"))
             {
-                if let Some(f) = cache::load(&path, source).and_then(|s| file(&s).ok()) {
+                if let Some(Translation { file: f, snapshot }) =
+                    cache::load(&path, source).and_then(|s| translation(&s).ok())
+                {
+                    this.snapshot = snapshot;
                     this.tracks.push(Self::english_track(f.path()));
                     this.files.push(f);
                 }
@@ -167,14 +207,9 @@ impl Playback {
             language: "eng".into(),
         }
     }
-    pub(crate) fn translation(&self) -> Option<(u64, &Path)> {
-        if let Some(path) = &self.translated {
-            return Some((self.revision, path.as_ref()));
-        }
-        self.tracks
-            .iter()
-            .find(|t| t.index == ENGLISH)
-            .map(|t| (0, Path::new(&t.url)))
+    pub(crate) fn translation(&self) -> Option<(u64, Option<&Captions>)> {
+        (self.translated.is_some() || self.tracks.iter().any(|t| t.index == ENGLISH))
+            .then_some((self.revision, self.snapshot.as_ref()))
     }
     pub fn preferred(&self) -> Option<i64> {
         self.tracks
@@ -226,14 +261,24 @@ impl Playback {
         if std::thread::Builder::new()
             .name("bili-translate".into())
             .spawn(move || {
+                // Keep the first and final snapshots. Skip redundant interim
+                // file writes and reloads when batches finish in a burst.
+                let mut last_partial: Option<std::time::Instant> = None;
                 let result = translate::translate(&text, &model, &weak, |s| {
-                    tx.send(Ok((file(s)?, false))).map_err(|_| "Cancelled")
+                    if last_partial
+                        .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(250))
+                    {
+                        return Ok(());
+                    }
+                    last_partial = Some(std::time::Instant::now());
+                    tx.send(Ok((translation(s)?, false)))
+                        .map_err(|_| "Cancelled")
                 })
                 .and_then(|s| {
                     if let Some(path) = path {
                         let _ = cache::save(&path, &s);
                     }
-                    Ok((file(&s)?, true))
+                    Ok((translation(&s)?, true))
                 });
                 let _ = tx.send(result);
             })
@@ -244,7 +289,8 @@ impl Playback {
             self.error = Some("Cannot start translation")
         }
     }
-    fn publish(&mut self, session: &mut Session, file: NamedTempFile, done: bool) -> Result<bool> {
+    fn publish(&mut self, session: &mut Session, update: Translation, done: bool) -> Result<bool> {
+        let Translation { file, snapshot } = update;
         if let Some(path) = &self.translated {
             file.persist(path).map_err(|_| "Cannot update subtitles")?;
             if !session.reload_local_subtitle(ENGLISH) {
@@ -256,6 +302,7 @@ impl Playback {
             self.translated = Some(file.into_temp_path());
             self.attaching = true;
         }
+        self.snapshot = snapshot;
         self.revision += 1;
         self.complete = done;
         Ok(done)

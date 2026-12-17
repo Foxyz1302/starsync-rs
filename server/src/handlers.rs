@@ -6,17 +6,13 @@
 //!
 //! The hub is synchronous ([`ServerHub`]); this module keeps the wire
 //! handshake and client-frame dispatch independent of axum/RawWebSocket.
-//! The axum server adapts its socket to [`HubSocket`]/[`ChannelSocket`] and
-//! either calls [`handle_hello`] / [`handle_sync_text`] / [`connection_closed`]
-//! itself or uses [`drive_sync_connection`], which owns the receive loop for
-//! one connection over an unbounded text channel.
+//! The socket task calls [`handle_hello`], [`handle_sync_text`] and
+//! [`connection_closed`] directly so reads naturally follow hub throughput.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::sync::mpsc::UnboundedReceiver;
 use url::Url;
 
 use starsync_core::constants::{APP_VERSION, RelayConstants};
@@ -25,7 +21,7 @@ use starsync_core::logging::create_logger;
 use starsync_core::protocol::{
     ClientFrame, CloseCodes, ErrCode, ErrorFrame, HelloMedia, HelloMessage, MediaRelay,
     ParseResult, PongMessage, RelayTrackSpec, SwapIntent, WelcomeMessage, avatar_too_large,
-    clean_member_name, decode_picture, parse_client_frame_str, pick_proto,
+    captions_json, clean_member_name, decode_picture, parse_client_frame_str, pick_proto,
 };
 use starsync_core::queue::{QueueHow, QueueIntent, QueueItem, clean_queue_text};
 use starsync_core::sync_engine::JoinOptions;
@@ -357,7 +353,7 @@ pub fn handle_hello(
         return HandshakeOutcome::Closed;
     }
     if captions && let Some(c) = hub.captions.as_ref().filter(|c| c.media_id == hub.engine.media_id) {
-        ws.try_send_text(&json_string(&ClientFrame::Captions(c.clone()).to_json()));
+        ws.try_send_text(&captions_json(c));
     }
     hub.changed();
     HandshakeOutcome::Welcomed(WelcomeResult {
@@ -567,16 +563,17 @@ fn dispatch_frame(
             if let Some(current) = owner {
                 if current.from_id != c.from_id && hub.sockets.keys().any(|k|
                     hub.engine.members.get(k).is_some_and(|m|m.id == current.from_id)) {
-                    ws.try_send_text(&json_string(&ClientFrame::Captions(current.clone()).to_json()));
+                    ws.try_send_text(&captions_json(current));
                     return;
                 }
                 if current == &c { return; }
             }
-            let raw = json_string(&ClientFrame::Captions(c.clone()).to_json());
+            let snapshot = (!c.cues.is_empty()).then_some(c.media_id);
+            let raw = captions_json(&c).into();
             hub.captions = (!c.cues.is_empty()).then_some(c);
             for (key, socket) in &hub.sockets {
                 if hub.session().tokens.get(key).is_some_and(|v| v.captions) {
-                    socket.try_send_text(&raw);
+                    socket.broadcast(&raw, snapshot);
                 }
             }
         }
@@ -1254,45 +1251,6 @@ pub fn handle_queue_intent(
 pub fn connection_closed(hub: &mut ServerHub, state: &SyncConnectionState, ws: &SocketHandle) {
     if let Some(token) = &state.token {
         hub.socket_closed(token, ws);
-    }
-}
-
-/// Drives one `/sync` connection over an incoming text-frame channel, using
-/// the 10 s hello timeout and a shared `Arc<Mutex<ServerHub>>`. The lock is
-/// only held while processing a frame (never across an await).
-///
-/// The caller's WebSocket task forwards text frames into `incoming` and
-/// writes [`crate::hub::SocketCommand`]s from the [`SocketHandle`] to the
-/// real WebSocket; closing the incoming channel (or dropping its sender) is
-/// the remote-close signal.
-pub async fn drive_sync_connection(
-    hub: &Arc<Mutex<ServerHub>>,
-    ws: SocketHandle,
-    mut incoming: UnboundedReceiver<String>,
-    options: SyncRouteOptions,
-) -> Option<HandshakeOutcome> {
-    let raw = match tokio::time::timeout(HELLO_TIMEOUT, incoming.recv()).await {
-        Ok(Some(raw)) => raw,
-        _ => {
-            ws.try_close();
-            return None;
-        }
-    };
-    let outcome = {
-        let mut guard = hub.lock();
-        handle_hello(&mut guard, &ws, &raw, &options)
-    };
-    match outcome {
-        HandshakeOutcome::Welcomed(mut result) => {
-            while let Some(text) = incoming.recv().await {
-                let mut guard = hub.lock();
-                handle_sync_text(&mut guard, &mut result.state, &ws, &text);
-            }
-            let mut guard = hub.lock();
-            connection_closed(&mut guard, &result.state, &ws);
-            Some(HandshakeOutcome::Welcomed(result))
-        }
-        other => Some(other),
     }
 }
 

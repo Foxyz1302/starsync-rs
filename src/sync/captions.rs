@@ -119,18 +119,16 @@ impl Room {
                 cues: vec![],
             }));
         }
-        let (version, path) = p?.translation()?;
+        let (version, snapshot) = p?.translation()?;
         if self.sent == Some(version) {
             return None;
         }
-        let Some(snapshot) = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| snapshot(self.media, &s))
-        else {
+        let Some(mut snapshot) = snapshot.cloned() else {
             self.sharing = false;
             self.error = Some("Cannot share · Retry");
             return None;
         };
+        snapshot.media_id = self.media;
         self.sent = Some(version);
         Some(ClientMsg::Captions(snapshot))
     }
@@ -190,26 +188,8 @@ fn update(player: &mut Session, path: &mut Option<TempPath>, c: &Captions) -> st
     Ok(())
 }
 
-fn snapshot(media_id: i64, srt: &str) -> Option<Captions> {
-    fn ms(s: &str) -> Option<u64> {
-        let mut parts = s.split([':', ',']);
-        let mut number = || parts.next()?.parse::<u64>().ok();
-        let (h, m, s, ms) = (number()?, number()?, number()?, number()?);
-        (h < 100 && m < 60 && s < 60 && ms < 1000).then(|| ((h * 60 + m) * 60 + s) * 1000 + ms)
-    }
-    let mut c = Captions {
-        media_id,
-        from_id: String::new(),
-        cues: vec![],
-    };
-    for block in srt.trim().split("\n\n") {
-        let mut lines = block.lines();
-        let (start, end) = lines.nth(1)?.split_once(" --> ")?;
-        c.cues
-            .push((ms(start)?, ms(end)?, lines.collect::<Vec<_>>().join(" ")));
-    }
-    (c.valid() && !c.cues.is_empty()).then_some(c)
-}
+#[cfg(test)]
+use crate::media::bili::snapshot;
 
 // Only render plain dialogue. Never accept URLs, files or subtitle styles from peers.
 fn render(c: &Captions) -> String {

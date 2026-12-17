@@ -84,7 +84,7 @@ fn check_player(native: bool, ollama: bool) {
         result,
     });
     p.cancel();
-    assert!(tx.send(Ok((file(EN).unwrap(), true))).is_err());
+    assert!(tx.send(Ok((translation(EN).unwrap(), true))).is_err());
     if ollama {
         p.cache_path = None;
         p.start();
@@ -94,7 +94,7 @@ fn check_player(native: bool, ollama: bool) {
             progress: Arc::default(),
             result,
         });
-        tx.send(Ok((file(EN).unwrap(), false))).unwrap();
+        tx.send(Ok((translation(EN).unwrap(), false))).unwrap();
         while session.external_subtitle_ids().len() < 3 || session.subtitles_pending() {
             session.poll();
             p.poll(&mut session);
@@ -109,7 +109,7 @@ fn check_player(native: bool, ollama: bool) {
                 .any(|t| t.selected && t.title == "Translated from Chinese")
         );
         tx.send(Ok((
-            file(&format!("{EN}2\n00:00:12,000 --> 00:00:14,000\nBye!\n\n")).unwrap(),
+            translation(&format!("{EN}2\n00:00:12,000 --> 00:00:14,000\nBye!\n\n")).unwrap(),
             true,
         )))
         .unwrap();
@@ -182,7 +182,7 @@ fn later_batch_renders_during_playback() {
     )
     .unwrap();
     let first = "1\n00:00:00,000 --> 00:00:00,400\nHello!\n\n";
-    p.publish(&mut session, file(first).unwrap(), false)
+    p.publish(&mut session, translation(first).unwrap(), false)
         .unwrap();
     let start = Instant::now();
     let until = |s: &mut Session, time: f64| {
@@ -198,7 +198,8 @@ fn later_batch_renders_during_playback() {
     until(&mut session, 0.9);
     let dark = session.pixels().unwrap().to_rgba().unwrap().2;
     let full = format!("{first}2\n00:00:01,100 --> 00:00:14,000\nLater batch!\n\n");
-    p.publish(&mut session, file(&full).unwrap(), true).unwrap();
+    p.publish(&mut session, translation(&full).unwrap(), true)
+        .unwrap();
     until(&mut session, 1.7);
     let shown = session.pixels().unwrap().to_rgba().unwrap().2;
     let bright = |frame: &[u8]| frame.chunks_exact(4).filter(|px| px[0] > 150).count();

@@ -17,7 +17,7 @@
 //! [`ServerHub::changed`] or [`ServerHub::poll_events`].
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use axum::extract::ws::Utf8Bytes;
 use std::sync::{Arc, Weak};
 
 use base64::Engine as _;
@@ -27,7 +27,7 @@ use parking_lot::Mutex;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde_json::Value;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::Notify;
 use url::Url;
 
 use starsync_core::config::JellyfinCredential;
@@ -72,6 +72,12 @@ fn hub_log() -> starsync_core::logging::Logger {
 /// with `code`/`reason` and falls back to a plain close if needed.
 pub trait HubSocket: Send + Sync {
     fn try_send_text(&self, text: &str);
+    /// A broadcast shares its byte storage across writers. Only consecutive
+    /// caption snapshots for the same item may supersede each other.
+    fn broadcast(&self, text: &Utf8Bytes, caption_media: Option<i64>) {
+        let _ = caption_media;
+        self.try_send_text(text.as_str());
+    }
     fn send_text(&self, text: &str) -> bool;
     fn close(&self, code: u16, reason: &str);
     fn try_close(&self);
@@ -81,95 +87,8 @@ pub trait HubSocket: Send + Sync {
 /// A shared handle to a [`HubSocket`].
 pub type SocketHandle = Arc<dyn HubSocket>;
 
-/// Commands a WebSocket task consumes from a [`ChannelSocket`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SocketCommand {
-    Text(String),
-    Close { code: u16, reason: String },
-    TryClose,
-}
-
-/// A channel-backed [`HubSocket`] for axum/tokio tasks: the other end
-/// receives [`SocketCommand`]s and writes/closes the real WebSocket. Call
-/// [`ChannelSocket::mark_closed`] when the peer/task finishes so the
-/// heartbeat's closed-socket sweep notices it.
-#[derive(Clone)]
-pub struct ChannelSocket {
-    tx: UnboundedSender<SocketCommand>,
-    closed: Arc<AtomicBool>,
-}
-
-impl ChannelSocket {
-    /// Creates a socket handle and the command receiver its task reads.
-    #[must_use]
-    pub fn new() -> (ChannelSocket, UnboundedReceiver<SocketCommand>) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        (
-            ChannelSocket {
-                tx,
-                closed: Arc::new(AtomicBool::new(false)),
-            },
-            rx,
-        )
-    }
-
-    /// Wraps an existing sender. Use [`ChannelSocket::mark_closed`] on a
-    /// clone when the task ends.
-    #[must_use]
-    pub fn from_sender(tx: UnboundedSender<SocketCommand>) -> ChannelSocket {
-        ChannelSocket {
-            tx,
-            closed: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    /// Marks the socket closed (the task saw the peer close or finished).
-    pub fn mark_closed(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-    }
-
-    fn send_command(&self, command: SocketCommand) -> bool {
-        if self.closed.load(Ordering::SeqCst) {
-            return false;
-        }
-        if self.tx.send(command).is_err() {
-            self.closed.store(true, Ordering::SeqCst);
-            return false;
-        }
-        true
-    }
-}
-
-impl HubSocket for ChannelSocket {
-    fn try_send_text(&self, text: &str) {
-        let _ = self.send_command(SocketCommand::Text(text.to_string()));
-    }
-
-    fn send_text(&self, text: &str) -> bool {
-        self.send_command(SocketCommand::Text(text.to_string()))
-    }
-
-    fn close(&self, code: u16, reason: &str) {
-        if !self.send_command(SocketCommand::Close {
-            code,
-            reason: reason.to_string(),
-        }) {
-            return;
-        }
-        // No further sends after asking for a close.
-        self.closed.store(true, Ordering::SeqCst);
-    }
-
-    fn try_close(&self) {
-        if self.send_command(SocketCommand::TryClose) {
-            self.closed.store(true, Ordering::SeqCst);
-        }
-    }
-
-    fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst) || self.tx.is_closed()
-    }
-}
+mod outbox;
+pub use outbox::{ChannelSocket, SocketCommand};
 
 // ---------------------------------------------------------------------------
 // Sessions and tokens
@@ -1720,18 +1639,18 @@ impl ServerHub {
         if self.captions.as_ref().is_some_and(|c| c.media_id != self.engine.media_id) {
             self.captions = None;
         }
-        let raw = json_string(&self.state_broadcast().to_json());
+        let raw = Utf8Bytes::from(json_string(&self.state_broadcast().to_json()));
         for ws in self.sockets.values() {
-            ws.try_send_text(&raw);
+            ws.broadcast(&raw, None);
         }
     }
 
     /// Sends and drains the engine's pending feed lines to everyone.
     pub fn broadcast_feed(&mut self) {
         for feed in self.engine.feed.drain() {
-            let raw = json_string(&feed.to_json());
+            let raw = Utf8Bytes::from(json_string(&feed.to_json()));
             for ws in self.sockets.values() {
-                ws.try_send_text(&raw);
+                ws.broadcast(&raw, None);
             }
         }
     }
@@ -1785,9 +1704,9 @@ impl ServerHub {
             from: Some(from.to_string()),
             from_id: Some(from_id.to_string()),
         };
-        let raw = json_string(&message.to_json());
+        let raw = Utf8Bytes::from(json_string(&message.to_json()));
         for ws in self.sockets.values() {
-            ws.try_send_text(&raw);
+            ws.broadcast(&raw, None);
         }
         let at = self.engine.now();
         self.engine.feed.add(FeedMessage {

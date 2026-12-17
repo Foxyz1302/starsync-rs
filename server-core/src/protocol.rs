@@ -3208,6 +3208,17 @@ pub enum ClientFrame {
     Queue(QueueIntent),
 }
 
+/// Serialize the borrowed snapshot directly, without materializing a second
+/// tree of cue arrays and strings for each broadcast or late join.
+pub fn captions_json(captions: &crate::captions::Captions) -> String {
+    #[derive(serde::Serialize)]
+    #[serde(tag = "t", rename_all = "camelCase")]
+    enum Frame<'a> {
+        Captions(&'a crate::captions::Captions),
+    }
+    serde_json::to_string(&Frame::Captions(captions)).expect("plain caption fields serialize")
+}
+
 impl ClientFrame {
     pub fn to_json(&self) -> Value {
         match self {
@@ -3464,7 +3475,7 @@ pub fn parse_client_frame(value: &Value) -> ClientFrameParseResult {
             ClientFrame::Report,
         ),
         "ping" => parse_known("ping", PingMessage::from_json(value), ClientFrame::Ping),
-        "captions" => match serde_json::from_value::<crate::captions::Captions>(value.clone()) {
+        "captions" => match <crate::captions::Captions as serde::Deserialize>::deserialize(value) {
             Ok(c) if c.valid() => ParseResult::Frame(ClientFrame::Captions(c)),
             _ => ParseResult::Ignored,
         },
