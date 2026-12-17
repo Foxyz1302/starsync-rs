@@ -774,10 +774,11 @@ fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
             .child(icon_text(glyphs::GLOBE, 20.0, prim))
             .child(text(title).font(type_::BODY).color(t.text).grow(1.0))
             .child(action_button("ytdlp-update", "Update now", false, t, dark, |s: &mut State, _tx: &mut Tx| {
-                // The probe runs on its thread; the result toasts
-                // when it lands (`poll_ytdlp_probe`).
-                s.ytdlp_probe_toast_pending = true;
-                s.refresh_ytdlp_probe();
+                // Force the managed download/update on its worker;
+                // the outcome toasts when it lands
+                // (`poll_ytdlp_download`).
+                s.ytdlp_update_toast_pending = true;
+                s.start_ytdlp_update(true);
             })),
     );
     body = body.child(muted_text(

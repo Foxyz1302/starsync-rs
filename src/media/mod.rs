@@ -6,6 +6,7 @@
 pub mod relay_source;
 pub mod source;
 pub mod ytdlp;
+pub mod ytdlp_download;
 
 pub use ytdlp::YtDlpResolver;
 
@@ -102,6 +103,10 @@ pub trait MediaOpener {
     /// swapper's own counter, distinct from open generations).
     /// Never blocks the caller.
     fn start_probe(&mut self, url: &str, generation: u64);
+
+    /// Forget the cached binary path (a fresh managed yt-dlp just
+    /// landed; the next resolve re-locates). Default: no-op.
+    fn invalidate_binary(&mut self) {}
 
     /// Settings → Web links cookies witness (8a): a cookies file
     /// and/or a `--cookies-from-browser` spec (`browser[:profile]`)

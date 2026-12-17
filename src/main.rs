@@ -155,6 +155,10 @@ fn setup(s: &mut State, waker: Waker) {
     let (audio, headless, no_audio_env) = audio_for_run();
     s.waker = Some(waker.clone());
     s.ensure_preview_opener();
+    // Managed yt-dlp: probe what's here, download if missing,
+    // daily-check if present (Dart `warmUp`).
+    s.refresh_ytdlp_probe();
+    s.start_ytdlp_update(false);
     s.pasteboard.set_waker(waker.clone());
     s.health_prober = state::HealthProber::start(waker.clone());
     s.image_cache = Some(rune::ImageCache::new(waker.clone()));
@@ -336,6 +340,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if s.poll_ytdlp_probe(now) {
+        changed = true;
+    }
+    if s.poll_ytdlp_download(now) {
         changed = true;
     }
     if s.poll_profile_pushes_at(state::wall_secs()) {

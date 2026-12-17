@@ -2,11 +2,9 @@
 //! worker thread (blocking socket-style loop like the link thread),
 //! and turn its `-J` dump into a resolved media via core.
 //!
-//! Binary location order: `STARSYNC_YTDLP` env override, then
-//! `yt-dlp` on PATH (`which`), then a plain-words not-found error.
-//! The managed download/self-update with checksum verification is a
-//! packaging slice; cookies come from `STARSYNC_YTDLP_COOKIES` until
-//! the settings UI lands.
+//! Binary location order: `STARSYNC_YTDLP` env override, then the
+//! managed self-downloaded copy (`ytdlp_download`), then `yt-dlp`
+//! on PATH (`which`), then a plain-words not-found error.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -124,6 +122,10 @@ impl YtDlpResolver {
 }
 
 impl MediaOpener for YtDlpResolver {
+    fn invalidate_binary(&mut self) {
+        self.exe = None;
+    }
+
     fn set_cookies(&mut self, file: Option<PathBuf>, browser: Option<String>) {
         self.cookies = file;
         self.cookies_browser = browser;
@@ -219,15 +221,37 @@ fn env_cookies() -> Option<PathBuf> {
 
 /// Locate the binary: env override first, then PATH via `which`.
 /// `None` when neither finds one.
-pub fn locate_binary() -> Option<PathBuf> {
-    locate_env_then(std::env::var("STARSYNC_YTDLP").ok().as_deref(), || {
-        which::which("yt-dlp").ok()
-    })
+/// The managed binary's path (`<data>/yt-dlp/yt-dlp[.exe]`, Dart
+/// `YtDlp.managedPath` under the app-support dir).
+pub fn managed_binary_path() -> PathBuf {
+    let exe = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
+    crate::platform::paths::data_dir_current().join("yt-dlp").join(exe)
 }
 
-fn locate_env_then(env: Option<&str>, find_on_path: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+/// Binary location order: `STARSYNC_YTDLP` env override, then the
+/// managed (self-downloaded) copy when it is there, then `yt-dlp`
+/// on PATH (`which`). Dart checks the managed copy runs before
+/// using it; here existence is the gate and a broken managed copy
+/// fails its resolves in plain words (the download worker replaces
+/// it). Pure pieces are split out for precedence tests.
+pub fn locate_binary() -> Option<PathBuf> {
+    locate_binary_with(
+        std::env::var("STARSYNC_YTDLP").ok().as_deref(),
+        &managed_binary_path(),
+        || which::which("yt-dlp").ok(),
+    )
+}
+
+pub(crate) fn locate_binary_with(
+    env: Option<&str>,
+    managed: &std::path::Path,
+    find_on_path: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
     if let Some(value) = env.filter(|v| !v.trim().is_empty()) {
         return Some(PathBuf::from(value));
+    }
+    if managed.is_file() {
+        return Some(managed.to_path_buf());
     }
     find_on_path()
 }
@@ -546,16 +570,28 @@ mod tests {
     }
 
     #[test]
-    fn locate_prefers_env_then_path() {
+    fn locate_prefers_env_then_managed_then_path() {
+        let dir = std::env::temp_dir().join(format!("starsync-locate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let managed = dir.join("yt-dlp");
+        // Nothing present: PATH is consulted.
         assert_eq!(
-            locate_env_then(Some("/opt/yt-dlp"), || panic!("path not consulted")),
-            Some(PathBuf::from("/opt/yt-dlp"))
-        );
-        assert_eq!(
-            locate_env_then(Some("  "), || Some(PathBuf::from("/usr/bin/yt-dlp"))),
+            locate_binary_with(None, &managed, || Some(PathBuf::from("/usr/bin/yt-dlp"))),
             Some(PathBuf::from("/usr/bin/yt-dlp"))
         );
-        assert_eq!(locate_env_then(None, || None), None);
+        // Managed present: it wins over PATH, env wins over both.
+        std::fs::write(&managed, b"fake").unwrap();
+        assert_eq!(
+            locate_binary_with(None, &managed, || panic!("path not consulted")),
+            Some(managed.clone())
+        );
+        assert_eq!(
+            locate_binary_with(Some("/opt/yt-dlp"), &managed, || panic!("path not consulted")),
+            Some(PathBuf::from("/opt/yt-dlp"))
+        );
+        assert_eq!(locate_binary_with(Some("  "), &managed, || None), Some(managed));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
