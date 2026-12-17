@@ -114,7 +114,7 @@ impl Shared {
 /// One playing source. `poll` moves the newest rendered frame into `pixels`;
 /// transport calls go straight to mpv.
 pub(crate) struct SwSession {
-    engine: Arc<Engine>,
+    pub(super) engine: Arc<Engine>,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
     pixels: Pixels,

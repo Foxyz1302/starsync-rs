@@ -67,6 +67,8 @@ const NO_POSITION_FROM: f64 = 0.85;
 
 #[derive(Debug)]
 pub struct Reporter {
+    /// (mpv sid, Jellyfin stream index) for successfully added tracks.
+    pub(crate) external_subtitles: Vec<(i64, i64)>,
     account: AccountSnap,
     item_id: String,
     source: MediaSource,
@@ -100,6 +102,7 @@ impl Reporter {
         let runtime = source.run_time_secs().unwrap_or(0.0);
         Self {
             account,
+            external_subtitles: Vec::new(),
             item_id: item_id.into(),
             source,
             play_session_id: play_session_id.into(),
@@ -175,9 +178,9 @@ impl Reporter {
                 .and_then(|aid| self.source.jellyfin_index_for_mpv_track(StreamType::Audio, aid)),
             subtitle_stream_index: Some(match s.sid {
                 None => -1,
-                Some(sid) => self
-                    .source
-                    .jellyfin_index_for_mpv_track(StreamType::Subtitle, sid)
+                Some(sid) => self.external_subtitles.iter()
+                    .find_map(|&(id, index)| (id == sid).then_some(index))
+                    .or_else(|| self.source.jellyfin_index_for_mpv_track(StreamType::Subtitle, sid))
                     .unwrap_or(-1),
             }),
             ..PlaybackReport::default()
@@ -438,6 +441,13 @@ mod tests {
         assert_eq!(jobs.len(), 2);
         assert_eq!(jobs[1].0, ReportKind::MarkPlayed);
         assert_eq!(jobs[1].1.item_id, "item1");
+    }
+
+    #[test]
+    fn external_progress_uses_the_attached_id() {
+        let mut r = reporter(false);
+        r.external_subtitles.push((4, 19));
+        assert_eq!(r.report_for(&snap(1.0, false, None, Some(4)), true).subtitle_stream_index, Some(19));
     }
 
     #[test]

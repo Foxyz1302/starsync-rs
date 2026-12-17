@@ -27,7 +27,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use mpv_session::{Session, SessionOptions};
+use mpv_session::{ExternalSubtitle, Session, SessionOptions};
 use rune::Waker;
 use starsync_core::{JellyfinRef, ResolvedMedia};
 
@@ -59,6 +59,9 @@ pub trait SessionBackend {
     /// Drop the current media.
     fn stop(&mut self);
     fn take_error(&mut self) -> Option<String>;
+    fn attach_subtitles(&mut self, tracks: Vec<ExternalSubtitle>, preferred: Option<i64>);
+    fn subtitle_ids(&self) -> &[(i64, i64)] { &[] }
+
     /// The currently selected mpv track ids (`aid`, `sid`); `None`
     /// where none/off. Default: no tracks (fakes that don't care).
     fn track_ids(&self) -> (Option<i64>, Option<i64>) {
@@ -194,6 +197,16 @@ impl SessionBackend for RealBackend<'_> {
         self.session.as_mut().and_then(|s| s.take_error())
     }
 
+    fn attach_subtitles(&mut self, tracks: Vec<ExternalSubtitle>, preferred: Option<i64>) {
+        if let Some(session) = self.session.as_mut() {
+            session.attach_subtitles(tracks, preferred);
+        }
+    }
+
+    fn subtitle_ids(&self) -> &[(i64, i64)] {
+        self.session.as_ref().map_or(&[], Session::external_subtitle_ids)
+    }
+
     fn track_ids(&self) -> (Option<i64>, Option<i64>) {
         self.session.as_ref().map_or((None, None), |s| s.current_track_ids())
     }
@@ -224,7 +237,7 @@ impl SessionBackend for RealBackend<'_> {
     }
 
     fn reload(&mut self) {
-        if let Some(session) = self.session.as_ref() {
+        if let Some(session) = self.session.as_mut() {
             session.reload();
         }
     }
@@ -416,6 +429,7 @@ impl JellyfinPlayback {
         self.generation += 1;
         self.pending = None;
         self.current_series = None;
+        self.pending_tracks = None;
         let snapshot = self.snapshot(backend);
         self.stop_reporter_now(snapshot);
         self.plan = JfPlan::None;
@@ -504,6 +518,9 @@ impl JellyfinPlayback {
             opened_now: false,
             error: None,
         };
+        if let Some(reporter) = &mut self.reporter {
+            backend.subtitle_ids().clone_into(&mut reporter.external_subtitles);
+        }
         for event in self.service.poll_reports() {
             let ReportEvent::Done {
                 kind,
@@ -538,6 +555,15 @@ impl JellyfinPlayback {
                         let (played, resume_ticks) = resolved.user_data.as_ref().map_or((false, 0), |u| {
                             (u.played, u.playback_position_ticks)
                         });
+                        // The viewer's audio/subtitle carry-over,
+                        // applied at open (Dart `_applyTrackChoice`).
+                        let series_id = resolved.item.as_ref().and_then(|i| i.series_id.clone());
+                        self.current_series = series_id.clone();
+                        let choice = lock(&self.track_prefs).choice_for(series_id.as_deref());
+                        let (tracks, preferred) = crate::jellyfin::subtitles::external_tracks(
+                            &snap_account, &ref_.item_id, &resolved.source, choice.as_ref(),
+                        );
+                        backend.attach_subtitles(tracks, preferred);
                         let mut reporter = Reporter::new(
                             snap_account,
                             ref_.item_id.clone(),
@@ -551,11 +577,6 @@ impl JellyfinPlayback {
                         self.reporter = Some(reporter);
                         self.plan = JfPlan::Own { ref_: ref_.clone() };
                         self.pump_reporter();
-                        // The viewer's audio/subtitle carry-over,
-                        // applied at open (Dart `_applyTrackChoice`).
-                        let series_id = resolved.item.as_ref().and_then(|i| i.series_id.clone());
-                        self.current_series = series_id.clone();
-                        let choice = lock(&self.track_prefs).choice_for(series_id.as_deref());
                         if let Some(choice) = choice {
                             let (aid, sid, off) = choose_tracks(&choice, Some(&resolved.source));
                             backend.set_track_ids(aid, sid, off);
@@ -1109,6 +1130,8 @@ pub fn url_is_on_server(url: &str, host: &str, port: u16) -> bool {
 pub struct FakeBackend {
     pub opens: Vec<(String, Vec<(String, String)>)>,
     pub stops: usize,
+    pub subtitles: Vec<ExternalSubtitle>,
+    pub preferred: Option<i64>,
     pub fail_with: Option<String>,
     pub tracks: (Option<i64>, Option<i64>),
     pub set_track_calls: Vec<(Option<i64>, Option<i64>, bool)>,
@@ -1132,6 +1155,8 @@ impl FakeBackend {
         Self {
             opens: Vec::new(),
             stops: 0,
+            subtitles: Vec::new(),
+            preferred: None,
             fail_with: None,
             tracks: (None, None),
             set_track_calls: Vec::new(),
@@ -1146,6 +1171,10 @@ impl FakeBackend {
 
 #[cfg(test)]
 impl SessionBackend for FakeBackend {
+    fn attach_subtitles(&mut self, tracks: Vec<ExternalSubtitle>, preferred: Option<i64>) {
+        self.subtitles = tracks;
+        self.preferred = preferred;
+    }
     fn position(&self) -> f64 {
         self.position
     }
@@ -1533,7 +1562,7 @@ mod tests {
         panic!("condition not met within deadline");
     }
 
-    const PLAYBACK_INFO_BODY: &str = r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"ep1","SupportsDirectPlay":true,"RunTimeTicks":14400000000,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264"},{"Index":1,"Type":"Audio","Language":"jpn","Codec":"eac3","Channels":2,"IsDefault":true,"Title":"Japanese"},{"Index":3,"Type":"Subtitle","Language":"eng","Codec":"ass","Title":"Full","IsDefault":true}]}]}"#;
+    const PLAYBACK_INFO_BODY: &str = r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"ep1","SupportsDirectPlay":true,"RunTimeTicks":14400000000,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264"},{"Index":1,"Type":"Audio","Language":"jpn","Codec":"eac3","Channels":2,"IsDefault":true,"Title":"Japanese"},{"Index":3,"Type":"Subtitle","Language":"eng","Codec":"ass","Title":"Full","IsDefault":true},{"Index":8,"Type":"Subtitle","Codec":"subrip","IsExternal":true,"Language":"spa","DisplayTitle":"Spanish","DeliveryUrl":"https://other.invalid/sub"},{"Index":9,"Type":"Subtitle","Codec":"unknown","IsExternal":true}]}]}"#;
 
     fn jf_ref() -> JellyfinRef {
         JellyfinRef {
@@ -1565,6 +1594,18 @@ mod tests {
         let mut opener = FakeOpener::new();
         let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, Some(&mut playback));
 
+        lock(&sink.jellyfin.as_ref().unwrap().track_prefs).save(
+            crate::jellyfin::TrackChoice {
+                audio: None,
+                subtitle: Some(starsync_core::TrackPreference {
+                    stream_type: starsync_core::StreamType::Subtitle,
+                    language: Some("spa".into()),
+                    ..Default::default()
+                }),
+                subtitles_off: false,
+            },
+            Some("s1"),
+        );
         sink.open_jellyfin(&jf_ref(), None, Some("http://relay/ep"), None);
         assert!(sink.backend.opens.is_empty(), "resolving: nothing opened yet");
         assert_eq!(sink.backend.stops, 1, "previous media stopped while resolving");
@@ -1581,6 +1622,11 @@ mod tests {
         );
         assert!(url.ends_with("&api_key=TOK"), "own token in the stream URL: {url}");
         assert!(headers.is_empty(), "no headers needed with api_key");
+        assert_eq!(sink.backend.preferred, Some(8));
+        assert_eq!(sink.backend.subtitles.len(), 1);
+        let sub = &sink.backend.subtitles[0];
+        assert_eq!(sub.url, format!("{}/Videos/ep1/ep1/Subtitles/8/Stream.srt?api_key=TOK", stub.base));
+        assert_eq!((&*sub.title, &*sub.language, sub.index), ("Spanish", "spa", 8));
         assert!(sink.take_just_opened(), "late open flagged for the tick resync");
         assert!(sink.take_opened());
 
@@ -1718,6 +1764,7 @@ mod tests {
             sink.poll_pending();
             sink.jellyfin_access() == Some(true)
         });
+        assert_eq!(sink.backend.preferred, None);
         // mpv ids: audio idx1 -> aid 1; subtitles off -> sid off.
         assert_eq!(
             sink.backend.set_track_calls,

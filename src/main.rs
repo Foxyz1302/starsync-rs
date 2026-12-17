@@ -588,6 +588,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             out_msgs.extend(tick_msgs);
             let opened = sink.take_opened();
             drop(sink);
+            if opened || session_slot.is_none() {
+                s.pending_track_pick = None;
+            }
             if let Some(pb) = jellyfin.as_mut() {
                 if let Some(pick) = pb.take_pending_tracks() {
                     s.pending_track_pick = Some(pick);
