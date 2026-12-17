@@ -1,0 +1,1288 @@
+// Vendored from the MIT-licensed rustysync Starsync port (poland4000); see NOTICE.md.
+// Upstream: crates/starsync-server/src/handlers.rs
+//! `/sync` session and frame handling (port of the WebSocket route and
+//! `handleIntent` in `packages/server/lib/src/server_hub.dart`, plus
+//! `packages/server/lib/src/queue_ops.dart`).
+//!
+//! The hub is synchronous ([`ServerHub`]); this module keeps the wire
+//! handshake and client-frame dispatch independent of axum/RawWebSocket.
+//! The axum server adapts its socket to [`HubSocket`]/[`ChannelSocket`] and
+//! either calls [`handle_hello`] / [`handle_sync_text`] / [`connection_closed`]
+//! itself or uses [`drive_sync_connection`], which owns the receive loop for
+//! one connection over an unbounded text channel.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use serde_json::Value;
+use tokio::sync::mpsc::UnboundedReceiver;
+use url::Url;
+
+use starsync_core::constants::{APP_VERSION, RelayConstants};
+use starsync_core::errors::ProtocolException;
+use starsync_core::logging::create_logger;
+use starsync_core::protocol::{
+    ClientFrame, CloseCodes, ErrCode, ErrorFrame, HelloMedia, HelloMessage, MediaRelay,
+    ParseResult, PongMessage, RelayTrackSpec, SwapIntent, WelcomeMessage, avatar_too_large,
+    clean_member_name, decode_picture, parse_client_frame_str, pick_proto,
+};
+use starsync_core::queue::{QueueHow, QueueIntent, QueueItem, clean_queue_text};
+use starsync_core::sync_engine::JoinOptions;
+
+use crate::hub::{
+    ActiveRelay, FailFn, HubEvent, RelayFetchRequest, RelayLiveNotifier, RelayMemberRequest,
+    ServerHub, SessionMedia, SocketHandle, SyncRouteOptions, WelcomeParams, json_string,
+    sanitize_jellyfin_ref, sanitize_media_name, swap_kind, ws_err,
+};
+
+/// How long a `/sync` socket has to send its `hello` (PROTOCOL.md
+/// "Transport").
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A welcomed `/sync` connection's local state (`token` and `welcomed` in the
+/// Dart route closure).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncConnectionState {
+    pub token: Option<String>,
+    pub welcomed: bool,
+}
+
+impl SyncConnectionState {
+    #[must_use]
+    pub fn new() -> SyncConnectionState {
+        SyncConnectionState::default()
+    }
+
+    #[must_use]
+    pub fn welcomed(token: impl Into<String>) -> SyncConnectionState {
+        SyncConnectionState {
+            token: Some(token.into()),
+            welcomed: true,
+        }
+    }
+}
+
+/// A successful hello/welcome handshake.
+#[derive(Debug, Clone)]
+pub struct WelcomeResult {
+    pub state: SyncConnectionState,
+    pub token: String,
+    pub member_id: String,
+    pub proto: i64,
+    pub resumed: bool,
+    pub welcome: WelcomeMessage,
+}
+
+/// Outcome of [`handle_hello`].
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum HandshakeOutcome {
+    Welcomed(WelcomeResult),
+    Refused { error: ErrorFrame, close_code: u16 },
+    Closed,
+}
+
+fn hello_error(code: ErrCode, message: impl Into<String>) -> ErrorFrame {
+    let mut frame = ErrorFrame::new(Some(code), message);
+    frame.for_type = Some("hello".to_string());
+    frame
+}
+
+fn refuse(ws: &SocketHandle, error: ErrorFrame, close_code: u16, log: String) -> HandshakeOutcome {
+    create_logger("server_hub").warning(format!("reject: {log}"));
+    ws.try_send_text(&json_string(&error.to_json()));
+    let reason = error.code.map(|code| code.as_str()).unwrap_or("refused");
+    ws.close(close_code, reason);
+    HandshakeOutcome::Refused { error, close_code }
+}
+
+/// Handles the first frame of a `/sync` socket: lenient version range check,
+/// hello validation, secret/host-key/avatar/client-id checks, member takeover
+/// or join, welcome construction + send, and the initial broadcast (`changed`).
+///
+/// On refusal the `err` frame is sent and the socket is closed with the
+/// documented close code before this returns; the caller only has to drop the
+/// socket/task. On `Welcomed` the returned [`SyncConnectionState`] is used for
+/// [`handle_sync_text`] / [`connection_closed`].
+pub fn handle_hello(
+    hub: &mut ServerHub,
+    ws: &SocketHandle,
+    raw: &str,
+    options: &SyncRouteOptions,
+) -> HandshakeOutcome {
+    let value: Value = match serde_json::from_str::<Value>(raw) {
+        Ok(value @ Value::Object(_)) => value,
+        Ok(_) => {
+            let message = "bad hello: hello must be an object".to_string();
+            return refuse(
+                ws,
+                ErrorFrame::bad(Some("hello"), message.as_str()),
+                CloseCodes::REFUSED,
+                message,
+            );
+        }
+        Err(error) => {
+            let message = format!("bad hello: {error}");
+            return refuse(
+                ws,
+                ErrorFrame::bad(Some("hello"), message.as_str()),
+                CloseCodes::REFUSED,
+                message,
+            );
+        }
+    };
+
+    // The version first, read leniently: another version's hello may not
+    // parse as ours.
+    let range = HelloMessage::proto_range_of(&value);
+    let proto = range.and_then(|range| pick_proto(range.min, range.max));
+    let Some(proto) = proto else {
+        let got = range.map(|range| range.max).unwrap_or(0);
+        let log = match range {
+            Some(range) => format!(
+                "proto mismatch: got {}..{}, want {}..{}",
+                range.min,
+                range.max,
+                RelayConstants::PROTO_MIN,
+                RelayConstants::PROTO_MAX
+            ),
+            None => format!(
+                "proto mismatch: got none, want {}..{}",
+                RelayConstants::PROTO_MIN,
+                RelayConstants::PROTO_MAX
+            ),
+        };
+        return refuse(
+            ws,
+            ErrorFrame::version(got, APP_VERSION),
+            CloseCodes::VERSION,
+            log,
+        );
+    };
+
+    let hello = match HelloMessage::from_json(&value) {
+        Ok(hello) => hello,
+        Err(error) => {
+            let message = format!("bad hello: {}", error.message);
+            return refuse(
+                ws,
+                ErrorFrame::bad(Some("hello"), message.as_str()),
+                CloseCodes::REFUSED,
+                message,
+            );
+        }
+    };
+
+    let session_secret = hub.session().secret.clone();
+    if !session_secret.is_empty()
+        && hello.secret != session_secret
+        && !hub.is_host_key(&hello.host_key)
+    {
+        let name = clean_member_name(&hello.user.name);
+        return refuse(
+            ws,
+            hello_error(ErrCode::Secret, "wrong secret"),
+            CloseCodes::SECRET,
+            format!("{name}: wrong secret"),
+        );
+    }
+    if avatar_too_large(&hello.user.avatar) {
+        let name = clean_member_name(&hello.user.name);
+        return refuse(
+            ws,
+            hello_error(ErrCode::Rejected, "rejected: avatar too large"),
+            CloseCodes::REFUSED,
+            format!("{name}: avatar too large"),
+        );
+    }
+    let known = hub.engine.by_client(&hello.client).map(|member| {
+        (
+            member.token.clone(),
+            member.id.clone(),
+            member.seq,
+            member.name.clone(),
+        )
+    });
+    if let Some((_, member_id, seq, name)) = &known
+        && hello.seq < *seq
+    {
+        return refuse(
+            ws,
+            hello_error(
+                ErrCode::Stale,
+                "an older connection of this app (a newer one holds it)",
+            ),
+            CloseCodes::STALE,
+            format!("{name} ({member_id}): an older hello than the member's"),
+        );
+    }
+
+    let about = format!(
+        "{}{}",
+        if hello.app.is_empty() {
+            "no version".to_string()
+        } else {
+            hello.app.clone()
+        },
+        if hello.platform.is_empty() {
+            String::new()
+        } else {
+            format!(" on {}", hello.platform)
+        }
+    );
+
+    let (token, member_id, resumed) = if let Some((known_token, known_id, _seq, _name)) = known {
+        // This app again (a reconnect, or opened anew): it takes its member
+        // over, same token and id; an older socket still open is told and
+        // closed.
+        let token = known_token;
+        if let Some(old) = hub.sockets.insert(token.clone(), Arc::clone(ws))
+            && !Arc::ptr_eq(&old, ws)
+        {
+            let error = ErrorFrame::new(
+                Some(ErrCode::Replaced),
+                "this member was opened from another connection of the same app",
+            );
+            old.try_send_text(&json_string(&error.to_json()));
+            old.close(CloseCodes::REPLACED, "replaced");
+        }
+        let back = hub.engine.apply_takeover_with(
+            &token,
+            hello.seq,
+            &hello.app,
+            &hello.platform,
+            hello.caps,
+        );
+        let name = clean_member_name(&hello.user.name);
+        if let Some(viewer) = hub.session_mut().tokens.get_mut(&token) {
+            viewer.name = name.clone();
+        }
+        hub.engine.apply_profile(
+            &token,
+            Some(name.as_str()),
+            Some(hello.user.avatar.as_str()),
+        );
+        let display_name = hub
+            .engine
+            .members
+            .get(&token)
+            .map(|member| member.name.clone())
+            .unwrap_or(name);
+        create_logger("server_hub").info(format!(
+            "{} {} ({}), {}",
+            if back { "return" } else { "takeover" },
+            display_name,
+            known_id,
+            about
+        ));
+        (token, known_id, true)
+    } else {
+        let token = match hub
+            .session_mut()
+            .issue_token(&hello.user.name, &hello.user.avatar)
+        {
+            Ok(token) => token,
+            Err(error) => {
+                let message = format!("rejected: {}", error.message);
+                return refuse(
+                    ws,
+                    hello_error(ErrCode::Rejected, message.as_str()),
+                    CloseCodes::REFUSED,
+                    format!("{}: {}", clean_member_name(&hello.user.name), error.message),
+                );
+            }
+        };
+        let cleaned_name = hub
+            .session()
+            .tokens
+            .get(&token)
+            .map(|viewer| viewer.name.clone())
+            .unwrap_or_default();
+        let member_id = hub.engine.apply_join_with(
+            &token,
+            &cleaned_name,
+            &hello.user.avatar,
+            JoinOptions {
+                client: hello.client.clone(),
+                seq: hello.seq,
+                app: hello.app.clone(),
+                platform: hello.platform.clone(),
+                caps: hello.caps,
+            },
+        );
+        hub.sockets.insert(token.clone(), Arc::clone(ws));
+        create_logger("server_hub")
+            .info(format!("join {} ({}), {}", cleaned_name, member_id, about));
+        (token, member_id, false)
+    };
+
+    if let Some(v) = hub
+        .engine
+        .group
+        .as_mut()
+        .and_then(|g| g.viewers.get_mut(&member_id))
+    {
+        v.color = hello.user.color;
+    }
+    let active_token = token;
+    let is_host = hub.is_host_key(&hello.host_key);
+    if let Some(viewer) = hub.session_mut().tokens.get_mut(&active_token) {
+        viewer.is_host = is_host;
+    }
+    if let Some(member) = hub.engine.members.get_mut(&active_token) {
+        member.host = is_host;
+    }
+    hub.refresh_relay_source();
+    hub.refresh_member_state();
+    let welcome = hub.build_welcome(
+        &WelcomeParams {
+            token: &active_token,
+            member_id: &member_id,
+            proto,
+            resumed,
+            feed_after: hello.feed_after,
+        },
+        options,
+    );
+    let raw_welcome = json_string(&welcome.to_json());
+    if !ws.send_text(&raw_welcome) {
+        ws.try_close();
+        return HandshakeOutcome::Closed;
+    }
+    hub.changed();
+    HandshakeOutcome::Welcomed(WelcomeResult {
+        state: SyncConnectionState::welcomed(active_token.clone()),
+        token: active_token,
+        member_id,
+        proto,
+        resumed,
+        welcome,
+    })
+}
+
+/// Handles one text frame on a welcomed `/sync` socket. A socket whose token
+/// was taken over by another hello is ignored; any frame touches the viewer
+/// and member liveness before parsing; malformed known frames get an `err`
+/// frame and leave the socket open.
+pub fn handle_sync_text(
+    hub: &mut ServerHub,
+    state: &mut SyncConnectionState,
+    ws: &SocketHandle,
+    text: &str,
+) {
+    if !state.welcomed {
+        return;
+    }
+    let token = state.token.clone();
+    if let Some(token) = &token
+        && !hub.is_current_socket(token, ws)
+    {
+        return;
+    }
+    let now = hub.engine.now();
+    if let Some(token) = &token {
+        if let Some(viewer) = hub.session_mut().tokens.get_mut(token) {
+            viewer.touch_at(now);
+        }
+        hub.engine.touch(token);
+    }
+    let viewer_present = token
+        .as_ref()
+        .is_some_and(|token| hub.session().tokens.contains_key(token));
+    let viewer_name = token.as_ref().and_then(|token| {
+        hub.session()
+            .tokens
+            .get(token)
+            .map(|viewer| viewer.name.clone())
+    });
+
+    let frame = match parse_client_frame_str(text) {
+        ParseResult::Ignored => return,
+        ParseResult::Refused(error) => {
+            // Frames before hello aside, an established socket has no hello
+            // case: a hello frame is ignored silently.
+            if error.for_type.as_deref() == Some("hello") {
+                return;
+            }
+            if error.code == ErrCode::Bad {
+                let detail = error
+                    .message
+                    .strip_prefix("bad message: ")
+                    .unwrap_or(error.message.as_str());
+                let who = match &token {
+                    Some(token) => hub.who(token),
+                    None => "a socket".to_string(),
+                };
+                create_logger("server_hub").info(format!(
+                    "{who}: bad {} message: {detail}",
+                    error.for_type.as_deref().unwrap_or("")
+                ));
+            }
+            ws_err(ws, error.code, &error.message, error.for_type.as_deref());
+            return;
+        }
+        ParseResult::Frame(frame) => frame,
+    };
+    dispatch_frame(
+        hub,
+        token.as_deref(),
+        viewer_present,
+        viewer_name.as_deref(),
+        ws,
+        frame,
+    );
+    hub.poll_events();
+}
+
+fn dispatch_frame(
+    hub: &mut ServerHub,
+    token: Option<&str>,
+    viewer_present: bool,
+    viewer_name: Option<&str>,
+    ws: &SocketHandle,
+    frame: ClientFrame,
+) {
+    match frame {
+        ClientFrame::Hello(_) => {}
+        ClientFrame::Transport(intent) => {
+            let Some(token) = token else { return };
+            if hub.engine.apply_transport(token, intent).is_err() {
+                ws_err(
+                    ws,
+                    ErrCode::Forbidden,
+                    "only a member itself comes back in or goes AFK",
+                    Some("presence"),
+                );
+                return;
+            }
+            hub.changed();
+        }
+        ClientFrame::Ready(_) | ClientFrame::Force(_) => {}
+        ClientFrame::Seek(intent) => {
+            let Some(token) = token else {
+                return;
+            };
+            hub.engine
+                .apply_seek_with(token, intent.position, intent.seq);
+            hub.changed();
+        }
+        ClientFrame::Swap(intent) => {
+            let Some(token) = token else {
+                return;
+            };
+            apply_swap_intent(hub, token, ws, intent);
+        }
+        ClientFrame::Profile(intent) => {
+            let (Some(token), true) = (token, viewer_present) else {
+                return;
+            };
+            if let Some(c) = &intent.color
+                && let Some(m) = hub.engine.members.get(token)
+                && let Some(v) = hub
+                    .engine
+                    .group
+                    .as_mut()
+                    .and_then(|g| g.viewers.get_mut(&m.id))
+            {
+                v.color = starsync_core::transport_v17::color(c);
+            }
+            if let Some(name) = &intent.name
+                && let Some(viewer) = hub.session_mut().tokens.get_mut(token)
+            {
+                viewer.name = name.clone();
+            }
+            hub.engine
+                .apply_profile(token, intent.name.as_deref(), intent.avatar.as_deref());
+            hub.changed();
+        }
+        ClientFrame::Art(intent) => {
+            let Some(token) = token else {
+                return;
+            };
+            if hub.engine.apply_art(
+                token,
+                intent.media_id,
+                intent.poster.as_deref(),
+                intent.banner.as_deref(),
+            ) {
+                hub.broadcast_state();
+            }
+        }
+        ClientFrame::Report(intent) => {
+            let Some(token) = token else {
+                return;
+            };
+            let before = hub
+                .engine
+                .members
+                .get(token)
+                .map(|member| member.error.clone())
+                .unwrap_or_default();
+            if intent.error != before && intent.media_id == hub.engine.media_id {
+                let line = if intent.error.is_empty() {
+                    format!("{}: player error cleared", hub.who(token))
+                } else {
+                    format!(
+                        "{}: cannot play media {}: {}",
+                        hub.who(token),
+                        intent.media_id,
+                        intent.error
+                    )
+                };
+                create_logger("server_hub").warning(line);
+            }
+            hub.engine.receive_report(token, &intent);
+            hub.changed();
+        }
+        ClientFrame::Ping(intent) => {
+            let pong = PongMessage::new(intent.client_ms, hub.engine.now().timestamp_millis());
+            ws.try_send_text(&json_string(&pong.to_json()));
+        }
+        ClientFrame::Chat(intent) => {
+            let from = viewer_name.unwrap_or("?");
+            let from_id = token
+                .and_then(|token| hub.engine.members.get(token))
+                .map(|member| member.id.clone())
+                .unwrap_or_default();
+            hub.broadcast_chat(from, &intent.text, &from_id);
+        }
+        ClientFrame::Presence(intent) => {
+            let Some(token) = token else {
+                return;
+            };
+            let refused =
+                hub.engine
+                    .apply_presence_with(token, &intent.target, intent.state, intent.reason);
+            if let Some(code) = refused {
+                ws_err(
+                    ws,
+                    code,
+                    "only a member itself comes back in",
+                    Some("presence"),
+                );
+            }
+            hub.changed();
+        }
+        ClientFrame::Bye(_) => {
+            let Some(token) = token else {
+                return;
+            };
+            create_logger("server_hub").info(format!("bye from {}", hub.who(token)));
+            hub.bye(token);
+        }
+        ClientFrame::Nudge(intent) => {
+            let Some(token) = token else {
+                return;
+            };
+            hub.nudge(token, &intent.target);
+        }
+        ClientFrame::Queue(intent) => {
+            let Some(token) = token else {
+                return;
+            };
+            if let Err(error) = handle_queue_intent(hub, token, ws, &intent) {
+                let who = hub.who(token);
+                create_logger("server_hub")
+                    .info(format!("{who}: bad queue message: {}", error.message));
+                ws_err(
+                    ws,
+                    ErrCode::Bad,
+                    &format!("bad message: {}", error.message),
+                    Some("queue"),
+                );
+            }
+        }
+    }
+}
+
+fn apply_swap_intent(hub: &mut ServerHub, token: &str, ws: &SocketHandle, swap: SwapIntent) {
+    let SwapIntent {
+        media: mut parsed,
+        queue_id,
+        restore,
+    } = swap;
+    if restore.is_some() && hub.engine.media.is_some() {
+        create_logger("server_hub").info(format!(
+            "restore by {} ignored: media is up already",
+            hub.who(token)
+        ));
+        return;
+    }
+    let mut log_line = format!(
+        "swap by {}: \"{}\" {}",
+        hub.who(token),
+        parsed.name,
+        swap_kind(&parsed)
+    );
+    if let Some(queue_id) = &queue_id {
+        log_line.push_str(&format!(" (Up next {queue_id})"));
+    }
+    if let Some(restore) = &restore {
+        log_line.push_str(&format!(
+            " (restored at {:.1} s, {})",
+            restore.position, restore.transport
+        ));
+    }
+    create_logger("server_hub").info(log_line);
+
+    if let Some(queue_id) = &queue_id {
+        // Already put up by someone else: nothing to do.
+        if !hub.engine.queue.has(queue_id) {
+            return;
+        }
+        // A server-fetched item's link never left the server.
+        let hidden = hub.engine.queue.private_url_of(queue_id).map(str::to_owned);
+        if let Some(hidden) = hidden
+            && parsed.url.as_deref().unwrap_or("").is_empty()
+        {
+            let old = parsed;
+            parsed = HelloMedia {
+                live: Default::default(),
+                name: old.name,
+                size: old.size,
+                duration: old.duration,
+                url: Some(hidden),
+                jellyfin: None,
+                relay: old.relay,
+                r#ref: old.r#ref,
+            };
+        }
+    }
+
+    if let Some(raw_ref) = parsed.jellyfin.clone() {
+        // By reference only: no URL (it could carry a token) is stored or
+        // broadcast for Jellyfin media.
+        let reference = sanitize_jellyfin_ref(&raw_ref);
+        // Relayed for viewers without access: from the swapper's machine
+        // (its own sign-in never leaves it).
+        let relay_req = match parsed.relay.as_ref() {
+            None => None,
+            Some(relay) if relay.fetch => None,
+            Some(relay) => Some(relay.clone()),
+        };
+        // Up next's warm relay of this item carries on as its relay.
+        let promoted = if relay_req.is_some() && reference.is_some() {
+            hub.take_warm(queue_id.as_deref(), token, false, &[])
+        } else {
+            None
+        };
+        let media_opt = match &reference {
+            None => None,
+            Some(reference) => {
+                let raw_name = if parsed.name.is_empty() {
+                    reference.title.clone()
+                } else {
+                    parsed.name.clone()
+                };
+                let name = promoted
+                    .as_ref()
+                    .map(|relay| relay.name())
+                    .unwrap_or_else(|| sanitize_media_name(&raw_name));
+                let relay_model = match &relay_req {
+                    None => None,
+                    Some(_) => Some(match &promoted {
+                        Some(relay) => hub.promoted_relay(relay, queue_id.as_deref().unwrap_or("")),
+                        None => hub.relay_for(token, &MediaRelay::default()),
+                    }),
+                };
+                Some(HelloMedia {
+                    live: Default::default(),
+                    name,
+                    size: parsed.size,
+                    duration: parsed.duration,
+                    url: None,
+                    jellyfin: Some(reference.clone()),
+                    relay: relay_model,
+                    r#ref: parsed.r#ref.clone(),
+                })
+            }
+        };
+        let Some(media) = media_opt else {
+            if let Some(relay) = promoted {
+                relay.dispose();
+            }
+            ws_err(ws, ErrCode::Bad, "bad swap media", Some("swap"));
+            return;
+        };
+        if !hub
+            .engine
+            .apply_swap_with(token, media.clone(), queue_id.as_deref(), restore.as_ref())
+        {
+            if let Some(relay) = promoted {
+                relay.dispose();
+            }
+            ws_err(ws, ErrCode::Bad, "bad swap media", Some("swap"));
+            return;
+        }
+        let media_id = hub.engine.media_id;
+        hub.session_mut().media = Some(SessionMedia {
+            name: media.name.clone(),
+            size: media.size,
+            duration: media.duration,
+            url: None,
+            file: None,
+            jellyfin: reference,
+            media_id,
+        });
+        let next_relay = match (relay_req, promoted) {
+            (None, _) => None,
+            (Some(_), Some(relay)) => {
+                relay.promote(media_id);
+                Some(relay)
+            }
+            (Some(_), None) => Some(member_relay(hub, token, &media.name, &[])),
+        };
+        hub.set_relay(next_relay);
+        hub.refresh_member_state();
+        hub.changed();
+        return;
+    }
+
+    if let Some(relay_req) = parsed.relay.clone() {
+        // Relayed file or link: no URL is stored or broadcast (a link may be
+        // private to the swapper; the server keeps a fetched one to itself).
+        let name = sanitize_media_name(if parsed.name.is_empty() {
+            "media"
+        } else {
+            &parsed.name
+        });
+        let link = parsed.url.as_deref().and_then(|raw| Url::parse(raw).ok());
+        let fetch_url = if relay_req.fetch {
+            let Some(url) = link.as_ref() else {
+                ws_err(
+                    ws,
+                    ErrCode::Bad,
+                    "relay fetch needs an http(s) url",
+                    Some("swap"),
+                );
+                return;
+            };
+            let valid = (url.scheme() == "http" || url.scheme() == "https")
+                && url.host_str().is_some_and(|host| !host.is_empty());
+            if !valid {
+                ws_err(
+                    ws,
+                    ErrCode::Bad,
+                    "relay fetch needs an http(s) url",
+                    Some("swap"),
+                );
+                return;
+            }
+            Some(url.clone())
+        } else {
+            None
+        };
+        // The server would fetch any address it can reach (its own network,
+        // a VPN) for whoever asks: only for members who know the password.
+        if relay_req.fetch && hub.session().secret.is_empty() {
+            ws_err(
+                ws,
+                ErrCode::Rejected,
+                "server fetch needs a server password",
+                Some("swap"),
+            );
+            return;
+        }
+        // Up next's warm relay of this item carries on as its relay (its
+        // buffer, its feed, its `/r/.../<queueId>/` URLs).
+        let promoted = hub.take_warm(
+            queue_id.as_deref(),
+            token,
+            relay_req.fetch,
+            &relay_req.tracks,
+        );
+        let shown = promoted
+            .as_ref()
+            .map(|relay| relay.name())
+            .unwrap_or_else(|| name.clone());
+        let relay_model = match &promoted {
+            Some(relay) => hub.promoted_relay(relay, queue_id.as_deref().unwrap_or("")),
+            None => hub.relay_for(token, &relay_req),
+        };
+        let media = HelloMedia {
+            live: Default::default(),
+            name: shown.clone(),
+            size: parsed.size,
+            duration: parsed.duration,
+            url: None,
+            jellyfin: None,
+            relay: Some(relay_model),
+            r#ref: parsed.r#ref.clone(),
+        };
+        if !hub
+            .engine
+            .apply_swap_with(token, media, queue_id.as_deref(), restore.as_ref())
+        {
+            if let Some(relay) = promoted {
+                relay.dispose();
+            }
+            ws_err(ws, ErrCode::Bad, "bad swap media", Some("swap"));
+            return;
+        }
+        let media_id = hub.engine.media_id;
+        hub.session_mut().media = Some(SessionMedia {
+            name: shown.clone(),
+            size: parsed.size,
+            duration: parsed.duration,
+            url: None,
+            file: None,
+            jellyfin: None,
+            media_id,
+        });
+        let events = hub.events_handle();
+        let fail_ws = Arc::clone(ws);
+        let fail_name = shown.clone();
+        let on_fail: FailFn = Arc::new(move |why: String| {
+            events.push(HubEvent::FetchFailed {
+                name: fail_name.clone(),
+                reason: why,
+                ws: Arc::clone(&fail_ws),
+            });
+        });
+        let active: Arc<dyn ActiveRelay> = if let Some(relay) = promoted {
+            relay.promote(media_id);
+            if relay.fetch() {
+                relay.set_on_fail(Some(on_fail));
+            }
+            relay
+        } else if let Some(url) = fetch_url {
+            let notifier = RelayLiveNotifier::new(hub.events_handle());
+            let relay = hub.relay_factory.fetch_link(RelayFetchRequest {
+                media_id,
+                name: name.clone(),
+                url,
+                yt_dlp: hub.yt_dlp.clone(),
+                queue_id: None,
+                on_live_changed: notifier.callback(),
+                on_fail: Some(on_fail),
+            });
+            notifier.attach(&relay);
+            relay
+        } else {
+            member_relay(hub, token, &name, &relay_req.tracks)
+        };
+        hub.set_relay(Some(active));
+        hub.refresh_member_state();
+        hub.changed();
+        return;
+    }
+
+    let intent_media = HelloMedia {
+        live: parsed.live && parsed.url.is_some(),
+        name: sanitize_media_name(&parsed.name),
+        size: parsed.size,
+        duration: parsed.duration,
+        url: parsed.url.clone(),
+        jellyfin: None,
+        relay: None,
+        r#ref: parsed.r#ref.clone(),
+    };
+    let current = hub.session().media.clone();
+    let matches_file = current.as_ref().is_some_and(|current| {
+        current.file.is_some()
+            && current.name == intent_media.name
+            && current.size == intent_media.size
+    });
+    if !matches_file && intent_media.url.as_deref().unwrap_or("").is_empty() {
+        ws_err(
+            ws,
+            ErrCode::Bad,
+            "swap needs a url or the hosted file",
+            Some("swap"),
+        );
+        return;
+    }
+    if !hub.engine.apply_swap_with(
+        token,
+        intent_media.clone(),
+        queue_id.as_deref(),
+        restore.as_ref(),
+    ) {
+        ws_err(ws, ErrCode::Bad, "bad swap media", Some("swap"));
+        return;
+    }
+    hub.set_relay(None);
+    let media_id = hub.engine.media_id;
+    if matches_file {
+        if let Some(current) = current {
+            hub.session_mut().media = Some(SessionMedia {
+                name: current.name,
+                size: current.size,
+                duration: intent_media.duration,
+                url: intent_media.url.clone(),
+                file: current.file,
+                jellyfin: None,
+                media_id,
+            });
+        }
+    } else {
+        hub.session_mut().media = Some(SessionMedia {
+            name: intent_media.name,
+            size: intent_media.size,
+            duration: intent_media.duration,
+            url: intent_media.url.clone(),
+            file: None,
+            jellyfin: None,
+            media_id,
+        });
+    }
+    hub.refresh_member_state();
+    hub.changed();
+}
+
+fn member_relay(
+    hub: &ServerHub,
+    token: &str,
+    name: &str,
+    tracks: &[RelayTrackSpec],
+) -> Arc<dyn ActiveRelay> {
+    let media_id = hub.engine.media_id;
+    let source_id = hub
+        .engine
+        .members
+        .get(token)
+        .map(|member| member.id.clone())
+        .unwrap_or_default();
+    let notifier = RelayLiveNotifier::new(hub.events_handle());
+    let relay = hub.relay_factory.member_relay(RelayMemberRequest {
+        media_id,
+        name: name.to_string(),
+        source_token: Some(token.to_string()),
+        source_id,
+        tracks: tracks.to_vec(),
+        queue_id: None,
+        warm: false,
+        on_live_changed: notifier.callback(),
+    });
+    notifier.attach(&relay);
+    relay
+}
+
+fn is_http_url(url: Option<&str>) -> bool {
+    let Some(url) = url else {
+        return false;
+    };
+    match Url::parse(url) {
+        Ok(url) => {
+            (url.scheme() == "http" || url.scheme() == "https")
+                && url.host_str().is_some_and(|host| !host.is_empty())
+        }
+        Err(_) => false,
+    }
+}
+
+fn valid_queue_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    (8..=64).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+}
+
+/// An added queue item as the server keeps it: names cleaned like a swap's,
+/// how it plays checked against what it carries, a server-fetched link's URL
+/// taken out (`private_url`: never broadcast). `Err` carries the reason for
+/// the sender (`ProtocolException`, wrapped into `bad message: ...`).
+pub fn clean_queue_add(
+    raw: QueueItem,
+    server_has_password: bool,
+) -> Result<(QueueItem, Option<String>), ProtocolException> {
+    let media = raw.media.clone();
+    let mut name = sanitize_media_name(&media.name);
+    let reference = media.jellyfin.clone();
+    let item: QueueItem;
+    let mut private_url: Option<String> = None;
+    if reference.is_some() || raw.how == QueueHow::Jellyfin {
+        let Some(clean) = reference.as_ref().and_then(sanitize_jellyfin_ref) else {
+            return Err(ProtocolException::new("bad queue item"));
+        };
+        if name.is_empty() {
+            name = clean.title.clone();
+        }
+        let item_media = HelloMedia {
+            live: Default::default(),
+            name: name.clone(),
+            size: 0,
+            duration: 0.0,
+            url: None,
+            jellyfin: Some(clean),
+            relay: None,
+            r#ref: media.r#ref.clone(),
+        };
+        item = QueueItem::new(item_media, QueueHow::Jellyfin, "");
+    } else {
+        match raw.how {
+            QueueHow::Direct => {
+                if !is_http_url(media.url.as_deref()) {
+                    return Err(ProtocolException::new("a queued link needs an http(s) url"));
+                }
+                let item_media = HelloMedia {
+                    live: Default::default(),
+                    name: name.clone(),
+                    size: 0,
+                    duration: 0.0,
+                    url: media.url.clone(),
+                    jellyfin: None,
+                    relay: None,
+                    r#ref: media.r#ref.clone(),
+                };
+                item = QueueItem::new(item_media, raw.how, "");
+            }
+            QueueHow::Server => {
+                if !is_http_url(media.url.as_deref()) {
+                    return Err(ProtocolException::new("relay fetch needs an http(s) url"));
+                }
+                if !server_has_password {
+                    return Err(ProtocolException::new(
+                        "server fetch needs a server password",
+                    ));
+                }
+                private_url = media.url.clone();
+                let item_media = HelloMedia {
+                    live: Default::default(),
+                    name: name.clone(),
+                    size: 0,
+                    duration: 0.0,
+                    url: None,
+                    jellyfin: None,
+                    relay: Some(MediaRelay {
+                        fetch: true,
+                        ..MediaRelay::default()
+                    }),
+                    r#ref: media.r#ref.clone(),
+                };
+                item = QueueItem::new(item_media, raw.how, "");
+            }
+            QueueHow::Through | QueueHow::File => {
+                if !valid_queue_key(&raw.key) {
+                    return Err(ProtocolException::new("a queued item of yours needs a key"));
+                }
+                let size = if media.size < 0 { 0 } else { media.size };
+                let item_media = HelloMedia {
+                    live: Default::default(),
+                    name: name.clone(),
+                    size,
+                    duration: 0.0,
+                    url: None,
+                    jellyfin: None,
+                    relay: None,
+                    r#ref: media.r#ref.clone(),
+                };
+                let mut created = QueueItem::new(item_media, raw.how, "");
+                created.key = raw.key.clone();
+                item = created;
+            }
+            QueueHow::Jellyfin => {
+                return Err(ProtocolException::new("bad queue item"));
+            }
+        }
+    }
+    let mut title = clean_queue_text(&sanitize_media_name(&raw.title));
+    if title.is_empty() {
+        title = clean_queue_text(if item.media.name.is_empty() {
+            "media"
+        } else {
+            &item.media.name
+        });
+    }
+    let sub = clean_queue_text(&sanitize_media_name(&raw.sub));
+    let auto = raw.auto;
+    let for_media = if auto { raw.for_media } else { 0 };
+    let cleaned = item.copy_with(
+        None,
+        None,
+        Some(title),
+        Some(sub),
+        Some(raw.duration),
+        None,
+        None,
+        None,
+        None,
+        Some(auto),
+        Some(for_media),
+    );
+    Ok((cleaned, private_url))
+}
+
+/// Applies one `queue` message from `token`; a refused add answers the
+/// sender with `err` (the socket stays open). Clean-up failures come back as
+/// a `ProtocolException` for the caller to turn into `bad message: ...`.
+pub fn handle_queue_intent(
+    hub: &mut ServerHub,
+    token: &str,
+    ws: &SocketHandle,
+    intent: &QueueIntent,
+) -> Result<(), ProtocolException> {
+    let logger = create_logger("queue");
+    let mut changed = false;
+    match intent.op.as_str() {
+        "add" => {
+            let Some(raw_item) = intent.item.as_ref() else {
+                return Err(ProtocolException::new("queue add needs an item"));
+            };
+            let server_has_password = !hub.session().secret.is_empty();
+            let (item, private_url) = clean_queue_add(raw_item.clone(), server_has_password)?;
+            let thumb = if intent.thumb.is_empty() {
+                None
+            } else {
+                decode_picture(&intent.thumb, RelayConstants::MAX_POSTER_BYTES)
+            };
+            let refused =
+                hub.engine
+                    .apply_queue_add_at(token, item.clone(), intent.next, private_url, thumb);
+            if let Some(refused) = refused {
+                logger.info(format!(
+                    "{}: add \"{}\" ({}) refused: {}",
+                    hub.who(token),
+                    item.title,
+                    item.how.name(),
+                    refused.message
+                ));
+                ws_err(ws, refused.code, &refused.message, Some("queue"));
+                return Ok(());
+            }
+            let extra = if item.auto {
+                format!(", continues media {}", item.for_media)
+            } else if intent.next {
+                ", next".to_string()
+            } else {
+                String::new()
+            };
+            logger.info(format!(
+                "{}: add \"{}\" ({}{})",
+                hub.who(token),
+                item.title,
+                item.how.name(),
+                extra
+            ));
+            changed = true;
+        }
+        "move" => {
+            changed = hub.engine.apply_queue_move(token, &intent.id, intent.to);
+        }
+        "remove" => {
+            changed = hub
+                .engine
+                .apply_queue_remove_with_reason(token, &intent.id, &intent.why);
+        }
+        "play" => {
+            changed = hub.engine.apply_queue_play(token, &intent.id);
+        }
+        "skip" => {
+            changed = hub.engine.apply_queue_play(token, "");
+        }
+        "cancel" => {
+            changed = hub.engine.apply_queue_cancel(token);
+        }
+        _ => {}
+    }
+    if intent.op != "add" {
+        let id_part = if intent.id.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", intent.id)
+        };
+        let to_part = if intent.op == "move" {
+            format!(" to {}", intent.to)
+        } else {
+            String::new()
+        };
+        let change_part = if changed {
+            String::new()
+        } else {
+            " (no change)".to_string()
+        };
+        logger.info(format!(
+            "{}: {}{}{}{}",
+            hub.who(token),
+            intent.op,
+            id_part,
+            to_part,
+            change_part
+        ));
+    }
+    if changed {
+        hub.changed();
+    }
+    Ok(())
+}
+
+/// The socket's read side ended (peer close/error/task finish): calls
+/// [`ServerHub::socket_closed`] for a welcomed connection.
+pub fn connection_closed(hub: &mut ServerHub, state: &SyncConnectionState, ws: &SocketHandle) {
+    if let Some(token) = &state.token {
+        hub.socket_closed(token, ws);
+    }
+}
+
+/// Drives one `/sync` connection over an incoming text-frame channel, using
+/// the 10 s hello timeout and a shared `Arc<Mutex<ServerHub>>`. The lock is
+/// only held while processing a frame (never across an await).
+///
+/// The caller's WebSocket task forwards text frames into `incoming` and
+/// writes [`crate::hub::SocketCommand`]s from the [`SocketHandle`] to the
+/// real WebSocket; closing the incoming channel (or dropping its sender) is
+/// the remote-close signal.
+pub async fn drive_sync_connection(
+    hub: &Arc<Mutex<ServerHub>>,
+    ws: SocketHandle,
+    mut incoming: UnboundedReceiver<String>,
+    options: SyncRouteOptions,
+) -> Option<HandshakeOutcome> {
+    let raw = match tokio::time::timeout(HELLO_TIMEOUT, incoming.recv()).await {
+        Ok(Some(raw)) => raw,
+        _ => {
+            ws.try_close();
+            return None;
+        }
+    };
+    let outcome = {
+        let mut guard = hub.lock();
+        handle_hello(&mut guard, &ws, &raw, &options)
+    };
+    match outcome {
+        HandshakeOutcome::Welcomed(mut result) => {
+            while let Some(text) = incoming.recv().await {
+                let mut guard = hub.lock();
+                handle_sync_text(&mut guard, &mut result.state, &ws, &text);
+            }
+            let mut guard = hub.lock();
+            connection_closed(&mut guard, &result.state, &ws);
+            Some(HandshakeOutcome::Welcomed(result))
+        }
+        other => Some(other),
+    }
+}
+
+impl ServerHub {
+    /// [`handle_hello`] bound to this hub.
+    pub fn accept_hello(
+        &mut self,
+        ws: &SocketHandle,
+        raw: &str,
+        options: &SyncRouteOptions,
+    ) -> HandshakeOutcome {
+        handle_hello(self, ws, raw, options)
+    }
+
+    /// [`handle_sync_text`] bound to this hub.
+    pub fn accept_text(&mut self, state: &mut SyncConnectionState, ws: &SocketHandle, text: &str) {
+        handle_sync_text(self, state, ws, text);
+    }
+
+    /// [`connection_closed`] bound to this hub.
+    pub fn accept_closed(&mut self, state: &SyncConnectionState, ws: &SocketHandle) {
+        connection_closed(self, state, ws);
+    }
+
+    /// [`handle_queue_intent`] bound to this hub.
+    pub fn accept_queue_intent(
+        &mut self,
+        token: &str,
+        ws: &SocketHandle,
+        intent: &QueueIntent,
+    ) -> Result<(), ProtocolException> {
+        handle_queue_intent(self, token, ws, intent)
+    }
+}

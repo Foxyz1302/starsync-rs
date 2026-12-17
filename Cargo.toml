@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "core", "shared/mpv-session", "shared/leaf-ui", "shared/leaf-pasteboard"]
+members = [".", "core", "server", "server-core", "shared/mpv-session", "shared/leaf-ui", "shared/leaf-pasteboard"]
 
 [workspace.dependencies]
 # `tooling` (devtools+headless, both already default deps): without
@@ -17,6 +17,40 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "b4a41bc5a871c236a9a4e
 # crates.io namesake is a different project). Linux: freedesktop
 # notifications over D-Bus; Windows: toasts.
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "b4a41bc5a871c236a9a4e9dc1599eabf8ad8cafe" }
+# Server stack (server/ + vendored server-core/): tokio/axum/reqwest stay out
+# of the client binary's dependency graph. Versions follow rustysync's
+# workspace manifest (MIT), minus deps its server/core did not use.
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+axum = { version = "0.8", features = ["ws"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+tower = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+base64 = "0.22"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+url = "2"
+percent-encoding = "2"
+regex = "1"
+thiserror = "2"
+async-trait = "0.1"
+parking_lot = "0.12"
+walkdir = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+indexmap = { version = "2", features = ["serde"] }
+tracing = "0.1"
+libc = "0.2"
+flate2 = "1"
+tempfile = "3"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [package]
 name = "starsync"
