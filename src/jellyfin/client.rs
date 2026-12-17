@@ -1826,7 +1826,7 @@ fn run_adjacent(account: &AccountSnap, item_id: &str) -> Result<AdjacentData, Je
 
 /// Fetch one image URL's bytes, bounded (take, never read-to-EOF on
 /// an unbounded body: 4 MiB+1 then fail honestly).
-fn fetch_image(url: &str) -> Result<Vec<u8>, JellyfinError> {
+pub(crate) fn fetch_image(url: &str) -> Result<Vec<u8>, JellyfinError> {
     let agent = agent_with_timeout(Duration::from_secs(10));
     fetch_image_with_agent(&agent, url)
 }

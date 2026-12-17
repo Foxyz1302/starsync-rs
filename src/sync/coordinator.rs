@@ -2391,7 +2391,7 @@ impl Coordinator {
         ref_: &starsync_core::JellyfinRef,
         link: Option<&str>,
     ) -> Vec<starsync_core::ClientMsg> {
-        self.swap_jellyfin_q(ref_, link, None)
+        self.swap_jellyfin_q(ref_, link, None, None)
     }
 
     fn swap_jellyfin_q(
@@ -2399,6 +2399,7 @@ impl Coordinator {
         ref_: &starsync_core::JellyfinRef,
         link: Option<&str>,
         queue_id: Option<&str>,
+        identity: Option<serde_json::Value>,
     ) -> Vec<starsync_core::ClientMsg> {
         use starsync_core::ClientMsg;
         self.supersede_serving();
@@ -2417,6 +2418,7 @@ impl Coordinator {
                 duration: 0.0,
                 url: None,
                 jellyfin: Some(ref_.clone()),
+                ref_: identity,
                 relay: Some(starsync_core::MediaRelay::default()),
                 ..starsync_core::Media::default()
             },
@@ -2870,7 +2872,7 @@ impl Coordinator {
                 if !self.jf_servers.iter().any(|id| id == &ref_.server_id) {
                     return self.queue_perform_failed(item, "no Jellyfin account here for it");
                 }
-                Ok(self.swap_jellyfin_q(&ref_, None, Some(&item.id)))
+                Ok(self.swap_jellyfin_q(&ref_, None, Some(&item.id), item.media.ref_.clone()))
             }
             QueueHow::Direct => {
                 let Some(url) = item.media.url.clone().filter(|u| !u.is_empty()) else {
@@ -2915,7 +2917,7 @@ impl Coordinator {
                         self.swap_link_relayed_q(url, &name, item.media.size, tracks, Some(&item.id))
                     }
                     MediaOrigin::Jellyfin { ref_, link } => {
-                        self.swap_jellyfin_q(ref_, link.as_deref(), Some(&item.id))
+                        self.swap_jellyfin_q(ref_, link.as_deref(), Some(&item.id), item.media.ref_.clone())
                     }
                 });
                 Ok(out)

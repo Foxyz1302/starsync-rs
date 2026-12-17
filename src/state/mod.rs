@@ -782,6 +782,7 @@ pub(crate) struct State {
     pub(crate) queue_add_typing: bool,
     pub(crate) queue_add_text: TextEdit,
     /// Queue add-link probe in flight (generation counter + url).
+    pub(crate) jf_queue: queue::jellyfin::Pending,
     pub(crate) queue_add_seq: u64,
     pub(crate) queue_add_pending: Option<(u64, String, bool, starsync_core::LinkRelay)>,
     /// Plain-words note from the last queue add attempt.
@@ -1428,6 +1429,7 @@ impl Default for State {
             queue_panel_open: false,
             queue_add_typing: false,
             queue_add_text: TextEdit::new(""),
+            jf_queue: Default::default(),
             queue_add_seq: 1_000_000, // disjoint from swap-probe generations
             queue_add_pending: None,
             queue_add_note: None,

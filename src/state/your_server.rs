@@ -538,6 +538,11 @@ impl State {
     pub(crate) fn teardown_current_session(&mut self) -> bool {
         self.room_captions = Default::default();
         self.page_request = Default::default();
+        self.jf_queue = Default::default();
+        if self.link_queue_pending {
+            self.link_queue_pending = false;
+            self.link_busy = false;
+        }
         // Session-log upload: what waits goes now (best effort).
         self.flush_diag_now();
         self.stop_source();
@@ -1820,7 +1825,15 @@ mod tests {
                     let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
                     continue;
                 }
-                let payload: &[u8] = if path.ends_with("/PlaybackInfo") {
+                let picture;
+                let payload: &[u8] = if path == "/Items/0123456789abcdef0123456789abcdef" {
+                    br#"{"Id":"0123456789abcdef0123456789abcdef","Name":"The Pilot","Type":"Episode","SeriesId":"show1","SeriesName":"Blue","ParentIndexNumber":2,"IndexNumber":3,"RunTimeTicks":140000000,"ImageTags":{"Primary":"image"},"ProviderIds":{"Tvdb":"9999"}} "#
+                } else if path == "/Items/show1" {
+                    br#"{"Id":"show1","Name":"Blue","Type":"Series","ProviderIds":{"Tvdb":"1234","AniList":"5678"}}"#
+                } else if path.ends_with("/Images/Primary") {
+                    picture = crate::demo_art_png();
+                    &picture
+                } else if path.ends_with("/PlaybackInfo") {
                     br#"{"MediaSources":[{"Id":"preferred","MediaStreams":[{"Index":2,"Type":"Subtitle","IsExternal":true,"Codec":"srt","Language":"eng","IsForced":true}]}]}"#
                 } else if path.ends_with("/Stream.srt") {
                     b"1\n00:00:00,100 --> 00:00:08,000\nWarm guest\n\n"
@@ -2111,6 +2124,12 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses ffmpeg and two local mpv sessions"]
+    fn local_jellyfin_link_queue_art_and_playback() {
+        warm_guest_room(starsync_core::QueueHow::Jellyfin, "/details");
+    }
+
+    #[test]
     #[ignore = "requires yt-dlp, ffmpeg, libmpv and native video export"]
     fn local_warm_shared_page() {
         warm_guest_room(starsync_core::QueueHow::Through, "/watch");
@@ -2210,6 +2229,11 @@ mod tests {
             QueueHow::Through => s.add_link_to_queue_mode(
                 &format!("{base}{link}"), false, 0., starsync_core::LinkRelay::Me,
             ).unwrap(),
+            QueueHow::Jellyfin if link == "/details" => {
+                s.queue_add_text = rune::TextEdit::new(format!(
+                    "{base}/web/#/details?id={}&serverId=abc123&mediaSourceId=preferred", item.item_id));
+                s.submit_queue_add_field(0.);
+            }
             QueueHow::Jellyfin => s.add_jellyfin_to_queue(&item, 0.).unwrap(),
             _ => unreachable!(),
         });
@@ -2226,6 +2250,21 @@ mod tests {
                 assert_eq!(room.queue[0].how, how);
                 assert!(room.queue[0].media.url.is_none());
                 assert!(room.queue[0].media.relay.as_ref().unwrap().live);
+                if link == "/details" {
+                    let other = g.sync.as_ref().unwrap().coord.last_state().unwrap();
+                    let row = &other.queue[0];
+                    assert_eq!(row.title, "The Pilot");
+                    assert_eq!(row.sub, "Blue · S2E3");
+                    assert_eq!(row.duration, 14.);
+                    assert_eq!(row.media.jellyfin.as_ref().unwrap().media_source_id.as_deref(), Some("preferred"));
+                    assert_eq!(row.media.ref_.as_ref().unwrap()["tvdbId"], 1234);
+                    assert_eq!(row.media.ref_.as_ref().unwrap()["anilistId"], 5678);
+                    assert!(!row.thumb.is_empty());
+                    let token = g.sync.as_ref().unwrap().coord.own_token();
+                    let art = crate::state::art::art_url("127.0.0.1", port, token, &row.thumb);
+                    assert_eq!(crate::jellyfin::client::fetch_image(&art).unwrap(), crate::demo_art_png());
+                    assert!(!serde_json::to_string(row).unwrap().contains(&base));
+                }
                 let id = room.queue[0].id.clone();
                 host.update(|s, _| s.play_queue_item(&id));
                 swapped = Some(id);
@@ -2236,6 +2275,12 @@ mod tests {
             {
                 let relay = room.media.as_ref().unwrap().relay.as_ref().unwrap();
                 assert_eq!(&relay.queue_id, id);
+                if link == "/details" {
+                    let other = g.sync.as_ref().unwrap().coord.last_state().unwrap();
+                    let playing = other.media.as_ref().unwrap();
+                    assert_eq!(playing.name,"The Pilot");
+                    assert_eq!(playing.ref_.as_ref().unwrap()["ep"],3);
+                }
                 assert!(room.queue.is_empty() && relay.live);
                 assert!(!h.guest_incomplete);
                 let active = g.session.as_ref().unwrap();

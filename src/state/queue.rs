@@ -8,6 +8,8 @@
 //! The coordinator sends the intents; this module builds items and
 //! keeps the local key map (`register_queue_local` there).
 
+pub(super) mod jellyfin;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map as JsonMap, Value};
@@ -312,16 +314,19 @@ impl State {
         Ok(())
     }
 
-    /// Add a Jellyfin item to Up next by ref (the details panel;
-    /// Dart `_build` JellyfinMedia, queue_controller.dart:178-195,
-    /// minus the thumb fetch — the item goes up thumb-less).
+    /// Queue a reference already resolved by the caller.
     pub(crate) fn add_jellyfin_to_queue(&mut self, ref_: &JellyfinRef, now_s: f64) -> Result<(), String> {
         self.add_jellyfin_to_queue_at(ref_, false, now_s)
     }
 
+    pub(crate) fn add_jellyfin_to_queue_at(&mut self, ref_: &JellyfinRef, next: bool, now_s: f64) -> Result<(), String> {
+        self.send_jellyfin_pick(ref_, next, now_s, None, "")
+    }
+
     /// [add_jellyfin_to_queue] with Play-next placement (the episode
     /// page's "Play next", Dart `JellyfinAction.playNext`).
-    pub(crate) fn add_jellyfin_to_queue_at(&mut self, ref_: &JellyfinRef, next: bool, now_s: f64) -> Result<(), String> {
+    fn send_jellyfin_pick(&mut self, ref_: &JellyfinRef, next: bool, now_s: f64,
+        identity: Option<Value>, thumb: &str) -> Result<(), String> {
         self.queue_guard()?;
         let linked = self.jellyfin_accounts.as_ref().is_some_and(|store| {
             lock(store)
@@ -346,6 +351,7 @@ impl State {
                     ref_.title.clone()
                 },
                 jellyfin: Some(ref_.clone()),
+                ref_: identity,
                 ..Media::default()
             },
             how: QueueHow::Jellyfin,
@@ -357,7 +363,7 @@ impl State {
         let title = item.title.clone();
         let now_ms = crate::sync::now_ms();
         if let Some(side) = &mut self.sync {
-            let msgs = side.coord.queue_add(item, next, "", None, now_ms);
+            let msgs = side.coord.queue_add(item, next, thumb, None, now_ms);
             self.send_msgs(msgs);
         }
         self.toast_added(&title, now_s);
@@ -366,7 +372,7 @@ impl State {
 
     /// Add a link to Up next (the panel's field, Dart `_picksFrom`:
     /// links pass on "through me", alone direct): a Jellyfin link
-    /// to a linked server goes up by ref at once; anything else is
+    /// to a linked server resolves by item ID; anything else is
     /// probed first (async; `poll_queue_probes` finishes it).
     pub(crate) fn add_link_to_queue(&mut self, url: &str, now_s: f64) -> Result<(), String> {
         self.add_link_to_queue_mode(url, false, now_s, starsync_core::LinkRelay::Me)
@@ -394,7 +400,7 @@ impl State {
         }
         if let Some(link) = starsync_core::parse_jellyfin_link(url) {
             if let Some(ref_) = self.bare_jellyfin_ref(&link, url, now_s) {
-                return self.add_jellyfin_to_queue_at(&ref_, next, now_s);
+                return self.queue_jellyfin_link(ref_, next);
             }
         }
         self.queue_add_seq += 1;
@@ -408,8 +414,8 @@ impl State {
     }
 
     /// The bare ref for a Jellyfin link whose server this install
-    /// is linked to (by the link's ServerId, else by base URL). The
-    /// item-title fetch Dart does here is deferred (bare ref).
+    /// is linked to (by the link's ServerId, else by base URL). Keep
+    /// this playable fallback if optional queue metadata is unavailable.
     fn bare_jellyfin_ref(
         &self,
         link: &starsync_core::JellyfinLink,
@@ -539,7 +545,7 @@ impl State {
                 continue;
             }
             self.queue_add_pending = None;
-            if self.link_queue_pending {
+            if self.link_queue_pending && !self.queue_adding() {
                 self.link_queue_pending = false;
                 self.link_busy = false;
             }
@@ -738,6 +744,7 @@ impl State {
                         Some(item) => {
                             let next_ref =
                                 JellyfinRef::from_item(item, &ref_.server_id);
+                            let (identity, thumb) = self.browsed_queue_data(&ref_.server_id, item);
                             let item_q = QueueItem {
                                 media: Media {
                                     name: if next_ref.title.is_empty() {
@@ -746,6 +753,7 @@ impl State {
                                         next_ref.title.clone()
                                     },
                                     jellyfin: Some(next_ref.clone()),
+                                    ref_: identity,
                                     ..Media::default()
                                 },
                                 how: QueueHow::Jellyfin,
@@ -758,7 +766,7 @@ impl State {
                                 let msgs = side.coord.queue_add_continuation(
                                     media_id,
                                     item_q,
-                                    "",
+                                    &thumb,
                                     None,
                                     now_ms,
                                 );

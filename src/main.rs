@@ -739,6 +739,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.put_up_file_if_ready();
         s.poll_link_probes();
         s.poll_jellyfin_link();
+        if s.poll_jellyfin_queue(clock_now) {
+            changed = true;
+        }
         if s.poll_queue_probes(clock_now) {
             changed = true;
         }

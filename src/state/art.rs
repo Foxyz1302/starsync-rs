@@ -91,7 +91,7 @@ pub(crate) struct ArtSendAccum {
 /// Dart `_shrinkThumbnail`: shrink to a JPEG under the poster cap
 /// (widths 1280/960/640, quality 82); None when undecodable. Runs
 /// on the poll thread once per link thumb (bounded 1 MiB input).
-fn shrink_thumb(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn shrink_thumb(bytes: &[u8]) -> Option<Vec<u8>> {
     use image::ImageEncoder as _;
     if bytes.len() <= starsync_core::constants::MAX_POSTER_BYTES as usize {
         return Some(bytes.to_vec());

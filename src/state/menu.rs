@@ -6,7 +6,7 @@
 
 use rune::Tx;
 use starsync_core::jellyfin::jellyfin_web_url;
-use starsync_core::{ItemKind, JellyfinItem, JellyfinRef, QueueHow, QueueItem};
+use starsync_core::{ItemKind, JellyfinItem, QueueHow, QueueItem};
 
 use crate::view::icons::glyphs;
 use crate::state::{State, lock};
@@ -358,8 +358,7 @@ impl State {
                 let target = self
                     .resolve_playable_sync(server_id, item)
                     .unwrap_or_else(|| item.clone());
-                let ref_ = JellyfinRef::from_item(&target, server_id);
-                if let Err(e) = self.add_jellyfin_to_queue_at(&ref_, action == JellyfinAction::PlayNext, now) {
+                if let Err(e) = self.queue_browsed_item(server_id, &target, action == JellyfinAction::PlayNext, now) {
                     self.show_toast_at(now, e);
                 }
             }

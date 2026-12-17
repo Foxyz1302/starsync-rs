@@ -9,10 +9,8 @@
 //! rows was judged costly here; moves go through the same
 //! `queue move` intent); play/remove are always visible instead
 //! of hover-only; further-episodes rows under the continuation
-//! need a seasons/episodes fetch the adjacent job doesn't do yet;
-//! paste/drop adding is not wired (the field + Open-file flows
-//! are); item thumbnails from `/i/` are placeholders until that
-//! fetch lands (locally added files still send their thumb).
+//! need a seasons/episodes fetch the adjacent job does not do yet.
+//! Queue thumbnails load by hash from the room picture cache.
 
 use rune::tok::type_;
 use rune::{Color, El, TextStyle, Tx, col, el, row, text};
@@ -234,7 +232,7 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
         .unwrap_or_default();
     let items: Vec<&QueueItem> = state.queue.iter().filter(|q| !q.auto).collect();
     let auto = state.queue.iter().find(|q| q.auto);
-    let adding = s.queue_add_pending.is_some();
+    let adding = s.queue_adding();
 
     // Height: content, capped like Dart's (260..600 of the window).
     let mut rows_h = 0.0f32;
@@ -320,7 +318,8 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
         for (i, item) in items.iter().enumerate() {
             list = list.child(queue_row(s, item, i, count, &self_id));
         }
-        if let Some((_, url, _, _)) = &s.queue_add_pending {
+        if adding {
+            let url = s.queue_add_pending.as_ref().map(|p| p.1.clone()).unwrap_or_else(|| "Jellyfin".into());
             list = list.child(
                 row().key("queue-adding")
                     .w_full()

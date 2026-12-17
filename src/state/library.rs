@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use rune::{Image, ImageCache, TextEdit, Tx};
 use starsync_core::jellyfin::{ItemKind, UserData as JfUserData};
-use starsync_core::{ImageRef, ImageType, JellyfinItem, JellyfinRef};
+use starsync_core::{ImageRef, ImageType, JellyfinItem};
 
 use crate::jellyfin::client::JellyfinClient;
 use crate::jellyfin::{AccountSnap, BrowseEvent, DetailsData, HomeData};
@@ -1655,8 +1655,7 @@ impl State {
         let Some(item) = self.series_playable() else {
             return Err("nothing to play in there".to_owned());
         };
-        let ref_ = JellyfinRef::from_item(&item, &page.server_id);
-        self.add_jellyfin_to_queue(&ref_, now)
+        self.queue_browsed_item(&page.server_id, &item, false, now)
     }
 
     /// Series header Remove from Continue (browse_scope.dart
@@ -2463,9 +2462,8 @@ impl State {
                 }
             }
             JellyfinAction::AddToQueue | JellyfinAction::PlayNext => {
-                let ref_ = JellyfinRef::from_item(item, server_id);
                 let next = action == JellyfinAction::PlayNext;
-                if let Err(e) = self.add_jellyfin_to_queue_at(&ref_, next, now) {
+                if let Err(e) = self.queue_browsed_item(server_id, item, next, now) {
                     error = Some(e);
                 }
             }
@@ -3232,7 +3230,7 @@ impl State {
         match self.add_link_to_queue_mode(&link.url, next, now, self.link_relay) {
             Ok(()) => {
                 self.link_note = None;
-                if self.queue_add_pending.is_some() {
+                if self.queue_adding() {
                     self.link_busy = true;
                     self.link_queue_pending = true;
                 }
@@ -3253,7 +3251,7 @@ impl State {
         match self.add_link_to_queue_mode(&url, next, now, self.link_relay) {
             Ok(()) => {
                 self.link_note = None;
-                if self.queue_add_pending.is_some() {
+                if self.queue_adding() {
                     self.link_busy = true;
                     self.link_queue_pending = true;
                 }
