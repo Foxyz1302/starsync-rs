@@ -4832,8 +4832,9 @@ mod tests {
     /// Mini placement matrix vs Dart `_playerLayer`/`_cornerPos`
     /// (app_shell.dart): the mini snaps in the body-minus-chat area
     /// (margin 16) and overlays a docked details panel; only an
-    /// actually-open chat reserves its 300. A stored drag position
-    /// never freezes it against an old body width.
+    /// actually-open chat reserves its width (340 =
+    /// `ChatPanel.width`, the CHAT_PANEL_WIDTH constant). A stored
+    /// drag position never freezes it against an old body width.
     #[test]
     fn mini_positions_by_chat_and_details_matrix() {
         let right_edge = |rt: &Runtime<State>| {
@@ -4855,13 +4856,15 @@ mod tests {
         assert!(rt.find("details-dock").is_some(), "details docked at 1280");
         let edge = right_edge(&rt);
         assert!((edge - (1280.0 - 16.0)).abs() <= 2.0, "details docked: mini still at window corner, edge={edge}");
-        // Chat actually open: reserve 300.
+        // Chat actually open: reserve the panel width (340, the one
+        // CHAT_PANEL_WIDTH constant — Dart ChatPanel.width).
         rt.update(|s, _tx| s.toggle_chat());
         frames(&mut rt, 40);
         assert!(rt.find("chat-panel").is_some(), "chat panel open");
         let edge = right_edge(&rt);
+        let reserve = view::chat::CHAT_PANEL_WIDTH;
         assert!(
-            (edge - (1280.0 - 300.0 - 16.0)).abs() <= 2.0,
+            (edge - (1280.0 - reserve - 16.0)).abs() <= 2.0,
             "chat open: mini avoids the chat dock, edge={edge}"
         );
         // Chat closed again: back to the window corner.
