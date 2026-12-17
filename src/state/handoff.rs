@@ -94,6 +94,10 @@ pub(crate) fn classify_handoff(paths: &[String], text: Option<&str>) -> Option<H
         }
         list = lines;
     }
+    classify_local(list)
+}
+
+fn classify_local(list: Vec<String>) -> Option<HandoffItem> {
     let videos: Vec<String> = list
         .iter()
         .filter(|p| {
@@ -133,6 +137,61 @@ pub(crate) fn handoff_name(link_or_path: &str) -> String {
 }
 
 impl State {
+    /// Native file drops can go directly into an open queue. Text that
+    /// looks like a path always goes through the handoff card first.
+    pub(crate) fn drop_media_files(&mut self, files: &[std::path::PathBuf], tx: &mut Tx) {
+        let mut seen = std::collections::HashSet::new();
+        let paths = files
+            .iter()
+            .filter(|path| path.is_absolute() && seen.insert(path.as_path()))
+            .filter_map(|path| path.to_str().map(str::to_owned))
+            .collect();
+        self.receive_drop(classify_local(paths), true, tx.clock());
+    }
+
+    pub(crate) fn drop_media_text(&mut self, text: &str, tx: &mut Tx) {
+        let text = text.trim();
+        if let Some(invite) = starsync_core::invite_in(text) {
+            self.offer_invite(invite);
+            return;
+        }
+        if is_link(text) && url::Url::parse(text).is_ok_and(|url| url.host().is_some()) {
+            self.receive_drop(Some(HandoffItem::Link(text.to_owned())), true, tx.clock());
+            return;
+        }
+        let paths: Option<Vec<_>> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                let path = if line.starts_with("file://") {
+                    url::Url::parse(line).ok()?.to_file_path().ok()?
+                } else {
+                    std::path::PathBuf::from(line)
+                };
+                if !path.is_absolute() {
+                    return None;
+                }
+                path.into_os_string().into_string().ok()
+            })
+            .collect();
+        self.receive_drop(paths.and_then(classify_local), false, tx.clock());
+    }
+
+    fn receive_drop(&mut self, item: Option<HandoffItem>, queue: bool, now: f64) {
+        let Some(item) = item else {
+            self.show_toast_at(now, "Drop a video, folder, link or invite");
+            return;
+        };
+        let add =
+            queue && self.queue_panel_open && self.sync.is_some() && !matches!(item, HandoffItem::Folder(_));
+        self.handoff = Some(item);
+        if add {
+            self.queue_add_note = None;
+            self.handoff_queue(false, now);
+        }
+    }
+
     /// Ctrl+V outside a text field with nothing over the shell
     /// (Dart `_paste`): read the clipboard, then invite-offer or
     /// handoff card.
