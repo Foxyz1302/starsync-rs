@@ -40,23 +40,14 @@ pub fn scheme_of(url: &str) -> Option<String> {
     Some(scheme.to_ascii_lowercase())
 }
 
-/// The path part of [url] (after `scheme://authority` when present,
-/// before any `?`/`#`), as Dart's `Uri.path` would give it for the
-/// extension check. Percent-escapes are left as written (the check
-/// only looks at the trailing extension).
+/// Strip query and fragment before looking for slashes. Even a URL
+/// without a path can have a full media URL in its query.
 fn url_path(url: &str) -> &str {
-    let after_scheme = match url.find("://") {
-        Some(idx) => {
-            let rest = &url[idx + 3..];
-            match rest.find('/') {
-                Some(slash) => &rest[slash..],
-                None => return "",
-            }
-        }
-        None => url,
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let Some((_, rest)) = path.split_once("://") else {
+        return path;
     };
-    let end = after_scheme.find(['?', '#']).unwrap_or(after_scheme.len());
-    &after_scheme[..end]
+    rest.split_once('/').map_or("", |(_, path)| path)
 }
 
 /// True when [url]'s file name ends in a media extension (`.mkv`,
@@ -68,6 +59,8 @@ pub fn has_media_extension(url: &str) -> bool {
     let Some(last) = path.split('/').rev().find(|s| !s.is_empty()) else {
         return false;
     };
+    // Dart Uri.pathSegments decodes each segment once after splitting.
+    let last = percent_encoding::percent_decode_str(last).decode_utf8_lossy();
     match last.rfind('.') {
         Some(dot) if dot > 0 => MEDIA_EXTENSIONS.contains(&last[dot + 1..].to_ascii_lowercase().as_str()),
         _ => false,
@@ -471,6 +464,27 @@ mod tests {
         assert!(!file(200, "text/html", "https://a/fake.mp4"));
         assert!(!file(200, "application/vnd.apple.mpegurl", "https://a/index.m3u8"));
         assert!(!file(403, "video/mp4", "https://a/x.mp4"));
+    }
+
+    #[test]
+    fn classify_only_the_decoded_filename() {
+        for url in [
+            "https://host/?next=/clip.mp4",
+            "https://host?next=/clip.mp4",
+            "https://host#/clip.mkv",
+            "https://host/watch?next=https://cdn/file.mp4",
+            "https://host/file%252Emp4",
+        ] {
+            assert!(is_page_url(url), "{url}");
+        }
+        for url in [
+            "https://host/ep%2Em%70%34",
+            "https://host/ep%2emkv/?token=1",
+            "https://host/ep.wav?next=https://cdn/path",
+        ] {
+            assert!(!is_page_url(url), "{url}");
+            assert!(looks_like_media_file(206, "application/octet-stream", url));
+        }
     }
 
     #[test]
