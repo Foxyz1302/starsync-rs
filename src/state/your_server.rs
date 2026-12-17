@@ -1414,6 +1414,7 @@ mod tests {
         let mut rt = own_runtime(state);
         wait_home_online(&mut rt);
         let port = rt.state.your_server.port.unwrap();
+        assert!(rt.state.room_captions.enabled(), "embedded server negotiated live captions");
         assert!(dir.path().join("own-server.key").is_file(), "host key in the data dir");
         // /health is the profile's server name.
         let health = crate::sync::probe_health_full("127.0.0.1", port).expect("health");

@@ -9,9 +9,17 @@ use tempfile::TempPath;
 
 const ROOM: i64 = i64::MIN + 1;
 
+#[derive(Default, PartialEq, Eq)]
+enum Support {
+    #[default]
+    Offline,
+    Unavailable,
+    Enabled,
+}
+
 #[derive(Default)]
 pub(crate) struct Room {
-    enabled: bool,
+    support: Support,
     member: String,
     instance: String,
     media: i64,
@@ -27,13 +35,17 @@ pub(crate) struct Room {
 impl Room {
     pub fn event(&mut self, event: &LinkEvent) {
         match event {
-            LinkEvent::Closed { .. } => self.enabled = false,
+            LinkEvent::Closed { .. } => self.support = Support::Offline,
             LinkEvent::Frame(ServerMsg::Welcome(w)) => {
                 let media = w.state.as_ref().map_or(0, |s| s.media_id);
-                self.enabled = w.extra.get("liveCaptions").is_some_and(|v| v == true);
+                self.support = if w.extra.get("liveCaptions").is_some_and(|v| v == true) {
+                    Support::Enabled
+                } else {
+                    Support::Unavailable
+                };
                 // A short reconnect must not interrupt the publisher. The
                 // same numeric media ID can also occur after a server restart.
-                let resume = self.enabled
+                let resume = self.enabled()
                     && w.resumed
                     && self.member == w.member_id
                     && !w.instance.is_empty()
@@ -49,7 +61,7 @@ impl Room {
                 self.reset(s.media_id)
             }
             LinkEvent::Frame(ServerMsg::Captions(c))
-                if self.enabled && self.media == c.media_id && c.valid() =>
+                if self.enabled() && self.media == c.media_id && c.valid() =>
             {
                 if c.from_id == self.member {
                     return;
@@ -76,9 +88,16 @@ impl Room {
         self.dirty = true;
     }
 
+    pub fn enabled(&self) -> bool {
+        self.support == Support::Enabled
+    }
+
     pub fn label(&self, p: Option<&Playback>) -> Option<&'static str> {
-        if !self.enabled {
-            return None;
+        let local = p.is_some_and(|p| p.busy() || p.translation().is_some());
+        match self.support {
+            Support::Offline => return None,
+            Support::Unavailable => return local.then_some("Server lacks subtitle sharing"),
+            Support::Enabled => {}
         }
         if let Some(e) = self.error {
             return Some(e);
@@ -89,8 +108,7 @@ impl Room {
         if self.sharing {
             return Some("Stop sharing translation");
         }
-        p.filter(|p| p.busy() || p.translation().is_some())
-            .map(|_| "Share translation with room")
+        local.then_some("Share translation with room")
     }
 
     pub fn offered(&self) -> bool {
@@ -98,6 +116,9 @@ impl Room {
     }
 
     pub fn toggle(&mut self) {
+        if !self.enabled() {
+            return;
+        }
         self.error = None;
         if self.incoming.is_some() {
             self.requested = true;
@@ -108,7 +129,7 @@ impl Room {
     }
 
     pub fn outgoing(&mut self, p: Option<&Playback>) -> Option<ClientMsg> {
-        if !self.enabled {
+        if !self.enabled() {
             return None;
         }
         if !self.sharing {
