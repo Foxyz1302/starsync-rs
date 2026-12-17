@@ -135,6 +135,7 @@ mod warm_guest;
 mod room_watch;
 pub(crate) mod queue;
 pub(crate) mod library;
+pub(crate) mod row_drag;
 pub(crate) mod menu;
 pub(crate) mod settings;
 pub(crate) mod your_server;
@@ -987,6 +988,8 @@ pub(crate) struct State {
     /// state, so it writes a shared cell). Drives poster-fetch
     /// and card-mount virtualization (visible range + overscan).
     pub(crate) library_scroll: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::Mutex<[f32; 4]>>>>>,
+    /// Per-row horizontal drag owners + mounted card ranges (row_drag.rs).
+    pub(crate) row_drag: Arc<std::sync::Mutex<row_drag::RowDragState>>,
     /// Test seam: synchronous fake browse answers.
     pub(crate) library_fake: Option<Arc<LibraryFake>>,
     /// Marks landed (item id, played) — diagnostic/test record.
@@ -1539,6 +1542,7 @@ impl Default for State {
             render_scale: 1.0,
             image_cache: Some(library::new_image_cache()),
             library_scroll: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            row_drag: Default::default(),
             library_fake: None,
             jf_marks: Vec::new(),
             jf_cleared_resume: Vec::new(),

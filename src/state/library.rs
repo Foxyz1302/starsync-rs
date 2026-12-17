@@ -987,8 +987,9 @@ pub(crate) fn block_intersects(block_y: f32, block_h: f32, view_y: f32, view_h: 
 
 /// Visible card index range `[start, end)` in a horizontal row:
 /// cards intersecting the row viewport `[x, x+w]` from [cell]
-/// (`[offset_x, offset_y, viewport_w, viewport_h]`) plus one card
-/// of overscan each side. Unknown width → everything.
+/// (`[offset_x, offset_y, viewport_w, viewport_h]`) plus two cards
+/// of overscan each side so fast wheel/drag/fling scrolling keeps
+/// cards mounted ahead of the viewport. Unknown width → everything.
 pub(crate) fn visible_card_range(count: usize, card_w: f32, cell: [f32; 4]) -> (usize, usize) {
     if count == 0 || cell[2] <= 0.0 || card_w <= 0.0 {
         return (0, count);
@@ -996,8 +997,8 @@ pub(crate) fn visible_card_range(count: usize, card_w: f32, cell: [f32; 4]) -> (
     let pitch = card_w + CARD_GAP;
     let x0 = cell[0];
     let x1 = x0 + cell[2];
-    let start = (((x0 - pitch) / pitch).floor() as i64).clamp(0, count as i64) as usize;
-    let end = (((x1 + pitch) / pitch).ceil() as i64).clamp(0, count as i64) as usize;
+    let start = (((x0 - 2.0 * pitch) / pitch).floor() as i64).clamp(0, count as i64) as usize;
+    let end = (((x1 + 2.0 * pitch) / pitch).ceil() as i64).clamp(0, count as i64) as usize;
     (start, end.max(start))
 }
 
@@ -3655,7 +3656,7 @@ impl State {
             // Visible-range fetching: only row blocks intersecting the
             // page viewport (+overscan) queue fetches, and within a
             // block only cards intersecting its horizontal viewport
-            // (+one card), like Dart's lazily built MediaRow children.
+            // (+overscan), like Dart's lazily built MediaRow children.
             let page = self.scroll_values("");
             let (view_y, view_h) = (page[1], page[3]);
             let pane_w = if page[2] > 0.0 {
