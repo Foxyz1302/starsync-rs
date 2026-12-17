@@ -681,9 +681,70 @@ pub(crate) fn image_width_step(physical_width: f32) -> i64 {
 /// our old code sent 90 — images.dart:46).
 pub(crate) const IMAGE_QUALITY: i64 = 85;
 
-/// How long a failed image URL stays out of the queue before we try
-/// again (audit §3.3 fix 4; the art cache's 10 s pattern).
+/// First failure retry delay; subsequent retries back off
+/// exponentially (10 s, 40 s, 160 s) and stop after
+/// [`IMAGE_MAX_ATTEMPTS`] failed fetches. Explicit Refresh clears the
+/// negative cache.
 pub(crate) const IMAGE_RETRY_MS: i64 = 10_000;
+/// Failed fetch attempts before a URL stops being retried.
+pub(crate) const IMAGE_MAX_ATTEMPTS: u32 = 4;
+/// Decoded poster cache cap (matches Dart's ImageCache order of
+/// magnitude; the old 128 slots were shared with local thumbnails and
+/// thrashed on normal libraries).
+const IMAGE_CACHE_CAP: usize = 512;
+/// Raw downloaded poster bytes cache: re-decode locally when the
+/// decoded entry was evicted instead of fetching the URL again.
+pub(crate) const IMAGE_BYTES_CAP: usize = 512;
+pub(crate) const IMAGE_BYTES_MAX: usize = 32 << 20;
+/// Negative-cache membership cap (FIFO eviction).
+const IMAGE_FAILED_CAP: usize = 512;
+
+/// One failed image fetch's retry bookkeeping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ImageFailure {
+    pub attempts: u32,
+    pub retry_at_ms: i64,
+}
+
+pub(crate) fn image_retry_delay_ms(attempts: u32) -> i64 {
+    let factor = 4i64.saturating_pow(attempts.saturating_sub(1).min(8));
+    IMAGE_RETRY_MS.saturating_mul(factor)
+}
+
+fn image_status_is_permanent(status: Option<u16>) -> bool {
+    matches!(status, Some(s) if (400..500).contains(&s) && s != 408 && s != 429)
+}
+
+/// Record one failed fetch: permanent 4xx stop at once (except
+/// timeout/rate-limit), other errors back off exponentially and stop
+/// after [`IMAGE_MAX_ATTEMPTS`].
+pub(crate) fn record_image_failure(
+    failed: &mut HashMap<String, ImageFailure>,
+    url: String,
+    now_ms: i64,
+    status: Option<u16>,
+) {
+    let attempts = failed
+        .get(&url)
+        .map(|f| f.attempts)
+        .unwrap_or(0)
+        .saturating_add(1)
+        .min(IMAGE_MAX_ATTEMPTS);
+    let attempts = if image_status_is_permanent(status) {
+        IMAGE_MAX_ATTEMPTS
+    } else {
+        attempts
+    };
+    let retry_at_ms = if attempts >= IMAGE_MAX_ATTEMPTS {
+        i64::MAX
+    } else {
+        now_ms.saturating_add(image_retry_delay_ms(attempts))
+    };
+    failed.insert(url, ImageFailure {
+        attempts,
+        retry_at_ms,
+    });
+}
 
 /// Dart `cardImage` (cards.dart:32-42): posters use the primary
 /// (episode -> series primary via `item.image`), thumbs prefer the
@@ -739,7 +800,7 @@ fn consider_ref(
     seen: &mut HashSet<String>,
     images: &HashMap<String, Image>,
     inflight: &HashMap<u64, (String, f32)>,
-    failed: &HashMap<String, i64>,
+    failed: &HashMap<String, ImageFailure>,
     now_ms: i64,
     wanted: &mut Vec<(String, f32)>,
 ) {
@@ -758,9 +819,12 @@ fn consider_ref(
     wanted.push((url, width_pt));
 }
 
-/// Whether a failed image URL is still inside its retry backoff.
-pub(crate) fn image_backoff_active(failed: &HashMap<String, i64>, url: &str, now_ms: i64) -> bool {
-    failed.get(url).is_some_and(|at| now_ms.saturating_sub(*at) < IMAGE_RETRY_MS)
+/// Whether a failed image URL is still out of the queue (bounded
+/// backoff active or attempts exhausted).
+pub(crate) fn image_backoff_active(failed: &HashMap<String, ImageFailure>, url: &str, now_ms: i64) -> bool {
+    failed
+        .get(url)
+        .is_some_and(|f| f.attempts >= IMAGE_MAX_ATTEMPTS || now_ms < f.retry_at_ms)
 }
 
 // -- library virtualization ranges ---------------------------------------
@@ -1065,6 +1129,11 @@ impl State {
         if let (Some(service), Some(id)) = (&self.jellyfin_service, &server_id) {
             service.invalidate_cache(id);
         }
+        // Explicit refresh retries failed images (the negative cache
+        // is session state, not a permanent ban); cached posters and
+        // raw bytes stay so successful images are not refetched.
+        self.image_failed_at.clear();
+        self.image_failed_order.clear();
         self.jf_home_gen += 1;
         self.home = None;
         self.home_server = None;
@@ -2679,24 +2748,7 @@ impl State {
             }
             let scale = tx.scale();
             for (generation, result) in service.poll_images() {
-                let Some((url, width_pt)) = self.image_inflight.remove(&generation) else { continue };
-                match result {
-                    Ok(bytes) => {
-                        self.image_failed_at.remove(&url);
-                        if let Some(cache) = &self.image_cache {
-                            let image = cache.load_scaled(bytes, width_pt, scale);
-                            self.insert_image(url, image);
-                            changed = true;
-                        }
-                    }
-                    Err(_) => {
-                        let now_ms = crate::sync::now_ms();
-                        if self.image_failed_at.len() >= 512 {
-                            self.image_failed_at.retain(|_, at| now_ms.saturating_sub(*at) < IMAGE_RETRY_MS);
-                        }
-                        self.image_failed_at.insert(url, now_ms);
-                    }
-                }
+                changed |= self.apply_image_result(generation, result, scale);
             }
         }
         if browsing || self.details.is_some() {
@@ -2852,18 +2904,85 @@ impl State {
         }
     }
 
-    /// Bounded poster cache insert (cap 128 entries, FIFO evict).
+    /// Bounded poster cache insert (cap [`IMAGE_CACHE_CAP`], FIFO
+    /// evict).
     pub(crate) fn insert_image(&mut self, url: String, image: Image) {
-        const CAP: usize = 128;
+        let cap: usize = IMAGE_CACHE_CAP;
         if !self.images.contains_key(&url) {
             self.image_order.push_back(url.clone());
-            while self.image_order.len() > CAP {
+            while self.image_order.len() > cap {
                 if let Some(old) = self.image_order.pop_front() {
                     self.images.remove(&old);
                 }
             }
         }
         self.images.insert(url, image);
+    }
+
+    /// Record a landed image result: cache raw bytes (so a later
+    /// decode eviction is local), decode into `images`, or record a
+    /// bounded-backoff failure.
+    pub(crate) fn apply_image_result(
+        &mut self,
+        generation: u64,
+        result: Result<Vec<u8>, crate::jellyfin::client::JellyfinError>,
+        scale: f32,
+    ) -> bool {
+        let Some((url, width_pt)) = self.image_inflight.remove(&generation) else {
+            return false;
+        };
+        match result {
+            Ok(bytes) => {
+                self.clear_image_failure(&url);
+                self.remember_image_bytes(url.clone(), bytes.clone());
+                if let Some(cache) = &self.image_cache {
+                    let image = cache.load_scaled(bytes, width_pt, scale);
+                    self.insert_image(url, image);
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(error) => {
+                let now_ms = crate::sync::now_ms();
+                self.record_image_failed(url, now_ms, error.status);
+                false
+            }
+        }
+    }
+
+    fn remember_image_bytes(&mut self, url: String, bytes: Vec<u8>) {
+        if !self.image_bytes.contains_key(&url) {
+            self.image_bytes_order.push_back(url.clone());
+        }
+        self.image_bytes.insert(url, bytes);
+        let mut total: usize = self.image_bytes.values().map(Vec::len).sum();
+        while self.image_bytes.len() > IMAGE_BYTES_CAP || total > IMAGE_BYTES_MAX {
+            let Some(old) = self.image_bytes_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.image_bytes.remove(&old) {
+                total = total.saturating_sub(removed.len());
+            }
+        }
+    }
+
+    pub(crate) fn record_image_failed(&mut self, url: String, now_ms: i64, status: Option<u16>) {
+        if !self.image_failed_at.contains_key(&url) {
+            self.image_failed_order.push_back(url.clone());
+        }
+        record_image_failure(&mut self.image_failed_at, url, now_ms, status);
+        while self.image_failed_at.len() > IMAGE_FAILED_CAP {
+            let Some(old) = self.image_failed_order.pop_front() else {
+                break;
+            };
+            self.image_failed_at.remove(&old);
+        }
+    }
+
+    pub(crate) fn clear_image_failure(&mut self, url: &str) {
+        self.image_failed_at.remove(url);
+        self.image_failed_order.retain(|u| u != url);
     }
 
     /// The decoded poster for [url], if landed and usable.
@@ -3032,6 +3151,14 @@ impl State {
         }
         let mut changed = false;
         for (url, width_pt) in wanted {
+            if let Some(bytes) = self.image_bytes.get(&url).cloned() {
+                let decoded = self.image_cache.as_ref().map(|cache| cache.load_scaled(bytes, width_pt, scale));
+                if let Some(image) = decoded {
+                    self.insert_image(url, image);
+                    changed = true;
+                }
+                continue;
+            }
             if self.image_inflight.len() >= 12 {
                 break;
             }
@@ -3713,10 +3840,51 @@ mod image_pipeline_tests {
     fn failed_image_backoff_skips_until_ttl_then_retries() {
         let mut failed = HashMap::new();
         let t0 = 1_000_000i64;
-        failed.insert("http://img/a".to_owned(), t0);
+        record_image_failure(&mut failed, "http://img/a".to_owned(), t0, Some(500));
         assert!(image_backoff_active(&failed, "http://img/a", t0));
         assert!(image_backoff_active(&failed, "http://img/a", t0 + IMAGE_RETRY_MS - 1));
         assert!(!image_backoff_active(&failed, "http://img/a", t0 + IMAGE_RETRY_MS));
         assert!(!image_backoff_active(&failed, "http://img/other", t0));
+    }
+
+    #[test]
+    fn failed_image_retries_are_bounded_with_exponential_backoff() {
+        let mut failed = HashMap::new();
+        let url = "http://img/flaky".to_owned();
+        let t0 = 1_000_000i64;
+        // Attempt 1 fails at t0: due after 10 s.
+        record_image_failure(&mut failed, url.clone(), t0, Some(503));
+        assert_eq!(failed[&url].attempts, 1);
+        assert!(image_backoff_active(&failed, &url, t0 + IMAGE_RETRY_MS - 1));
+        assert!(!image_backoff_active(&failed, &url, t0 + IMAGE_RETRY_MS));
+        // Attempt 2 fails at t1: backoff x4 (40 s).
+        let t1 = t0 + IMAGE_RETRY_MS;
+        record_image_failure(&mut failed, url.clone(), t1, None);
+        assert_eq!(failed[&url].attempts, 2);
+        assert!(image_backoff_active(&failed, &url, t1 + 40_000 - 1));
+        assert!(!image_backoff_active(&failed, &url, t1 + 40_000));
+        // Attempt 3 fails at t2: backoff x4 again (160 s).
+        let t2 = t1 + 40_000;
+        record_image_failure(&mut failed, url.clone(), t2, Some(503));
+        assert_eq!(failed[&url].attempts, 3);
+        assert!(image_backoff_active(&failed, &url, t2 + 160_000 - 1));
+        assert!(!image_backoff_active(&failed, &url, t2 + 160_000));
+        // Attempt 4 fails: exhausted, never retried even an hour later.
+        let t3 = t2 + 160_000;
+        record_image_failure(&mut failed, url.clone(), t3, Some(503));
+        assert_eq!(failed[&url].attempts, IMAGE_MAX_ATTEMPTS);
+        assert!(image_backoff_active(&failed, &url, t3));
+        assert!(image_backoff_active(&failed, &url, t3 + 3_600_000));
+        // Permanent 4xx stops after the very first failure.
+        let mut permanent = HashMap::new();
+        let gone = "http://img/gone".to_owned();
+        record_image_failure(&mut permanent, gone.clone(), t0, Some(404));
+        assert_eq!(permanent[&gone].attempts, IMAGE_MAX_ATTEMPTS);
+        assert!(image_backoff_active(&permanent, &gone, t0 + 10 * 24 * 3600 * 1000));
+        // 408/429 are transient, not permanent.
+        let mut transient = HashMap::new();
+        record_image_failure(&mut transient, gone.clone(), t0, Some(429));
+        assert_eq!(transient[&gone].attempts, 1);
+        assert!(!image_backoff_active(&transient, &gone, t0 + IMAGE_RETRY_MS));
     }
 }

@@ -699,15 +699,23 @@ pub(crate) struct State {
     /// shows. Pages below the top keep their loaded state.
     pub(crate) browse_stack: Vec<library::BrowseRoute>,
     pub(crate) jf_image_gen: u64,
-    /// Poster bytes cache by image URL (bounded, FIFO-evicting).
+    /// Bounded decoded poster cache (cap 512, FIFO evict). Raw bytes
+    /// live in `image_bytes` so an evicted decode is redone locally
+    /// instead of fetched again.
     pub(crate) images: library::ImageMap,
     pub(crate) image_order: library::ImageOrder,
+    /// Raw downloaded poster bytes by URL (bounded, FIFO-evicting):
+    /// keeps navigation/reopen from refetching images whose decoded
+    /// entry left `images`.
+    pub(crate) image_bytes: std::collections::HashMap<String, Vec<u8>>,
+    pub(crate) image_bytes_order: std::collections::VecDeque<String>,
     /// In-flight image jobs: generation -> (URL, decode width pt).
     pub(crate) image_inflight: std::collections::HashMap<u64, (String, f32)>,
-    /// Failed image URLs with their last failure time (epoch ms):
-    /// negative cache so a missing/403 poster is not re-queued every
-    /// poll (Dart retries on next build; the audit asked for backoff).
-    pub(crate) image_failed_at: std::collections::HashMap<String, i64>,
+    /// Failed image URLs with bounded-attempt exponential backoff
+    /// (negative cache so a missing/403 poster is not re-queued every
+    /// poll or every 10 s forever; explicit refresh clears it).
+    pub(crate) image_failed_at: std::collections::HashMap<String, library::ImageFailure>,
+    pub(crate) image_failed_order: std::collections::VecDeque<String>,
     /// Device scale (Dpr) from the last poll; image width steps use
     /// box width × scale like Dart `JellyfinImage` (images.dart:42-46).
     pub(crate) render_scale: f32,
@@ -1167,8 +1175,11 @@ impl Default for State {
             jf_image_gen: 0,
             images: std::collections::HashMap::new(),
             image_order: std::collections::VecDeque::new(),
+            image_bytes: std::collections::HashMap::new(),
+            image_bytes_order: std::collections::VecDeque::new(),
             image_inflight: std::collections::HashMap::new(),
             image_failed_at: std::collections::HashMap::new(),
+            image_failed_order: std::collections::VecDeque::new(),
             render_scale: 1.0,
             image_cache: Some(library::new_image_cache()),
             library_scroll: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),

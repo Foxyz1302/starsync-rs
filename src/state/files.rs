@@ -51,13 +51,17 @@ impl FilesPlace {
 /// One finished scan landing from a worker thread: (generation, folder, scan).
 pub(crate) type ScanLanding = (u64, String, FolderScan);
 
-/// A landed poster frame for a file (disk cache entry + duration;
-/// the decoded image rides the shared poster cache under
-/// `thumb:<path>`).
+/// A remembered poster result for a file (disk cache entry + duration
+/// + decoded image; the decoded image lives on the entry so the small
+/// shared poster cache evicting it never re-requests the thumbnail).
+/// Failed/remembered-broken files are entries with `failed = true` and
+/// no image, so the poll loop does not re-enqueue them forever.
 #[derive(Debug, Clone)]
 pub(crate) struct ThumbEntry {
     pub key: String,
     pub duration_ms: i64,
+    pub image: Option<rune::Image>,
+    pub failed: bool,
 }
 
 /// One local-only playback (no room): the file, its watch session
@@ -79,9 +83,12 @@ impl State {
     // -- place -------------------------------------------------------
 
     pub(crate) fn select_files_place(&mut self, place: FilesPlace) {
+        let same = self.files_place == place;
         self.files_place = place;
         self.files_show_hidden = false;
-        self.files_lib_dirty = true;
+        if !same {
+            self.files_lib_dirty = true;
+        }
         self.ensure_files_scans();
     }
 
@@ -143,6 +150,10 @@ impl State {
         for folder in folders {
             self.start_files_scan(&folder, true);
         }
+        // Explicit rescan forgets remembered-broken files (Dart
+        // `ThumbCache.forget`) so they get one fresh try; successful
+        // thumbs stay cached by path+size+mtime.
+        self.thumbs.retain(|_, entry| !entry.failed);
         self.files_lib_dirty = true;
     }
 
@@ -209,9 +220,12 @@ impl State {
         if self.files_lib_dirty {
             self.rebuild_files_library();
             // A new library view supersedes queued thumbnail work
-            // (Dart's cancelled-tile rule, at rescan granularity).
+            // (Dart's cancelled-tile rule, at rescan granularity);
+            // clear the in-flight markers too so stale outcomes
+            // cannot drop a newer request's marker.
             if let Some(svc) = &self.thumb_service {
                 svc.bump_generation();
+                self.thumbs_inflight.clear();
             }
             changed = true;
         }
@@ -223,16 +237,22 @@ impl State {
     // -- thumbnails --------------------------------------------------
 
     pub(crate) fn thumb_for(&self, path: &str) -> Option<&ThumbEntry> {
-        self.thumbs.get(path)
+        self.thumbs.get(path).filter(|entry| !entry.failed)
     }
 
     /// The decoded poster image for [path], if landed and usable.
     pub(crate) fn thumb_image(&self, path: &str) -> Option<&rune::Image> {
-        self.poster(&format!("thumb:{path}"))
+        self.thumbs
+            .get(path)
+            .and_then(|entry| entry.image.as_ref())
+            .filter(|img| img.is_ready() && img.error().is_none())
     }
 
     pub(crate) fn thumb_duration_ms(&self, path: &str) -> Option<i64> {
-        self.thumbs.get(path).map(|t| t.duration_ms)
+        self.thumbs
+            .get(path)
+            .filter(|entry| !entry.failed)
+            .map(|entry| entry.duration_ms)
     }
 
     /// Queue posters for the current place's tiles: each show's
@@ -242,6 +262,15 @@ impl State {
     /// Approximation of Dart's lazy per-tile requests (see report).
     fn request_thumbs(&mut self) {
         if self.thumb_service.is_none() {
+            return;
+        }
+        // The Files page is the only thing that renders local thumbs;
+        // don't keep queueing/refreshing them from other tabs or when
+        // the full player hides the shell.
+        if self.tab != ShellTab::Library
+            || self.library_source != LibrarySource::Files
+            || self.player_mode() == crate::state::PlayerMode::Full
+        {
             return;
         }
         let Some(lib) = self.files_library().cloned() else { return };
@@ -279,11 +308,10 @@ impl State {
                 continue;
             }
             let key = crate::files::thumbnails::thumbnail_key(&path, size, modified_ms);
-            let fresh = self
-                .thumbs
-                .get(&path)
-                .is_some_and(|t| t.key == key && self.images.contains_key(&format!("thumb:{path}")));
-            if fresh {
+            // A landed poster OR a remembered failure for this exact
+            // path+size+mtime is final for the session (Dart's
+            // `ThumbCache._done`); no repeated cache/disk requests.
+            if self.thumbs.get(&path).is_some_and(|t| t.key == key) {
                 continue;
             }
             self.thumbs.remove(&path);
@@ -302,27 +330,43 @@ impl State {
         let current = svc.generation();
         let mut changed = false;
         for outcome in outcomes {
-            self.thumbs_inflight.remove(&outcome.path);
             if outcome.generation != current {
                 continue; // superseded by a rescan/rebuild
             }
-            let Some(result) = outcome.result else { continue };
-            let path = outcome.path.clone();
-            if let Some(cache) = &self.image_cache {
-                let image = cache.load_scaled(result.bytes.clone(), 480.0, scale);
-                self.insert_image(format!("thumb:{path}"), image);
+            self.thumbs_inflight.remove(&outcome.path);
+            let path = outcome.path;
+            match outcome.result {
+                Some(result) => {
+                    let image = self.image_cache.as_ref().map(|cache| {
+                        cache.load_scaled(result.bytes.clone(), 480.0, scale)
+                    });
+                    // Raw jpeg bytes kept for the file-art send path
+                    // (state/art.rs FilePath), same lifecycle as `thumbs`.
+                    self.thumb_bytes.insert(path.clone(), result.bytes);
+                    self.thumbs.insert(
+                        path,
+                        ThumbEntry {
+                            key: result.key,
+                            duration_ms: result.duration_ms,
+                            image,
+                            failed: false,
+                        },
+                    );
+                    changed = true;
+                }
+                None => {
+                    self.thumb_bytes.remove(&path);
+                    self.thumbs.insert(
+                        path,
+                        ThumbEntry {
+                            key: outcome.key,
+                            duration_ms: 0,
+                            image: None,
+                            failed: true,
+                        },
+                    );
+                }
             }
-            // Raw jpeg bytes kept for the file-art send path
-            // (state/art.rs FilePath), same lifecycle as `thumbs`.
-            self.thumb_bytes.insert(path.clone(), result.bytes.clone());
-            self.thumbs.insert(
-                path,
-                ThumbEntry {
-                    key: result.key,
-                    duration_ms: result.duration_ms,
-                },
-            );
-            changed = true;
         }
         changed
     }
