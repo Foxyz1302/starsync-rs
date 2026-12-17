@@ -80,6 +80,9 @@ pub(crate) struct ExportSession {
     muted: bool,
     rate: f64,
     error: Option<String>,
+    /// First `libmpv_render` error log since the last drain (a
+    /// shader that failed in mpv); see `take_shader_error`.
+    shader_error: Option<String>,
     import_target_seen: Option<String>,
     /// Errors reported from Rune threads via `Dmabuf::on_read`,
     /// drained into `error` by `poll`.
@@ -211,6 +214,7 @@ impl ExportSession {
             muted: false,
             rate: 1.0,
             error: None,
+            shader_error: None,
             import_target_seen: None,
             read_errors: Arc::new(Mutex::new(None)),
             logged_first_frame: false,
@@ -465,6 +469,14 @@ impl ExportSession {
         self.error.take()
     }
 
+    pub fn glsl_shaders(&self) -> Option<String> {
+        self.engine.get_property::<String>("glsl-shaders").ok()
+    }
+
+    pub fn take_shader_error(&mut self) -> Option<String> {
+        self.shader_error.take()
+    }
+
     pub fn set_target(&mut self, destination: (u32, u32)) {
         if destination == self.target {
             return;
@@ -521,8 +533,18 @@ impl ExportSession {
             );
         }
         for event in self.engine.pump_events() {
-            if let mpv_engine::PlaybackEvent::Failed { message, .. } = event {
-                self.error = Some(message);
+            match event {
+                mpv_engine::PlaybackEvent::Failed { message, .. } => {
+                    self.error = Some(message);
+                }
+                mpv_engine::PlaybackEvent::Log { prefix, level, text }
+                    if prefix == "libmpv_render" && level == "error" =>
+                {
+                    if self.shader_error.is_none() {
+                        self.shader_error = Some(text.trim().to_owned());
+                    }
+                }
+                _ => {}
             }
         }
         if let Some(e) = self.read_errors.lock().unwrap_or_else(|e| e.into_inner()).take() {

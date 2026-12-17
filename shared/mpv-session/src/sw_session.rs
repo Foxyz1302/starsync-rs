@@ -486,6 +486,10 @@ impl SwSession {
         self.error.take()
     }
 
+    pub fn glsl_shaders(&self) -> Option<String> {
+        self.engine.get_property::<String>("glsl-shaders").ok()
+    }
+
     pub fn set_target(&mut self, destination: (u32, u32)) {
         if destination == self.target {
             return;

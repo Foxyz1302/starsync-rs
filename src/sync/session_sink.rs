@@ -178,7 +178,7 @@ impl SessionBackend for RealBackend<'_> {
                 if !self.hwdec.is_empty() {
                     session.set_hwdec(&self.hwdec);
                 }
-                session.set_glsl_shaders(&self.glsl_shaders);
+                let _ = session.set_glsl_shaders(&self.glsl_shaders);
                 *self.session = Some(session);
                 Ok(())
             }

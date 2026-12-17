@@ -985,15 +985,24 @@ impl ConnectSettings {
     /// preset+quality. Missing extractions are (re)written from the
     /// bundled bytes; `None` dir (ephemeral) uses the temp dir.
     pub fn anime4k_paths(&self) -> Vec<PathBuf> {
+        self.anime4k_paths_checked().unwrap_or_default()
+    }
+
+    /// Like [`anime4k_paths`](Self::anime4k_paths) but `None` when
+    /// any preset file cannot be extracted — Dart's unpack failure
+    /// (a problem that turns shaders off; a silently shortened list
+    /// would run a different, wrong preset).
+    pub fn anime4k_paths_checked(&self) -> Option<Vec<PathBuf>> {
         let files = starsync_core::settings_schema::anime4k_files(self.shader_preset, self.shader_quality);
         let dir = self
             .dir()
             .map(|d| d.join("shaders").join("anime4k"))
             .unwrap_or_else(|| std::env::temp_dir().join("starsync-shaders").join("anime4k"));
-        files
-            .iter()
-            .filter_map(|name| ensure_anime4k_file(&dir, name))
-            .collect()
+        let mut out = Vec::with_capacity(files.len());
+        for name in &files {
+            out.push(ensure_anime4k_file(&dir, name)?);
+        }
+        Some(out)
     }
 
     fn persist(&self) {
@@ -1205,11 +1214,37 @@ const ANIME4K_BUNDLED: &[(&str, &[u8])] = &[
     ("Anime4K_Upscale_Denoise_CNN_x2_VL.glsl", include_bytes!("../assets/shaders/anime4k/Anime4K_Upscale_Denoise_CNN_x2_VL.glsl")),
 ];
 
-/// Write bundled shader [name] into [dir] when missing (or size
-/// differs) and return its path; `None` for an unknown name (the
-/// closed set in `anime4k_files` never produces one).
+/// The bundled files with Dart's highp rewrite applied
+/// (`highpAnime4k`, core), computed once: extraction runs per open
+/// and per live apply, and the transform over ~0.5 MB of GLSL must
+/// not repeat per frame. Desktop GL ignores the qualifiers; on the
+/// OpenGL ES fallback they are the difference between the network
+/// running at full precision and posterised output (measured).
+fn bundled_transformed() -> &'static [(&'static str, Vec<u8>)] {
+    static CACHE: std::sync::OnceLock<Vec<(&'static str, Vec<u8>)>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        ANIME4K_BUNDLED
+            .iter()
+            .map(|(name, bytes)| {
+                let text = String::from_utf8_lossy(bytes);
+                (
+                    *name,
+                    starsync_core::settings_schema::highp_anime4k(&text).into_bytes(),
+                )
+            })
+            .collect()
+    })
+}
+
+/// Write bundled shader [name] (highp-rewritten) into [dir] when
+/// missing (or size differs) and return its path; `None` for an
+/// unknown name (the closed set in `anime4k_files` never produces
+/// one). An extraction written by a pre-highp build differs in size
+/// for every file with network defines and is rewritten; define-free
+/// files transform to themselves, so size-equal is content-equal.
 fn ensure_anime4k_file(dir: &Path, name: &str) -> Option<PathBuf> {
-    let (_, bytes) = ANIME4K_BUNDLED.iter().find(|(n, _)| *n == name)?;
+    let (_, bytes) = bundled_transformed().iter().find(|(n, _)| *n == name)?;
+    let bytes: &[u8] = bytes;
     let path = dir.join(name);
     let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64);
     if !fresh {
@@ -1746,6 +1781,25 @@ mod tests {
         ensure_anime4k_file(&dir, "Anime4K_Clamp_Highlights.glsl").unwrap();
         assert_eq!(std::fs::read(dir.join("Anime4K_Clamp_Highlights.glsl")).unwrap(), before);
         assert!(ensure_anime4k_file(&dir, "Nope.glsl").is_none());
+        // Extraction writes the highp-rewritten bytes (Dart
+        // `extractAnime4k`): a network file gains the helper and
+        // every define read goes through it.
+        let raw = ANIME4K_BUNDLED
+            .iter()
+            .find(|(n, _)| *n == "Anime4K_Restore_CNN_VL.glsl")
+            .map(|(_, b)| *b)
+            .expect("bundled");
+        let written = std::fs::read(dir.join("Anime4K_Restore_CNN_VL.glsl")).unwrap();
+        let expect = starsync_core::settings_schema::highp_anime4k(&String::from_utf8_lossy(raw))
+            .into_bytes();
+        assert_eq!(written, expect, "extracted bytes are the highp rewrite");
+        assert!(written.len() > raw.len(), "rewrite grows the file (helper + wraps)");
+        let text = String::from_utf8_lossy(&written);
+        for line in text.lines().filter(|l| {
+            l.starts_with("#define g_") || l.starts_with("#define go_")
+        }) {
+            assert!(line.contains("starsync_hp("), "unwrapped define read: {line}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -35,48 +35,61 @@ pub(crate) fn wall_secs() -> f64 {
     crate::sync::now_ms() as f64 / 1000.0
 }
 
-/// The `glsl-shaders` value for the current shader choice: the
-/// Anime4K preset's extracted files (the preset's file list, in mpv
-/// order) or the custom files, joined mpv-style; '' (off) for Off
-/// and when a custom file is missing — Dart turns shaders off with a
-/// toast on the live path (the settings UI toasts there; at open it
-/// is silent).
-pub(crate) fn glsl_shaders_value(settings: &ConnectSettings) -> String {
+/// Why [paths] can't go to mpv (a missing file, or a path holding
+/// the list separator), or `None` when they can (Dart
+/// `shaderPathsProblem`): mpv splits the value on the separator, so
+/// a path containing it would silently become different files.
+pub(crate) fn shader_paths_problem(paths: &[String]) -> Option<String> {
+    let sep = starsync_core::settings_schema::shader_list_separator();
+    for p in paths {
+        let name = file_name_of(p);
+        if p.contains(sep) {
+            return Some(format!("\"{name}\" has \"{sep}\" in its path"));
+        }
+        if !std::path::Path::new(p).exists() {
+            return Some(format!("\"{name}\" not found"));
+        }
+    }
+    None
+}
+
+/// The shader choice as Dart's `_applyShaders` computes it: the
+/// paths to put on mpv (empty when [problem] is `Some`) and why the
+/// choice cannot run. Anime4K extraction failure is a problem, not
+/// a silently shortened list.
+pub(crate) fn shader_choice(settings: &ConnectSettings) -> (Vec<String>, Option<String>) {
     use starsync_core::settings_schema::ShaderPreset;
     match settings.shader_preset {
-        ShaderPreset::Off => String::new(),
+        ShaderPreset::Off => (Vec::new(), None),
         ShaderPreset::Custom => {
-            if settings.custom_shaders.iter().all(|p| std::path::Path::new(p).is_file()) {
-                starsync_core::settings_schema::join_shader_paths(&settings.custom_shaders)
+            if settings.custom_shaders.is_empty() {
+                (Vec::new(), Some("no custom shader files picked".to_owned()))
+            } else if let Some(problem) = shader_paths_problem(&settings.custom_shaders) {
+                (Vec::new(), Some(problem))
             } else {
-                String::new()
+                (settings.custom_shaders.clone(), None)
             }
         }
-        preset if preset.is_anime4k() => {
-            let paths: Vec<String> = settings
-                .anime4k_paths()
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect();
-            starsync_core::settings_schema::join_shader_paths(&paths)
-        }
-        _ => String::new(),
+        preset if preset.is_anime4k() => match settings.anime4k_paths_checked() {
+            Some(paths) => (
+                paths.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+                None,
+            ),
+            None => (Vec::new(), Some("could not unpack the shaders".to_owned())),
+        },
+        _ => (Vec::new(), None),
     }
 }
 
-/// The first custom shader file that is not there, if any (the live
-/// apply path's toast names it, like Dart's missing-file handling).
-pub(crate) fn missing_custom_shader(settings: &ConnectSettings) -> Option<String> {
-    use starsync_core::settings_schema::ShaderPreset;
-    if settings.shader_preset == ShaderPreset::Custom {
-        settings
-            .custom_shaders
-            .iter()
-            .find(|p| !std::path::Path::new(p.as_str()).is_file())
-            .cloned()
-    } else {
-        None
-    }
+/// The `glsl-shaders` value for the current shader choice: the
+/// choice's paths joined mpv-style; '' (off) for Off and whenever
+/// the choice has a problem (see `shader_choice`). Open paths put
+/// this on a fresh session; the live/open failure reporting (toast +
+/// saved off) is `apply_player_settings_live` /
+/// `shader_failure_at_open`.
+pub(crate) fn glsl_shaders_value(settings: &ConnectSettings) -> String {
+    let (paths, _problem) = shader_choice(settings);
+    starsync_core::settings_schema::join_shader_paths(&paths)
 }
 
 /// Truncate an error for a log line (Dart `_short`,
@@ -4482,25 +4495,78 @@ impl State {
         session.set_sub_pos(self.current_sub_pos());
     }
 
+    /// Dart `_turnShadersOff`: save the preset off and say why.
+    fn turn_shaders_off(&mut self, now: f64, message: String) {
+        self.settings.set_shader_preset(starsync_core::ShaderPreset::Off);
+        self.show_toast_at(now, message);
+    }
+
     /// Apply the player's settings to the live session (Dart's
-    /// settings apply live): subtitle size, decoder, shaders (with
-    /// the missing-custom-file toast), subtitle lift. Returns
-    /// whether a custom shader file was missing (shaders off).
-    pub(crate) fn apply_player_settings_live(&mut self, now: f64) -> bool {
-        let missing = missing_custom_shader(&self.settings);
-        let glsl = glsl_shaders_value(&self.settings);
+    /// `applyShaders(announce: true)` plus the sub-scale/hwdec/lift
+    /// live applies): subtitle size, decoder, then the shader
+    /// choice with read-back verification. A problem (missing file,
+    /// separator in a path, no custom files, unpack failure, or mpv
+    /// not taking the list) turns shaders off — saved — with a
+    /// toast; success announces `Shaders: <label>`. With no player
+    /// the choice is only stored (Dart's early return), and the
+    /// open-time check reports a bad saved choice once media opens.
+    pub(crate) fn apply_player_settings_live(&mut self, now: f64) {
+        let Some(session) = &self.session else { return };
+        session.set_sub_scale(self.settings.sub_scale);
+        session.set_hwdec(&self.settings.effective_hwdec());
+        let label = starsync_core::settings_schema::shader_label(
+            self.settings.shader_preset,
+            self.settings.shader_quality,
+        );
+        let (paths, mut problem) = shader_choice(&self.settings);
+        let value = starsync_core::settings_schema::join_shader_paths(&paths);
+        let got = session.set_glsl_shaders(&value);
+        if problem.is_none()
+            && !starsync_core::settings_schema::shader_list_matches(&paths, got.as_deref())
+        {
+            let _ = session.set_glsl_shaders("");
+            problem = Some("mpv did not take them".to_owned());
+        }
+        self.apply_sub_pos_to(session);
+        match problem {
+            Some(problem) => {
+                self.turn_shaders_off(now, format!("{label} failed: {problem} — turned off"))
+            }
+            None => self.show_toast_at(now, format!("Shaders: {label}")),
+        }
+    }
+
+    /// The saved shader choice cannot run (see `shader_choice`):
+    /// turn it off (saved) with Dart's failure toast. Called from
+    /// poll while a player exists, so a bad choice persisted from
+    /// an earlier session is reported once, at the first open that
+    /// would have used it. True when it turned shaders off.
+    pub(crate) fn shader_failure_at_open(&mut self, now: f64) -> bool {
+        let (_paths, Some(problem)) = shader_choice(&self.settings) else {
+            return false;
+        };
+        let label = starsync_core::settings_schema::shader_label(
+            self.settings.shader_preset,
+            self.settings.shader_quality,
+        );
+        self.turn_shaders_off(now, format!("{label} failed: {problem} — turned off"));
+        true
+    }
+
+    /// mpv logged a render error while shaders are on (Dart
+    /// `_onLog`): clear them on the session, save off, toast. The
+    /// caller drains `Session::take_shader_error` after each poll.
+    pub(crate) fn shader_log_failed(&mut self, text: &str, now: f64) {
+        if self.settings.shader_preset == starsync_core::ShaderPreset::Off {
+            return;
+        }
         if let Some(session) = &self.session {
-            session.set_sub_scale(self.settings.sub_scale);
-            session.set_hwdec(&self.settings.effective_hwdec());
-            session.set_glsl_shaders(&glsl);
-            self.apply_sub_pos_to(session);
+            let _ = session.set_glsl_shaders("");
         }
-        if let Some(path) = &missing {
-            let name = file_name_of(path);
-            self.show_toast_at(now, format!("Shader file not found: {name} — shaders off"));
-            return true;
-        }
-        false
+        self.turn_shaders_off(
+            now,
+            format!("Shaders failed in mpv ({text}) — turned off"),
+        );
     }
 
     pub(crate) fn update_transport_visibility(&mut self, now: f64) -> bool {
