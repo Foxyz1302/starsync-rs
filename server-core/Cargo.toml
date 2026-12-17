@@ -1,0 +1,36 @@
+[package]
+name = "starsync-server-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Vendored rustysync core modules for starsync-server (protocol, sync engine, media/relay/Jellyfin/library rules)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+base64.workspace = true
+sha2.workspace = true
+hex.workspace = true
+chrono.workspace = true
+url.workspace = true
+percent-encoding.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+parking_lot.workspace = true
+walkdir.workspace = true
+reqwest.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+indexmap.workspace = true
+flate2.workspace = true
+tar.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
