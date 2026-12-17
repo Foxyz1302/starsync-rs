@@ -19,6 +19,7 @@ struct Opening {
     title: String,
     watch: WatchSession,
     runtime: f64,
+    next_scan: Option<std::sync::mpsc::Receiver<Option<starsync_core::LocalNext>>>,
     counting: bool,
     sampled: i64,
 }
@@ -36,6 +37,48 @@ impl State {
             .and_then(|s| s.coord.last_state())
             .map_or(-1, |s| s.media_id);
         self.room_watch.hosted = Some((previous, path, name, size));
+    }
+
+    /// The accepted opening owns the path for both hosted and relayed
+    /// files. Dropping it on swap also discards any late scan result.
+    pub(super) fn poll_file_next(
+        &mut self,
+        id: i64,
+    ) -> std::task::Poll<Option<starsync_core::LocalNext>> {
+        use std::sync::mpsc::{self, TryRecvError};
+        use std::task::Poll;
+        let Some(opening) = self.room_watch.current.as_mut().filter(|w| w.id == id) else {
+            return Poll::Pending;
+        };
+        let Some(path) = opening.key.strip_prefix("file:") else {
+            return Poll::Ready(None);
+        };
+        if let Some(rx) = &opening.next_scan {
+            return match rx.try_recv() {
+                Ok(next) => Poll::Ready(next),
+                Err(TryRecvError::Empty) => Poll::Pending,
+                Err(TryRecvError::Disconnected) => Poll::Ready(None),
+            };
+        }
+        for lib in self.files_libs.values() {
+            if let Some(next) = starsync_core::next_after_path(lib, path) {
+                return Poll::Ready(Some(next));
+            }
+        }
+        // A dropped file may be outside the indexed library. Keep the
+        // recursive directory walk off the player thread.
+        let path = path.to_owned();
+        let wake = self.waker.clone();
+        let (tx, rx) = mpsc::channel();
+        opening.next_scan = Some(rx);
+        std::thread::spawn(move || {
+            if tx.send(State::scan_next_episode(&path)).is_ok()
+                && let Some(wake) = wake
+            {
+                wake();
+            }
+        });
+        Poll::Pending
     }
 
     fn save_room_watch(&mut self, now: i64) {
@@ -123,6 +166,7 @@ impl State {
                     title,
                     runtime,
                     watch,
+                    next_scan: None,
                     counting: false,
                     sampled: 0,
                 }
