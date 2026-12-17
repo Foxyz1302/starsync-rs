@@ -79,6 +79,15 @@ watcher automation also flags new/changed PRs here.
 
 Schedule (AnimeFlow + AniList data sources) is in scope.
 
+**Flutter is frozen (owner, 2026-12-17):** reach parity as the baseline,
+then keep building on top of it with Rune/Rust strengths — deliberate
+deviations/enhancements are welcome (first: runebooru-style floating
+frosted top bar over the library instead of a solid header block).
+The Flutter app is not the product anymore; don't stay blocked on its
+layout when a better Rune-native approach is approved. Also don't port
+Flutter bugs blindly: match intended behavior, flag the diverge when
+the original was buggy.
+
 Session handover notes (`docs/notes/*-handover.md`) are read-only
 consumption for fresh sessions — do not spend time updating them.
 
