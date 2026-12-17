@@ -6889,6 +6889,129 @@ mod tests {
     }
 
     #[test]
+    fn series_page_shows_browser_crumbs_and_back_to_home() {
+        let text_of = |rt: &Runtime<State>, key: &str| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .and_then(|e| e.text.as_deref())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let mut rt = library_runtime(series_fake_library());
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 20);
+        tap(&mut rt, "details-open-show");
+        frames(&mut rt, 6);
+        assert!(rt.find("series-page").is_some(), "series page mounted");
+        for key in ["library-crumbs", "library-back", "crumb-0", "crumb-1"] {
+            assert!(rt.find(key).is_some(), "{key} on series page");
+        }
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("crumb-0"))
+                .and_then(|e| e.label.as_deref()),
+            Some("Home")
+        );
+        let series_label = rt.state.browse_stack.last().map(|r| r.label()).unwrap_or_default();
+        assert_eq!(series_label, "Star Show");
+        assert_eq!(text_of(&rt, "crumb-1"), series_label, "series crumb uses the route label");
+        // Breadcrumbs sit above the banner at the scroll top, under the bar inset.
+        let crumbs = element_rect(&rt, "library-crumbs").expect("crumbs rect");
+        let banner = element_rect(&rt, "series-header").expect("banner rect");
+        assert!(crumbs[1] + crumbs[3] <= banner[1] + 1.0, "crumbs above banner: {crumbs:?} {banner:?}");
+        assert!(crumbs[1] >= 60.0, "crumbs below the title bar: {crumbs:?}");
+        // The image width used for the backdrop matches the laid-out banner width.
+        let series_id = rt.state.series_page().map(|p| p.series.id.clone()).unwrap_or_default();
+        let content_w = state::library::series_content_width(&rt.state, &series_id);
+        assert!(
+            (content_w - banner[2]).abs() <= 1.0,
+            "backdrop width {content_w} matches banner width {} (cell {:?})",
+            banner[2],
+            rt.state.scroll_values(&format!("series:{series_id}"))
+        );
+        // Home crumb pops all the way to the root page.
+        tap(&mut rt, "crumb-0");
+        frames(&mut rt, 4);
+        assert_eq!(rt.state.browse_stack.len(), 1, "crumb-0 returns to root");
+        assert!(matches!(rt.state.browse_stack[0], state::library::BrowseRoute::Home));
+        assert!(rt.find("series-page").is_none());
+        assert!(rt.find("library-rows").is_some(), "home rows mounted");
+        // Back button pops the series route too.
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 20);
+        tap(&mut rt, "details-open-show");
+        frames(&mut rt, 4);
+        assert!(rt.find("series-page").is_some());
+        tap(&mut rt, "library-back");
+        frames(&mut rt, 4);
+        assert_eq!(rt.state.browse_stack.len(), 1, "back returns to root");
+        assert!(rt.find("series-page").is_none());
+    }
+
+    #[test]
+    fn active_library_tab_returns_to_library_main_page() {
+        let mut rt = library_runtime(series_fake_library());
+        // Open a series page with the details panel also up.
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 20);
+        tap(&mut rt, "details-open-show");
+        frames(&mut rt, 4);
+        assert!(rt.find("series-page").is_some());
+        assert!(rt.state.details.is_some());
+        assert!(rt.state.browse_stack.len() >= 2);
+        // Clicking the already-active Library tab opens the main page.
+        tap(&mut rt, "tab-library");
+        assert_eq!(rt.state.tab, state::ShellTab::Library);
+        assert_eq!(rt.state.browse_stack.len(), 1);
+        assert!(matches!(rt.state.browse_stack[0], state::library::BrowseRoute::Home));
+        assert!(rt.state.details.is_none(), "details panel closed");
+        assert!(rt.find("series-page").is_none());
+        assert!(rt.find("library-rows").is_some(), "Library main page shown");
+        // Schedule → Library still switches normally (keeps the open page).
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 20);
+        tap(&mut rt, "details-open-show");
+        frames(&mut rt, 4);
+        assert!(rt.find("series-page").is_some());
+        tap(&mut rt, "tab-schedule");
+        frames(&mut rt, 3);
+        assert_eq!(rt.state.tab, state::ShellTab::Schedule);
+        assert!(rt.find("schedule-screen").is_some());
+        tap(&mut rt, "tab-library");
+        frames(&mut rt, 3);
+        assert_eq!(rt.state.tab, state::ShellTab::Library);
+        assert!(rt.state.browse_stack.len() >= 2, "tab switch does not reset navigation");
+        assert!(rt.find("series-page").is_some(), "series page restored after tab switch");
+        // Active-tab click from that page resets, then closes details/search.
+        tap(&mut rt, "tab-library");
+        assert_eq!(rt.state.browse_stack.len(), 1);
+        assert!(rt.state.details.is_none());
+        rt.update(|s, _| {
+            s.library_search_term = Some("star".to_owned());
+        });
+        frames(&mut rt, 2);
+        assert!(rt.find("search-results").is_some());
+        tap(&mut rt, "tab-library");
+        assert!(rt.state.library_search_term.is_none(), "search cleared");
+        assert!(rt.find("search-results").is_none());
+        assert!(rt.find("library-rows").is_some());
+    }
+
+    #[test]
+    fn active_library_tab_while_full_player_shrinks_to_mini() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        assert_eq!(rt.state.tab, state::ShellTab::Library);
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Full);
+        tap(&mut rt, "tab-library");
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Mini, "full shrinks to mini");
+        assert!(rt.find("mini-player").is_some());
+        assert_eq!(rt.state.tab, state::ShellTab::Library);
+    }
+
+    #[test]
     fn series_page_episode_tile_tap_targets_and_double_tap_puts_up() {
         use starsync_core::ClientMsg;
         let rec = RecordingLink::default();

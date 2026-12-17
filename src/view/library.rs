@@ -988,6 +988,8 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
         .scroll(ScrollSpec { stick_bottom: false })
         .on_scroll_offset(scroll_writer(s, &scroll_key));
 
+    root = root.child(browse_crumbs(s, t));
+
     if page.loading && page.seasons.is_empty() && page.next.is_none() {
         return root.child(
             col().key("series-loading").w_full().pt(40.0).items_center()
