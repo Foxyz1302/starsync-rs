@@ -1,3 +1,4 @@
+//! Adapted from poland4000’s Starsync port, starsync-desktop/src/danmaku/engine.rs.
 use std::collections::VecDeque;
 pub const LETTER_SPACING: f32 = 0.2;
 pub const DEFAULT_GAP: f32 = 24.0;

@@ -1,3 +1,4 @@
+//! Adapted from poland4000’s Starsync port, starsync-desktop/src/state/settings.rs.
 use serde_json::{Map, Value};
 /// The range of each [`DanmakuStyle`] knob (the settings' sliders use
 /// them too).
