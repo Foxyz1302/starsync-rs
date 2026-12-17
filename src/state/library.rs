@@ -42,6 +42,10 @@ pub(crate) struct DetailsState {
     /// Last episode tap (double-click-to-play window, Dart
     /// `doubleClickTime`): (episode id, `Tx::clock` seconds).
     pub last_tap: Option<(String, f64)>,
+    /// The episode whose dedicated page the panel shows (parity
+    /// slice 1: a click on an episode row opens its page; Back
+    /// returns to the series list). `None` = the series/item view.
+    pub viewing_episode: Option<String>,
 }
 
 /// Synchronous fake browse answers (tests + `--snap` seeding):
@@ -1035,6 +1039,7 @@ impl State {
             loading: true,
             error: None,
             last_tap: None,
+            viewing_episode: None,
         });
         if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(server_id)) {
             service.start_details(generation, snap, item_id);
@@ -1098,6 +1103,10 @@ impl State {
         } else {
             item.series_id.clone()
         };
+        // Opening an episode item directly lands on its page
+        // (parity slice 1); a series opens on its list.
+        let viewing_episode =
+            (item.kind() == ItemKind::Episode).then(|| item.id.clone());
         self.details = Some(DetailsState {
             server_id: server_id.to_owned(),
             item,
@@ -1109,6 +1118,7 @@ impl State {
             loading,
             error: None,
             last_tap: None,
+            viewing_episode,
         });
         if let (Some(season_id), Some(series_id)) = (season_id, series_id) {
             self.start_episodes(&series_id, &season_id);
@@ -1147,21 +1157,57 @@ impl State {
         }
     }
 
-    /// Episode row press (Dart `_tapEpisode`): click picks the
-    /// episode, a second click within the double-click window
-    /// puts it up. [now] is `Tx::clock` seconds.
+    /// Episode row press: a click picks the episode AND opens its
+    /// dedicated page (parity slice 1); a second press on that page
+    /// within the double-click window puts it up — the panel-space
+    /// transplant of Dart's `_tapEpisode`/`EpisodeTile._tap`
+    /// (details_panel.dart:157-164, series_page.dart:369-379: click
+    /// selects, second click soon after puts up), since the row
+    /// itself unmounts under the page. [now] is `Tx::clock` seconds.
     pub(crate) fn tap_episode(&mut self, episode_id: &str, now: f64) {
-        let again = self
-            .details
-            .as_ref()
-            .and_then(|d| d.last_tap.as_ref())
-            .is_some_and(|(id, at)| id == episode_id && now - *at <= 0.35);
+        let again = self.details.as_ref().is_some_and(|d| {
+            d.viewing_episode.as_deref() == Some(episode_id)
+                && d.last_tap
+                    .as_ref()
+                    .is_some_and(|(id, at)| id == episode_id && now - *at <= 0.35)
+        });
+        if again {
+            if let Some(d) = &mut self.details {
+                d.last_tap = None;
+            }
+            self.play_episode(episode_id);
+            return;
+        }
         if let Some(d) = &mut self.details {
             d.target_id = Some(episode_id.to_owned());
-            d.last_tap = if again { None } else { Some((episode_id.to_owned(), now)) };
+            d.viewing_episode = Some(episode_id.to_owned());
+            d.last_tap = Some((episode_id.to_owned(), now));
         }
-        if again {
-            self.play_episode(episode_id);
+    }
+
+    /// The episode the panel's page shows, if any (list, next-up,
+    /// else the opened item itself).
+    pub(crate) fn viewing_episode_item(&self) -> Option<JellyfinItem> {
+        let d = self.details.as_ref()?;
+        let id = d.viewing_episode.as_deref()?;
+        d.episodes
+            .iter()
+            .find(|e| e.id == id)
+            .cloned()
+            .or_else(|| (d.item.id == id).then(|| d.item.clone()))
+            .or_else(|| d.next.as_ref().filter(|n| n.id == id).cloned())
+    }
+
+    /// Back from the episode page to the series list (the page's
+    /// Back button and Esc). True when a page was showing.
+    pub(crate) fn back_to_series_list(&mut self) -> bool {
+        match self.details.as_mut() {
+            Some(d) if d.viewing_episode.is_some() => {
+                d.viewing_episode = None;
+                d.last_tap = None;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1248,7 +1294,10 @@ impl State {
     /// Applied locally at once (Dart `marked`), reported off-thread.
     pub(crate) fn mark_details(&mut self, played: bool) {
         let Some(subject_id) = self.details.as_ref().map(|d| {
-            if d.item.kind() == ItemKind::Series {
+            if let Some(ep) = &d.viewing_episode {
+                // The episode page marks the episode itself.
+                ep.clone()
+            } else if d.item.kind() == ItemKind::Series {
                 d.item.id.clone()
             } else if d.item.kind() == ItemKind::Episode {
                 d.target_id.clone().unwrap_or_else(|| d.item.id.clone())

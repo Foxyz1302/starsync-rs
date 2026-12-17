@@ -294,6 +294,12 @@ impl State {
     /// Dart `_build` JellyfinMedia, queue_controller.dart:178-195,
     /// minus the thumb fetch — the item goes up thumb-less).
     pub(crate) fn add_jellyfin_to_queue(&mut self, ref_: &JellyfinRef, now_s: f64) -> Result<(), String> {
+        self.add_jellyfin_to_queue_at(ref_, false, now_s)
+    }
+
+    /// [add_jellyfin_to_queue] with Play-next placement (the episode
+    /// page's "Play next", Dart `JellyfinAction.playNext`).
+    pub(crate) fn add_jellyfin_to_queue_at(&mut self, ref_: &JellyfinRef, next: bool, now_s: f64) -> Result<(), String> {
         self.queue_guard()?;
         let linked = self.jellyfin_accounts.as_ref().is_some_and(|store| {
             lock(store)
@@ -329,7 +335,7 @@ impl State {
         let title = item.title.clone();
         let now_ms = crate::sync::now_ms();
         if let Some(side) = &mut self.sync {
-            let msgs = side.coord.queue_add(item, false, "", None, now_ms);
+            let msgs = side.coord.queue_add(item, next, "", None, now_ms);
             self.send_msgs(msgs);
         }
         self.toast_added(&title, now_s);

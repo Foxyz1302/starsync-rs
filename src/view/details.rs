@@ -24,6 +24,12 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
     let Some(d) = &s.details else {
         return el().key("jf-details-empty").a11y_hidden();
     };
+    // Parity slice 1: an episode's own page (click on an episode
+    // row, or opening an episode item) replaces the series list;
+    // Back (and Esc) return to it.
+    if let Some(episode) = s.viewing_episode_item() {
+        return episode_page(s, t, dark, floating, &episode);
+    }
     let prim = primary(dark);
     let is_series = d.item.kind() == ItemKind::Series;
     let target = s.details_target();
@@ -273,6 +279,314 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         .w(400.0)
         .h_full()
         .fill(t.card)
+        .child(banner)
+        .child(content);
+    if floating {
+        panel = panel
+            .radius(14.0)
+            .clip_rounded(14.0)
+            .border(1.0, t.card_border)
+            .shadow(0.0, 8.0, Color::BLACK.alpha(0.4));
+    }
+    panel
+}
+
+/// `YYYY-MM-DD` (UTC) for a premiere timestamp (series_page.dart
+/// EpisodeTile meta), via the civil-from-days algorithm.
+fn premiere_date(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn ep_button(
+    key: &str,
+    label: &str,
+    filled: bool,
+    glyph: &'static str,
+    t: &tok::Theme,
+    dark: bool,
+    press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let prim = primary(dark);
+    el().key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .px(12.0)
+        .py(9.0)
+        .radius(8.0)
+        .fill(if filled { prim } else { t.control_track })
+        .cursor(rune::Cursor::Pointer)
+        .on_press(press)
+        .child(
+            row().gap(7.0).items_center()
+                .child(icon_text(glyph, 15.0, if filled { Color::WHITE } else { t.text }))
+                .child(text(label.to_owned()).font(type_::LABEL).color(if filled { Color::WHITE } else { t.text })),
+        )
+}
+
+/// The episode details page (parity slice 1): banner, Back to the
+/// series list, title/meta (label, runtime, premiere date, ratings,
+/// genres), resume progress, Play/Put it up + Add to queue + Play
+/// next + Mark watched/unwatched, overview, and the file's streams
+/// (Dart `_Tracks`, details_panel.dart:487-528). A second press on
+/// the page within the double-click window puts the episode up
+/// (see `State::tap_episode`).
+fn episode_page(
+    s: &State,
+    t: &tok::Theme,
+    dark: bool,
+    floating: bool,
+    ep: &starsync_core::JellyfinItem,
+) -> El {
+    use starsync_core::jellyfin::StreamType;
+
+    let prim = primary(dark);
+    let d = s.details.as_ref().expect("episode page inside details");
+    let server_id = d.server_id.clone();
+    let ep_id = ep.id.clone();
+
+    // Banner: the episode's own art (thumb → backdrop → primary,
+    // the row's chain), Back top-left, Close top-right.
+    let banner_url = s.card_image_url(&server_id, ep, true);
+    let banner_img = banner_url.as_deref().and_then(|u| s.poster(u));
+    let mut banner = el()
+        .key("episode-banner")
+        .w_full()
+        .h(180.0)
+        .fill(t.control_track)
+        .clip_rounded(0.0);
+    if let Some(image) = banner_img {
+        banner = banner.child(
+            el().absolute(0.0, 0.0).w_full().h_full()
+                .pixels_fit(image.pixels(), SurfaceFit::Fill)
+                .a11y_hidden(),
+        );
+    }
+    banner = banner.child(
+        row().w_full().justify_between().padding(4.0)
+            .child(
+                el().key("episode-back")
+                    .role("button")
+                    .label("Back to episodes".to_owned())
+                    .focusable(true)
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(|s: &mut State| {
+                        s.back_to_series_list();
+                    })
+                    .child(
+                        row().gap(4.0).items_center()
+                            .child(icon_text(glyphs::ARROW_LEFT, 16.0, Color::WHITE))
+                            .child(text("Episodes").font(type_::LABEL).color(Color::WHITE)),
+                    ),
+            )
+            .child(
+                el().key("details-close")
+                    .role("button")
+                    .label("Close".to_owned())
+                    .focusable(true)
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(|s: &mut State| s.close_details())
+                    .child(icon_text(glyphs::CLOSE, 18.0, Color::WHITE)),
+            ),
+    );
+
+    let series_line = ep.series_name.clone().unwrap_or_else(|| {
+        if d.item.kind() == ItemKind::Series { d.item.name.clone() } else { String::new() }
+    });
+    let mut meta_parts: Vec<String> = Vec::new();
+    if let Some(label) = ep.episode_label() {
+        meta_parts.push(label);
+    }
+    if let Some(runtime) = ep.run_time_secs() {
+        meta_parts.push(format_runtime_secs(runtime));
+    }
+    if let Some(ms) = ep.premiere_date_ms {
+        meta_parts.push(premiere_date(ms));
+    }
+    if let Some(rating) = &ep.official_rating {
+        meta_parts.push(rating.clone());
+    }
+    if let Some(rating) = ep.community_rating {
+        meta_parts.push(format!("★ {rating:.1}"));
+    }
+    if ep.user_data.played {
+        meta_parts.push("Watched".to_owned());
+    }
+    let meta = meta_parts.join(" · ");
+
+    let alone = s.sync.as_ref().map(|side| side.coord.member_count() <= 1).unwrap_or(true);
+    let resumable = ep.user_data.is_resumable();
+    let verb = if resumable && alone { "Resume" } else if alone { "Play" } else { "Put it up" };
+    let short = ep.episode_label().unwrap_or_else(|| ep.name.clone());
+    let play_label = format!("{verb} · {short}");
+
+    let played = ep.user_data.played;
+    let ep_queue = ep.clone();
+    let ep_next = ep.clone();
+    let server_id_queue = server_id.clone();
+    let mut head = col().w_full().padding(16.0).gap(12.0)
+        .child(text(ep.name.clone()).key("episode-title").font(TextStyle::new(20.0, 600.0)).color(t.text));
+    if !series_line.is_empty() {
+        head = head.child(
+            text(series_line).key("episode-series").font(type_::LABEL).color(t.text_secondary),
+        );
+    }
+    head = head
+        .child(text(meta).key("episode-meta").font(type_::LABEL).color(t.text_secondary))
+        .child(
+            row().w_full().gap(8.0).items_center()
+                .child(ep_button("episode-play", &play_label, true, glyphs::PLAY, t, dark, |s: &mut State, _tx: &mut Tx| {
+                    s.play_details();
+                }))
+                .child(ep_button("episode-add-queue", "Add to queue", false, glyphs::LIST_VIDEO, t, dark, move |s: &mut State, tx: &mut Tx| {
+                    let ref_ = starsync_core::JellyfinRef::from_item(&ep_queue, &server_id);
+                    let now = tx.clock();
+                    if let Err(e) = s.add_jellyfin_to_queue(&ref_, now) {
+                        s.show_toast_at(now, e);
+                    }
+                }))
+                .child(ep_button("episode-play-next", "Play next", false, glyphs::SKIP_FORWARD, t, dark, move |s: &mut State, tx: &mut Tx| {
+                    let ref_ = starsync_core::JellyfinRef::from_item(&ep_next, &server_id_queue);
+                    let now = tx.clock();
+                    if let Err(e) = s.add_jellyfin_to_queue_at(&ref_, true, now) {
+                        s.show_toast_at(now, e);
+                    }
+                })),
+        )
+        .child(ep_button(
+            if played { "episode-mark-unplayed" } else { "episode-mark-played" },
+            if played { "Mark unwatched" } else { "Mark watched" },
+            false,
+            glyphs::CHECK,
+            t,
+            dark,
+            move |s: &mut State, _tx: &mut Tx| s.mark_details(!played),
+        ));
+    if !ep.genres.is_empty() {
+        head = head.child(
+            text(ep.genres.join(" · ")).key("episode-genres").font(type_::LABEL).color(t.text_secondary),
+        );
+    }
+    if let Some(left) = time_left(ep) {
+        let progress = progress_of(ep);
+        head = head.child(
+            row().key("episode-resume").gap(8.0).items_center()
+                .child(
+                    el().w(160.0).h(3.0).radius(1.5).fill(t.control_track).a11y_hidden()
+                        .child(el().w((160.0 * progress as f32).max(0.0)).h(3.0).radius(1.5).fill(prim).a11y_hidden()),
+                )
+                .child(text(left).key("episode-time-left").font(type_::LABEL).color(t.text_secondary)),
+        );
+    }
+
+    let mut content = col()
+        .key("episode-scroll")
+        .w_full()
+        .min_h(0.0)
+        .grow(1.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(head);
+    if let Some(error) = &d.error {
+        content = content.child(
+            col().px(16.0).child(
+                el().key("episode-error")
+                    .w_full()
+                    .padding(10.0)
+                    .radius(8.0)
+                    .fill(t.control_track)
+                    .child(text(error.clone()).font(type_::LABEL).color(t.text)),
+            ),
+        );
+    }
+    if let Some(overview) = &ep.overview {
+        if !overview.is_empty() {
+            content = content.child(
+                col().px(16.0).child(
+                    text(overview.clone()).key("episode-overview").w_full().wrap().font(type_::BODY).color(t.text),
+                ),
+            );
+        }
+    }
+    // Streams (Dart `_Tracks`): one line per track kind + the file.
+    let source = ep.media_sources.first();
+    let streams = match source {
+        Some(src) if !src.media_streams.is_empty() => src.media_streams.as_slice(),
+        _ => ep.media_streams.as_slice(),
+    };
+    if !streams.is_empty() || source.is_some_and(|src| src.container.is_some() || src.size.is_some()) {
+        let names = |kind: StreamType| -> String {
+            streams
+                .iter()
+                .filter(|st| st.stream_type == kind)
+                .map(|st| {
+                    st.display_title.clone().unwrap_or_else(|| {
+                        [st.language.clone(), st.codec.clone()]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join("  ·  ")
+        };
+        let mut rows_spec: Vec<(&'static str, String)> = vec![
+            ("Video", names(StreamType::Video)),
+            ("Audio", names(StreamType::Audio)),
+            ("Subtitles", names(StreamType::Subtitle)),
+        ];
+        if let Some(src) = source {
+            if src.container.is_some() || src.size.is_some() {
+                let mut file = src.container.clone().unwrap_or_default();
+                if let Some(size) = src.size {
+                    if !file.is_empty() {
+                        file.push_str(" · ");
+                    }
+                    file.push_str(&format!("{:.2} GB", size as f64 / (1u64 << 30) as f64));
+                }
+                rows_spec.push(("File", file));
+            }
+        }
+        let mut tracks = col().key("episode-tracks").w_full().px(16.0).gap(6.0);
+        for (label, value) in rows_spec {
+            if value.is_empty() {
+                continue;
+            }
+            tracks = tracks.child(
+                row().w_full().items_start().gap(8.0)
+                    .child(text(label.to_owned()).key(format!("episode-track-label-{label}")).font(type_::LABEL).color(t.text_secondary))
+                    .child(text(value).key(format!("episode-track-value-{label}")).w_full().wrap().font(type_::LABEL).color(t.text)),
+            );
+        }
+        content = content.child(col().w_full().pt(12.0).child(tracks));
+    }
+
+    let mut panel = col()
+        .key("episode-details-page")
+        .w(400.0)
+        .h_full()
+        .fill(t.card)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            let id = ep_id.clone();
+            s.tap_episode(&id, tx.clock());
+        })
         .child(banner)
         .child(content);
     if floating {

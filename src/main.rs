@@ -735,7 +735,16 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         // Library browser back (browser.dart `_onKey`): Esc goes back
-        // a page when nothing above claimed it.
+        // a page when nothing above claimed it. The episode page
+        // (details-panel internal page) pops to the series list
+        // first.
+        if s.tab == state::ShellTab::Library
+            && s.library_source == state::LibrarySource::Jellyfin
+            && s.player_mode() != state::PlayerMode::Full
+            && s.back_to_series_list()
+        {
+            return true;
+        }
         if s.tab == state::ShellTab::Library
             && s.library_source == state::LibrarySource::Jellyfin
             && s.player_mode() != state::PlayerMode::Full
@@ -2575,6 +2584,21 @@ mod tests {
         ep.index_number = Some(9);
         ep.run_time_ticks = Some(ticks(24));
         ep.user_data = UserData { playback_position_ticks: ticks(12), ..UserData::default() };
+        ep.overview = Some("The ninth hour arrives.".to_owned());
+        ep.genres = vec!["Drama".to_owned(), "Sci-Fi".to_owned()];
+        ep.premiere_date_ms = Some(1_733_011_200_000);
+        ep.official_rating = Some("TV-14".to_owned());
+        ep.community_rating = Some(8.4);
+        ep.media_sources = vec![starsync_core::MediaSource {
+            container: Some("mkv".to_owned()),
+            size: Some(2_147_483_648),
+            media_streams: vec![
+                starsync_core::MediaStream { stream_type: starsync_core::StreamType::Video, codec: Some("hevc".to_owned()), ..Default::default() },
+                starsync_core::MediaStream { stream_type: starsync_core::StreamType::Audio, display_title: Some("Japanese · E-AC3".to_owned()), ..Default::default() },
+                starsync_core::MediaStream { stream_type: starsync_core::StreamType::Subtitle, display_title: Some("English".to_owned()), ..Default::default() },
+            ],
+            ..Default::default()
+        }];
 
         let mut series = jf_item("series1", "Star Show", "Series");
         series.production_year = Some(2024);
@@ -3170,11 +3194,95 @@ mod tests {
         frames(&mut rt, 60);
         tap(&mut rt, "details-episode-ep9");
         assert_eq!(rt.state.details.as_ref().and_then(|d| d.target_id.as_deref()), Some("ep9"), "first tap picks");
-        tap(&mut rt, "details-episode-ep9");
+        assert!(rt.find("episode-details-page").is_some(), "first tap opens the episode page");
+        // Second press (on the page it opened, inside the
+        // double-click window) puts the episode up.
+        tap(&mut rt, "episode-details-page");
         frames(&mut rt, 3);
         assert!(
             rec.sent().iter().any(|m| matches!(m, ClientMsg::Swap(s) if s.media.jellyfin.as_ref().is_some_and(|r| r.item_id == "ep9"))),
             "second tap (double-click) puts the episode up: {:?}",
+            rec.sent()
+        );
+    }
+
+    #[test]
+    fn episode_row_opens_episode_page_and_back_returns_to_series() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_idle_runtime(&rec);
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 60);
+        assert!(rt.find("details-episode-ep9").is_some(), "series list mounted");
+        // Single click: the episode page mounts with its fields.
+        tap(&mut rt, "details-episode-ep9");
+        for key in [
+            "episode-details-page",
+            "episode-back",
+            "episode-title",
+            "episode-series",
+            "episode-meta",
+            "episode-genres",
+            "episode-overview",
+            "episode-resume",
+            "episode-time-left",
+            "episode-play",
+            "episode-add-queue",
+            "episode-play-next",
+            "episode-mark-played",
+            "episode-tracks",
+            "episode-track-value-Video",
+            "episode-track-value-Audio",
+            "episode-track-value-Subtitles",
+            "episode-track-value-File",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} mounted on the episode page");
+        }
+        assert!(rt.find("details-episode-ep9").is_none(), "series list unmounted under the page");
+        let texts = |key: &str| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .and_then(|e| e.text.as_deref())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert_eq!(texts("episode-title"), "The Ninth");
+        assert!(
+            texts("episode-meta").contains("24 min") && texts("episode-meta").contains("2024-12-01"),
+            "meta carries runtime + premiere date: {}",
+            texts("episode-meta")
+        );
+        assert!(texts("episode-genres").contains("Drama"), "genres line: {}", texts("episode-genres"));
+        assert!(texts("episode-track-value-Audio").contains("Japanese"), "streams line");
+
+        // Mark watched acts on the episode, not the show.
+        tap(&mut rt, "episode-mark-played");
+        frames(&mut rt, 3);
+        assert_eq!(rt.state.jf_marks.last(), Some(&("ep9".to_owned(), true)), "episode mark");
+        assert!(rt.find("episode-mark-unplayed").is_some(), "mark flips");
+
+        // Back returns to the series list.
+        tap(&mut rt, "episode-back");
+        assert!(rt.state.details.as_ref().unwrap().viewing_episode.is_none());
+        assert!(rt.find("details-episode-ep9").is_some(), "series list back");
+        assert!(rt.find("episode-details-page").is_none());
+
+        // Esc from the page also returns (press row again, then Esc).
+        tap(&mut rt, "details-episode-ep9");
+        assert!(rt.find("episode-details-page").is_some());
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        frames(&mut rt, 3);
+        assert!(rt.state.details.as_ref().unwrap().viewing_episode.is_none(), "Esc pops the page");
+        assert!(rt.find("details-episode-ep9").is_some(), "series list after Esc");
+
+        // Play on the page puts up exactly this episode.
+        tap(&mut rt, "details-episode-ep9");
+        tap(&mut rt, "episode-play");
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Swap(s) if s.media.jellyfin.as_ref().is_some_and(|r| r.item_id == "ep9"))),
+            "episode Play swaps ep9: {:?}",
             rec.sent()
         );
     }
