@@ -15,25 +15,12 @@ the XDG config directory, legacy `~/.zen` and Zen Flatpak directories.
 Windows lookup uses `%APPDATA%\zen`. Browser selection requires yt-dlp
 to have access to the selected profile.
 
-**From a file…** accepts a Netscape export, a JSON array or a JSON object
-with a `cookies` array up to 8 MiB. As in Flutter's settings_tab.dart,
-the picker imports all sites in the export. Only choose a file you trust.
-The private Netscape copy is stored as `yt-dlp/imported-cookies.txt`
-beside the app's other data. Each yt-dlp run gets a temporary copy for
-its updates. Files use mode 0600 on Unix. Choosing a browser or using
-**Remove cookies** deletes the managed copy. Original exports remain
-where you saved them. Keep those files private.
+File imports, private storage, site counts, migration and removal use
+upstream's importer. An invalid Zen profile leaves a previous file
+selection in place. Switching sources refreshes existing resolvers.
 
-## Verification
-
-The headless scenes `settings-library` and `settings-zen` show the
-collapsed and expanded settings. Compared with Flutter's
-`YtDlpCookieSettings` and `_CookieBrowserDialog`, this keeps the Rune
-inline editor and cycling selector. Use the file picker for imports.
-Drag and drop remains outside this change.
-
-Run the optional `synthetic_zen_and_json_import_reach_local_media`
-test with yt-dlp and Python 3 installed. It checks a language preference
-against a loopback media fixture using only disposable data. The separate
-`zen_installation_resolves_to_an_existing_directory` test requires a
-local Zen installation and checks only profile metadata.
+The opt-in installation test reads only the Zen profile registry.
+The loopback test uses installed yt-dlp with a disposable test profile
+and the upstream JSON importer. Both send a synthetic language preference
+to the test server. Run them via
+`bash scripts/cargo.sh test -p starsync -- zen --ignored --test-threads=1`.

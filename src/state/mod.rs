@@ -841,8 +841,16 @@ pub(crate) struct State {
     /// The Web links "Update now" press toasts the probe's result
     /// when it lands.
     pub(crate) ytdlp_probe_toast_pending: bool,
+    /// Where the yt-dlp cookie store lives (`<data>/yt-dlp`; set in
+    /// `setup`, tests point it at a temp dir).
+    pub(crate) cookies_dir: Option<std::path::PathBuf>,
     /// The cookies summary line ("N cookies for …" / browser / none).
     pub(crate) cookies_summary: String,
+    /// The last cookies action error (Dart's `_error` line under the
+    /// summary).
+    pub(crate) cookies_error: Option<String>,
+    /// Whether a cookie source is set (drives the Remove button).
+    pub(crate) cookies_has_source: bool,
     /// The browser-cookies dialog's browser pick (inline expander).
     pub(crate) cookies_browser_open: bool,
     pub(crate) cookies_browser_pick: String,
@@ -1184,7 +1192,10 @@ impl Default for State {
             ytdlp_last_error: None,
             ytdlp_update_toast_pending: false,
             ytdlp_probe_toast_pending: false,
+            cookies_dir: None,
             cookies_summary: String::new(),
+            cookies_error: None,
+            cookies_has_source: false,
             cookies_browser_open: false,
             cookies_browser_pick: String::new(),
             cookies_profile_text: TextEdit::new(""),
@@ -1697,7 +1708,12 @@ impl State {
             Some(opener) => opener,
             None => Box::new(crate::media::YtDlpResolver::new(waker.clone())),
         };
-        self.settings.apply_cookies(opener.as_mut());
+        // Settings → Library & accounts → Web links cookies ride
+        // every resolver this connect builds: one source from the
+        // private store (browser wins over the file), legacy raw-path
+        // settings as fallback.
+        let (file, browser) = Self::resolver_cookies(self.cookie_source().as_ref());
+        opener.set_cookies(file, browser);
         let jellyfin = self.jellyfin_service.clone().map(|service| {
             JellyfinPlayback::new(
                 service,
@@ -3845,74 +3861,187 @@ impl State {
         self.show_toast_at(now, format!("Signed out of {display}"));
     }
 
-    /// Refresh the Web links cookies summary from the stored source
-    /// (Dart `YtDlpCookieSettings._summary`): a picked file's cookie
-    /// count + sites (Netscape or JSON export, bounded read), the
-    /// browser pick, or none. Called on pick/clear and at setup.
-    pub(crate) fn refresh_cookies_summary(&mut self) {
-        self.cookies_summary = cookies_summary_for(
-            &self.settings.ytdlp_cookies_file.clone(),
-            &self.settings.ytdlp_cookies_browser.clone(),
-            &self.settings.ytdlp_cookies_profile.clone(),
-        );
+    fn cookie_store(&self) -> Option<crate::media::cookies::YtDlpCookies> {
+        self.cookies_dir
+            .clone()
+            .or_else(|| self.settings.dir().map(|d| d.join("yt-dlp")))
+            .map(crate::media::cookies::YtDlpCookies::new)
     }
 
-    fn cookies_changed(&mut self) {
-        if let Some(side) = &mut self.sync {
-            self.settings.apply_cookies(side.opener.as_mut());
-        }
-        if let Some(opener) = &mut self.preview_opener {
-            self.settings.apply_cookies(opener.as_mut());
-        }
-        self.cookies_browser_open = false;
-        self.refresh_cookies_summary();
-    }
-
-    pub(crate) fn on_cookies_file_picked(&mut self, path: &std::path::Path) {
-        use crate::media::cookies::Export;
-        let imported = Export::read(path).and_then(|export| {
-            let dir = self.settings.dir().ok_or("No settings directory available")?;
-            export.save(dir)
-        });
-        match imported {
-            Ok(saved) => {
-                self.settings.set_ytdlp_cookies_file(&saved.to_string_lossy());
-                self.cookies_changed();
+    /// The active cookie source: the canonical private store (browser
+    /// spec wins over the file), else legacy raw-path settings from
+    /// older builds when they still read.
+    pub(crate) fn cookie_source(&self) -> Option<starsync_core::cookies::CookieSource> {
+        use starsync_core::cookies::{COOKIE_BROWSERS, CookieBrowser, CookieFile, CookieSource};
+        if let Some(store) = self.cookie_store() {
+            if let Some(source) = store.read() {
+                return Some(source);
             }
-            Err(error) => self.cookies_summary = error.to_owned(),
         }
-    }
-
-    // Never unlink a user-selected export from an older installation.
-    fn discard_import(&mut self) -> bool {
-        let Some(dir) = self.settings.dir() else { return true };
-        let managed = crate::media::cookies::managed_path(dir);
-        if std::path::Path::new(&self.settings.ytdlp_cookies_file) == managed {
-            if let Err(error) = std::fs::remove_file(managed) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    self.cookies_summary = "Could not remove the private cookies file".into();
-                    return false;
+        let browser = self.settings.ytdlp_cookies_browser.trim();
+        if !browser.is_empty() && COOKIE_BROWSERS.contains(&browser) {
+            return Some(CookieSource::Browser(CookieBrowser::with_profile(
+                browser,
+                self.settings.ytdlp_cookies_profile.trim(),
+            )));
+        }
+        let file = self.settings.ytdlp_cookies_file.trim();
+        if !file.is_empty() {
+            if let Ok(text) = crate::media::cookies::read_cookie_file(std::path::Path::new(file)) {
+                if let Ok(cookies) = starsync_core::cookies::parse_cookies(&text) {
+                    let sites = starsync_core::cookies::cookies_by_site(&cookies)
+                        .keys()
+                        .cloned()
+                        .collect();
+                    return Some(CookieSource::File(CookieFile::new(
+                        file,
+                        cookies.len() as i64,
+                        sites,
+                    )));
                 }
             }
         }
-        true
+        None
+    }
+
+    /// Move pre-store raw-path cookie settings into `<data>/yt-dlp`
+    /// once at startup when the canonical folder is empty, and keep
+    /// the settings mirror in step with the store.
+    pub(crate) fn migrate_legacy_cookies(&mut self) {
+        use starsync_core::cookies::CookieSource;
+        let Some(store) = self.cookie_store() else { return };
+        if let Some(source) = store.read_with_count(false) {
+            match source {
+                CookieSource::File(file) => {
+                    if self.settings.ytdlp_cookies_file != file.path
+                        || !self.settings.ytdlp_cookies_browser.is_empty()
+                    {
+                        self.settings.set_ytdlp_cookies_file(&file.path);
+                    }
+                }
+                CookieSource::Browser(browser) => {
+                    if self.settings.ytdlp_cookies_browser != browser.browser
+                        || self.settings.ytdlp_cookies_profile != browser.profile
+                        || !self.settings.ytdlp_cookies_file.is_empty()
+                    {
+                        self.settings
+                            .set_ytdlp_cookies_browser(&browser.browser, &browser.profile);
+                    }
+                }
+            }
+            return;
+        }
+        let browser = self.settings.ytdlp_cookies_browser.trim().to_owned();
+        let profile = self.settings.ytdlp_cookies_profile.trim().to_owned();
+        if !browser.is_empty() {
+            if store.save_browser(&browser, &profile).is_ok() {
+                self.settings.set_ytdlp_cookies_browser(&browser, &profile);
+            }
+            return;
+        }
+        let file = self.settings.ytdlp_cookies_file.trim().to_owned();
+        if !file.is_empty() {
+            if let Ok(saved) = store.import(std::path::Path::new(&file), None) {
+                self.settings.set_ytdlp_cookies_file(&saved.path);
+            }
+        }
+    }
+
+    pub(crate) fn resolver_cookies(source: Option<&starsync_core::cookies::CookieSource>) -> (Option<std::path::PathBuf>, Option<String>) {
+        use starsync_core::cookies::CookieSource;
+        match source {
+            Some(CookieSource::File(file)) => (Some(file.path.clone().into()), None),
+            Some(CookieSource::Browser(browser)) => (None, Some(browser.spec())),
+            None => (None, None),
+        }
+    }
+
+    /// Refresh the Web links cookies summary from the cookie store
+    /// (Dart `YtDlpCookieSettings._summary`): the private copy's count
+    /// + site-grouped sites, the browser pick, or none.
+    pub(crate) fn refresh_cookies_summary(&mut self) {
+        let source = self.cookie_source();
+        self.cookies_has_source = source.is_some();
+        self.cookies_summary = cookies_summary_for_source(source.as_ref());
+        // Existing workers snapshot the choice for each new job.
+        let (file, browser) = Self::resolver_cookies(source.as_ref());
+        if let Some(side) = &mut self.sync {
+            side.opener.set_cookies(file.clone(), browser.clone());
+        }
+        if let Some(opener) = &mut self.preview_opener {
+            opener.set_cookies(file, browser);
+        }
+    }
+
+    /// A cookies file was picked: parse it (Netscape or JSON export),
+    /// keep all sites as the private 0600 copy and point yt-dlp at it
+    /// (Dart `_importFile` + `saveFile`). Errors stay in the settings
+    /// card without clobbering the previous source.
+    pub(crate) fn on_cookies_file_picked(&mut self, path: &std::path::Path) {
+        use starsync_core::cookies::parse_cookies;
+        let all = match crate::media::cookies::read_cookie_file(path)
+            .and_then(|text| parse_cookies(&text))
+        {
+            Ok(all) => all,
+            Err(e) => {
+                self.cookies_error = Some(format!("Can't read that file: {e}"));
+                self.refresh_cookies_summary();
+                return;
+            }
+        };
+        let Some(store) = self.cookie_store() else {
+            self.cookies_error = Some("Could not keep the cookies: no data folder".to_owned());
+            self.refresh_cookies_summary();
+            return;
+        };
+        match store.save_file(&all) {
+            Ok(saved) => {
+                self.cookies_error = None;
+                self.settings.set_ytdlp_cookies_file(&saved.path);
+            }
+            Err(e) => self.cookies_error = Some(format!("Could not keep the cookies: {e}")),
+        }
+        self.refresh_cookies_summary();
     }
 
     pub(crate) fn save_cookies_browser(&mut self, browser: &str, profile: &str) {
-        if let Err(error) = crate::media::cookies::browser_arg(&format!("{browser}:{}", profile.trim())) {
-            self.cookies_summary = error.into();
-            return;
+        if browser == "zen" {
+            if let Err(msg) = crate::media::cookies::browser_arg(&format!("zen:{}", profile.trim())) {
+                self.cookies_error = Some(msg.into());
+                return;
+            }
         }
-        if !self.discard_import() { return; }
-        self.settings.set_ytdlp_cookies_browser(browser, profile);
-        self.cookies_changed();
+        let Some(store) = self.cookie_store() else {
+            self.cookies_error = Some("Could not save: no data folder".to_owned());
+            self.refresh_cookies_summary();
+            return;
+        };
+        match store.save_browser(browser, profile) {
+            Ok(()) => {
+                self.cookies_error = None;
+                self.settings.set_ytdlp_cookies_browser(browser, profile);
+                self.cookies_browser_open = false;
+            }
+            Err(e) => self.cookies_error = Some(format!("Could not save: {e}")),
+        }
+        self.refresh_cookies_summary();
     }
 
     pub(crate) fn remove_cookies(&mut self) {
-        if !self.discard_import() { return; }
-        self.settings.clear_ytdlp_cookies();
-        self.cookies_profile_text = TextEdit::new("");
-        self.cookies_changed();
+        let Some(store) = self.cookie_store() else {
+            self.settings.clear_ytdlp_cookies();
+            self.cookies_error = None;
+            self.refresh_cookies_summary();
+            return;
+        };
+        match store.remove() {
+            Ok(()) => {
+                self.cookies_error = None;
+                self.settings.clear_ytdlp_cookies();
+            }
+            Err(e) => self.cookies_error = Some(format!("Could not remove the cookies: {e}")),
+        }
+        self.refresh_cookies_summary();
     }
 
     /// (Re)probe the located yt-dlp for the Web links panel
@@ -4283,13 +4412,7 @@ impl State {
             }
             None => "no player yet".to_owned(),
         };
-        let cookies = if self.settings.ytdlp_cookies_file.trim().is_empty()
-            && self.settings.ytdlp_cookies_browser.trim().is_empty()
-        {
-            "none"
-        } else {
-            "set"
-        };
+        let cookies = if self.cookie_source().is_some() { "set" } else { "none" };
         let ytdlp = match &self.ytdlp_version {
             Some(version) => format!("{version}, cookies: {cookies}"),
             None => format!("not ready, cookies: {cookies}"),
@@ -5488,32 +5611,30 @@ pub(crate) fn host_port_valid(value: &str) -> bool {
 }
 
 
-/// The cookies summary line for a stored source (settings_tab.dart
-/// `_summary`): Netscape/JSON file counts are read bounded; the
-/// browser names itself; nothing is "No cookies: …".
-fn cookies_summary_for(file: &str, browser: &str, profile: &str) -> String {
-    if !browser.trim().is_empty() {
-        let who = browser.trim();
-        let cap = who.chars().next().map(|c| c.to_uppercase().collect::<String>() + &who[c.len_utf8()..]).unwrap_or_else(|| who.to_owned());
-        return if profile.trim().is_empty() {
-            format!("From {cap}")
-        } else {
-            format!("From {cap} (profile {})", profile.trim())
-        };
-    }
-    if file.trim().is_empty() {
-        return "No cookies: yt-dlp visits sites as a guest".to_owned();
-    }
-    let Ok(export) = crate::media::cookies::Export::read(std::path::Path::new(file.trim())) else {
-        return "No cookies: yt-dlp visits sites as a guest".to_owned();
-    };
-    let count = export.count;
-    let sites: Vec<_> = export.sites.into_iter().collect();
-    let noun = if count == 1 { "cookie" } else { "cookies" };
-    if sites.len() <= 3 {
-        format!("{count} {noun} for {}", sites.join(", "))
-    } else {
-        format!("{count} {noun} for {} sites", sites.len())
+/// The cookies summary line for a source (Dart
+/// `YtDlpCookieSettings._summary`): a private file's count + grouped
+/// sites (up to three named, else "N sites"), the browser with its
+/// optional profile, or none.
+fn cookies_summary_for_source(source: Option<&starsync_core::cookies::CookieSource>) -> String {
+    use starsync_core::cookies::CookieSource;
+    match source {
+        Some(CookieSource::File(file)) => {
+            let noun = if file.count == 1 { "cookie" } else { "cookies" };
+            let sites = if file.sites.len() <= 3 {
+                file.sites.join(", ")
+            } else {
+                format!("{} sites", file.sites.len())
+            };
+            format!("{} {noun} for {sites}", file.count)
+        }
+        Some(CookieSource::Browser(browser)) => {
+            if browser.profile.is_empty() {
+                format!("From {}", browser.browser)
+            } else {
+                format!("From {} (profile {})", browser.browser, browser.profile)
+            }
+        }
+        None => "No cookies: yt-dlp visits sites as a guest".to_owned(),
     }
 }
 
@@ -5522,41 +5643,145 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cookie_import_is_private_exclusive_and_preserves_original() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut state = State::default();
-        state.settings = settings::ConnectSettings::load(dir.path().join("settings.txt"));
-        let original = dir.path().join("export.json");
-        let data = r#"[{"domain":"example.test","name":"sample","value":"fixture"}]"#;
-        std::fs::write(&original, data).unwrap();
-        state.save_cookies_browser("firefox", "work");
-        state.on_cookies_file_picked(&original);
-        assert!(state.settings.ytdlp_cookies_browser.is_empty());
-        assert_eq!(state.cookies_summary, "1 cookie for example.test");
-        let managed = crate::media::cookies::managed_path(dir.path());
-        assert!(managed.is_file());
-        let invalid = dir.path().join("bad.json");
-        std::fs::write(&invalid, "invalid-private-data").unwrap();
-        state.on_cookies_file_picked(&invalid);
-        assert!(!state.cookies_summary.contains("private-data"));
-        assert_eq!(std::path::Path::new(&state.settings.ytdlp_cookies_file), managed);
-        state.save_cookies_browser("zen", dir.path().to_str().unwrap());
-        assert_eq!(state.settings.ytdlp_cookies_browser, "zen");
-        assert!(!managed.exists());
-        assert!(state.settings.ytdlp_cookies_file.is_empty());
-        state.on_cookies_file_picked(&original);
-        state.remove_cookies();
-        assert!(!managed.exists());
-        assert_eq!(std::fs::read_to_string(original).unwrap(), data);
-        settings::flush_persist_worker();
+    fn cookies_summary_sources() {
+        use starsync_core::cookies::{CookieBrowser, CookieFile, CookieSource};
+        assert_eq!(
+            cookies_summary_for_source(None),
+            "No cookies: yt-dlp visits sites as a guest"
+        );
+        let ff = CookieSource::Browser(CookieBrowser::new("firefox"));
+        assert_eq!(cookies_summary_for_source(Some(&ff)), "From firefox");
+        let chrome = CookieSource::Browser(CookieBrowser::with_profile("chrome", "work"));
+        assert_eq!(cookies_summary_for_source(Some(&chrome)), "From chrome (profile work)");
+        let one = CookieSource::File(CookieFile::new("/x", 1, vec!["youtube.com".to_owned()]));
+        assert_eq!(cookies_summary_for_source(Some(&one)), "1 cookie for youtube.com");
+        let three = CookieSource::File(CookieFile::new(
+            "/x",
+            4,
+            vec!["a.com".to_owned(), "b.com".to_owned(), "c.com".to_owned()],
+        ));
+        assert_eq!(
+            cookies_summary_for_source(Some(&three)),
+            "4 cookies for a.com, b.com, c.com"
+        );
+        let four = CookieSource::File(CookieFile::new(
+            "/x",
+            5,
+            vec![
+                "a.com".to_owned(),
+                "b.com".to_owned(),
+                "c.com".to_owned(),
+                "d.com".to_owned(),
+            ],
+        ));
+        assert_eq!(cookies_summary_for_source(Some(&four)), "5 cookies for 4 sites");
     }
 
     #[test]
-    fn cookies_summary_sources() {
-        assert_eq!(cookies_summary_for("", "", ""), "No cookies: yt-dlp visits sites as a guest");
-        assert_eq!(cookies_summary_for("", "firefox", ""), "From Firefox");
-        assert_eq!(cookies_summary_for("", "chrome", "work"), "From Chrome (profile work)");
-        assert_eq!(cookies_summary_for("/nonexistent/cookies.txt", "", ""), "No cookies: yt-dlp visits sites as a guest");
+    fn cookies_pick_stores_private_copy_summary_and_errors() {
+        let dir = std::env::temp_dir().join(format!("starsync-cookie-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = State::default();
+        s.cookies_dir = Some(dir.join("data").join("yt-dlp"));
+        let export = dir.join("export.json");
+        std::fs::write(
+            &export,
+            r#"[
+              {"domain": ".bilibili.com", "name": "SESSDATA", "value": "s1", "httpOnly": true},
+              {"domain": "accounts.google.com", "name": "SID", "value": "g", "expires": 1893456000}
+            ]"#,
+        )
+        .unwrap();
+        s.on_cookies_file_picked(&export);
+        assert_eq!(s.cookies_error, None);
+        assert!(s.cookies_has_source);
+        assert_eq!(
+            s.cookies_summary,
+            "2 cookies for bilibili.com, youtube.com",
+            "sites grouped by registrable domain/aliases"
+        );
+        let private = dir.join("data").join("yt-dlp").join("cookies.txt");
+        assert_eq!(s.settings.ytdlp_cookies_file, private.to_string_lossy());
+        let written = std::fs::read_to_string(&private).unwrap();
+        assert!(written.contains("#HttpOnly_.bilibili.com\tTRUE\t/\tFALSE\t0\tSESSDATA\ts1"));
+        assert_eq!(
+            s.cookie_source(),
+            Some(starsync_core::cookies::CookieSource::File(
+                starsync_core::cookies::CookieFile::new(
+                    private.to_string_lossy(),
+                    2,
+                    vec!["bilibili.com".to_owned(), "youtube.com".to_owned()],
+                )
+            )),
+            "the resolver source is the parsed private copy"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&private).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Picking an unreadable file reports Dart's words and keeps
+        // the previous source intact.
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "[{").unwrap();
+        s.on_cookies_file_picked(&bad);
+        assert_eq!(
+            s.cookies_error.as_deref(),
+            Some("Can't read that file: not valid JSON")
+        );
+        assert_eq!(s.cookies_summary, "2 cookies for bilibili.com, youtube.com");
+        assert!(private.exists());
+
+        // Browser pick validates and replaces the file.
+        s.save_cookies_browser("firefox", " work ");
+        assert_eq!(s.cookies_error, None);
+        assert_eq!(s.cookies_summary, "From firefox (profile work)");
+        assert_eq!(s.settings.ytdlp_cookies_browser, "firefox");
+        assert_eq!(s.settings.ytdlp_cookies_profile, "work");
+        assert!(s.settings.ytdlp_cookies_file.is_empty());
+        assert!(!private.exists());
+        assert_eq!(
+            s.cookie_source(),
+            Some(starsync_core::cookies::CookieSource::Browser(
+                starsync_core::cookies::CookieBrowser::with_profile("firefox", "work")
+            ))
+        );
+        s.save_cookies_browser("safari", "");
+        assert_eq!(
+            s.cookies_error.as_deref(),
+            Some("Could not save: Invalid argument (browser): safari")
+        );
+        assert_eq!(s.cookies_summary, "From firefox (profile work)");
+
+        s.remove_cookies();
+        assert_eq!(s.cookies_error, None);
+        assert!(!s.cookies_has_source);
+        assert_eq!(s.cookies_summary, "No cookies: yt-dlp visits sites as a guest");
+        assert!(s.settings.ytdlp_cookies_browser.is_empty());
+        assert_eq!(s.cookie_source(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_raw_cookie_settings_migrate_into_private_store() {
+        let dir = std::env::temp_dir().join(format!("starsync-cookie-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("old-cookies.txt");
+        std::fs::write(&raw, ".youtube.com\tTRUE\t/\tFALSE\t0\tSID\tv\n").unwrap();
+        let mut s = State::default();
+        s.cookies_dir = Some(dir.join("data").join("yt-dlp"));
+        s.settings.set_ytdlp_cookies_file(&raw.to_string_lossy());
+        assert_eq!(s.cookies_summary, "");
+        s.migrate_legacy_cookies();
+        s.refresh_cookies_summary();
+        let private = dir.join("data").join("yt-dlp").join("cookies.txt");
+        assert_eq!(s.settings.ytdlp_cookies_file, private.to_string_lossy());
+        assert_eq!(s.cookies_summary, "1 cookie for youtube.com");
+        assert!(private.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,171 +1,242 @@
-//! Import a user-picked export for yt-dlp. Only yt-dlp handles browser
-//! data. Zen's profiles.ini is used solely to resolve the selected profile.
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::{Read, Write};
+//! On-disk yt-dlp cookie storage: `<data>/yt-dlp/cookies.txt` (private
+//! 0600 copy) or `<data>/yt-dlp/cookies-browser` (the
+//! `BROWSER[:PROFILE]` spec), never both. Adapted from Dart
+//! `YtDlpCookies` (`packages/core/lib/src/cookies.dart`) and
+//! poland4000's MIT port (`crates/starsync-core/src/cookies.rs`); the
+//! pure parsing/grouping lives in `starsync_core::cookies`, and every
+//! read here is bounded (a cookies file holds logins and could be
+//! arbitrarily large).
+
+use std::fs;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use tempfile::NamedTempFile;
 
-const INVALID: &str = "Choose a valid Netscape cookies.txt or JSON cookie export";
-const SAVE: &str = "Could not save the private cookies file";
-const ZEN: &str = "Choose a Zen profile by name or enter its full directory path";
-const LIMIT: u64 = 8 << 20;
+use starsync_core::cookies::{
+    COOKIE_BROWSERS, CookieBrowser, CookieFile, CookieSource, CookiesError, NetscapeCookie,
+    cookies_by_site, netscape_cookies_text, parse_cookies,
+};
 
-// No Debug implementation: rows contain credentials.
-pub(crate) struct Export {
-    body: String,
-    pub count: usize,
-    pub sites: BTreeSet<String>,
+/// Cap on a cookies file read (private copy or picked export).
+pub const MAX_COOKIE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Cap on the tiny `cookies-browser` spec file read.
+const MAX_BROWSER_SPEC_BYTES: u64 = 16 * 1024;
+
+/// Read a text file with a hard byte bound; too large is an error.
+pub fn read_bounded(path: &Path, limit: u64) -> Result<String, std::io::Error> {
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file is larger than {} bytes", limit),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-impl Export {
-    pub fn read(path: &Path) -> Result<Self, &'static str> {
-        let mut text = String::new();
-        let file = File::open(path).map_err(|_| INVALID)?;
-        if !file.metadata().is_ok_and(|m| m.is_file()) {
-            return Err(INVALID);
-        }
-        file.take(LIMIT + 1)
-            .read_to_string(&mut text)
-            .map_err(|_| INVALID)?;
-        if text.len() as u64 > LIMIT {
-            return Err("Cookie export exceeds 8 MiB");
-        }
-        Self::parse(&text)
+/// Read a picked cookies.txt / JSON export, bounded.
+pub fn read_cookie_file(path: &Path) -> Result<String, CookiesError> {
+    Ok(read_bounded(path, MAX_COOKIE_FILE_BYTES)?)
+}
+
+/// Deletes a file when it exists, propagating real failures (Dart
+/// `_delete`).
+fn delete_if_exists(path: &Path) -> std::io::Result<()> {
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// The cookie setting kept in a yt-dlp folder: `cookies.txt` (mode
+/// 0600) or `cookies-browser`, never both.
+#[derive(Debug, Clone)]
+pub struct YtDlpCookies {
+    dir: PathBuf,
+}
+
+impl YtDlpCookies {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
     }
 
-    pub fn parse(text: &str) -> Result<Self, &'static str> {
-        let mut export = Self {
-            body: "# Netscape HTTP Cookie File\n".into(),
-            count: 0,
-            sites: BTreeSet::new(),
-        };
-        let text = text.trim_start_matches('\u{feff}').trim_start();
-        if text.starts_with(['[', '{']) {
-            let json: Value = serde_json::from_str(text).map_err(|_| INVALID)?;
-            let rows = json
-                .as_array()
-                .or_else(|| json.get("cookies")?.as_array())
-                .ok_or(INVALID)?;
-            for row in rows {
-                let field = |name: &str| row.get(name)?.as_str();
-                let flag = |name: &str| row.get(name).and_then(Value::as_bool) == Some(true);
-                let (Some(domain), Some(name), Some(value)) =
-                    (field("domain"), field("name"), field("value"))
-                else {
-                    continue;
-                };
-                let expires = if flag("session") {
-                    0
-                } else {
-                    ["expirationDate", "expires", "expiry"]
-                        .iter()
-                        .find_map(|k| row.get(*k)?.as_f64())
-                        .unwrap_or(0.0)
-                        .max(0.0) as i64
-                };
-                let subdomains = row
-                    .get("hostOnly")
-                    .and_then(Value::as_bool)
-                    .map(|v| !v)
-                    .unwrap_or_else(|| domain.starts_with('.'));
-                let path = field("path").filter(|p| !p.is_empty()).unwrap_or("/");
-                export.add(
-                    [domain, path, name, value],
-                    subdomains,
-                    flag("secure"),
-                    flag("httpOnly"),
-                    expires,
-                )?;
-            }
-        } else {
-            for line in text.lines() {
-                let http = line.starts_with("#HttpOnly_");
-                if !http && (line.starts_with('#') || line.trim().is_empty()) {
-                    continue;
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn file_path(&self) -> PathBuf {
+        self.dir.join("cookies.txt")
+    }
+
+    pub fn browser_path(&self) -> PathBuf {
+        self.dir.join("cookies-browser")
+    }
+
+    fn part_path(&self) -> PathBuf {
+        PathBuf::from(format!("{}.part{}", self.file_path().display(), std::process::id()))
+    }
+
+    /// The current source, or none. Parses the file ([`CookieFile::count`]
+    /// -1 and no sites otherwise).
+    pub fn read(&self) -> Option<CookieSource> {
+        self.read_with_count(true)
+    }
+
+    /// Like [`Self::read`] with `count: false`: a file is not parsed.
+    pub fn read_with_count(&self, count: bool) -> Option<CookieSource> {
+        // Dart wraps the whole body in try/catch: any error -> none. The
+        // browser file, when present, wins over the cookies.txt; an empty
+        // spec falls through to the file.
+        (|| -> Option<CookieSource> {
+            if self.browser_path().exists() {
+                let spec = read_bounded(&self.browser_path(), MAX_BROWSER_SPEC_BYTES).ok()?;
+                let spec = spec.trim();
+                if !spec.is_empty() {
+                    let browser = match spec.find(':') {
+                        None => CookieBrowser::new(spec),
+                        Some(i) => CookieBrowser::with_profile(&spec[..i], &spec[i + 1..]),
+                    };
+                    return Some(CookieSource::Browser(browser));
                 }
-                let fields: Vec<_> = line.trim_start_matches("#HttpOnly_").split('\t').collect();
-                let [domain, subs, path, secure, expiry, name, value] = fields.as_slice() else {
-                    return Err(INVALID);
-                };
-                let flag = |s: &str| s.to_ascii_lowercase().parse::<bool>().map_err(|_| INVALID);
-                let expires = if expiry.is_empty() {
-                    0
-                } else {
-                    expiry.parse::<i64>().map_err(|_| INVALID)?
-                };
-                export.add(
-                    [domain, path, name, value],
-                    flag(subs)?,
-                    flag(secure)?,
-                    http,
-                    expires,
-                )?;
             }
-        }
-        if export.count == 0 || export.body.len() as u64 > LIMIT {
-            return Err(INVALID);
-        }
-        Ok(export)
+            if self.file_path().exists() {
+                let path = self.file_path().display().to_string();
+                if !count {
+                    return Some(CookieSource::File(CookieFile::new(path, -1, Vec::new())));
+                }
+                let text = read_cookie_file(&self.file_path()).ok()?;
+                let cookies = parse_cookies(&text).ok()?;
+                return Some(CookieSource::File(CookieFile {
+                    path,
+                    count: cookies.len() as i64,
+                    sites: cookies_by_site(&cookies).keys().cloned().collect(),
+                }));
+            }
+            None
+        })()
     }
 
-    fn add(
-        &mut self,
-        fields: [&str; 4],
-        subs: bool,
-        secure: bool,
-        http: bool,
-        expires: i64,
-    ) -> Result<(), &'static str> {
-        let [domain, path, name, value] = fields;
-        let host = domain.trim_start_matches('.');
-        if host.is_empty()
-            || !host
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b".-_:".contains(&c))
-            || !path.starts_with('/')
-            || name.is_empty()
-            || fields.iter().any(|v| v.chars().any(char::is_control))
-        {
-            return Err(INVALID);
+    /// yt-dlp arguments for the current source.
+    pub fn args(&self) -> Vec<String> {
+        self.args_for(None)
+    }
+
+    /// yt-dlp arguments for an explicit source.
+    pub fn args_for(&self, source: Option<&CookieSource>) -> Vec<String> {
+        let fallback = if source.is_none() {
+            self.read_with_count(false)
+        } else {
+            None
+        };
+        match source.or(fallback.as_ref()) {
+            Some(CookieSource::File(file)) => vec!["--cookies".to_string(), file.path.clone()],
+            Some(CookieSource::Browser(browser)) => {
+                match browser_arg(&browser.spec()) {
+                    Ok(spec) => vec!["--cookies-from-browser".to_string(), spec],
+                    Err(_) => Vec::new(),
+                }
+            }
+            None => Vec::new(),
         }
-        let flag = |b| if b { "TRUE" } else { "FALSE" };
-        let prefix = if http { "#HttpOnly_" } else { "" };
-        let dot = if subs { "." } else { "" };
-        self.body.push_str(&format!(
-            "{prefix}{dot}{host}\t{}\t{path}\t{}\t{expires}\t{name}\t{value}\n",
-            flag(subs),
-            flag(secure)
-        ));
-        self.count += 1;
-        self.sites.insert(host.to_ascii_lowercase());
+    }
+
+    /// Keeps `cookies` as the private copy, replacing any browser setting.
+    /// The part file is private (mode 0600 on unix) before anything is
+    /// written into it, then atomically renamed into place.
+    pub fn save_file(&self, cookies: &[NetscapeCookie]) -> Result<CookieFile, CookiesError> {
+        fs::create_dir_all(&self.dir)?;
+        let part = self.part_path();
+        let outcome = self.write_part_private(&part, &netscape_cookies_text(cookies));
+        // Dart's finally: the part file never survives, error or not.
+        if part.exists() {
+            let _ = fs::remove_file(&part);
+        }
+        outcome?;
+        delete_if_exists(&self.browser_path())?;
+        Ok(CookieFile {
+            path: self.file_path().display().to_string(),
+            count: cookies.len() as i64,
+            sites: cookies_by_site(cookies).keys().cloned().collect(),
+        })
+    }
+
+    fn write_part_private(&self, part: &Path, text: &str) -> Result<(), CookiesError> {
+        let mut part_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(part)?;
+        // Private before anything is written into it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(part, fs::Permissions::from_mode(0o600)).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "chmod failed")
+            })?;
+        }
+        part_file.write_all(text.as_bytes())?;
+        part_file.sync_all()?;
+        drop(part_file);
+        let target = self.file_path();
+        #[cfg(windows)]
+        if target.exists() {
+            fs::remove_file(&target)?;
+        }
+        fs::rename(part, &target)?;
         Ok(())
     }
 
-    pub fn save(&self, dir: &Path) -> Result<PathBuf, &'static str> {
-        let dest = managed_path(dir);
-        let parent = dest.parent().ok_or(SAVE)?;
-        fs::create_dir_all(parent).map_err(|_| SAVE)?;
-        let mut file = NamedTempFile::new_in(parent).map_err(|_| SAVE)?;
-        file.write_all(self.body.as_bytes()).map_err(|_| SAVE)?;
-        file.as_file().sync_all().map_err(|_| SAVE)?;
-        file.persist(&dest).map_err(|_| SAVE)?;
-        Ok(dest)
+    /// Converts the cookies.txt or JSON export at `source` into the private
+    /// copy, keeping only `sites` ([`cookie_site`]s; none: all).
+    pub fn import(
+        &self,
+        source: impl AsRef<Path>,
+        sites: Option<&[&str]>,
+    ) -> Result<CookieFile, CookiesError> {
+        let text = read_cookie_file(source.as_ref())?;
+        let all = parse_cookies(&text)?;
+        let kept: Vec<NetscapeCookie> = match sites {
+            None => all,
+            Some(wanted) => all
+                .into_iter()
+                .filter(|c| wanted.contains(&starsync_core::cookies::cookie_site(&c.host()).as_str()))
+                .collect(),
+        };
+        if kept.is_empty() {
+            return Err(CookiesError::NoCookiesForSites);
+        }
+        self.save_file(&kept)
     }
 
-    // yt-dlp writes updates back to --cookies. Give each invocation its
-    // own file, including for old settings pointing at the original export.
-    pub fn temporary(&self) -> Result<NamedTempFile, &'static str> {
-        let mut file = NamedTempFile::new().map_err(|_| SAVE)?;
-        file.write_all(self.body.as_bytes()).map_err(|_| SAVE)?;
-        Ok(file)
+    /// Reads cookies from `browser` (one of [`COOKIE_BROWSERS`]) from now
+    /// on, replacing any file.
+    pub fn save_browser(&self, browser: &str, profile: &str) -> Result<(), CookiesError> {
+        if !COOKIE_BROWSERS.contains(&browser) {
+            return Err(CookiesError::UnknownBrowser(browser.to_string()));
+        }
+        fs::create_dir_all(&self.dir)?;
+        fs::write(
+            self.browser_path(),
+            CookieBrowser::with_profile(browser, profile.trim()).spec(),
+        )?;
+        delete_if_exists(&self.file_path())?;
+        Ok(())
+    }
+
+    /// No cookies any more.
+    pub fn remove(&self) -> Result<(), CookiesError> {
+        delete_if_exists(&self.file_path())?;
+        delete_if_exists(&self.browser_path())?;
+        Ok(())
     }
 }
 
-pub fn managed_path(dir: &Path) -> PathBuf {
-    dir.join("yt-dlp/imported-cookies.txt")
-}
+// Zen uses the Firefox backend. Resolve its profile locally only when
+// selected and keep the logical Zen choice in the private store.
+use std::collections::{BTreeMap, BTreeSet};
+const ZEN: &str = "Choose a Zen profile by name or enter its full directory path";
 
 fn zen_roots() -> Vec<PathBuf> {
     let mut roots = vec![];
@@ -193,7 +264,7 @@ fn zen_roots() -> Vec<PathBuf> {
 
 fn zen_profile(root: &Path, selector: &str) -> Option<PathBuf> {
     let mut ini = String::new();
-    File::open(root.join("profiles.ini"))
+    fs::File::open(root.join("profiles.ini"))
         .ok()?
         .take(256 * 1024)
         .read_to_string(&mut ini)
@@ -268,56 +339,174 @@ pub fn browser_arg(spec: &str) -> Result<String, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const JSON_EXPORT: &str = r#"[
+  {"domain": ".bilibili.com", "name": "SESSDATA", "value": "s1", "path": "/", "expirationDate": 1893456000.5,
+   "hostOnly": false, "httpOnly": true, "secure": true, "session": false},
+  {"domain": "www.youtube.com", "name": "PREF", "value": "a=b", "hostOnly": true, "session": true},
+  {"domain": "accounts.google.com", "name": "SID", "value": "g", "expires": 1893456000},
+  {"domain": ".example.co.uk", "name": "x", "value": "y", "path": "/p"}
+]"#;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("starsync-cookies-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
-    fn cookies_json_and_netscape_round_trip_without_changing_scope() {
-        let data = r#"{"cookies":[
-            {"domain":"example.test","name":"a","value":"one","httpOnly":true,"secure":true,"hostOnly":false,"expirationDate":1893456000.25},
-            {"domain":".sub.example.test","name":"b","value":"two","hostOnly":true,"path":"/media","session":true,"expires":100}
-        ]}"#;
-        let export = Export::parse(data).unwrap();
-        assert_eq!(export.count, 2);
-        assert!(
-            export
-                .body
-                .contains("#HttpOnly_.example.test\tTRUE\t/\tTRUE\t1893456000\ta\tone\n")
+    fn json_export_imports_into_private_copy_and_args_point_at_it() {
+        let dir = temp_dir("import");
+        let src = dir.join("export.json");
+        fs::write(&src, JSON_EXPORT).unwrap();
+        let cookies = YtDlpCookies::new(dir.join("yt-dlp, a=b"));
+        assert!(cookies.args().is_empty(), "nothing configured yet");
+        assert!(cookies.read().is_none());
+
+        let kept = cookies.import(&src, Some(&["bilibili.com"])).expect("import");
+        assert_eq!(kept.count, 1);
+        assert_eq!(kept.sites, ["bilibili.com"]);
+        let path = cookies.file_path();
+        assert_eq!(
+            cookies.args(),
+            vec!["--cookies".to_string(), path.display().to_string()]
         );
-        assert!(
-            export
-                .body
-                .contains("sub.example.test\tFALSE\t/media\tFALSE\t0\tb\ttwo\n")
+        assert_eq!(
+            cookies.read(),
+            Some(CookieSource::File(CookieFile::new(
+                path.display().to_string(),
+                1,
+                vec!["bilibili.com".to_string()],
+            )))
         );
-        let dir = tempfile::tempdir().unwrap();
-        let saved = export.save(dir.path()).unwrap();
-        let reloaded = Export::read(&saved).unwrap();
-        assert!(reloaded.body == export.body);
-        let temp = export.temporary().unwrap();
-        let path = temp.path().to_owned();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("#HttpOnly_.bilibili.com\tTRUE\t/\tTRUE\t1893456000\tSESSDATA\ts1"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for file in [&path, &saved] {
-                assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-            }
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "private before anything is written");
         }
-        drop(temp);
-        assert!(!path.exists());
-        assert!(saved.exists());
+        // No stray part file left behind.
+        let leftovers: Vec<_> = fs::read_dir(cookies.dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".part"))
+            .collect();
+        assert!(leftovers.is_empty(), "part file cleaned up: {leftovers:?}");
+
+        // Importing all sites folds google into youtube and keeps counts.
+        let all = cookies.import(&src, None).expect("import all");
+        assert_eq!(all.count, 4);
+        assert_eq!(all.sites, ["bilibili.com", "example.co.uk", "youtube.com"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn cookies_reject_broken_exports_and_row_injection() {
-        for input in [
-            "[]",
-            "{",
-            "not cookies",
-            r#"[{"domain":"test","name":"a","value":"bad\nrow"}]"#,
-            r#"[{"domain":"test","name":"a","value":"bad\tfield"}]"#,
-        ] {
-            assert!(Export::parse(input).is_err());
-        }
+    fn import_all_and_error_paths() {
+        let dir = temp_dir("errors");
+        let src = dir.join("export.json");
+        fs::write(&src, JSON_EXPORT).unwrap();
+        let cookies = YtDlpCookies::new(dir.join("yt-dlp"));
+
+        let kept = cookies.import(&src, None).expect("import all");
+        assert_eq!(kept.count, 4);
+        assert_eq!(kept.sites, ["bilibili.com", "example.co.uk", "youtube.com"]);
+
+        let err = cookies.import(&src, Some(&["vimeo.com"])).expect_err("no cookies");
+        assert_eq!(err.to_string(), "no cookies for the chosen sites");
+
+        let bad = dir.join("bad.json");
+        fs::write(&bad, "[{\"domain\": \".a.com\", \"name\":").unwrap();
+        let err = cookies.import(&bad, None).expect_err("invalid json");
+        assert_eq!(err.to_string(), "not valid JSON");
+        assert!(!err.to_string().contains("name"), "input is never quoted");
+
+        let missing = dir.join("missing.txt");
+        assert!(matches!(cookies.import(&missing, None), Err(CookiesError::Io(_))));
+        let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn browser_setting_replaces_file_and_validates() {
+        let dir = temp_dir("browser");
+        let src = dir.join("export.json");
+        fs::write(&src, JSON_EXPORT).unwrap();
+        let cookies = YtDlpCookies::new(dir.join("yt-dlp"));
+        cookies.import(&src, None).unwrap();
+        let file = cookies.file_path();
+        assert!(file.exists());
+
+        let err = cookies.save_browser("safari", "").expect_err("unknown");
+        assert_eq!(err.to_string(), "Invalid argument (browser): safari");
+        assert!(file.exists(), "failed save leaves the current source");
+
+        cookies.save_browser("firefox", "  work  ").expect("save browser");
+        assert!(!file.exists(), "the file is replaced by the browser setting");
+        assert_eq!(
+            cookies.read(),
+            Some(CookieSource::Browser(CookieBrowser::with_profile("firefox", "work")))
+        );
+        assert_eq!(cookies.args(), ["--cookies-from-browser", "firefox:work"]);
+
+        // The browser spec wins even if a cookies.txt exists afterwards.
+        fs::write(&file, ".a.com\tTRUE\t/\tFALSE\t0\tn\tv\n").unwrap();
+        assert!(matches!(cookies.read(), Some(CookieSource::Browser(_))));
+        assert_eq!(cookies.args(), ["--cookies-from-browser", "firefox:work"]);
+
+        cookies.remove().expect("remove");
+        assert!(cookies.read().is_none());
+        assert!(cookies.args().is_empty());
+        assert!(!file.exists());
+        assert!(!cookies.browser_path().exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_reading_is_bounded_and_unreadable_reads_as_none() {
+        let dir = temp_dir("read");
+        let cookies = YtDlpCookies::new(dir.clone());
+
+        fs::write(cookies.file_path(), "garbage without tabs\n").unwrap();
+        assert!(cookies.read().is_none(), "unparseable file reads as none");
+        assert_eq!(
+            cookies.read_with_count(false),
+            Some(CookieSource::File(CookieFile::new(
+                cookies.file_path().display().to_string(),
+                -1,
+                Vec::new(),
+            ))),
+            "unparsed when count is off"
+        );
+
+        // Oversized export is refused rather than read whole.
+        let huge = dir.join("huge.txt");
+        let mut over = vec![b'#'; MAX_COOKIE_FILE_BYTES as usize + 1];
+        over.extend_from_slice(b"\n");
+        fs::write(&huge, over).unwrap();
+        assert!(matches!(cookies.import(&huge, None), Err(CookiesError::Io(_))));
+
+        // Empty browser spec falls through to the file.
+        fs::write(
+            cookies.file_path(),
+            ".a.com\tTRUE\t/\tFALSE\t0\tn\tv\n",
+        )
+        .unwrap();
+        fs::write(cookies.browser_path(), "   \n").unwrap();
+        assert!(matches!(cookies.read(), Some(CookieSource::File(_))));
+        // A colon splits browser + profile on the first colon.
+        fs::write(cookies.browser_path(), "chromium:profile 1\n").unwrap();
+        assert_eq!(
+            cookies.read(),
+            Some(CookieSource::Browser(CookieBrowser::with_profile("chromium", "profile 1")))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
     #[test]
     fn zen_prefers_installed_profile_and_honours_override() {
         let dir = tempfile::tempdir().unwrap();

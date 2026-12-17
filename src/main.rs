@@ -212,6 +212,8 @@ fn setup(s: &mut State, waker: Waker) {
     s.host_secret_text = rune::TextEdit::new(&s.settings.host_secret.clone());
     s.avatar_fetcher = Some(state::avatars::AvatarFetcher::start(waker.clone()));
     s.art_fetcher = Some(state::avatars::AvatarFetcher::start(waker.clone()));
+    s.cookies_dir = Some(platform::paths::data_dir_current().join("yt-dlp"));
+    s.migrate_legacy_cookies();
     s.refresh_cookies_summary();
     // Web links: which yt-dlp this build will run (path + version).
     s.refresh_ytdlp_probe();
@@ -1680,14 +1682,14 @@ fn scene_settings_notifications(s: &mut State) {
     s.settings_open_folds.push("sounds-each");
 }
 
-fn scene_settings_library(s: &mut State) {
-    scene_settings(s, state::SettingsSection::Library);
-}
-
 fn scene_settings_zen(s: &mut State) {
     scene_settings_library(s);
     s.cookies_browser_open = true;
     s.cookies_browser_pick = "zen".into();
+}
+
+fn scene_settings_library(s: &mut State) {
+    scene_settings(s, state::SettingsSection::Library);
 }
 
 fn scene_settings_updates(s: &mut State) {
@@ -7284,11 +7286,6 @@ mod tests {
         assert!(json["v"].as_str().unwrap().starts_with("Starsync "), "version sent: {json}");
     }
 
-    /// Parity-1 file-dialog audit: every picker button must ask for
-    /// a dialog through its real press handler and apply the answer
-    /// (the windowed failure was the missing `native-file-dialog`
-    /// feature: the pin presenter answered Err and the callbacks
-    /// swallowed it silently).
     #[test]
     fn zen_browser_can_be_selected_in_settings() {
         // Fresh settings window so playback from the video picker does
@@ -7319,8 +7316,21 @@ mod tests {
         state::settings::flush_persist_worker();
         let saved = state::settings::ConnectSettings::load(profile.path().join("settings.txt"));
         assert_eq!(saved.ytdlp_cookies_browser, "zen");
+        let store = crate::media::cookies::YtDlpCookies::new(profile.path().join("yt-dlp"));
+        assert!(matches!(store.read(), Some(starsync_core::cookies::CookieSource::Browser(b)) if b.browser == "zen"));
+        let source = profile.path().join("export.txt");
+        std::fs::write(&source, "example.test\tFALSE\t/\tTRUE\t0\tlang\tfr\n").unwrap();
+        rt.state.on_cookies_file_picked(&source);
+        rt.state.save_cookies_browser("zen", profile.path().join("missing").to_str().unwrap());
+        assert!(rt.state.cookies_error.is_some());
+        assert!(matches!(store.read(), Some(starsync_core::cookies::CookieSource::File(_))));
     }
 
+    /// Parity-1 file-dialog audit: every picker button must ask for
+    /// a dialog through its real press handler and apply the answer
+    /// (the windowed failure was the missing `native-file-dialog`
+    /// feature: the pin presenter answered Err and the callbacks
+    /// swallowed it silently).
     #[test]
     fn file_dialog_buttons_drive_state_through_real_presses() {
         // Files → Browse… plays the picked file.
@@ -7382,21 +7392,42 @@ mod tests {
             assert!(rt.find("profile-remove-picture").is_some(), "picture row now offers Remove");
         }
 
-        // Settings → Library & accounts → cookies From a file… sets it.
+        // Settings → Library & accounts → cookies From a file… imports
+        // into the private store and shows the site-grouped summary.
+        rt.state.cookies_dir = Some(dir.join("data").join("yt-dlp"));
         tap(&mut rt, "settings-library");
         tap(&mut rt, "ytdlp-cookies-file");
         let (_, options) = rt.file_dialog().expect("cookies press asked for a dialog");
         assert!(options.title.contains("cookies"), "cookies dialog: {}", options.title);
         let cookies = dir.join("cookies.txt");
-        let profile = tempfile::tempdir().unwrap();
-        rt.state.settings = state::settings::ConnectSettings::load(profile.path().join("settings.txt"));
-        std::fs::write(&cookies, "example.test\tFALSE\t/\tTRUE\t0\ttest\tfixture\n").unwrap();
+        std::fs::write(
+            &cookies,
+            "# Netscape HTTP Cookie File\n.bilibili.com\tTRUE\t/\tTRUE\t1893456000\tSESSDATA\ts\n.accounts.google.com\tTRUE\t/\tFALSE\t1893456000\tSID\tg\n",
+        )
+        .unwrap();
         rt.resolve_file_dialog(Some(cookies.clone())).unwrap();
         frames(&mut rt, 4);
-        assert_eq!(std::path::Path::new(&rt.state.settings.ytdlp_cookies_file),
-            crate::media::cookies::managed_path(profile.path()));
-        assert_eq!(rt.state.cookies_summary, "1 cookie for example.test");
-        state::settings::flush_persist_worker();
+        let private = dir.join("data").join("yt-dlp").join("cookies.txt");
+        assert_eq!(rt.state.settings.ytdlp_cookies_file, private.to_string_lossy().into_owned());
+        assert_eq!(
+            rt.state.cookies_summary,
+            "2 cookies for bilibili.com, youtube.com",
+            "site-grouped summary from the private copy"
+        );
+        assert!(private.exists(), "picked file converted to private copy");
+        assert!(rt.state.cookies_error.is_none());
+        // A bad export shows Dart's error line and keeps the old source.
+        let bad = dir.join("bad-cookies.json");
+        std::fs::write(&bad, "[{").unwrap();
+        tap(&mut rt, "ytdlp-cookies-file");
+        rt.resolve_file_dialog(Some(bad)).unwrap();
+        frames(&mut rt, 4);
+        assert_eq!(
+            rt.state.cookies_error.as_deref(),
+            Some("Can't read that file: not valid JSON")
+        );
+        assert!(rt.find("ytdlp-cookies-error").is_some(), "error row rendered");
+        assert_eq!(rt.state.cookies_summary, "2 cookies for bilibili.com, youtube.com");
 
         // Settings → Player → Picture → More → Add .glsl files.
         // (Rebuild taller: the page scroll offset carried from the

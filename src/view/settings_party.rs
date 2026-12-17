@@ -760,7 +760,7 @@ fn jf_flow_view(s: &State, t: &tok::Theme, dark: bool) -> El {
     out
 }
 
-const COOKIE_BROWSERS: [&str; 8] = ["firefox", "zen", "chrome", "chromium", "brave", "edge", "opera", "vivaldi"];
+use starsync_core::cookies::COOKIE_BROWSERS;
 
 fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
     let prim = primary(dark);
@@ -786,8 +786,7 @@ fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
         t,
     ));
     // Cookies box (Dart YtDlpCookieSettings).
-    let has_source = !s.settings.ytdlp_cookies_file.trim().is_empty()
-        || !s.settings.ytdlp_cookies_browser.trim().is_empty();
+    let has_source = s.cookies_has_source;
     let mut cookies = col().w_full().gap(8.0);
     cookies = cookies.child(
         row().w_full().gap(10.0).items_center()
@@ -798,11 +797,20 @@ fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .child(text(s.cookies_summary.clone()).key("ytdlp-cookies-summary").font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
             ),
     );
+    if let Some(error) = &s.cookies_error {
+        cookies = cookies.child(
+            text(error.clone())
+                .key("ytdlp-cookies-error")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(Color { r: 0.9, g: 0.45, b: 0.4, a: 1.0 })
+                .wrap(),
+        );
+    }
     let mut buttons = row().gap(8.0).items_center()
         .child(action_button("ytdlp-cookies-browser", "From a browser…", false, t, dark, |s: &mut State, _tx: &mut Tx| {
             s.cookies_browser_open = !s.cookies_browser_open;
             if s.cookies_browser_open {
-                s.cookies_profile_text = rune::TextEdit::new(&s.settings.ytdlp_cookies_profile);
+                s.cookies_profile_text = rune::TextEdit::new(s.settings.ytdlp_cookies_profile.clone());
                 s.cookies_browser_pick = if s.settings.ytdlp_cookies_browser.is_empty() {
                     COOKIE_BROWSERS[0].to_owned()
                 } else {
@@ -851,14 +859,16 @@ fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
     if s.cookies_browser_open {
         let current = COOKIE_BROWSERS.iter().position(|b| *b == s.cookies_browser_pick).unwrap_or(0);
         cookies = cookies.child(
-            col().key("cookies-browser-editor").w_full().gap(8.0)
+            col().w_full().gap(8.0)
                 .child(
                     row().w_full().items_center()
                         .child(text("Browser").font(type_::BODY).color(t.text).grow(1.0))
                         .child(crate::view::settings::select_control("cookies-browser-pick", COOKIE_BROWSERS[current], t, move |s: &mut State, _tx: &mut Tx| {
                             let cur = COOKIE_BROWSERS.iter().position(|b| *b == s.cookies_browser_pick.as_str()).unwrap_or(0);
                             s.cookies_browser_pick = COOKIE_BROWSERS[(cur + 1) % COOKIE_BROWSERS.len()].to_owned();
-                            s.cookies_profile_text = rune::TextEdit::new("");
+                            s.cookies_profile_text = rune::TextEdit::new(if s.cookies_browser_pick == s.settings.ytdlp_cookies_browser {
+                                s.settings.ytdlp_cookies_profile.clone()
+                            } else { String::new() });
                         })),
                 )
                 .child(text_field(
@@ -886,7 +896,7 @@ fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
         );
     }
     cookies = cookies.child(muted_text(
-        "For sites that refuse guests (Bilibili, YouTube asking to sign in). Pick a cookies.txt or JSON export to save a private copy on this computer. Cookies log yt-dlp in as you on those sites. Keep the file private; for YouTube consider a throwaway account (Google may flag accounts used with yt-dlp).",
+        "For sites that refuse guests (Bilibili, YouTube asking to sign in). Drop a cookies.txt or a cookie-extension JSON export here, or pick one; all of it is kept, on this computer only. Cookies log yt-dlp in as you on those sites. Keep the file private; for YouTube consider a throwaway account (Google may flag accounts used with yt-dlp).",
         t,
     ));
     body = body.child(

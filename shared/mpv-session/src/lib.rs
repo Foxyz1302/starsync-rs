@@ -658,8 +658,53 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{File, OpenOptions};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    /// Serialize real-engine tests across concurrent cargo invocations
+    /// sharing a target dir (and across test threads in one invocation):
+    /// concurrent exported sessions contend for the DRM render node and
+    /// wedge. The lock lives beside the shared target dir when
+    /// `CARGO_TARGET_DIR` names one (the guard script exports the
+    /// workspace-shared target), else in `/tmp/opencode`.
+    struct EngineGuard {
+        _file: File,
+    }
+
+    fn acquire_engine_guard() -> EngineGuard {
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("opencode"));
+        let _ = std::fs::create_dir_all(&base);
+        let path = base.join("starsync-mpv-tests.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap_or_else(|e| panic!("mpv-session test lock {}: {e}", path.display()));
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return EngineGuard { _file: file },
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        panic!(
+                            "mpv-session engine test lock {} still held after 120 s — another cargo test invocation is running real-engine tests",
+                            path.display()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    panic!("mpv-session test lock {}: {e}", path.display());
+                }
+            }
+        }
+    }
 
     #[test]
     fn stream_sources_include_edl_not_files() {
@@ -699,6 +744,7 @@ mod tests {
         // process's own ffmpeg generation (unloaded ≈ factor 1, so
         // the original 8 s/4 s), and a readiness miss retries the
         // open exactly once. Formula asserts never retry.
+        let _guard = acquire_engine_guard();
         let dir = std::env::temp_dir().join(format!("mpv-session-live-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let playlist = dir.join("stream.m3u8");
@@ -815,6 +861,7 @@ mod tests {
     /// when ffmpeg or a DRM render node is unavailable.
     #[test]
     fn silent_exported_session_publishes_frame_with_null_ao() {
+        let _guard = acquire_engine_guard();
         let dir = std::env::temp_dir().join(format!(
             "mpv-session-smoke-{}",
             std::process::id()
@@ -1011,6 +1058,7 @@ mod tests {
 
     #[test]
     fn external_subtitle_attaches_after_load_and_restores_selection() {
+        let _guard = acquire_engine_guard();
         let dir = std::env::temp_dir().join(format!("mpv-session-sub-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let Some(clip) = make_meta_clip(&dir) else {
@@ -1047,6 +1095,7 @@ mod tests {
     /// without a DRM node).
     #[test]
     fn chapters_and_tracks_from_generated_clip() {
+        let _guard = acquire_engine_guard();
         let dir = std::env::temp_dir().join(format!("mpv-session-meta-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let Some(clip) = make_meta_clip(&dir) else {
@@ -1087,6 +1136,7 @@ mod tests {
     /// a skip when ffmpeg or the exported backend is unavailable.
     #[test]
     fn glsl_shaders_apply_and_report_errors_on_exported() {
+        let _guard = acquire_engine_guard();
         let dir =
             std::env::temp_dir().join(format!("mpv-session-glsl-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);

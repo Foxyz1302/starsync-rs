@@ -1541,7 +1541,8 @@ impl State {
         let waker = self.waker.clone().unwrap_or_else(|| std::sync::Arc::new(|| {}) as rune::Waker);
         let mut opener: Box<dyn crate::media::MediaOpener> =
             Box::new(crate::media::YtDlpResolver::new(waker));
-        self.settings.apply_cookies(opener.as_mut());
+        let (file, browser) = Self::resolver_cookies(self.cookie_source().as_ref());
+        opener.set_cookies(file, browser);
         self.preview_opener = Some(opener);
     }
 
