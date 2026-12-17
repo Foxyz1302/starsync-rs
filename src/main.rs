@@ -1658,6 +1658,31 @@ mod tests {
         }
     }
 
+    /// Wheel the player panel until [key]'s rect sits inside the
+    /// panel's own rect (the panel scrolls like Dart's; presented
+    /// rects are layout rects, unclipped by the scroll viewport).
+    fn scroll_panel_to(rt: &mut Runtime<State>, key: &str) {
+        rt.set_wheel_glide(false);
+        for _ in 0..40 {
+            let panel = rt.presented("player-panel").expect("panel presented").0;
+            if let Some((r, _)) = rt.presented(key) {
+                // Inside the scroll viewport (panel minus header/footer).
+                if r[1] >= panel[1] + 36.0 && r[1] + r[3] <= panel[1] + panel[3] - 40.0 {
+                    return;
+                }
+                let (px, py) = rt.find("player-panel").expect("panel mounted");
+                // Small steps: a 300px notch overshoots the ~296px
+                // viewport and skips small rows past the top.
+                let dy = if r[1] < panel[1] + 36.0 { 100.0 } else { -100.0 };
+                rt.wheel(px, py, dy);
+            } else {
+                let (px, py) = rt.find("player-panel").expect("panel mounted");
+                rt.wheel(px, py, -100.0);
+            }
+            frames(rt, 3);
+        }
+    }
+
     #[test]
     fn minimal_menus_and_panel_open_and_sharp_toggles() {
         let rec = RecordingLink::default();
@@ -1681,10 +1706,150 @@ mod tests {
         tap(&mut rt, "control-settings");
         assert!(rt.find("player-panel").is_some(), "panel mounted");
         assert!(rt.state.settings.screen_res_video, "Dart default: screen-res on");
+        scroll_panel_to(&mut rt, "panel-sharp-video");
         tap(&mut rt, "panel-sharp-video");
         assert!(!rt.state.settings.screen_res_video, "sharp toggle persisted in settings");
         tap(&mut rt, "control-settings");
         assert!(!rt.state.player_panel_open, "gear closes the panel");
+    }
+
+    /// Parity-1 player-panel completeness: every Dart panel row
+    /// (player_panel.dart sections + footer) mounted and firing
+    /// through real presses — sliders set values, cycles cycle,
+    /// toggles toggle, hidden bar buttons apply to the pill bar
+    /// (and surface in ⋯), controls size scales the buttons, and
+    /// All settings lands on the last-used section's page.
+    #[test]
+    fn player_panel_every_row_fires() {
+        use starsync_core::settings_schema::{
+            ChatPopups, ControlsSize, HwdecMode, NotifyStyle, OptionalControl, ShaderPreset,
+            ShaderQuality,
+        };
+        let mut rt = online_runtime(&RecordingLink::default());
+        tap(&mut rt, "control-settings");
+        assert!(rt.find("player-panel").is_some());
+        for key in [
+            "panel-title",
+            "player-panel-close",
+            "panel-fold-sound",
+            "panel-volume",
+            "sound-volume",
+            "panel-fold-subtitles",
+            "panel-sub-off",
+            "sub-scale",
+            "panel-lift-subtitles",
+            "panel-fold-picture",
+            "shader-preset",
+            "panel-sharp-video",
+            "hwdec",
+            "panel-fold-troubleshooting",
+            "panel-fold-over-video",
+            "panel-fold-controls",
+            "panel-all-settings",
+            "panel-mark-problem",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} mounted in the panel");
+        }
+        // App-sounds slider: a press at the track centre sets ~50%.
+        tap(&mut rt, "sound-volume");
+        frames(&mut rt, 2);
+        let v = rt.state.settings.sound_volume;
+        assert!((0.35..0.65).contains(&v), "app sounds slider set from drag: {v}");
+        // Subtitle size slider + lift toggle.
+        scroll_panel_to(&mut rt, "sub-scale");
+        tap(&mut rt, "sub-scale");
+        frames(&mut rt, 2);
+        let ss = rt.state.settings.sub_scale;
+        assert!((1.1..1.4).contains(&ss), "sub scale set from drag: {ss}");
+        let lift = rt.state.settings.lift_subtitles;
+        scroll_panel_to(&mut rt, "panel-lift-subtitles");
+        tap(&mut rt, "panel-lift-subtitles");
+        assert_eq!(rt.state.settings.lift_subtitles, !lift, "lift toggles live");
+        // Shader preset cycles live; quality segments appear.
+        scroll_panel_to(&mut rt, "shader-preset");
+        assert_eq!(rt.state.settings.shader_preset, ShaderPreset::Off);
+        tap(&mut rt, "shader-preset");
+        assert_eq!(rt.state.settings.shader_preset, ShaderPreset::A, "preset cycles to Mode A");
+        tap(&mut rt, "shader-quality-fast");
+        assert_eq!(rt.state.settings.shader_quality, ShaderQuality::Fast);
+        // Hwdec cycles Auto -> Off -> Custom (field appears).
+        scroll_panel_to(&mut rt, "hwdec");
+        tap(&mut rt, "hwdec");
+        assert_eq!(rt.state.settings.hwdec_mode, HwdecMode::Off);
+        tap(&mut rt, "hwdec");
+        assert_eq!(rt.state.settings.hwdec_mode, HwdecMode::Custom);
+        assert!(rt.find("hwdec-custom").is_some(), "custom hwdec field under Custom");
+        // Troubleshooting fold: readouts + Reload.
+        scroll_panel_to(&mut rt, "panel-fold-troubleshooting");
+        tap(&mut rt, "panel-fold-troubleshooting");
+        frames(&mut rt, 30);
+        assert!(rt.find("panel-reload").is_some(), "reload row in troubleshooting");
+        scroll_panel_to(&mut rt, "panel-reload");
+        tap(&mut rt, "panel-reload");
+        // Over the video: style + popups cycle and store.
+        scroll_panel_to(&mut rt, "panel-fold-over-video");
+        tap(&mut rt, "panel-fold-over-video");
+        frames(&mut rt, 30);
+        scroll_panel_to(&mut rt, "notify-style");
+        assert!(rt.find("notify-style").is_some() && rt.find("chat-popups").is_some());
+        tap(&mut rt, "notify-style");
+        assert_eq!(rt.state.settings.notify_style, NotifyStyle::Danmaku);
+        tap(&mut rt, "chat-popups");
+        assert_eq!(rt.state.settings.chat_popups, ChatPopups::Paused);
+        // Controls: size scales the pill buttons live.
+        scroll_panel_to(&mut rt, "panel-fold-controls");
+        tap(&mut rt, "panel-fold-controls");
+        frames(&mut rt, 30);
+        scroll_panel_to(&mut rt, "controls-size");
+        for key in ["player-design", "wait-display", "controls-size", "panel-progress-line", "panel-bar-subtitles"] {
+            assert!(rt.find(key).is_some(), "{key} mounted in Controls");
+        }
+        let before = rt.presented("play-toggle").expect("play presented").0;
+        tap(&mut rt, "controls-size");
+        assert_eq!(rt.state.settings.controls_size, ControlsSize::Large);
+        frames(&mut rt, 40);
+        let after = rt.presented("play-toggle").expect("play presented").0;
+        assert!(
+            (after[3] - 38.0 * 1.25).abs() <= 2.0 && (after[3] / before[3] - 1.25).abs() <= 0.06,
+            "play button scaled 38 -> 47.5: before {before:?} after {after:?}"
+        );
+        // Hidden bar button: subtitles leaves the bar, joins ⋯.
+        let sub_shown = !rt.state.settings.hidden_controls.contains(&OptionalControl::Subtitles);
+        assert!(sub_shown);
+        scroll_panel_to(&mut rt, "panel-bar-subtitles");
+        tap(&mut rt, "panel-bar-subtitles");
+        assert!(rt.state.settings.hidden_controls.contains(&OptionalControl::Subtitles));
+        tap(&mut rt, "player-panel-close");
+        assert!(!rt.state.player_panel_open);
+        frames(&mut rt, 3);
+        assert!(rt.find("control-subtitles").is_none(), "subtitles button hidden from the bar");
+        rt.pointer_move(480.0, 300.0);
+        frames(&mut rt, 3);
+        tap(&mut rt, "controls-more");
+        assert!(rt.find("more-subtitles").is_some(), "hidden subtitles button in the ⋯ menu");
+        tap(&mut rt, "more-subtitles");
+        assert!(rt.find("subtitles-menu").is_some(), "⋯ subtitles row opens the track menu");
+        tap(&mut rt, "track-off");
+        // Mark a problem fires from the footer.
+        tap(&mut rt, "control-settings");
+        scroll_panel_to(&mut rt, "panel-mark-problem");
+        tap(&mut rt, "panel-mark-problem");
+        let toast = rt.state.toasts.current().map(|t| t.text.clone()).unwrap_or_default();
+        assert_eq!(toast, "Problem marked");
+        // All settings opens the last-used section's page (Controls
+        // was last touched via its fold header press above? — the
+        // panel-mark-problem press sits in no section; fold header
+        // presses set it. Touch Controls fold to pin it.)
+        scroll_panel_to(&mut rt, "panel-fold-controls");
+        tap(&mut rt, "panel-fold-controls");
+        frames(&mut rt, 10);
+        scroll_panel_to(&mut rt, "panel-all-settings");
+        tap(&mut rt, "panel-all-settings");
+        frames(&mut rt, 3);
+        assert_eq!(rt.state.tab, state::ShellTab::Settings);
+        assert_eq!(rt.state.settings_section, state::SettingsSection::Player, "controls -> Player page");
+        assert!(!rt.state.player_panel_open, "panel closed into Settings");
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Mini, "full shrinks to mini");
     }
 
     #[test]

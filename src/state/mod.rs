@@ -503,6 +503,9 @@ pub(crate) struct State {
     pub(crate) player_panel_open: bool,
     /// Folded player-panel sections (by key).
     pub(crate) panel_folded: Vec<&'static str>,
+    /// The player-panel section last used (Dart `_lastUsed`):
+    /// "All settings" opens its Settings page.
+    pub(crate) panel_last_section: &'static str,
     /// Timeline hover fraction (the hover tip), if the pointer is there.
     pub(crate) timeline_hover: Option<f32>,
     /// Last primary press on the video picture (clock, x, y in the
@@ -957,7 +960,8 @@ impl Default for State {
             track_menu: None,
             chapters_menu_open: false,
             player_panel_open: false,
-            panel_folded: vec!["troubleshooting"],
+            panel_folded: vec!["troubleshooting", "over-video", "controls"],
+            panel_last_section: "sound",
             timeline_hover: None,
             video_click: None,
             wheel_step_sum: 0.0,
@@ -4629,7 +4633,23 @@ impl State {
     /// Toggle a player-panel fold section (inverted storage:
     /// `panel_folded` lists the closed ones), starting its height
     /// animation from the current eased progress.
+    /// "All settings" (Dart `settingsPageFor`, session_player.dart:
+    /// over-video → Notifications, the rest → Player): close the
+    /// panel and open that Settings page (the full player shrinks
+    /// to the mini, as Dart's `_selectTab`).
+    pub(crate) fn open_panel_all_settings(&mut self) {
+        let section = if self.panel_last_section == "over-video" {
+            SettingsSection::Notifications
+        } else {
+            SettingsSection::Player
+        };
+        self.player_panel_open = false;
+        self.settings_section = section;
+        self.select_tab(ShellTab::Settings);
+    }
+
     pub(crate) fn toggle_panel_fold(&mut self, section: &'static str, now: f64) {
+        self.panel_last_section = section;
         let was_folded = self.panel_folded.contains(&section);
         let from = self.fold_progress(section, !was_folded);
         if was_folded {

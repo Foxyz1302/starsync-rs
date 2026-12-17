@@ -130,6 +130,29 @@ fn min_button<F>(
 where
     F: Fn(&mut State, &mut Tx) + 'static,
 {
+    min_button_scaled(key, glyph, text_label, a11y, badge, accent, enabled, dark, 1.0, press)
+}
+
+/// A Minimal button at the controls-size scale (Dart
+/// `MinimalButton` under ControlsSize: box, icon, padding and
+/// label font all scale; style.dart:93-151).
+#[allow(clippy::too_many_arguments)]
+fn min_button_scaled<F>(
+    key: &'static str,
+    glyph: Option<&'static str>,
+    text_label: Option<String>,
+    a11y: &str,
+    badge: Option<i64>,
+    accent: bool,
+    enabled: bool,
+    dark: bool,
+    ui_scale: f32,
+    press: F,
+) -> El
+where
+    F: Fn(&mut State, &mut Tx) + 'static,
+{
+    let box_size = 38.0 * ui_scale;
     // Dart: onPrimary over the accent fill; white elsewhere.
     let fg = if enabled { WHITE } else { dim().alpha(0.35) };
     let fill = if accent {
@@ -144,17 +167,17 @@ where
         (Some(g), Some(t)) => row()
             .key(format!("{key}-icon"))
             .items_center()
-            .child(icon_text(g, 22.0, fg))
-            .child(el().w(6.0))
+            .child(icon_text(g, 22.0 * ui_scale, fg))
+            .child(el().w(6.0 * ui_scale))
             .child(
                 text(t)
-                    .font(TextStyle::new(13.0, 400.0))
+                    .font(TextStyle::new(13.0 * ui_scale, 400.0))
                     .color(fg)
                     .a11y_hidden(),
             ),
-        (Some(g), _) => icon_text(g, if accent { 26.0 } else { 22.0 }, fg).key(format!("{key}-icon")),
+        (Some(g), _) => icon_text(g, if accent { 26.0 } else { 22.0 } * ui_scale, fg).key(format!("{key}-icon")),
         (_, Some(t)) => text(t)
-            .font(TextStyle::new(20.0, 700.0))
+            .font(TextStyle::new(20.0 * ui_scale, 700.0))
             .color(fg)
             .a11y_hidden(),
         _ => el(),
@@ -164,8 +187,8 @@ where
         .label(a11y.to_owned())
         .focusable(true)
         .keyboard_focus_only()
-        .size(38.0, 38.0)
-        .radius(if accent { 19.0 } else { 10.0 })
+        .size(box_size, box_size)
+        .radius(if accent { box_size / 2.0 } else { 10.0 * ui_scale })
         .fill(fill)
         .cursor(if enabled {
             rune::Cursor::Pointer
@@ -176,12 +199,12 @@ where
         .on_press(press)
         .child(icon_el);
     if has_label {
-        button = button.h(38.0).min_w(38.0).px(10.0);
+        button = button.h(box_size).min_w(box_size).px(10.0 * ui_scale);
     }
     if enabled {
         if let Some(count) = badge.filter(|n| *n > 0) {
             button = button.child(
-                el().absolute(25.0, 1.0)
+                el().absolute((box_size - 13.0).max(0.0), 1.0)
                     .key(format!("{key}-badge"))
                     .px(4.0)
                     .py(1.0)
@@ -202,10 +225,11 @@ where
     button
 }
 
-fn capsule(children: Vec<El>) -> El {
+fn capsule(children: Vec<El>, ui_scale: f32) -> El {
     // items_center: shorter children (the 24pt volume bar) centre
     // in the capsule instead of top-pinning (measured 11pt defect).
-    let mut capsule = glass(14.0).padding(4.0).gap(2.0).items_center();
+    // Padding scales with the controls size (capsulePad * scale).
+    let mut capsule = glass(14.0).padding(4.0 * ui_scale).gap(2.0).items_center();
     for child in children {
         capsule = capsule.child(child);
     }
@@ -764,10 +788,16 @@ fn track_count(s: &State, kind: mpv_session::TrackKind) -> i64 {
 
 fn bottom_pills(s: &State, dark: bool) -> El {
     let playing = wants_play(s);
+    // Controls size (live): bar buttons, capsule padding and the
+    // band heights scale (Dart ControlsSize.scale).
+    let ui_scale = s.settings.controls_size.scale();
+    let hidden = |c: starsync_core::settings_schema::OptionalControl| {
+        s.settings.hidden_controls.contains(&c)
+    };
     let mut left_children: Vec<El> = Vec::new();
     // Play/pause, accent-filled with 4 px breathing room (Dart).
     left_children.push(
-        el().pr(4.0).child(min_button(
+        el().pr(4.0).child(min_button_scaled(
             "play-toggle",
             Some(if playing { glyphs::PAUSE } else { glyphs::PLAY }),
             None,
@@ -776,11 +806,12 @@ fn bottom_pills(s: &State, dark: bool) -> El {
             true,
             true,
             dark,
+            ui_scale,
             |s: &mut State, _tx: &mut Tx| s.toggle_play_group(),
         )),
     );
     if s.previous_label().is_some() {
-        left_children.push(min_button(
+        left_children.push(min_button_scaled(
             "control-previous",
             Some(glyphs::SKIP_BACK),
             None,
@@ -789,13 +820,14 @@ fn bottom_pills(s: &State, dark: bool) -> El {
             false,
             true,
             dark,
+            ui_scale,
             |s: &mut State, _tx: &mut Tx| {
                 s.play_previous();
             },
         ));
     }
     if let Some((label, _)) = s.next_label() {
-        left_children.push(min_button(
+        left_children.push(min_button_scaled(
             "control-next",
             Some(glyphs::SKIP_FORWARD),
             None,
@@ -804,6 +836,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
             false,
             true,
             dark,
+            ui_scale,
             |s: &mut State, _tx: &mut Tx| {
                 s.play_next();
             },
@@ -811,8 +844,12 @@ fn bottom_pills(s: &State, dark: bool) -> El {
     }
     let chapters = s.marked_chapters();
     // Live: no chapter buttons (Dart barControls gates them `!live`).
-    if !chapters.is_empty() && !s.is_live() {
-        left_children.push(min_button(
+    // Hidden by the user's bar-button choices: they live in the ⋯.
+    if !chapters.is_empty()
+        && !s.is_live()
+        && !hidden(starsync_core::settings_schema::OptionalControl::Chapters)
+    {
+        left_children.push(min_button_scaled(
             "control-chapter-previous",
             Some(glyphs::CHEVRON_LEFT),
             None,
@@ -821,12 +858,13 @@ fn bottom_pills(s: &State, dark: bool) -> El {
             false,
             true,
             dark,
+            ui_scale,
             |s: &mut State, tx: &mut Tx| {
                 let scale = tx.scale();
                 s.step_chapter(-1, scale);
             },
         ));
-        left_children.push(min_button(
+        left_children.push(min_button_scaled(
             "control-chapter-next",
             Some(glyphs::CHEVRON_RIGHT),
             None,
@@ -835,6 +873,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
             false,
             true,
             dark,
+            ui_scale,
             |s: &mut State, tx: &mut Tx| {
                 let scale = tx.scale();
                 s.step_chapter(1, scale);
@@ -842,7 +881,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
         ));
     }
     // Volume: icon (mute toggle) + slider.
-    left_children.push(min_button(
+    left_children.push(min_button_scaled(
         "volume-icon",
         Some(if s.muted || s.volume <= 0.0 {
             glyphs::VOLUME_OFF
@@ -855,6 +894,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
         false,
         true,
         dark,
+        ui_scale,
         |s: &mut State, _tx: &mut Tx| toggle_mute(s),
     ));
     left_children.push(
@@ -863,7 +903,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
     // Go live: last in the left cluster, only while the group watches
     // behind live (Dart controls_layout: `s.live && s.behindLive`).
     if s.behind_live() {
-        left_children.push(el().pl(2.0).child(min_button(
+        left_children.push(el().pl(2.0).child(min_button_scaled(
             "control-go-live",
             Some(glyphs::SKIP_FORWARD),
             Some("Go live".to_owned()),
@@ -872,6 +912,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
             false,
             true,
             dark,
+            ui_scale,
             |s: &mut State, tx: &mut Tx| {
                 let scale = tx.scale();
                 s.go_live_now(scale);
@@ -880,7 +921,8 @@ fn bottom_pills(s: &State, dark: bool) -> El {
     }
 
     let mut right_children: Vec<El> = Vec::new();
-    right_children.push(min_button(
+    if !hidden(starsync_core::settings_schema::OptionalControl::Subtitles) {
+    right_children.push(min_button_scaled(
         "control-subtitles",
         Some(glyphs::CAPTIONS),
         None,
@@ -889,13 +931,16 @@ fn bottom_pills(s: &State, dark: bool) -> El {
         false,
         true,
         dark,
+        ui_scale,
         |s: &mut State, _tx: &mut Tx| {
             s.track_menu = Some(mpv_session::TrackKind::Sub);
             s.more_menu_open = false;
             s.chapters_menu_open = false;
         },
     ));
-    right_children.push(min_button(
+    }
+    if !hidden(starsync_core::settings_schema::OptionalControl::Audio) {
+    right_children.push(min_button_scaled(
         "control-audio",
         Some(glyphs::AUDIO),
         None,
@@ -904,13 +949,15 @@ fn bottom_pills(s: &State, dark: bool) -> El {
         false,
         true,
         dark,
+        ui_scale,
         |s: &mut State, _tx: &mut Tx| {
             s.track_menu = Some(mpv_session::TrackKind::Audio);
             s.more_menu_open = false;
             s.chapters_menu_open = false;
         },
     ));
-    right_children.push(min_button(
+    }
+    right_children.push(min_button_scaled(
         "control-settings",
         Some(glyphs::SETTINGS),
         None,
@@ -919,13 +966,14 @@ fn bottom_pills(s: &State, dark: bool) -> El {
         false,
         true,
         dark,
+        ui_scale,
         |s: &mut State, _tx: &mut Tx| {
             s.player_panel_open = !s.player_panel_open;
         },
     ));
-    if s.sync.is_some() {
+    if s.sync.is_some() && !hidden(starsync_core::settings_schema::OptionalControl::Chat) {
         let unread = s.unread_chat() as i64;
-        right_children.push(min_button(
+        right_children.push(min_button_scaled(
             "chat-toggle",
             Some(glyphs::MESSAGE),
             None,
@@ -934,10 +982,11 @@ fn bottom_pills(s: &State, dark: bool) -> El {
             false,
             true,
             dark,
+            ui_scale,
             |s: &mut State, _tx: &mut Tx| s.toggle_chat(),
         ));
     }
-    right_children.push(min_button(
+    right_children.push(min_button_scaled(
         "fullscreen-toggle",
         Some(if s.fullscreen {
             glyphs::MINIMIZE
@@ -954,6 +1003,7 @@ fn bottom_pills(s: &State, dark: bool) -> El {
         false,
         true,
         dark,
+        ui_scale,
         |s: &mut State, _tx: &mut Tx| {
             s.toggle_fullscreen();
         },
@@ -964,9 +1014,9 @@ fn bottom_pills(s: &State, dark: bool) -> El {
         .px(12.0)
         .gap(8.0)
         .items_center()
-        .child(capsule(left_children))
+        .child(capsule(left_children, ui_scale))
         .child(el().grow(1.0))
-        .child(capsule(right_children))
+        .child(capsule(right_children, ui_scale))
 }
 
 /// One stripe segment of the timeline canvas, clipped to
@@ -1211,7 +1261,11 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             },
         )
     };
-    let height = if expanded || live { 36.0 } else { 3.0 };
+    let ui_scale = s.settings.controls_size.scale();
+    let height = if expanded || live { 36.0 * ui_scale } else { 3.0 };
+    // Band-label box centring at this height (the 15px line box is
+    // ~17.9pt): (36-17.9)/2 ≈ 9 at scale 1, as before.
+    let label_y = ((height - 17.9) / 2.0).max(0.0);
     let band_key = if live {
         if bar.is_some() { "live-seek-bar" } else { "live-band" }
     } else {
@@ -1376,7 +1430,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             // 0xFFE53935). No elapsed left, no cache label.
             let behind = s.live_behind_cached;
             let mut right_row = row()
-                .absolute(0.0, 9.0)
+                .absolute(0.0, label_y)
                 .w_full()
                 .pr(12.0)
                 .justify_end()
@@ -1405,7 +1459,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             // them centred, height/2 − fs/2 at line-height 1; Rune's
             // 15 px line box is ~17.9 pt, so y=9 centres it).
             band = band.child(
-                el().absolute(12.0, 9.0)
+                el().absolute(12.0, label_y)
                     .a11y_hidden()
                     .child(text(fmt_time(shown)).key("seek-elapsed").font(TextStyle::new(15.0, 500.0)).color(WHITE)),
             );
@@ -1415,7 +1469,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                 fmt_time(duration)
             };
             band = band.child(
-                row().absolute(0.0, 9.0).w_full().pr(12.0).justify_end().a11y_hidden()
+                row().absolute(0.0, label_y).w_full().pr(12.0).justify_end().a11y_hidden()
                     .child(text(right).key("seek-total").font(TextStyle::new(15.0, 500.0)).color(WHITE)),
             );
         }
@@ -1432,7 +1486,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             let max_x = w - 12.0 - 6.0 - text_w;
             let x = (w * frac + 6.0).clamp(min_x, max_x.max(min_x));
             band = band.child(
-                el().absolute(x, 10.8)
+                el().absolute(x, ((height - 14.4) / 2.0).max(0.0))
                     .a11y_hidden()
                     .child(
                         text(label)
@@ -1980,6 +2034,51 @@ fn more_menu(s: &State) -> Option<El> {
             },
         ));
     }
+    // Hidden bar buttons live here (Dart `BarButtonSetting`: off →
+    // in the top bar's ⋯).
+    {
+        use starsync_core::settings_schema::OptionalControl;
+        let hidden = |c: OptionalControl| s.settings.hidden_controls.contains(&c);
+        if hidden(OptionalControl::Subtitles) {
+            rows.push(menu_row(
+                "more-subtitles",
+                "Subtitles…".to_owned(),
+                None,
+                false,
+                true,
+                |s: &mut State, _tx: &mut Tx| {
+                    s.more_menu_open = false;
+                    s.track_menu = Some(mpv_session::TrackKind::Sub);
+                },
+            ));
+        }
+        if hidden(OptionalControl::Audio) {
+            rows.push(menu_row(
+                "more-audio",
+                "Audio…".to_owned(),
+                None,
+                false,
+                true,
+                |s: &mut State, _tx: &mut Tx| {
+                    s.more_menu_open = false;
+                    s.track_menu = Some(mpv_session::TrackKind::Audio);
+                },
+            ));
+        }
+        if hidden(OptionalControl::Chat) && s.sync.is_some() {
+            rows.push(menu_row(
+                "more-chat",
+                "Chat & activity".to_owned(),
+                Some("Tab".to_owned()),
+                false,
+                true,
+                |s: &mut State, _tx: &mut Tx| {
+                    s.more_menu_open = false;
+                    s.toggle_chat();
+                },
+            ));
+        }
+    }
     // "Mark a problem" is omitted (diagnostics slice; flagged).
     rows.push(menu_row(
         "more-leave",
@@ -2183,13 +2282,470 @@ fn track_pick_rows(s: &State, kind: mpv_session::TrackKind, key_prefix: &'static
     col_el
 }
 
-/// The player settings panel (⚙, Dart `PlayerPanel` scoped): Sound
-/// (volume), Subtitles & audio (track lists), Picture (hwdec mode
-/// display + sharp-video toggle, Troubleshooting hwdec readout).
-/// Over-video/controls sections (danmaku etc.) are deferred extras.
+/// Like `toggle_switch` but with a capturing press (the bar-button
+/// rows differ per control).
+fn panel_toggle<F>(key: &'static str, on: bool, label: &str, press: F) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    row().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .w_full()
+        .h(36.0)
+        .items_center()
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State, _tx: &mut Tx| press(s))
+        .child(text(label.to_owned()).font(TextStyle::new(13.0, 400.0)).color(WHITE).min_w(0.0))
+        .child(el().grow(1.0))
+        .child(
+            el().w(40.0).h(22.0).radius(11.0)
+                .fill(if on { primary(true) } else { Color::srgba(0xFFFFFF33) })
+                .child(
+                    el().absolute(if on { 21.0 } else { 3.0 }, 3.0)
+                        .size(16.0, 16.0)
+                        .radius(8.0)
+                        .fill(WHITE),
+                ),
+        )
+}
+
+fn panel_set_sub_scale(s: &mut State, v: f64, _tx: &mut Tx) {
+    s.set_sub_scale_live(v);
+}
+
+fn panel_set_sound_volume(s: &mut State, v: f64, _tx: &mut Tx) {
+    s.settings.set_sound_volume(v);
+}
+
+/// A compact panel slider (label + readout over a full-width track;
+/// Dart `SettingTrack` dense): drag sets, arrows step.
+fn panel_slider(
+    s: &State,
+    t: &tok::Theme,
+    dark: bool,
+    key: &'static str,
+    label: &str,
+    readout: String,
+    value: f64,
+    min: f64,
+    max: f64,
+    step: f64,
+    setter: fn(&mut State, f64, &mut Tx),
+) -> El {
+    let fraction = ((value - min) / (max - min)).clamp(0.0, 1.0) as f32;
+    let track = row()
+        .w_full()
+        .h(5.0)
+        .radius(3.0)
+        .clip_rounded(3.0)
+        .fill(t.control_track)
+        .a11y_hidden()
+        .child(el().grow(fraction.max(0.0001)).h_full().fill(primary(dark)))
+        .child(el().grow((1.0 - fraction).max(0.0001)).h_full());
+    fn snap_value(v: f64, min: f64, max: f64, step: f64) -> f64 {
+        let snapped = if step > 0.0 { (v / step).round() * step } else { v };
+        snapped.clamp(min, max)
+    }
+    let slider = el().key(key)
+        .role("slider")
+        .label(label.to_owned())
+        .range_value(value, min, max)
+        .range_step(step)
+        .a11y_value(readout.clone())
+        .focusable(true)
+        .keyboard_focus_only()
+        .cursor(rune::Cursor::Pointer)
+        .w_full()
+        .h(16.0)
+        .items_center()
+        .on_step(move |s: &mut State, steps: i32, tx: &mut Tx| {
+            setter(s, snap_value(value + f64::from(steps) * step, min, max, step), tx);
+        })
+        .on_set_value(move |s: &mut State, v: f64, tx: &mut Tx| {
+            setter(s, snap_value(v, min, max, step), tx);
+        })
+        .on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
+            if drag.w > 0.0 {
+                let frac = f64::from((drag.x / drag.w).clamp(0.0, 1.0));
+                setter(s, snap_value(min + frac * (max - min), min, max, step), tx);
+            }
+        })
+        .child(track);
+    col().w_full().gap(2.0)
+        .child(
+            row().w_full().h(28.0).items_center()
+                .child(text(label.to_owned()).font(TextStyle::new(13.0, 400.0)).color(WHITE))
+                .child(el().grow(1.0))
+                .child(text(readout).font(TextStyle::new(12.0, 400.0)).color(dim())),
+        )
+        .child(slider)
+}
+
+/// One panel section: fold header + gliding body; any press inside
+/// makes it the section "All settings" opens (Dart `_lastUsed`).
+fn panel_section(s: &State, id: &'static str, title: &str, body: El) -> El {
+    let mut wrap = col().key(format!("panel-section-{id}"))
+        .w_full()
+        .on_any_press(move |s: &mut State, _b, _e, _tx: &mut Tx| {
+            s.panel_last_section = id;
+        })
+        .child(fold_header(s, id, title));
+    if let Some(body_wrap) = fold_body(s, id, body) {
+        wrap = wrap.child(body_wrap);
+    }
+    wrap
+}
+
+fn panel_readout_row(label: &str, value: &str) -> El {
+    row().w_full().h(36.0).items_center()
+        .child(text(label.to_owned()).font(TextStyle::new(13.0, 400.0)).color(WHITE))
+        .child(el().grow(1.0))
+        .child(text(value.to_owned()).font(TextStyle::new(13.0, 400.0)).color(dim()))
+}
+
+/// The player settings panel (⚙, Dart `controls/player_panel.dart`
+/// + `player_settings.dart`): Sound (video volume, app sounds),
+/// Subtitles & audio (track lists, subtitle size, lift), Picture
+/// (shader preset + quality, sharp video, hwdec; Troubleshooting
+/// fold with the decoder/render readouts + Reload), Over the video
+/// (notification style, chat pop-ups — the danmaku look fold is the
+/// deferred danmaku extra), Controls (player design, waiting
+/// display, controls size, progress line, hidden bar buttons).
+/// Footer: All settings (the last-used section's page) + Mark a
+/// problem. Every row applies live through the same setters the
+/// Settings page uses.
 fn player_panel(s: &State, dark: bool) -> El {
+    use starsync_core::settings_schema::{
+        ChatPopups, ControlsSize, HwdecMode, NotifyStyle, OptionalControl, ShaderPreset,
+        ShaderQuality, WaitDisplay,
+    };
+
     let t = crate::view::theme(dark);
-    let mut panel = col().key("player-panel")
+    let mut sections = col().key("panel-sections").w_full().gap(2.0);
+
+    // Sound
+    {
+        let body = col().w_full()
+            .child(
+                row().w_full().h(36.0).items_center().gap(10.0)
+                    .child(text("Volume").font(TextStyle::new(13.0, 400.0)).color(WHITE))
+                    .child(el().grow(1.0))
+                    .child(volume_bar(s, &t, dark, 140.0, "panel-volume"))
+                    .child(text(format!("{:.0} %", s.volume)).font(TextStyle::new(12.0, 400.0)).color(dim())),
+            )
+            .child(panel_slider(
+                s,
+                &t,
+                dark,
+                "sound-volume",
+                "App sounds",
+                format!("{:.0} %", (s.settings.sound_volume * 100.0).round()),
+                s.settings.sound_volume,
+                0.0,
+                1.0,
+                0.01,
+                panel_set_sound_volume,
+            ));
+        sections = sections.child(panel_section(s, "sound", "Sound", body));
+    }
+
+    // Subtitles & audio
+    {
+        let body = col().w_full()
+            .child(text("Subtitles").font(TextStyle::new(12.0, 600.0)).color(dim()))
+            .child(track_pick_rows(s, mpv_session::TrackKind::Sub, "panel-sub"))
+            .child(text("Audio").font(TextStyle::new(12.0, 600.0)).color(dim()))
+            .child(track_pick_rows(s, mpv_session::TrackKind::Audio, "panel-audio"))
+            .child(panel_slider(
+                s,
+                &t,
+                dark,
+                "sub-scale",
+                "Subtitle size",
+                format!("{:.0} %", (s.settings.sub_scale * 100.0).round()),
+                s.settings.sub_scale,
+                0.5,
+                2.0,
+                0.05,
+                panel_set_sub_scale,
+            ))
+            .child(toggle_switch(
+                "panel-lift-subtitles",
+                s.settings.lift_subtitles,
+                "Subtitles above the controls",
+                |s: &mut State| {
+                    let on = !s.settings.lift_subtitles;
+                    s.set_lift_subtitles_live(on);
+                },
+            ));
+        sections = sections.child(panel_section(s, "subtitles", "Subtitles & audio", body));
+    }
+
+    // Picture
+    {
+        // Shader preset (Anime4K modes + Custom when files picked),
+        // quality segmented under an Anime4K mode, software warning.
+        let preset = s.settings.shader_preset;
+        let has_custom = !s.settings.custom_shaders.is_empty();
+        let options: Vec<ShaderPreset> = ShaderPreset::ALL
+            .iter()
+            .copied()
+            .filter(|p| *p != ShaderPreset::Custom || has_custom || preset == ShaderPreset::Custom)
+            .collect();
+        let current = options.iter().position(|p| *p == preset).unwrap_or(0);
+        let software = s
+            .session
+            .as_ref()
+            .is_some_and(|ses| ses.surface().is_none() && ses.pixels().is_some());
+        let mut shader_col = col().w_full().child(crate::view::settings::setting_row(
+            "Upscaling shader",
+            Some("Anime4K sharpens anime on your GPU, only you see it"),
+            crate::view::settings::select_control(
+                "shader-preset",
+                options[current].label(),
+                &t,
+                move |s: &mut State, tx: &mut Tx| {
+                    let cur = options.iter().position(|p| *p == s.settings.shader_preset).unwrap_or(0);
+                    let next = options[(cur + 1) % options.len()];
+                    s.set_shader_preset_live(next, tx.clock());
+                },
+            ),
+            None,
+            &t,
+        ));
+        if preset.is_anime4k() {
+            let quality = s.settings.shader_quality;
+            let seg = |key: &str, label: &str, q: ShaderQuality| {
+                let selected = q == quality;
+                el().key(key.to_owned())
+                    .role("button")
+                    .label(label.to_owned())
+                    .a11y_selected(selected)
+                    .focusable(true)
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(8.0)
+                    .fill(if selected { primary(dark) } else { t.control_track })
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.set_shader_quality_live(q, tx.clock()))
+                    .child(text(label.to_owned()).font(type_::LABEL).color(if selected { WHITE } else { t.text }))
+            };
+            shader_col = shader_col.child(
+                row().key("shader-quality").w_full().pt(4.0).justify_end().gap(6.0)
+                    .child(seg("shader-quality-hq", "HQ", ShaderQuality::Hq))
+                    .child(seg("shader-quality-fast", "Fast", ShaderQuality::Fast)),
+            );
+        }
+        if software && preset != ShaderPreset::Off {
+            shader_col = shader_col.child(
+                text("Software rendering: shaders have no effect")
+                    .key("panel-shader-warning")
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(WHITE),
+            );
+        }
+
+        // Hwdec mode cycle + custom field under Custom.
+        let hwdec_cur = HwdecMode::ALL.iter().position(|m| *m == s.settings.hwdec_mode).unwrap_or(0);
+        let mut hwdec_col = col().w_full().child(crate::view::settings::setting_row(
+            "Hardware decoding",
+            Some("Decodes video on the GPU. Turn it off if the picture glitches or stays black"),
+            crate::view::settings::select_control(
+                "hwdec",
+                HwdecMode::ALL[hwdec_cur].label(),
+                &t,
+                move |s: &mut State, _tx: &mut Tx| {
+                    let cur = HwdecMode::ALL.iter().position(|m| m == &s.settings.hwdec_mode).unwrap_or(0);
+                    s.set_hwdec_mode_live(HwdecMode::ALL[(cur + 1) % HwdecMode::ALL.len()]);
+                },
+            ),
+            None,
+            &t,
+        ));
+        if s.settings.hwdec_mode == HwdecMode::Custom {
+            hwdec_col = hwdec_col.child(
+                col().w_full().pt(4.0).child(crate::view::settings::text_field(
+                    "hwdec-custom",
+                    "mpv hwdec value (Enter applies)",
+                    &s.hwdec_custom_text,
+                    false,
+                    &t,
+                    |s: &mut State| {
+                        s.on_hwdec_custom_edited();
+                        &mut s.hwdec_custom_text
+                    },
+                    |s: &mut State, _tx: &mut Tx| s.apply_hwdec_custom_live(),
+                )),
+            );
+        }
+
+        let mut body = col().w_full()
+            .child(shader_col)
+            .child(toggle_switch(
+                "panel-sharp-video",
+                s.settings.screen_res_video,
+                "Sharp video and subtitles",
+                |s: &mut State| {
+                    let on = !s.settings.screen_res_video;
+                    s.set_screen_res_video(on);
+                },
+            ))
+            .child(hwdec_col);
+        // Troubleshooting fold (brief: hwdec-current + render mode
+        // readouts + Reload; Dart folds sharp/hwdec here — ours
+        // keeps the live controls visible above, readouts here).
+        let hwdec_now = if s.hwdec.is_empty() { "—" } else { s.hwdec.as_str() };
+        let render_mode = match &s.session {
+            Some(ses) if ses.surface().is_some() => "GPU (zero-copy)",
+            Some(ses) if ses.pixels().is_some() => "Software",
+            _ => "—",
+        };
+        let trouble = col().w_full()
+            .child(panel_readout_row("Decoder in use", hwdec_now))
+            .child(panel_readout_row("Render mode", render_mode))
+            .child(
+                row().w_full().h(36.0).items_center()
+                    .child(
+                        el().key("panel-reload")
+                            .role("button")
+                            .label("Reload video".to_owned())
+                            .focusable(true)
+                            .px(12.0)
+                            .py(6.0)
+                            .radius(8.0)
+                            .fill(t.control_track)
+                            .cursor(rune::Cursor::Pointer)
+                            .on_press(|s: &mut State, _tx: &mut Tx| s.reload_current())
+                            .child(text("Reload video (Ctrl+R)").font(type_::LABEL).color(t.text)),
+                    ),
+            );
+        let mut trouble_wrap = col().key("panel-troubleshooting").w_full()
+            .child(fold_header(s, "troubleshooting", "Troubleshooting"));
+        if let Some(wrap) = fold_body(s, "troubleshooting", trouble) {
+            trouble_wrap = trouble_wrap.child(wrap);
+        }
+        body = body.child(trouble_wrap);
+        sections = sections.child(panel_section(s, "picture", "Picture", body));
+    }
+
+    // Over the video (danmaku look fold omitted: danmaku is a
+    // deferred extra — see slice report).
+    {
+        let style_cur = NotifyStyle::ALL.iter().position(|m| *m == s.settings.notify_style).unwrap_or(0);
+        let popups_cur = ChatPopups::ALL.iter().position(|m| *m == s.settings.chat_popups).unwrap_or(0);
+        let body = col().w_full()
+            .child(crate::view::settings::setting_row(
+                "Notifications",
+                Some("Toasts pop up bottom left"),
+                crate::view::settings::select_control(
+                    "notify-style",
+                    NotifyStyle::ALL[style_cur].label(),
+                    &t,
+                    move |s: &mut State, _tx: &mut Tx| {
+                        let cur = NotifyStyle::ALL.iter().position(|m| m == &s.settings.notify_style).unwrap_or(0);
+                        s.settings.set_notify_style(NotifyStyle::ALL[(cur + 1) % NotifyStyle::ALL.len()]);
+                    },
+                ),
+                None,
+                &t,
+            ))
+            .child(crate::view::settings::setting_row(
+                "Chat pop-ups",
+                Some("Chat messages pop up like the rest; they are always in Chat & activity (Tab)"),
+                crate::view::settings::select_control(
+                    "chat-popups",
+                    ChatPopups::ALL[popups_cur].label(),
+                    &t,
+                    move |s: &mut State, _tx: &mut Tx| {
+                        let cur = ChatPopups::ALL.iter().position(|m| m == &s.settings.chat_popups).unwrap_or(0);
+                        s.settings.set_chat_popups(ChatPopups::ALL[(cur + 1) % ChatPopups::ALL.len()]);
+                    },
+                ),
+                None,
+                &t,
+            ));
+        sections = sections.child(panel_section(s, "over-video", "Over the video", body));
+    }
+
+    // Controls
+    {
+        let wait_cur = WaitDisplay::ALL.iter().position(|d| *d == s.settings.wait_display).unwrap_or(0);
+        let size_cur = ControlsSize::ALL.iter().position(|c| *c == s.settings.controls_size).unwrap_or(0);
+        let mut body = col().w_full()
+            .child(crate::view::settings::setting_row(
+                "Player design",
+                Some("Minimal has a thick timeline with chapters and what is downloaded yet"),
+                crate::view::settings::select_control("player-design", "Minimal", &t, |_s: &mut State, _tx: &mut Tx| {}),
+                Some(crate::view::settings::muted_text("Standard is not available in this build yet.", &t)),
+                &t,
+            ))
+            .child(crate::view::settings::setting_row(
+                "Waiting display",
+                Some("How waiting for someone who is BRB shows over the paused video"),
+                crate::view::settings::select_control(
+                    "wait-display",
+                    WaitDisplay::ALL[wait_cur].label(),
+                    &t,
+                    move |s: &mut State, _tx: &mut Tx| {
+                        let cur = WaitDisplay::ALL.iter().position(|d| *d == s.settings.wait_display).unwrap_or(0);
+                        s.settings.set_wait_display(WaitDisplay::ALL[(cur + 1) % WaitDisplay::ALL.len()]);
+                    },
+                ),
+                None,
+                &t,
+            ))
+            .child(crate::view::settings::setting_row(
+                "Controls size",
+                Some("Large makes the bar and its buttons a quarter bigger"),
+                crate::view::settings::select_control(
+                    "controls-size",
+                    ControlsSize::ALL[size_cur].label(),
+                    &t,
+                    move |s: &mut State, _tx: &mut Tx| {
+                        let cur = ControlsSize::ALL.iter().position(|c| *c == s.settings.controls_size).unwrap_or(0);
+                        s.settings.set_controls_size(ControlsSize::ALL[(cur + 1) % ControlsSize::ALL.len()]);
+                    },
+                ),
+                None,
+                &t,
+            ))
+            .child(toggle_switch(
+                "panel-progress-line",
+                s.settings.progress_line,
+                "Progress line when hidden",
+                |s: &mut State| {
+                    let on = !s.settings.progress_line;
+                    s.settings.set_progress_line(on);
+                },
+            ));
+        let mut buttons = col().w_full().gap(2.0)
+            .child(text("Buttons in the bar (hidden ones are in the top bar's ⋯)")
+                .font(TextStyle::new(12.0, 400.0)).color(dim()));
+        for control in OptionalControl::ALL {
+            let shown = !s.settings.hidden_controls.contains(&control);
+            let key: &'static str = match control {
+                OptionalControl::Chapters => "panel-bar-chapters",
+                OptionalControl::Subtitles => "panel-bar-subtitles",
+                OptionalControl::Audio => "panel-bar-audio",
+                OptionalControl::Chat => "panel-bar-chat",
+            };
+            buttons = buttons.child(panel_toggle(
+                key,
+                shown,
+                control.label(),
+                move |s: &mut State| {
+                    let now_shown = !s.settings.hidden_controls.contains(&control);
+                    s.settings.set_control_shown(control, !now_shown);
+                },
+            ));
+        }
+        body = body.child(buttons);
+        sections = sections.child(panel_section(s, "controls", "Controls", body));
+    }
+
+    col().key("player-panel")
         .w(312.0)
         .h_full()
         .padding(12.0)
@@ -2199,68 +2755,68 @@ fn player_panel(s: &State, dark: bool) -> El {
         .role("dialog")
         .modal(true, |s: &mut State| {
             s.player_panel_open = false;
-        });
-    // Sound
-    panel = panel.child(fold_header(s, "sound", "Sound"));
-    {
-        let body = row().w_full().h(36.0).items_center().gap(10.0)
-            .child(text("Volume").font(TextStyle::new(13.0, 400.0)).color(WHITE))
-            .child(el().grow(1.0))
-            .child(volume_bar(s, &t, dark, 140.0, "panel-volume"))
-            .child(
-                text(format!("{:.0}", s.volume))
-                    .font(TextStyle::new(12.0, 400.0))
-                    .color(dim()),
-            );
-        if let Some(wrap) = fold_body(s, "sound", body) {
-            panel = panel.child(wrap);
-        }
-    }
-    // Subtitles & audio
-    panel = panel.child(fold_header(s, "subtitles", "Subtitles & audio"));
-    {
-        let body = col().w_full()
-            .child(text("Subtitles").font(TextStyle::new(12.0, 600.0)).color(dim()))
-            .child(track_pick_rows(s, mpv_session::TrackKind::Sub, "panel-sub"))
-            .child(text("Audio").font(TextStyle::new(12.0, 600.0)).color(dim()))
-            .child(track_pick_rows(s, mpv_session::TrackKind::Audio, "panel-audio"));
-        if let Some(wrap) = fold_body(s, "subtitles", body) {
-            panel = panel.child(wrap);
-        }
-    }
-    // Picture
-    panel = panel.child(fold_header(s, "picture", "Picture"));
-    {
-        let mut body = col().w_full()
-            .child(
-                row().w_full().h(36.0).items_center()
-                    .child(text("Hardware decoding").font(TextStyle::new(13.0, 400.0)).color(WHITE))
-                    .child(el().grow(1.0))
-                    .child(text("auto").font(TextStyle::new(13.0, 400.0)).color(dim())),
-            )
-            .child(toggle_switch(
-                "panel-sharp-video",
-                s.settings.screen_res_video,
-                "Sharp video and subtitles",
-                |s: &mut State| {
-                    let on = !s.settings.screen_res_video;
-                    s.set_screen_res_video(on);
-                },
-            ));
-        body = body.child(fold_header(s, "troubleshooting", "Troubleshooting"));
-        let hwdec = if s.hwdec.is_empty() { "—" } else { s.hwdec.as_str() }.to_owned();
-        let trouble = row().w_full().h(36.0).items_center()
-            .child(text("Decoder in use").font(TextStyle::new(13.0, 400.0)).color(WHITE))
-            .child(el().grow(1.0))
-            .child(text(hwdec).font(TextStyle::new(13.0, 400.0)).color(dim()));
-        if let Some(wrap) = fold_body(s, "troubleshooting", trouble) {
-            body = body.child(wrap);
-        }
-        if let Some(wrap) = fold_body(s, "picture", body) {
-            panel = panel.child(wrap);
-        }
-    }
-    panel
+        })
+        .child(
+            row().w_full().h(28.0).items_center().gap(10.0)
+                .child(icon_text(glyphs::SETTINGS, 18.0, WHITE.alpha(0.7)))
+                .child(text("Player settings").key("panel-title").font(TextStyle::new(14.0, 600.0)).color(WHITE))
+                .child(el().grow(1.0))
+                .child(
+                    el().key("player-panel-close")
+                        .role("button")
+                        .label("Close (Esc)".to_owned())
+                        .focusable(true)
+                        .px(8.0)
+                        .py(6.0)
+                        .radius(8.0)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut State| {
+                            s.player_panel_open = false;
+                        })
+                        .child(icon_text(glyphs::CLOSE, 18.0, WHITE)),
+                ),
+        )
+        .child(
+            sections
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec { stick_bottom: false }),
+        )
+        .child(
+            row().w_full().items_center().gap(8.0)
+                .child(
+                    el().key("panel-all-settings")
+                        .role("button")
+                        .label("All settings".to_owned())
+                        .focusable(true)
+                        .px(8.0)
+                        .py(6.0)
+                        .radius(8.0)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut State, _tx: &mut Tx| s.open_panel_all_settings())
+                        .child(
+                            row().gap(4.0).items_center()
+                                .child(text("All settings").font(type_::LABEL).color(WHITE))
+                                .child(icon_text(glyphs::CHEVRON_RIGHT, 16.0, WHITE)),
+                        ),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    el().key("panel-mark-problem")
+                        .role("button")
+                        .label("Mark a problem".to_owned())
+                        .focusable(true)
+                        .px(8.0)
+                        .py(6.0)
+                        .radius(8.0)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            let now = tx.clock();
+                            s.mark_problem("", now);
+                        })
+                        .child(text("Mark a problem").font(type_::LABEL).color(WHITE)),
+                ),
+        )
 }
 
 /// A player-panel fold body, height-gliding like the settings
@@ -2356,10 +2912,15 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
     let vw = if s.video_size.0 > 0.0 { s.video_size.0 } else { win_w };
     let vh = if s.video_size.1 > 0.0 { s.video_size.1 } else { (win_h - 60.0).max(1.0) };
     let visible = s.transport_visible;
+    // Controls-size scale for the bottom cluster (Dart
+    // `MinimalControls.bottomHeight(scale)` = rowHeight + gap +
+    // timeline heightFor): at scale 1 this is the established 90
+    // (36 band + 8 gap + 46 capsule row).
+    let ui_scale = s.settings.controls_size.scale();
     // Progress line when hidden (Dart `progressLine`, default on):
     // off collapses the hidden band entirely.
     let bottom_h = if visible {
-        90.0
+        82.0 * ui_scale + 8.0
     } else if s.settings.progress_line {
         3.0
     } else {
@@ -2442,7 +3003,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         stack = stack.child(top_bar(s, dark, vw).absolute(0.0, 0.0));
         stack = stack.child(
             bottom_pills(s, dark)
-                .absolute(0.0, (vh - 90.0).max(0.0))
+                .absolute(0.0, (vh - bottom_h).max(0.0))
                 .w_full()
                 .opacity(1.0)
                 .transition(rune::Transition::opacity())
@@ -2454,7 +3015,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
     // "Progress line when hidden" off, no line renders at all.
     let show_timeline = visible || s.is_live() || s.settings.progress_line;
     if show_timeline {
-        let timeline_h = if visible || s.is_live() { 36.0 } else { 3.0 };
+        let timeline_h = if visible || s.is_live() { 36.0 * ui_scale } else { 3.0 };
         stack = stack.child(
             timeline(s, dark, visible).absolute(0.0, (vh - timeline_h).max(0.0)).w_full(),
         );
@@ -2466,7 +3027,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         if let Some(pill) = status_pill(s) {
             stack = stack.child(
                 row().w_full().justify_center()
-                    .absolute(0.0, (vh - 90.0 - 52.0).max(0.0))
+                    .absolute(0.0, (vh - bottom_h - 52.0).max(0.0))
                     .child(pill),
             );
         }
@@ -2572,7 +3133,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                     .child(
                         menu.absolute(
                             (vw - 248.0 - 12.0).max(0.0),
-                            (vh - 90.0 - card_h - 8.0).max(0.0),
+                            (vh - bottom_h - card_h - 8.0).max(0.0),
                         ),
                     ),
             );
