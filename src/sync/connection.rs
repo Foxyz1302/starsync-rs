@@ -24,7 +24,10 @@ use super::link::LinkEvent;
 use super::{XorShift64, now_ms};
 
 /// What hello says about this build (`hello.app`).
-pub const APP_VERSION: &str = "0.1.0-rune";
+pub const APP_VERSION: &str = match option_env!("STARSYNC_RELEASE_VERSION") {
+    Some(version) => version,
+    None => "0.1.0-rune",
+};
 
 /// Silence thresholds (Dart `Connection` defaults, connection.dart:318-319).
 pub const UNSTABLE_AFTER_MS: i64 = 3_000;
@@ -993,7 +996,7 @@ mod tests {
             },
             "caps reflect capability setters at dial time"
         );
-        assert_eq!(hello.app, "0.1.0-rune");
+        assert_eq!(hello.app, APP_VERSION);
         assert_eq!(hello.platform, "linux");
         assert_eq!(hello.seq, 1);
         let id = hello.client.as_deref().expect("client id");

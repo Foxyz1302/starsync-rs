@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Package the Linux release tarball: dist/starsync-<version>-linux-x64.tar.gz
 # containing one top-level folder with the binary, the desktop entry,
-# hicolor icons and packaging notes. No server binary, no updater,
-# no signing (all deferred extras — see packaging/linux/README.md).
+# hicolor icons and packaging notes. See scripts/sign-update.py for separate signed release assets.
 #
 # Usage: scripts/package-linux.sh [--skip-build]
 #   --skip-build  reuse the existing release binary in the target dir
@@ -28,7 +27,7 @@ VERSION="${VERSION:-$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$ROOT/Cargo.toml
 if [[ -z "$VERSION" ]]; then echo "error: version not found in $ROOT/Cargo.toml" >&2; exit 1; fi
 
 if [[ "$SKIP_BUILD" != "1" ]]; then
-  "$ROOT/scripts/cargo.sh" build --release
+  STARSYNC_RELEASE_VERSION="$VERSION" "$ROOT/scripts/cargo.sh" build --release
 fi
 
 # Mirror scripts/cargo.sh's target-dir default (shared on-disk dir).

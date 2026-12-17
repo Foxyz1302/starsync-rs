@@ -40,6 +40,8 @@ leaf-ui = { path = "shared/leaf-ui" }
 leaf-pasteboard = { path = "shared/leaf-pasteboard" }
 starsync-core = { path = "core" }
 serde = { version = "1", features = ["derive"] }
+ring = "0.17"
+semver = "1"
 serde_json = "1"
 url = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

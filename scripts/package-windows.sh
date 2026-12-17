@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 # Package the Windows release: dist/starsync-<version>-windows-x64.zip
 # (or .tar.gz when zip is unavailable) containing one top-level folder
-# with starsync.exe, libmpv-2.dll and packaging notes. No server
-# binary, no updater, no signing (all deferred extras — see
-# packaging/windows/README.packaging.txt).
+# with starsync-rs.exe, libmpv-2.dll and packaging notes. See scripts/sign-update.py for separate signed release assets.
 #
 # Usage: scripts/package-windows.sh [--stage-only] [--skip-build]
 #   --stage-only   assemble the package from a prebuilt exe + DLL
@@ -88,7 +86,7 @@ export MPV_LIBRARY_DIR="${MPV_LIBRARY_DIR:-$(dirname "$MPV_DLL_PATH")}"
 TARGET_DIR="${CARGO_TARGET_DIR:-/home/foxyz/Projects/Apps/starsync/target}"
 EXE="$TARGET_DIR/$TARGET/release/starsync-rs.exe"
 if [[ "$STAGE_ONLY" != "1" && "$SKIP_BUILD" != "1" ]]; then
-  "$ROOT/scripts/cargo.sh" build --release --target "$TARGET" -p "$NAME"
+  STARSYNC_RELEASE_VERSION="$VERSION" "$ROOT/scripts/cargo.sh" build --release --target "$TARGET" -p "$NAME"
 fi
 if [[ ! -f "$EXE" && -f "$ROOT/target/$TARGET/release/starsync-rs.exe" ]]; then
   EXE="$ROOT/target/$TARGET/release/starsync-rs.exe"

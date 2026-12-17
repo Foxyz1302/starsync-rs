@@ -705,6 +705,7 @@ fn updates_page(s: &State, t: &tok::Theme, dark: bool) -> El {
         Some(&channel_help),
         select_control("update-channel", channel_label, t, |s: &mut State, _tx: &mut Tx| {
             let next = if s.settings.update_channel == "dev" { "stable" } else { "dev" };
+            s.updater.reset();
             s.settings.set_update_channel(next);
         }),
         None,
@@ -721,41 +722,42 @@ fn updates_page(s: &State, t: &tok::Theme, dark: bool) -> El {
             s.on_config_address_edited();
             &mut s.config_address_text
         },
-        |s: &mut State, tx: &mut Tx| {
-            s.show_toast_at(tx.clock(), "Updates aren't available in this build");
-        },
+        |s: &mut State, _tx: &mut Tx| s.check_updates(),
     ));
     if config_invalid {
         config_col = config_col.child(
-            text("Not a web address").font(TextStyle::new(12.0, 400.0)).color(Color { r: 0.9, g: 0.45, b: 0.4, a: 1.0 }),
+            text("Use HTTPS without credentials, query or fragment").font(TextStyle::new(12.0, 400.0)).color(Color { r: 0.9, g: 0.45, b: 0.4, a: 1.0 }),
         );
     }
     more = more.child(setting_row(
         "Config address",
-        Some("A mirror of where Starsync finds its updates, tried first. What it serves must still be signed by Starsync's developer. Leave empty if unsure"),
+        Some("Optional HTTPS address for a signed list of update mirrors. Leave empty to use the official feed."),
         el().a11y_hidden(),
         Some(config_col),
         t,
     ));
-    let body = col().w_full()
-        .child(
-            row().w_full().items_center().gap(8.0)
-                .child(
-                    text("Signed updates are not available in this build.")
-                        .font(type_::BODY)
-                        .color(t.text)
-                        .grow(1.0)
-                        .wrap(),
-                )
-                .child(action_button("updates-check-now", "Check now", false, t, dark, |s: &mut State, tx: &mut Tx| {
-                    s.show_toast_at(tx.clock(), "Updates aren't available in this build");
-                })),
-        )
-        .child(muted_text(
-            "The signed updater is a deferred extra in this Rust build; this page stores the channel and config choices for when it lands.",
-            t,
-        ))
-        .child(fold(s, "updates-more", "More", t, more));
+    let updater = &s.updater;
+    let status = if updater.message.is_empty() {
+        format!("Starsync RS {} · {channel_label}", crate::sync::APP_VERSION)
+    } else {
+        updater.message.clone()
+    };
+    let mut body = col().w_full().gap(12.0)
+        .child(text(status).key("update-status").font(type_::BODY).color(t.text).w_full().wrap());
+    if !updater.busy() && !updater.installed {
+        let mut actions = row().gap(8.0).items_center();
+        if let Some(label) = updater.offer_label() {
+            actions = actions.child(action_button("updates-install", &label, true, t, dark,
+                |s, _| s.install_update()));
+        }
+        body = body.child(actions.child(action_button("updates-check-now", "Check now", false, t, dark,
+            |s, _| s.check_updates())));
+    }
+    if !updater.installed && !updater.installing {
+        body = body.child(muted_text(
+            "Checks run on request. Installing replaces the executable after signature and checksum verification. Restart when convenient.", t,
+        )).child(fold(s, "updates-more", "More", t, more));
+    }
     panel("updates-panel", "Updates", t, body)
 }
 
