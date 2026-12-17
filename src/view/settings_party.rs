@@ -88,7 +88,10 @@ fn you_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
     .label(picture_label.to_owned())
     .on_press(pick_avatar);
     let avatar = el().size(64.0, 64.0).hover_group()
-        .hover_motion(ix::motion_160(), ix::motion_160())
+        .hover_motion(
+            crate::view::ease_tween(0.32),
+            crate::view::ease_tween(0.32),
+        )
         .child(avatar)
         .child(
             el().absolute(0.0, 0.0).size(64.0, 64.0).radius(picture_radius)

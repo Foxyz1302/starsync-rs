@@ -5,7 +5,7 @@
 //! `hover_border`, `hover_scale`, `hover_group`/`group_*`), so hover never
 //! commits a view build.
 
-use rune::{Color, El};
+use rune::Color;
 
 /// Flutter dark `ThemeData()` Material InkWell/button hover overlay:
 /// `colorScheme.onSurface` at 8% (white ~0x14FFFFFF) on dark surfaces.
@@ -47,17 +47,6 @@ pub(crate) fn lerp_color(a: Color, b: Color, t: f32) -> Color {
         b: a.b + (b.b - a.b) * t,
         a: a.a + (b.a - a.a) * t,
     }
-}
-
-/// Standard Material hover overlay on a pressable element.
-pub(crate) fn hoverable(el: El) -> El {
-    el.hover(HOVER)
-}
-
-/// Standard Material hover overlay with the app's 120 ms fade.
-pub(crate) fn hoverable_120(el: El) -> El {
-    el.hover(HOVER)
-        .hover_motion(motion_120(), motion_120())
 }
 
 #[cfg(test)]

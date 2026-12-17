@@ -3204,7 +3204,13 @@ fn show_card(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, show: &L
     if playing {
         poster = poster.border(2.0, prim);
     } else {
-        poster = poster.border(2.0, Color::TRANSPARENT).hover_border(t.text_secondary);
+        poster = poster
+            .border(2.0, Color::TRANSPARENT)
+            .hover_border(t.text_secondary)
+            .hover_motion(
+                rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
+                rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
+            );
     }
     let show_key = show.key.clone();
     let show_key_menu = show.key.clone();
@@ -3269,7 +3275,13 @@ fn movie_card(s: &State, t: &tok::Theme, dark: bool, movie: &LocalEpisode, card_
     if playing {
         poster = poster.border(2.0, prim);
     } else {
-        poster = poster.border(2.0, Color::TRANSPARENT).hover_border(t.text_secondary);
+        poster = poster
+            .border(2.0, Color::TRANSPARENT)
+            .hover_border(t.text_secondary)
+            .hover_motion(
+                rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
+                rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
+            );
     }
     let path = movie.path().to_owned();
     let path_menu = path.clone();

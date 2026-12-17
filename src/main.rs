@@ -9038,4 +9038,70 @@ mod tests {
         drop(store);
         stop.store(true, std::sync::atomic::Ordering::Release);
     }
+
+    #[test]
+    fn hover_cursor_feedback_covers_scrims_fields_and_avatars() {
+        let mut rt = library_runtime(fake_library());
+        // Clickable avatars rely on the view-wide press cursor now.
+        let (px, py) = rt.find("strip-profile").expect("profile avatar");
+        rt.pointer_move(px, py);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), rune::Cursor::Pointer, "avatar click shows a hand");
+        // Text fields keep the pin's I-beam cursor.
+        let (sx, sy) = rt.find("library-search").expect("search field");
+        rt.pointer_move(sx, sy);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), rune::Cursor::Text, "text field shows an I-beam");
+        // Click-away scrims stay the arrow; their card buttons are hands.
+        tap(&mut rt, "strip-join");
+        frames(&mut rt, 2);
+        assert!(rt.state.join_open, "join popover open");
+        let ([jx, jy, _, _], _) = rt.presented("join-scrim").expect("join scrim");
+        rt.pointer_move(jx + 6.0, jy + 6.0);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), rune::Cursor::Default, "scrim is not a button");
+        let (bx, by) = rt.find("join-submit").expect("join submit");
+        rt.pointer_move(bx, by);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), rune::Cursor::Pointer, "join button shows a hand");
+    }
+
+    #[test]
+    fn hover_is_paint_only_and_shot_overlay_uses_crosshair() {
+        let mut rt = library_runtime(fake_library());
+        rt.poll = None;
+        frames(&mut rt, 30);
+        // First pointer entry settles its bookkeeping; later hover moves
+        // stay on paint-only tracks (no view commit).
+        rt.pointer_move(4.0, 300.0);
+        frames(&mut rt, 4);
+        let commits = rt.stats.commits;
+        let (bx, by) = rt.find("library-refresh").expect("refresh button");
+        rt.pointer_move(bx, by);
+        frames(&mut rt, 4);
+        assert_eq!(rt.stats.commits, commits, "hover must not commit a view build");
+        assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+
+        let mut rt = session_runtime();
+        rt.update(|s, _tx| {
+            s.duration = 1200.0;
+            s.position = 10.0;
+            let solid = |v: u8| state::screenshots::FrameData {
+                width: 160,
+                height: 90,
+                rgba: (0..160 * 90).flat_map(|_| [v, 0, 0, 255]).collect(),
+            };
+            s.shot_fake = Some((solid(200), Some(solid(90))));
+            s.open_shot_area(0.0);
+        });
+        frames(&mut rt, 2);
+        let ([x, y, w, h], _) = rt.presented("shot-area").expect("shot area");
+        rt.pointer_move(x + w * 0.5, y + h * 0.75);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), rune::Cursor::Crosshair, "selection uses the crosshair");
+        let (cx, cy) = rt.find("shot-cancel").expect("toolbar cancel");
+        rt.pointer_move(cx, cy);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), rune::Cursor::Pointer, "toolbar button keeps the hand");
+    }
 }
