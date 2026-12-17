@@ -782,11 +782,32 @@ impl State {
         self.queue_panel_open = false;
     }
 
+    /// Close the modal player menus/popovers only (the settings panel
+    /// stays, as Dart's panel is not a route).
+    pub(crate) fn close_player_menus(&mut self) {
+        self.more_menu_open = false;
+        self.track_menu = None;
+        self.chapters_menu_open = false;
+        self.queue_panel_open = false;
+    }
+
     pub(crate) fn any_overlay_open(&self) -> bool {
         self.more_menu_open
             || self.track_menu.is_some()
             || self.chapters_menu_open
             || self.player_panel_open
+            || self.queue_panel_open
+    }
+
+    /// Player menus/popovers that take the keys like Dart's popup
+    /// routes (`session_player.dart:368-374`): the ⋯ menu, track and
+    /// chapter menus, and the Up next panel (its KeyboardClaim). The
+    /// player settings panel is NOT here: it stays open inside the
+    /// player and the player keys stay live, as in Dart.
+    pub(crate) fn player_menus_open(&self) -> bool {
+        self.more_menu_open
+            || self.track_menu.is_some()
+            || self.chapters_menu_open
             || self.queue_panel_open
     }
 
