@@ -17,7 +17,8 @@ use crate::state::{Place, ShellTab, State};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
 use crate::view::interaction::PressFeedback;
-use crate::view::{argb, primary};
+use crate::view::{PopTransition, argb, primary};
+use leaf_ui::fade_in_image;
 
 
 /// The member's colour: their wire `#rrggbb` when valid, else a
@@ -281,6 +282,7 @@ pub(crate) fn avatar_el_with_progress(
     progress: Option<f32>,
 ) -> El {
     let radius = if circle { size / 2.0 } else { size * 0.22 };
+    let img_prefix = format!("{key}-img");
     let mut av = el().key(key)
         .role("button")
         .label(name.to_owned())
@@ -293,16 +295,20 @@ pub(crate) fn avatar_el_with_progress(
         // behind the image.
         .press(ix::PRESS)
         .press_brightness(0.86)
-        .press_motion(ix::press_down(), ix::press_up());
-    if let Some(image) = image {
-        av = av.clip_rounded(radius).child(
-            el().w_full().h_full().pixels_fit(image.pixels(), rune::SurfaceFit::Fill).a11y_hidden(),
+        .press_motion(ix::press_down(), ix::press_up())
+        .child(
+            el().absolute(0.0, 0.0).size(size, size).center().a11y_hidden()
+                .child(
+                    text(initial(name))
+                        .font(TextStyle::new(size * 0.42, 600.0))
+                        .color(initial_color(color)),
+                ),
         );
-    } else {
-        av = av.center().child(
-            text(initial(name))
-                .font(TextStyle::new(size * 0.42, 600.0))
-                .color(initial_color(color)),
+    if let Some(image) = image {
+        av = av.child(
+            fade_in_image(image, img_prefix, rune::SurfaceFit::Fill)
+                .radius(radius)
+                .clip_rounded(radius),
         );
     }
     // AFK/Out darken the picture itself (never transparency).
@@ -1566,5 +1572,5 @@ pub(crate) fn members_card(s: &State, t: &tok::Theme, dark: bool) -> El {
             ),
         );
     }
-    card
+    card.pop_in_anchored(rune::Vec2::new(1.0, 0.0))
 }

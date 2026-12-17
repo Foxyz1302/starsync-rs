@@ -49,6 +49,28 @@ pub(crate) fn ease_tween(dur: f32) -> Curve {
     Curve::tween(dur, EASE)
 }
 
+/// Short pop-in for menus, cards and dialogs: opacity + subtle scale
+/// (anchored variant for popovers pointing at a corner), 160 ms ease-out
+/// in and 120 ms ease-in out.
+pub(crate) trait PopTransition: Sized {
+    fn pop_in(self) -> Self;
+    fn pop_in_anchored(self, anchor: rune::Vec2) -> Self;
+}
+
+impl PopTransition for El {
+    fn pop_in(self) -> Self {
+        self.transition(Transition::opacity().combined(Transition::scale(0.96)))
+            .transition_motion(ease_tween(0.16), Curve::tween(0.12, Easing::EASE_IN))
+    }
+
+    fn pop_in_anchored(self, anchor: rune::Vec2) -> Self {
+        self.transition(
+            Transition::opacity().combined(Transition::scale_anchor(0.96, anchor)),
+        )
+        .transition_motion(ease_tween(0.16), Curve::tween(0.12, Easing::EASE_IN))
+    }
+}
+
 /// The theme follows the system appearance (`cx.system_dark()`),
 /// replacing the hard-coded dark. Flutter itself is dark-only today
 /// (`ThemeData.dark()`, app.dart:17), so light mode follows Rune's
@@ -383,7 +405,8 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                                                 .on_press(|s: &mut State| s.confirm_leave())
                                                 .child(text("Leave".to_owned()).font(type_::LABEL).color(rune::Color::WHITE)),
                                         ),
-                                ),
+                                )
+                                .pop_in(),
                         ),
                 ),
         );
@@ -400,6 +423,8 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .w(400.0)
                 .h((win_h - 76.0 - band_h).max(200.0))
                 .absolute(body_w - 408.0, 68.0 + band_h)
+                .transition(Transition::opacity().combined(Transition::offset(24.0, 0.0)))
+                .transition_motion(ease_tween(0.18), Curve::tween(0.12, Easing::EASE_IN))
                 .child(details::details_panel(s, &t, dark, true)),
         );
     }
@@ -616,7 +641,8 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .shadow(0.0, 8.0, rune::Color::BLACK.alpha(0.4))
                             .role("dialog")
                             .modal(true, |s: &mut State| s.close_jf_add())
-                            .child(settings_party::jf_flow_view(s, &t, dark)),
+                            .child(settings_party::jf_flow_view(s, &t, dark))
+                            .pop_in(),
                     ),
                 ),
         );
@@ -850,7 +876,9 @@ fn update_band(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
         status.phase,
         UpdatePhase::Downloading | UpdatePhase::Applying | UpdatePhase::Restarting
     );
-    let mut bar = row().key("update-bar").w_full().pl(16.0).pr(12.0).py(8.0).gap(12.0).items_center().fill(bg);
+    let mut bar = row().key("update-bar").w_full().pl(16.0).pr(12.0).py(8.0).gap(12.0).items_center().fill(bg)
+        .transition(Transition::opacity().combined(Transition::offset(0.0, -8.0)))
+        .transition_motion(ease_tween(0.18), Curve::tween(0.12, Easing::EASE_IN));
     if busy {
         let pct = status
             .progress
@@ -1044,6 +1072,7 @@ fn update_dialog_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .fill(banner_bg)
                 .child(lines),
         )
+        .pop_in()
 }
 
 fn go_back_dialog(s: &State, t: &tok::Theme, _dark: bool) -> El {
@@ -1094,6 +1123,7 @@ fn go_back_dialog(s: &State, t: &tok::Theme, _dark: bool) -> El {
                     |s, _tx| s.confirm_go_back(),
                 )),
         )
+        .pop_in()
 }
 
 fn change_color(kind: ChangeKind) -> rune::Color {
@@ -1292,7 +1322,7 @@ fn whats_new_card(s: &State, t: &Theme, dark: bool, win_w: f32, win_h: f32) -> E
     } else {
         footer = footer.child(tonal_button("whats-new-close", "Nice", t, |s, _tx| s.dismiss_whats_new()));
     }
-    card.child(footer)
+    card.child(footer).pop_in()
 }
 
 /// The handoff card (Dart `HandoffCard`): icon + title/detail, then
@@ -1452,4 +1482,5 @@ fn handoff_card(s: &State, t: &Theme, dark: bool) -> El {
                 ),
         )
         .child(actions)
+        .pop_in()
 }

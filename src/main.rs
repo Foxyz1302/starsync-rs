@@ -399,6 +399,15 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.poll_art(tx.scale()) {
         changed = true;
     }
+    if s.poll_image_readiness() {
+        changed = true;
+    }
+    if s.take_image_fade_dirty() {
+        // A new image landed or became ready: this poll commit is unprompted,
+        // so mark it animated for the fade-in and swap crossfade.
+        tx.animated();
+        changed = true;
+    }
     if s.poll_image_lab(tx.scale()) {
         changed = true;
     }
@@ -10864,11 +10873,139 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(shown, "cover shows the relayed art image");
-        assert!(rt.find("now-playing-cover-placeholder").is_none(), "no placeholder icon");
+        assert!(
+            rt.find("now-playing-cover-placeholder").is_some(),
+            "placeholder tile stays behind the fading art instead of popping out"
+        );
         // Queue thumb rides the same cache.
         rt.update(|s, _tx| s.queue_panel_open = true);
         frames(&mut rt, 3);
         assert!(rt.find("queue-thumb-qart").is_some(), "queue thumb shows the art");
+    }
+
+    #[test]
+    fn image_landing_poll_is_animated_and_crossfades_swapped_art() {
+        use starsync_core::ServerMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.core_mut().enable_motion_needs_cause();
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        let old = cache.load_scaled(solid_png(8, 12, [200, 40, 30, 255]), 320.0, 1.0);
+        old.wait().expect("old art decodes");
+        let old_wrap = leaf_ui::image_fade_key("now-playing-cover-img", &old);
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().expect("state");
+        st.event_id += 1;
+        st.media.as_mut().expect("media").art = Some(serde_json::json!({"poster": "oldhash"}));
+        rt.update(|s, tx| {
+            s.art_images.insert("oldhash".to_owned(), old.clone());
+            s.note_image_shown(&old);
+            tx.animated();
+        });
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(st)));
+        for _ in 0..24 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find(&old_wrap).is_some(), "old cover layer mounted and settled");
+
+        let new = cache.load_scaled(solid_png(8, 12, [30, 80, 220, 255]), 320.0, 1.0);
+        new.wait().expect("new art decodes");
+        let new_wrap = leaf_ui::image_fade_key("now-playing-cover-img", &new);
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().expect("state");
+        st.event_id += 1;
+        st.media.as_mut().expect("media").art = Some(serde_json::json!({"poster": "newhash"}));
+        rt.update(|s, _tx| {
+            s.art_images.insert("newhash".to_owned(), new.clone());
+            s.note_image_shown(&new);
+        });
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(st)));
+        rt.frame(1.0 / 60.0);
+        let els = rt.elements();
+        let old_layer = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some(old_wrap.as_str()))
+            .expect("landing poll marked the swap commit animated: old art exits instead of popping");
+        assert!(old_layer.exiting || old_layer.opacity < 0.99);
+        let new_layer = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some(new_wrap.as_str()))
+            .expect("new art layer mounted");
+        assert!(new_layer.opacity < 0.99, "new art fades in, opacity {}", new_layer.opacity);
+        for _ in 0..24 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find(&old_wrap).is_none(), "old art leaves after the crossfade");
+        let settled = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(new_wrap.as_str()))
+            .expect("new art stays");
+        assert!(settled.opacity > 0.99, "new art settles opaque: {}", settled.opacity);
+    }
+
+    #[test]
+    fn queue_thumb_remount_replays_fade() {
+        use starsync_core::ServerMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        let img = cache.load_scaled(solid_png(16, 9, [60, 170, 90, 255]), 160.0, 1.0);
+        img.wait().expect("thumb decodes");
+        let wrap_key = leaf_ui::image_fade_key("queue-thumb-img-qart", &img);
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().expect("state");
+        st.event_id += 1;
+        let mut qitem = starsync_core::QueueItem::default();
+        qitem.id = "qart".to_owned();
+        qitem.title = "Queued art".to_owned();
+        qitem.thumb = "qthumb".to_owned();
+        st.queue = vec![qitem];
+        rt.update(|s, tx| {
+            s.art_images.insert("qthumb".to_owned(), img.clone());
+            s.note_image_shown(&img);
+            s.queue_panel_open = true;
+            tx.animated();
+        });
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(st)));
+        for _ in 0..24 {
+            rt.frame(1.0 / 60.0);
+        }
+        let settled = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(wrap_key.as_str()))
+            .expect("queue thumb fade layer mounted");
+        assert!(settled.opacity > 0.99, "first mount settles: {}", settled.opacity);
+
+        rt.update(|s, tx| {
+            s.queue_panel_open = false;
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(&wrap_key).is_none(), "closing the panel unmounts the thumb");
+        rt.update(|s, _tx| s.queue_panel_open = true);
+        rt.frame(1.0 / 60.0);
+        let remounted = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(wrap_key.as_str()))
+            .expect("reopening remounts the thumb layer");
+        assert!(
+            remounted.opacity < 0.99,
+            "a scroll/panel remount replays the image fade: {}",
+            remounted.opacity
+        );
+    }
+
+    #[test]
+    fn image_shown_tracking_marks_fade_dirty_once() {
+        let mut state = State::default();
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        let img = cache.load_scaled(solid_png(4, 4, [10, 20, 30, 255]), 64.0, 1.0);
+        img.wait().expect("image decodes");
+        assert!(!state.take_image_fade_dirty());
+        state.note_image_shown(&img);
+        assert!(state.take_image_fade_dirty(), "landing marks the next poll animated");
+        assert!(!state.take_image_fade_dirty(), "the flag is consumed once");
+        assert!(state.pending_image_wakes.is_empty(), "ready images need no wake watch");
     }
 
     #[test]

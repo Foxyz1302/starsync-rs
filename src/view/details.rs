@@ -5,6 +5,7 @@
 //! actions, synopsis, season picker + episode rows (click picks,
 //! double-click puts up — Dart `_tapEpisode`).
 
+use leaf_ui::fade_in_image;
 use rune::tok::{self, type_};
 use rune::{Color, El, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row, text};
 use starsync_core::jellyfin::ItemKind;
@@ -55,11 +56,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         .fill(t.control_track)
         .clip_rounded(0.0);
     if let Some(image) = banner_img {
-        banner = banner.child(
-            el().absolute(0.0, 0.0).w_full().h_full()
-                .pixels_fit(image.pixels(), SurfaceFit::Fill)
-                .a11y_hidden(),
-        );
+        banner = banner.child(fade_in_image(image, "details-banner-img", SurfaceFit::Fill));
     }
     let subject_menu = subject.clone();
     let server_menu = d.server_id.clone();
@@ -641,10 +638,13 @@ fn episode_row(s: &State, t: &tok::Theme, _dark: bool, d: &DetailsState, episode
         .radius(4.0)
         .clip_rounded(4.0)
         .fill(t.control_track);
+    thumb = thumb.center().child(icon_text(glyphs::VIDEO, 16.0, t.text_secondary));
     if let Some(image) = img {
-        thumb = thumb.child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden());
-    } else {
-        thumb = thumb.center().child(icon_text(glyphs::VIDEO, 16.0, t.text_secondary));
+        thumb = thumb.child(fade_in_image(
+            image,
+            format!("details-thumb-img-{}", episode.id),
+            SurfaceFit::Fill,
+        ));
     }
     let episode_id = episode.id.clone();
     let episode_target = episode.id.clone();
@@ -728,14 +728,12 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
         .h(180.0)
         .fill(t.control_track)
         .clip_rounded(0.0);
+    banner = banner.child(
+        el().absolute(0.0, 0.0).w_full().h_full().center().a11y_hidden()
+            .child(icon_text(glyphs::FILM, 36.0, t.text_secondary)),
+    );
     if let Some(image) = super::identification::image(s, &e, true).or_else(|| s.thumb_image(&path)) {
-        banner = banner.child(
-            el().absolute(0.0, 0.0).w_full().h_full()
-                .pixels_fit(image.pixels(), SurfaceFit::Fill)
-                .a11y_hidden(),
-        );
-    } else {
-        banner = banner.center().child(icon_text(glyphs::FILM, 36.0, t.text_secondary));
+        banner = banner.child(fade_in_image(image, "file-details-banner-img", SurfaceFit::Fill));
     }
     banner = banner.child(
         row().w_full().justify_end().padding(4.0).child(

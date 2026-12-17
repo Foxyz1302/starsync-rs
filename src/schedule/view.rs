@@ -655,14 +655,20 @@ fn poster(s: &State, dark: bool, e: &Entry, compact: bool, now: chrono::DateTime
     p = p.child(tint_el);
     if let Some(img) = e.airing.cover.as_deref().and_then(|u| s.poster(u)) {
         let mut im = el()
-            .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .pixels_fit(img.pixels(), SurfaceFit::Fill);
+            .pixels_fit(img.pixels(), SurfaceFit::Fill)
+            .a11y_hidden();
         if played {
             im = im.opacity(0.6);
         }
-        p = p.child(im.a11y_hidden());
+        p = p.child(leaf_ui::fade_in_layer(
+            leaf_ui::image_fade_key(
+                format!("schedule-cover-{}-{}", e.airing.anilist_id, e.airing.episode),
+                img,
+            ),
+            im,
+        ));
     }
     if !compact {
         p = p.child(

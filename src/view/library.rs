@@ -7,6 +7,7 @@
 //! cards poster 150×2:3 / thumb 260×16:9, gap 12, text block 46
 //! (`cards.dart:12-27`), details panel 400 (see details.rs).
 
+use leaf_ui::fade_in_image;
 use rune::tok::{self, type_};
 use rune::{Color, Drag, El, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row, text, text_input};
 use starsync_core::JellyfinItem;
@@ -17,7 +18,7 @@ use crate::state::{LibrarySource, State};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
 use crate::view::interaction::PressFeedback;
-use crate::view::{primary, theme};
+use crate::view::{PopTransition, primary, theme};
 
 /// An `on_scroll_offset` writer into the State scroll cell for
 /// [key] (the callback cannot mutate State directly).
@@ -1072,17 +1073,12 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
         .clip_rounded(12.0)
         .fill(t.control_track);
     let backdrop_url = s.series_backdrop_url(&page.server_id, series);
+    header = header.child(
+        el().absolute(0.0, 0.0).w_full().h_full().center().a11y_hidden()
+            .child(icon_text(glyphs::TV, 28.0, t.text_secondary.alpha(0.35))),
+    );
     if let Some(image) = backdrop_url.as_deref().and_then(|u| s.poster(u)) {
-        header = header.child(
-            el().absolute(0.0, 0.0).w_full().h_full()
-                .pixels_fit(image.pixels(), SurfaceFit::Fill)
-                .a11y_hidden(),
-        );
-    } else {
-        header = header.child(
-            el().absolute(0.0, 0.0).w_full().h_full().center().a11y_hidden()
-                .child(icon_text(glyphs::TV, 28.0, t.text_secondary.alpha(0.35))),
-        );
+        header = header.child(fade_in_image(image, "series-backdrop", SurfaceFit::Fill));
     }
     header = header.child(
         el().absolute(0.0, 0.0).w_full().h_full()
@@ -1140,7 +1136,7 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
     if let Some(image) = logo_url.as_deref().and_then(|u| s.poster(u)) {
         inner = inner.child(
             el().key("series-logo").w(320.0).h(72.0)
-                .child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fit).a11y_hidden()),
+                .child(fade_in_image(image, "series-logo-img", SurfaceFit::Fit)),
         );
     } else if let Some(name) = (!series.name.is_empty()).then(|| series.name.clone()) {
         inner = inner.child(
@@ -1482,10 +1478,13 @@ fn episode_tile(
         .clip_rounded(6.0)
         .fill(t.control_track);
     let url = s.episode_tile_url(server_id, episode);
+    thumb = thumb.center().child(icon_text(glyphs::TV, 28.0, t.text_secondary));
     if let Some(image) = url.as_deref().and_then(|u| s.poster(u)) {
-        thumb = thumb.child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden());
-    } else {
-        thumb = thumb.center().child(icon_text(glyphs::TV, 28.0, t.text_secondary));
+        thumb = thumb.child(fade_in_image(
+            image,
+            format!("episode-thumb-img-{}", episode.id),
+            SurfaceFit::Fill,
+        ));
     }
     if progress > 0.0 {
         thumb = thumb.child(
@@ -1698,10 +1697,13 @@ fn card_el(
     if selected {
         poster = poster.border(3.0, prim);
     }
+    poster = poster.center().child(icon_text(if thumb { glyphs::MONITOR_PLAY } else { glyphs::FILM }, 30.0, t.text_secondary));
     if let Some(image) = poster_img {
-        poster = poster.child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden());
-    } else {
-        poster = poster.center().child(icon_text(if thumb { glyphs::MONITOR_PLAY } else { glyphs::FILM }, 30.0, t.text_secondary));
+        poster = poster.child(fade_in_image(
+            image,
+            format!("jf-card-img-{}", item.id),
+            SurfaceFit::Fill,
+        ));
     }
     poster = poster.child(
         el().absolute(0.0, 0.0).w(w).h(h).radius(10.0)
@@ -2043,11 +2045,11 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
             .size(160.0, 90.0)
             .radius(10.0)
             .clip_rounded(10.0)
-            .fill(t.control_track);
+            .fill(t.control_track)
+            .center()
+            .child(icon_text(glyphs::FILM, 24.0, t.text_secondary));
         if let Some(image) = thumb_img {
-            thumb = thumb.child(el().w_full().h_full().pixels_fit(image.pixels(), rune::SurfaceFit::Fill).a11y_hidden());
-        } else {
-            thumb = thumb.center().child(icon_text(glyphs::FILM, 24.0, t.text_secondary));
+            thumb = thumb.child(fade_in_image(image, "link-preview-img", SurfaceFit::Fill));
         }
         let menu_url = url.clone();
         let mut texts = col().grow(1.0).min_w(0.0);
@@ -2219,11 +2221,15 @@ fn recent_link_card(
         .h(thumb_h)
         .radius(12.0)
         .clip_rounded(12.0)
-        .fill(t.control_track);
+        .fill(t.control_track)
+        .center()
+        .child(icon_text(glyphs::FILM, 24.0, t.text_secondary));
     if let Some(image) = img {
-        thumb = thumb.child(el().w_full().h_full().pixels_fit(image.pixels(), rune::SurfaceFit::Fill).a11y_hidden());
-    } else {
-        thumb = thumb.center().child(icon_text(glyphs::FILM, 24.0, t.text_secondary));
+        thumb = thumb.child(fade_in_image(
+            image,
+            format!("link-recent-img-{index}"),
+            SurfaceFit::Fill,
+        ));
     }
     let sub = [State::link_host(&link.url), starsync_core::ago_text(link.at_ms, now_ms)]
         .into_iter()
@@ -2380,7 +2386,7 @@ pub(crate) fn link_menu_card(s: &State, t: &tok::Theme, dark: bool, url: &str) -
         }));
     }
     let _ = prim;
-    card
+    card.pop_in()
 }
 
 // ---------------------------------------------------------------------
@@ -3251,16 +3257,15 @@ fn poster_image_el(s: &State, t: &tok::Theme, file: Option<&LocalEpisode>, w: f3
         .radius(12.0)
         .clip_rounded(12.0)
         .fill(t.control_track);
+    poster = poster.center().child(icon_text(glyphs::FILM, 30.0, t.text_secondary));
     if let Some(e) = file {
         if let Some(image) = super::identification::image(s, e, false).or_else(|| s.thumb_image(e.path())) {
-            poster = poster.child(
-                el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden(),
-            );
-        } else {
-            poster = poster.center().child(icon_text(glyphs::FILM, 30.0, t.text_secondary));
+            poster = poster.child(fade_in_image(
+                image,
+                format!("files-poster-img:{}", e.path()),
+                SurfaceFit::Fill,
+            ));
         }
-    } else {
-        poster = poster.center().child(icon_text(glyphs::FILM, 30.0, t.text_secondary));
     }
     poster
 }
@@ -3460,12 +3465,13 @@ fn video_card(s: &State, t: &tok::Theme, dark: bool, video: &LocalEpisode, card_
         .radius(12.0)
         .clip_rounded(12.0)
         .fill(t.control_track);
+    frame = frame.center().child(icon_text(glyphs::VIDEO, 24.0, t.text_secondary));
     if let Some(image) = s.thumb_image(video.path()) {
-        frame = frame.child(
-            el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden(),
-        );
-    } else {
-        frame = frame.center().child(icon_text(glyphs::VIDEO, 24.0, t.text_secondary));
+        frame = frame.child(fade_in_image(
+            image,
+            format!("files-video-thumb:{}", video.path()),
+            SurfaceFit::Fill,
+        ));
     }
     if let Some(ms) = s.thumb_duration_ms(video.path()) {
         if ms > 0 {
@@ -3761,20 +3767,19 @@ fn files_show_page(
         .and_then(|url| s.poster(url))
         .or_else(|| first.and_then(|e| s.thumb_image(e.path())));
     if let Some(image) = banner_img {
-        banner = banner.child(
-            el().absolute(0.0, 0.0).w_full().h_full()
-                .pixels_fit(image.pixels(), SurfaceFit::Fill)
-                .a11y_hidden(),
-        );
+        banner = banner.child(fade_in_image(image, "show-banner-img", SurfaceFit::Fill));
     }
     let mut header = row().w_full().items_start().gap(18.0);
     if inner_w > 560.0 {
-        if let Some(cover) = show_m.and_then(|m| m.entry.cover.as_deref()).and_then(|url| s.poster(url)) {
+        if let Some(cover_url) = show_m.and_then(|m| m.entry.cover.as_deref()) {
             let h = banner_h - 40.0;
-            header = header.child(
-                el().key("show-cover").size(h * 2.0 / 3.0, h).clip_rounded(8.0)
-                    .pixels_fit(cover.pixels(), SurfaceFit::Fill).a11y_hidden(),
-            );
+            let mut cover_box = el().key("show-cover").size(h * 2.0 / 3.0, h).clip_rounded(8.0)
+                .fill(t.control_track).center().a11y_hidden()
+                .child(icon_text(glyphs::FILM, 24.0, t.text_secondary));
+            if let Some(cover) = s.poster(cover_url) {
+                cover_box = cover_box.child(fade_in_image(cover, "show-cover-img", SurfaceFit::Fill));
+            }
+            header = header.child(cover_box);
         }
     }
     banner = banner
@@ -3914,12 +3919,13 @@ fn file_row(
         .radius(6.0)
         .clip_rounded(6.0)
         .fill(t.control_track);
+    thumb = thumb.center().child(icon_text(glyphs::VIDEO, 16.0, t.text_secondary));
     if let Some(image) = s.thumb_image(e.path()) {
-        thumb = thumb.child(
-            el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden(),
-        );
-    } else {
-        thumb = thumb.center().child(icon_text(glyphs::VIDEO, 16.0, t.text_secondary));
+        thumb = thumb.child(fade_in_image(
+            image,
+            format!("row-thumb-img:{path}"),
+            SurfaceFit::Fill,
+        ));
     }
 
     let mut title_row = row().key(format!("row-title:{path}")).gap(8.0).items_center().child(

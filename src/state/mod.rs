@@ -989,6 +989,12 @@ pub(crate) struct State {
     /// box width × scale like Dart `JellyfinImage` (images.dart:42-46).
     pub(crate) render_scale: f32,
     pub(crate) image_cache: Option<rune::ImageCache>,
+    /// An image landed (or became ready) since the last poll; the next
+    /// poll commit is marked animated so image fades and crossfades play.
+    pub(crate) image_fade_dirty: bool,
+    /// Decoding image handles whose readiness flip still needs a polled
+    /// rebuild so the ready picture mounts and fades in.
+    pub(crate) pending_image_wakes: Vec<rune::Image>,
     /// Debug Image Lab state (`--scene image-lab` only; None in normal
     /// navigation).
     pub(crate) image_lab: Option<image_lab::ImageLab>,
@@ -1556,6 +1562,8 @@ impl Default for State {
             image_failed_at: std::collections::HashMap::new(),
             render_scale: 1.0,
             image_cache: Some(library::new_image_cache()),
+            image_fade_dirty: false,
+            pending_image_wakes: Vec::new(),
             image_lab: None,
             library_scroll: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             row_drag: Default::default(),
@@ -2139,6 +2147,45 @@ impl State {
     /// (seconds; the shell poll expires it on the same clock).
     pub(crate) fn show_toast_at(&mut self, now: f64, text: impl Into<String>) {
         self.toasts.show_text(text, now);
+    }
+
+    /// Record an image about to be mounted/shown: the next poll commit
+    /// animates so its fade/crossfade plays, and a still-decoding handle
+    /// is watched until it becomes ready.
+    pub(crate) fn note_image_shown(&mut self, image: &rune::Image) {
+        self.image_fade_dirty = true;
+        if !image.is_ready() {
+            let id = image.id();
+            if !self.pending_image_wakes.iter().any(|other| other.id() == id) {
+                self.pending_image_wakes.push(image.clone());
+            }
+        }
+    }
+
+    /// Consume the pending image-landing animation flag.
+    pub(crate) fn take_image_fade_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.image_fade_dirty, false)
+    }
+
+    /// Check decoding image handles; when one became ready mark the
+    /// poll commit changed and animated so the view mounts and fades it.
+    pub(crate) fn poll_image_readiness(&mut self) -> bool {
+        if self.pending_image_wakes.is_empty() {
+            return false;
+        }
+        let mut became_ready = false;
+        self.pending_image_wakes.retain(|image| {
+            if image.is_ready() {
+                became_ready = true;
+                false
+            } else {
+                true
+            }
+        });
+        if became_ready {
+            self.image_fade_dirty = true;
+        }
+        became_ready
     }
 
     /// Expire the current toast on the caller clock; schedule the
@@ -3778,6 +3825,9 @@ impl State {
                     .image_cache
                     .as_ref()
                     .map(|cache| cache.rgba(pw, ph, rgba));
+                if let Some(preview) = self.picker_preview.clone() {
+                    self.note_image_shown(&preview);
+                }
                 self.picker_zoom = 1.0;
                 self.picker_pan = (0.0, 0.0);
                 self.picker_error = None;
@@ -6692,13 +6742,17 @@ impl State {
             return;
         }
         self.own_avatar_stamp = stamp;
-        self.own_avatar_image = match self.settings.avatar_png_bytes() {
+        let image = match self.settings.avatar_png_bytes() {
             Some(bytes) => self
                 .image_cache
                 .as_ref()
                 .map(|cache| load_avatar_image(cache, bytes, 128.0, scale)),
             None => None,
         };
+        if let Some(image) = &image {
+            self.note_image_shown(image);
+        }
+        self.own_avatar_image = image;
     }
 
     /// Your decoded picture when ready (the strip falls back to the
@@ -6819,6 +6873,7 @@ impl State {
                 }
             }
         }
+        self.note_image_shown(&image);
         self.member_avatars.insert(hash, image);
     }
 
