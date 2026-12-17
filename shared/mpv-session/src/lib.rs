@@ -930,6 +930,12 @@ mod tests {
         );
         #[cfg(target_os = "linux")]
         {
+            let Backend::Exported(export) = &session.0 else {
+                panic!("expected the Linux DMA-BUF backend");
+            };
+            for (key, expected) in [("target-prim", "bt.709"), ("target-trc", "srgb")] {
+                assert_eq!(export.engine.get_property::<String>(key).unwrap(), expected, "{key}");
+            }
             let (_, modifier, _) = session.frame_info().expect("published DMA-BUF layout");
             assert_ne!(modifier, 0x00ff_ffff_ffff_ffff, "implicit DMA-BUF layout");
         }
