@@ -14,6 +14,7 @@ pub(crate) mod identification;
 pub(crate) mod interaction;
 pub(crate) mod join;
 pub(crate) mod library;
+pub(crate) mod library_bar;
 pub(crate) mod menu;
 pub(crate) mod mini_player;
 pub(crate) mod party;
