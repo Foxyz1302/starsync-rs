@@ -39,3 +39,13 @@ Corrupt frames, unsupported Hive types and boxes over 32 MiB stop
 conversion before installation. Unsupported settings and malformed
 individual JSON entries are skipped. Each file is installed separately.
 If writing fails partway through, fix the error and rerun the command.
+
+## HDR video on Linux
+
+On Wayland, Starsync automatically switches its existing window to HDR10
+while showing PQ video. Controls and subtitles stay in the same window.
+Returning to SDR video or leaving playback restores SDR. This requires
+a 10-bit DMA-BUF export/import path and a Vulkan surface offering BT.2020
+PQ. The compositor handles display mapping. HLG stays on the SDR path.
+
+Set `STARSYNC_HDR=0` before launch to keep mpv's SDR tone mapping.

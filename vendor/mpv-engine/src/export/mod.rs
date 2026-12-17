@@ -243,6 +243,10 @@ pub(crate) struct ExportShared {
     /// Current target size, `(w << 32) | h`. Applied from the next
     /// rendered frame; stale-size pool buffers are retired lazily.
     target_size: AtomicU64,
+    #[cfg(target_os = "linux")]
+    ten_bit: AtomicBool,
+    #[cfg(target_os = "linux")]
+    ten_bit_failed: AtomicBool,
     pool_size: usize,
 }
 
@@ -273,6 +277,19 @@ impl ExportShared {
         // its wait can't miss the signal.
         let _state = self.state.lock();
         self.cond.notify_all();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_10bit(&self, enable: bool) -> bool {
+        if enable && self.ten_bit_failed.load(Ordering::SeqCst) {
+            return false;
+        }
+        // Force a fresh frame even when falling back to the current layout
+        // after a failed allocation, including while playback is paused.
+        self.ten_bit.store(enable, Ordering::SeqCst);
+        self.force_render.store(true, Ordering::SeqCst);
+        self.notify();
+        true
     }
 
     pub(crate) fn set_target_size(&self, width: u32, height: u32) {
@@ -326,6 +343,10 @@ impl ExportedRender {
             force_render: AtomicBool::new(false),
             swap_pending: AtomicBool::new(false),
             render_dropped: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            ten_bit: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            ten_bit_failed: AtomicBool::new(false),
             target_size: AtomicU64::new(pack_size(options.width, options.height)),
             pool_size: options.pool_size.max(2),
         });
@@ -549,6 +570,15 @@ fn render_one(
     if width == 0 || height == 0 {
         return false;
     }
+    #[cfg(target_os = "linux")]
+    let ten_bit = shared.ten_bit.load(Ordering::SeqCst);
+    let compatible = |buffer: &SurfaceBuffer| {
+        #[cfg(target_os = "linux")]
+        if buffer.is_10bit() != ten_bit {
+            return false;
+        }
+        buffer.size() == (width, height)
+    };
     let mut retry_alloc = false;
     let buffer = {
         let mut state = shared.state.lock();
@@ -556,7 +586,7 @@ fn render_one(
         // here: this is the render thread, context current).
         let mut kept = Vec::with_capacity(state.free.len());
         for mut buffer in std::mem::take(&mut state.free) {
-            if buffer.size() == (width, height) {
+            if compatible(&buffer) {
                 kept.push(buffer);
             } else {
                 buffer.delete_gl(gl);
@@ -569,7 +599,7 @@ fn render_one(
         } else {
             // A published frame from before a resize is the wrong size —
             // useless to us and to the shell — so retire it up front.
-            if let Some(mut stale) = state.published.take_if(|b| b.size() != (width, height)) {
+            if let Some(mut stale) = state.published.take_if(|b| !compatible(b)) {
                 stale.delete_gl(gl);
                 state.live -= 1;
             }
@@ -585,7 +615,21 @@ fn render_one(
             // published frame *is* reclaimed below, and `render_one`'s
             // publish step replaces an unconsumed frame regardless.
             if state.live < shared.pool_size {
-                match SurfaceBuffer::new(gl, width, height) {
+                let allocate = || SurfaceBuffer::new(gl, width, height);
+                #[cfg(target_os = "linux")]
+                let allocate = || {
+                    if ten_bit {
+                        SurfaceBuffer::new_10bit(gl, width, height).or_else(|err| {
+                            tracing::warn!("AB30 unavailable: {err}");
+                            shared.ten_bit_failed.store(true, Ordering::SeqCst);
+                            shared.ten_bit.store(false, Ordering::SeqCst);
+                            allocate()
+                        })
+                    } else {
+                        allocate()
+                    }
+                };
+                match allocate() {
                     Ok(buffer) => {
                         state.live += 1;
                         Some(buffer)
@@ -633,6 +677,13 @@ fn render_one(
         fbo: buffer.fbo() as i32,
         width: width as i32,
         height: height as i32,
+        #[cfg(target_os = "linux")]
+        internal_format: if buffer.is_10bit() {
+            0x8059 /* GL_RGB10_A2 */
+        } else {
+            platform::GlContext::FBO_INTERNAL_FORMAT
+        },
+        #[cfg(not(target_os = "linux"))]
         internal_format: platform::GlContext::FBO_INTERNAL_FORMAT,
     };
     // Hand the buffer's storage to GL (a no-op except on Windows, where
