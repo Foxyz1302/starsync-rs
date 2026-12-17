@@ -15,6 +15,7 @@ use starsync_core::protocol::clean_member_color;
 
 use crate::state::{ShellTab, State};
 use crate::view::icons::{glyphs, icon_text};
+use crate::view::interaction as ix;
 use crate::view::{argb, primary};
 
 fn chip_button(key: String, label: &str, t: &tok::Theme, press: fn(&mut State)) -> El {
@@ -27,6 +28,7 @@ fn chip_button(key: String, label: &str, t: &tok::Theme, press: fn(&mut State)) 
         .radius(7.0)
         .fill(t.control_track)
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(press)
         .child(text(label.to_owned()).font(type_::LABEL).color(t.text))
 }
@@ -154,6 +156,19 @@ pub(crate) fn badge_size(avatar: f32) -> f32 {
     (avatar * 0.42).clamp(12.0, 19.0)
 }
 
+/// Hover overlay for a clickable avatar, layered above the picture
+/// (InkWell-style 8% white overlay; the paint-only hover group keeps
+/// it commit-free).
+pub(crate) fn avatar_hover_overlay(av: El, size: f32, circle: bool) -> El {
+    let radius = if circle { size / 2.0 } else { size * 0.22 };
+    av.hover_group().child(
+        el().absolute(0.0, 0.0).size(size, size).radius(radius)
+            .fill(Color::TRANSPARENT)
+            .group_fill(ix::HOVER)
+            .a11y_hidden(),
+    )
+}
+
 /// One person's avatar (Dart `StatusAvatar`, avatar.dart:285-392):
 /// their picture filling the shape when fetched, else the initial
 /// on their colour; AFK/Out darken the picture (0.62 black); the
@@ -190,8 +205,7 @@ pub(crate) fn avatar_el(
         .focusable(true)
         .size(size, size)
         .radius(radius)
-        .fill(color)
-        .cursor(rune::Cursor::Pointer);
+        .fill(color);
     if let Some(image) = image {
         av = av.clip_rounded(radius).child(
             el().w_full().h_full().pixels_fit(image.pixels(), rune::SurfaceFit::Fill).a11y_hidden(),
@@ -331,6 +345,7 @@ fn strip_tab(s: &State, t: &tok::Theme, dark: bool, tab: ShellTab, compact: bool
         .px(if compact { 8.0 } else { 12.0 })
         .h_full()
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(move |s: &mut State| s.select_tab(tab))
         .child(
             // Dart (party_strip.dart:416-448): Column centered in
@@ -388,6 +403,7 @@ fn invite_button(_t: &tok::Theme, dark: bool, compact: bool) -> El {
         .radius(8.0)
         .fill(primary(dark))
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(|s: &mut State, tx: &mut Tx| s.invite_pressed(tx))
         .child(label)
 }
@@ -407,6 +423,7 @@ fn strip_button(key: &'static str, label: &str, t: &tok::Theme, filled: bool, da
         .radius(8.0)
         .fill(fill)
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(press)
         .child(text(label.to_owned()).font(type_::LABEL).color(fg))
 }
@@ -511,6 +528,7 @@ pub(crate) fn party_strip(
             s.select_member(id);
         }
     });
+    let own_avatar = avatar_hover_overlay(own_avatar, 48.0, s.settings.avatar_circle);
     strip = strip
         .child(own_avatar)
         .child(el().w(12.0).h_full().a11y_hidden())
@@ -549,6 +567,7 @@ pub(crate) fn party_strip(
                 is_loading(member),
             )
             .on_press(move |s: &mut State| s.select_member(&id));
+            av = avatar_hover_overlay(av, 48.0, s.settings.avatar_circle);
             if i > 0 {
                 av = av.ml(if overlap { -14.0 } else { 8.0 });
             }
@@ -597,7 +616,9 @@ pub(crate) fn party_strip(
                     .role("button")
                     .label("Members".to_owned())
                     .focusable(true)
+                    .radius(8.0)
                     .cursor(rune::Cursor::Pointer)
+                    .hover_fill(ix::STRIP_LABEL_HOVER)
                     .on_press(|s: &mut State| {
                         s.members_open = !s.members_open;
                         if s.members_open {
@@ -634,6 +655,7 @@ pub(crate) fn party_strip(
             .center()
             .radius(10.0)
             .cursor(rune::Cursor::Pointer)
+            .hover(ix::HOVER)
             .on_press(|s: &mut State, _tx: &mut Tx| s.toggle_chat())
             .child(icon_text(
                 glyphs::MESSAGE,
@@ -676,6 +698,7 @@ pub(crate) fn party_strip(
                 .radius(8.0)
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(|s: &mut State| s.open_join_popover())
                 .child(
                     row()
@@ -794,6 +817,7 @@ where
         .fill(Color::WHITE.alpha(0.06))
         .border(0.5, argb(0x1FFFFFFF))
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(press)
         .child(inner)
 }
@@ -858,6 +882,7 @@ pub(crate) fn name_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .border(2.0, if selected { t.text } else { Color::TRANSPARENT })
                 .fill(color_from_wire(wire).unwrap_or(t.control_track))
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(move |s: &mut State| {
                     s.on_party_color_picked(&owned);
                 }),
@@ -919,6 +944,7 @@ pub(crate) fn name_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .py(7.0)
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
+                        .hover(ix::HOVER)
                         .on_press(|s: &mut State| s.name_prompt_cancel())
                         .child(text("Cancel").font(type_::LABEL).color(t.text)),
                 )
@@ -932,6 +958,7 @@ pub(crate) fn name_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .radius(8.0)
                         .fill(if ok_empty { t.control_track } else { prim })
                         .cursor(if ok_empty { rune::Cursor::Default } else { rune::Cursor::Pointer })
+                        .hover(if ok_empty { Color::TRANSPARENT } else { ix::HOVER })
                         .on_press(|s: &mut State| s.name_prompt_ok())
                         .child(text("OK").font(type_::LABEL).color(if ok_empty { t.text_secondary } else { Color::WHITE })),
                 ),
@@ -1049,6 +1076,7 @@ fn member_tile(
         is_loading,
     )
     .on_press(move |s: &mut State| s.select_member(&id));
+    let avatar = avatar_hover_overlay(avatar, 40.0, s.settings.avatar_circle);
     // Standing + tone (Dart _MemberTile).
     let (standing, tone) = if member.gone() {
         let since = member
@@ -1149,6 +1177,7 @@ fn member_tile(
                 .center()
                 .radius(8.0)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(move |s: &mut State| s.select_member(&menu_id))
                 .child(icon_text(glyphs::MORE_VERTICAL, 18.0, t.text_secondary)),
         )
@@ -1279,6 +1308,7 @@ pub(crate) fn members_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .py(6.0)
                     .radius(8.0)
                     .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
                     .on_press(|s: &mut State, tx: &mut Tx| s.invite_pressed(tx))
                     .child(
                         row().gap(8.0).items_center()

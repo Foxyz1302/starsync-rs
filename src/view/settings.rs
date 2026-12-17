@@ -19,6 +19,7 @@ use starsync_core::settings_schema::{
 
 use crate::state::{SettingsSection, State, file_name_of};
 use crate::view::icons::{glyphs, icon_text};
+use crate::view::interaction as ix;
 use crate::view::{primary, theme};
 
 const BOOST_COLOR: u32 = 0xFFB74DFF; // Dart vol.boostColor 0xFFFFB74D
@@ -76,6 +77,7 @@ pub(crate) fn switch_control(
         .radius(12.0)
         .fill(if on { primary(dark) } else { t.control_track })
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(press)
         .child(
             el().absolute(if on { 23.0 } else { 3.0 }, 3.0)
@@ -110,6 +112,7 @@ pub(crate) fn select_control(key: &str, current: &str, t: &tok::Theme, press: im
         .radius(8.0)
         .fill(t.control_track)
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(press)
         .child(
             row().gap(4.0).items_center()
@@ -227,7 +230,9 @@ pub(crate) fn fold(s: &State, id: &'static str, title: &str, t: &tok::Theme, con
             .py(8.0)
             .gap(6.0)
             .items_center()
+            .radius(8.0)
             .cursor(rune::Cursor::Pointer)
+            .hover(ix::HOVER)
             .on_press(move |s: &mut State, tx: &mut Tx| s.toggle_settings_fold(id, tx.clock()))
             .child(icon_text(
                 if open { glyphs::CHEVRON_DOWN } else { glyphs::CHEVRON_RIGHT },
@@ -278,6 +283,7 @@ pub(crate) fn action_button(
         .radius(8.0)
         .fill(fill)
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(press)
         .child(text(label.to_owned()).font(type_::LABEL).color(fg))
 }
@@ -565,6 +571,7 @@ fn shader_preset_row(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .radius(8.0)
                 .fill(if selected { primary(dark) } else { t.control_track })
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(move |s: &mut State, tx: &mut Tx| s.set_shader_quality_live(q, tx.clock()))
                 .child(text(label.to_owned()).font(type_::LABEL).color(if selected { Color::WHITE } else { t.text }))
         };
@@ -612,6 +619,7 @@ fn custom_shader_files(s: &State, t: &tok::Theme, _dark: bool) -> El {
         .py(6.0)
         .radius(8.0)
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(|s: &mut State, tx: &mut Tx| {
             s.diag("file dialog request: Pick mpv GLSL shaders (files)");
             let options = rune::FileDialogOptions {
@@ -783,6 +791,7 @@ pub(crate) fn settings_view(s: &State, dark: bool, win_w: f32) -> El {
                     .radius(10.0)
                     .fill(if selected { prim.alpha(0.28) } else { t.control_track })
                     .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
                     .on_press(move |s: &mut State| s.select_settings_section(section))
                     .child(text(section.label().to_owned()).font(type_::LABEL).color(t.text)),
             );
@@ -810,6 +819,7 @@ pub(crate) fn settings_view(s: &State, dark: bool, win_w: f32) -> El {
                     .radius(12.0)
                     .fill(if selected { t.control_track } else { t.bg })
                     .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
                     .on_press(move |s: &mut State| s.select_settings_section(section))
                     .child(icon_text(section_icon(section), 20.0, if selected { prim } else { t.text_secondary }))
                     .child(text(section.label().to_owned()).font(type_::BODY).color(if selected { prim } else { t.text })),

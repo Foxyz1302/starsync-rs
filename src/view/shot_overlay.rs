@@ -31,15 +31,18 @@ fn tool_button(key: &'static str, glyph: &'static str, label: String, cap: &str,
         .focusable(true)
         .px(10.0)
         .py(6.0)
-        .radius(999.0)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(press)
-        .child(
-            row().items_center().gap(6.0)
-                .child(icon_text(glyph, 18.0, fg))
-                .child(text(label).font(rune::TextStyle::new(13.0, 600.0)).color(fg))
-                .child(key_cap(cap)),
-        );
+        .radius(999.0);
+    if enabled {
+        b = b.cursor(rune::Cursor::Pointer).hover(crate::view::interaction::HOVER).on_press(press);
+    } else {
+        b = b.cursor(rune::Cursor::Default);
+    }
+    b = b.child(
+        row().items_center().gap(6.0)
+            .child(icon_text(glyph, 18.0, fg))
+            .child(text(label).font(rune::TextStyle::new(13.0, 600.0)).color(fg))
+            .child(key_cap(cap)),
+    );
     if selected {
         b = b.fill(Color::WHITE.alpha(0.16));
     }
@@ -75,6 +78,7 @@ pub(crate) fn shot_overlay(s: &State, vw: f32, vh: f32) -> Option<El> {
         .w_full()
         .h_full()
         .fill(Color::BLACK)
+        .cursor(rune::Cursor::Crosshair)
         .pointer_buttons([PointerButton::Secondary])
         .on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
             let secondary = tx.button() == PointerButton::Secondary;

@@ -11,6 +11,7 @@ pub(crate) mod details;
 pub(crate) use details::premiere_date as details_premiere_date;
 pub(crate) mod icons;
 pub(crate) mod identification;
+pub(crate) mod interaction;
 pub(crate) mod join;
 pub(crate) mod library;
 pub(crate) mod menu;
@@ -140,6 +141,10 @@ pub(crate) fn window_corners(el: El, cx: &Cx<State>) -> El {
 }
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // Flutter's InkWell/buttons show the pointing hand by default; the
+    // pin's press_cursor gives every on_press element that cursor unless
+    // it sets its own (disabled controls stay arrow).
+    cx.press_cursor(rune::Cursor::Pointer);
     let dark = cx.system_dark();
     let t = theme(dark);
     let (win_w, win_h) = cx.window_size();
@@ -271,6 +276,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .w_full()
                         .h_full()
                         .fill(rune::Color::BLACK.alpha(0.26))
+                        .cursor(rune::Cursor::Default)
                         .on_press(|s: &mut State| s.close_join_popover()),
                 )
                 .child(
@@ -306,6 +312,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .w_full()
                         .h_full()
                         .fill(rune::Color::BLACK.alpha(0.26))
+                        .cursor(rune::Cursor::Default)
                         .on_press(|s: &mut State| s.cancel_leave_confirm()),
                 )
                 .child(
@@ -339,6 +346,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                                                 .radius(8.0)
                                                 .fill(t.control_track)
                                                 .cursor(rune::Cursor::Pointer)
+                                                .hover(interaction::HOVER)
                                                 .on_press(|s: &mut State| s.cancel_leave_confirm())
                                                 .child(text("Cancel".to_owned()).font(type_::LABEL).color(t.text)),
                                         )
@@ -352,6 +360,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                                                 .radius(8.0)
                                                 .fill(primary(dark))
                                                 .cursor(rune::Cursor::Pointer)
+                                                .hover(interaction::HOVER)
                                                 .on_press(|s: &mut State| s.confirm_leave())
                                                 .child(text("Leave".to_owned()).font(type_::LABEL).color(rune::Color::WHITE)),
                                         ),
@@ -394,6 +403,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .w_full()
                         .h_full()
                         .fill(rune::Color::BLACK.alpha(0.26))
+                        .cursor(rune::Cursor::Default)
                         .on_press(|s: &mut State| s.close_handoff()),
                 )
                 .child(
@@ -417,6 +427,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .w_full()
                         .h_full()
                         .fill(rune::Color::BLACK.alpha(0.26))
+                        .cursor(rune::Cursor::Default)
                         .on_press(|s: &mut State| s.dismiss_whats_new()),
                 )
                 .child(
@@ -439,6 +450,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .w_full()
                         .h_full()
                         .fill(rune::Color::BLACK.alpha(0.26))
+                        .cursor(rune::Cursor::Default)
                         .on_press(|s: &mut State| s.name_prompt_cancel()),
                 )
                 .child(
@@ -461,6 +473,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .absolute(0.0, 0.0)
                         .w_full()
                         .h_full()
+                        .cursor(rune::Cursor::Default)
                         .on_press(|s: &mut State| s.members_open = false),
                 )
                 .child(
@@ -490,6 +503,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .w_full()
                         .h_full()
                         .fill(rune::Color::BLACK.alpha(0.26))
+                        .cursor(rune::Cursor::Default)
                         .on_press(|s: &mut State| s.link_menu_url = None),
                 )
                 .child(
@@ -524,6 +538,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .w_full()
                         .h_full()
                         .fill(rune::Color::BLACK.alpha(0.26))
+                        .cursor(rune::Cursor::Default)
                         .on_press(|s: &mut State| s.close_jf_add()),
                 )
                 .child(
@@ -641,6 +656,7 @@ fn whats_new_card(s: &State, t: &Theme, dark: bool) -> El {
                     .radius(8.0)
                     .fill(prim)
                     .cursor(rune::Cursor::Pointer)
+                    .hover(interaction::HOVER)
                     .on_press(|s: &mut State| s.dismiss_whats_new())
                     .child(text("Close").font(type_::LABEL).color(rune::Color::WHITE)),
             ),
@@ -678,6 +694,7 @@ fn handoff_card(s: &State, t: &Theme, dark: bool) -> El {
             .radius(8.0)
             .fill(if primary_btn { prim } else { t.control_track })
             .cursor(rune::Cursor::Pointer)
+            .hover(interaction::HOVER)
             .on_press(press)
             .child(text(label.to_owned()).font(type_::LABEL).color(if primary_btn { rune::Color::WHITE } else { t.text }))
     };

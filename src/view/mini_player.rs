@@ -3,15 +3,16 @@
 //! session_player.dart:922-1040): a 384×216 box snapped to a
 //! corner over the tab body, draggable by its picture (snapping to
 //! the nearest corner on release), double-click or Expand to go
-//! full, × to go out (`closed`) and close. Dart shows its controls
-//! only on hover; here they are always drawn (the Rune shell has
-//! no hover-reveal overlay yet — flagged).
+//! full, × to go out (`closed`) and close. Like Dart, the controls
+//! reveal on hover over the mini player (paint-only hover group);
+//! a thin progress line stays visible at rest.
 
 use rune::tok::type_;
 use rune::{Color, Drag, El, Phase, SurfaceFit, TextStyle, Tx, col, el, row, text};
 
 use crate::state::{State, MINI_H, MINI_MARGIN, MINI_W};
 use crate::view::icons::{glyphs, icon_text};
+use crate::view::interaction as ix;
 use crate::view::{argb, primary};
 
 fn mini_button(key: &'static str, glyph: &'static str, label: &str, accent: bool, dark: bool, press: fn(&mut State, &mut Tx)) -> El {
@@ -19,6 +20,11 @@ fn mini_button(key: &'static str, glyph: &'static str, label: &str, accent: bool
     // .center(): the glyph box centres in the 38pt button (parity-1
     // owner crop: the mini play glyph sat top-pinned — this button
     // never had the .center() its full-player twin has).
+    let hover_fill = if accent {
+        ix::lerp_color(primary(dark), Color::WHITE, 0.18)
+    } else {
+        ix::MIN_HOVER
+    };
     el().key(key)
         .role("button")
         .label(label.to_owned())
@@ -26,6 +32,8 @@ fn mini_button(key: &'static str, glyph: &'static str, label: &str, accent: bool
         .size(38.0, 38.0)
         .radius(if accent { 19.0 } else { 10.0 })
         .fill(if accent { primary(dark) } else { Color::TRANSPARENT })
+        .hover_fill(hover_fill)
+        .hover_motion(ix::motion_120(), ix::motion_120())
         .cursor(rune::Cursor::Pointer)
         .scale(0.8)
         .center()
@@ -82,7 +90,8 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
     let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
 
     let is_out = s.self_is_out();
-    let mut overlay = col().w_full().h_full().px(12.0).pt(6.0).pb(2.0);
+    let mut out_el: Option<El> = None;
+    let mut overlay = col().w_full().h_full().px(12.0).pt(6.0).pb(2.0).group_opacity(0.0, 1.0);
     overlay = overlay.child(
         row().items_start().gap(4.0)
             .child(
@@ -106,7 +115,10 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
         // Dart mini shows the compact OutCard centred over the
         // picture (its hover bar keeps the title).
         if let Some(card) = crate::view::session::out_card(s, dark, true) {
-            overlay = overlay.child(row().w_full().justify_center().pb(2.0).child(card));
+            out_el = Some(
+                row().absolute(0.0, (h * 0.5 - 40.0).max(18.0))
+                    .w_full().justify_center().child(card),
+            );
         }
     }
     overlay = overlay.child(
@@ -158,13 +170,18 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
             ),
     );
 
-    el().key("mini-player")
+    let thin_bar = row().absolute(0.0, (h - 3.0).max(0.0)).w(w).h(3.0).a11y_hidden()
+        .child(el().w((w * frac).max(0.001)).h_full().fill(primary(dark)))
+        .child(el().grow(1.0).h_full().fill(Color::WHITE.alpha(0.18)));
+    let mut root = el().key("mini-player")
         .absolute(x, y)
         .size(w, h)
         .radius(14.0)
         .clip_rounded(14.0)
         .fill(Color::BLACK)
         .shadow(8.0, 24.0, Color::BLACK.alpha(0.5))
+        .hover_group()
+        .hover_motion(ix::motion_160(), ix::motion_160())
         .on_layout(|s: &mut State, r: [f32; 4]| {
             s.video_size = (r[2], r[3]);
         })
@@ -191,5 +208,10 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
         )
         .transition_motion(crate::view::ease_tween(0.32), rune::Curve::tween(0.32, rune::Easing::EASE_IN))
         .child(media)
-        .child(overlay.absolute(0.0, 0.0))
+        .child(thin_bar)
+        .child(overlay.absolute(0.0, 0.0));
+    if let Some(out_el) = out_el {
+        root = root.child(out_el);
+    }
+    root
 }
