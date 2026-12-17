@@ -1860,8 +1860,9 @@ pub(crate) fn demo_fake_library() -> LibraryFake {
                 ("view2".to_owned(), "Movies".to_owned(), vec![movie]),
             ],
         },
-        details: DetailsData { item: series, seasons: vec![season], next: Some(ep.clone()) },
+        details: DetailsData { item: series.clone(), seasons: vec![season], next: Some(ep.clone()) },
         episodes: vec![ep, ep2],
+        browse: vec![series, item("series2", "Moon Harbor", "Series"), item("series3", "Paper Kings", "Series")],
         ..LibraryFake::default()
     }
 }

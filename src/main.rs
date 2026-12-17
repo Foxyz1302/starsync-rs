@@ -888,6 +888,95 @@ fn scene_details_demo(s: &mut State) {
     s.open_details("demo-server", "ep1");
 }
 
+/// Demo seed for `--scene library-browse`: the library demo with the
+/// Shows browse page open (fake pool, newest-first as Show all).
+fn scene_library_browse(s: &mut State) {
+    scene_library_demo(s);
+    if let Some(fake) = &s.library_fake {
+        if let Some(view) = fake.home.views.first().cloned() {
+            s.open_top_library(view, Some("added"));
+        }
+    }
+}
+
+/// Demo seed for `--scene chat-activity`: a welcomed demo room with
+/// the chat panel open and Activity on — joins, a chat line, BRB and
+/// a pause interleaved in the merged log (demo data, layout only).
+fn scene_chat_activity(s: &mut State) {
+    use starsync_core::{ChatNotice, FeedMessage, Member, ServerMsg, StateBroadcast, WelcomeMessage};
+    let waker: rune::Waker = std::sync::Arc::new(|| {});
+    let mut side = SyncSide {
+        link: Box::new(sync::link::FakeLink::new()),
+        conn: Connection::with_seed(
+            ConnectParams {
+                host: "127.0.0.1".to_owned(),
+                port: 18083,
+                secret: "pw".to_owned(),
+                name: "Rune".to_owned(),
+            },
+            IdentityStore::ephemeral(),
+            3,
+        ),
+        coord: sync::coordinator::Coordinator::new(),
+        waker: waker.clone(),
+        audio: false,
+        opener: Box::new(crate::media::YtDlpResolver::new(waker.clone())),
+        jellyfin: None,
+    };
+    side.conn.begin(0);
+    let welcome = ServerMsg::Welcome(WelcomeMessage {
+        token: "tok".to_owned(),
+        member_id: "m1".to_owned(),
+        instance: "boot".to_owned(),
+        ..WelcomeMessage::default()
+    });
+    side.conn.on_event(&sync::link::LinkEvent::Frame(welcome.clone()), 10);
+    let mut sink = DemoSink::default();
+    side.coord.on_server_msg(&welcome, 10, &mut sink);
+    let member = |id: &str, name: &str| Member {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        presence: "in".to_owned(),
+        ..Member::default()
+    };
+    let state = StateBroadcast {
+        event_id: 1,
+        transport: "paused".to_owned(),
+        members: vec![member("m1", "Me"), member("m2", "Bob"), member("m3", "Ann")],
+        ..StateBroadcast::default()
+    };
+    side.coord.on_server_msg(&ServerMsg::State(state), 10, &mut sink);
+    let base = 1_797_449_400_000i64; // 2026-12-16T19:30:00Z-ish
+    let feed = |seq: i64, actor: &str, actor_id: &str, action: &str, target: Option<&str>, at: i64| {
+        ServerMsg::Feed(FeedMessage {
+            seq,
+            actor: actor.to_owned(),
+            actor_id: Some(actor_id.to_owned()),
+            action: action.to_owned(),
+            target: target.map(str::to_owned),
+            at: starsync_core::format_iso8601_utc_ms(at),
+            ..FeedMessage::default()
+        })
+    };
+    side.coord.on_server_msg(&feed(1, "Ann", "m3", "join", None, base), base, &mut sink);
+    side.coord.on_server_msg(
+        &ServerMsg::Chat(ChatNotice {
+            text: "ready when you are".to_owned(),
+            from: "Bob".to_owned(),
+            from_id: "m2".to_owned(),
+            ..ChatNotice::default()
+        }),
+        base + 60_000,
+        &mut sink,
+    );
+    side.coord.on_server_msg(&feed(2, "Bob", "m2", "brb", None, base + 120_000), base + 120_000, &mut sink);
+    side.coord.on_server_msg(&feed(3, "Ann", "m3", "queue-add", Some("Ep 07"), base + 180_000), base + 180_000, &mut sink);
+    side.coord.on_server_msg(&feed(4, "server", "server", "resume", None, base + 240_000), base + 240_000, &mut sink);
+    s.sync = Some(side);
+    s.chat_open = true;
+    s.show_activity = true;
+}
+
 /// Demo seed for headless `--scene files-demo` snaps ONLY: a
 /// synthetic scanned library under `/demo/anime` (no real files;
 /// poster tiles show placeholders — layout evidence only, labeled
@@ -1431,6 +1520,8 @@ fn main() {
             ("shot-overlay", scene_shot_overlay),
             ("mini-player", scene_mini_player),
             ("person-popover", scene_person_popover),
+            ("chat-activity", scene_chat_activity),
+            ("library-browse", scene_library_browse),
         ],
         ..AppSpec::new("Starsync", (1280.0, 720.0), State::default, view::view)
     })
@@ -1974,6 +2065,65 @@ mod tests {
         tap(&mut rt, "strip-chat");
         assert!(rt.state.chat_open);
         assert!(rt.find("chat-panel").is_some());
+    }
+
+    #[test]
+    fn chat_panel_merges_activity_behind_the_toggle_at_340() {
+        use starsync_core::{ChatNotice, FeedMessage, ServerMsg};
+        let mut rt = online_runtime(&RecordingLink::default());
+        // Empty state first (Dart: "No messages yet" with activity off).
+        tap(&mut rt, "strip-chat");
+        assert!(rt.find("chat-empty").is_some(), "empty state mounted");
+        let rect = element_rect(&rt, "chat-panel").expect("panel rect");
+        assert!((rect[2] - 340.0).abs() < 1.0, "panel is ChatPanel.width 340: {rect:?}");
+
+        // Feed + chat + feed, merged in arrival order.
+        let mut sink = sync::coordinator::FakePlayer::default();
+        let coord = &mut rt.state.sync.as_mut().unwrap().coord;
+        let feed = |seq: i64, action: &str| {
+            ServerMsg::Feed(FeedMessage {
+                seq,
+                actor: "Bob".to_owned(),
+                actor_id: Some("m2".to_owned()),
+                action: action.to_owned(),
+                ..FeedMessage::default()
+            })
+        };
+        coord.on_server_msg(&feed(1, "join"), 1_700_000_000_000, &mut sink);
+        coord.on_server_msg(
+            &ServerMsg::Chat(ChatNotice {
+                text: "hello room".to_owned(),
+                from: "Bob".to_owned(),
+                from_id: "m2".to_owned(),
+                ..ChatNotice::default()
+            }),
+            1_700_000_060_000,
+            &mut sink,
+        );
+        coord.on_server_msg(&feed(3, "pause"), 1_700_000_120_000, &mut sink);
+        frames(&mut rt, 6);
+        // The injection bypassed the link, so poll saw no change and
+        // the Runtime kept the old tree; close+reopen forces a rebuild
+        // (in the app these frames arrive through the link's drain).
+        tap(&mut rt, "strip-chat");
+        tap(&mut rt, "strip-chat");
+
+        // Activity off (default): only the chat row shows, as line 0.
+        assert!(!rt.state.show_activity, "activity defaults off");
+        assert_eq!(rt.state.sync.as_ref().unwrap().coord.feed_log().len(), 3, "merged log holds all three");
+        assert!(rt.find("chat-panel").is_some(), "panel still open");
+        let feed_keys: Vec<String> = rt.elements().iter().filter_map(|e| e.key.clone()).filter(|k| k.contains("feed") || k.contains("chat")).collect();
+        assert!(rt.find("feed-text-0").is_some(), "chat row mounted; keys: {feed_keys:?}");
+        assert!(rt.find("feed-avatar-0").is_some(), "chat avatar mounted");
+        assert!(rt.find("feed-icon-0").is_none(), "no activity rows while off");
+
+        // Toggle on: join/chat/pause interleave in arrival order.
+        tap(&mut rt, "chat-activity");
+        assert!(rt.state.show_activity);
+        assert!(rt.find("feed-icon-0").is_some(), "join activity row first");
+        assert!(rt.find("feed-avatar-1").is_some(), "chat row second");
+        assert!(rt.find("feed-icon-2").is_some(), "pause activity row third");
+        assert!(rt.find("chat-empty").is_none());
     }
 
     #[test]

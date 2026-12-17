@@ -397,6 +397,10 @@ pub(crate) struct State {
     /// `Tx::clock` stamp of the current Space press (hold timing).
     pub(crate) space_down_clock: Option<f64>,
     pub(crate) chat_open: bool,
+    /// The chat panel's Activity toggle (chat_panel.dart
+    /// `showActivity`, default off): activity lines stay hidden
+    /// until toggled on. Kept for the app's run, not persisted.
+    pub(crate) show_activity: bool,
     pub(crate) chat_seen: usize,
     pub(crate) chat_draft: TextEdit,
     pub(crate) swap_open: bool,
@@ -893,6 +897,7 @@ impl Default for State {
             space: SpaceGesture::new(),
             space_down_clock: None,
             chat_open: false,
+            show_activity: false,
             chat_seen: 0,
             chat_draft: TextEdit::new(""),
             swap_open: false,

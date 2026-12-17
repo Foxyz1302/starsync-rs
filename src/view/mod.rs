@@ -117,7 +117,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // The mini's snap area (Dart `_playerLayer(area)`): the tab body
     // minus the chat dock only while chat is actually open. The
     // details dock does not reserve — the mini overlays it.
-    let body_w = (win_w - if s.chat_open && s.sync.is_some() { 300.0 } else { 0.0 }).max(1.0);
+    let body_w = (win_w - if s.chat_open && s.sync.is_some() { chat::CHAT_PANEL_WIDTH } else { 0.0 }).max(1.0);
     let body_h = (win_h - 60.0).max(1.0);
     // Fade-through approximation: 360 ms fade + 0.985 scale, keyed by
     // what the body shows (motion.dart:20-54; two-phase dead-time not
@@ -174,7 +174,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     if s.chat_open && s.sync.is_some() {
-        body_row = body_row.child(chat::chat_panel(s, &t));
+        body_row = body_row.child(chat::chat_panel(s, &t, dark));
     }
     // The floating mini player (Dart's `_playerLayer`): absolute over
     // the whole body row — outside the tab body's fade-through

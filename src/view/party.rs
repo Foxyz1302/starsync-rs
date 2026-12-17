@@ -47,6 +47,12 @@ pub(crate) fn member_color(member: &Member) -> Color {
             };
         }
     }
+    name_color(&member.name)
+}
+
+/// The hash-of-name palette pick (a sender the room no longer lists
+/// still gets their colour in the chat log).
+pub(crate) fn name_color(name: &str) -> Color {
     const PALETTE: [(f32, f32, f32); 8] = [
         (0.55, 0.35, 0.85),
         (0.25, 0.65, 0.85),
@@ -58,7 +64,7 @@ pub(crate) fn member_color(member: &Member) -> Color {
         (0.55, 0.70, 0.35),
     ];
     let mut hash: u32 = 0;
-    for byte in member.name.bytes() {
+    for byte in name.bytes() {
         hash = hash.wrapping_mul(31).wrapping_add(u32::from(byte));
     }
     let (r, g, b) = PALETTE[(hash as usize) % PALETTE.len()];
