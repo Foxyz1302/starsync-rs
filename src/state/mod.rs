@@ -92,6 +92,7 @@ fn short_error(message: &str) -> String {
     }
 }
 
+pub(crate) mod art;
 pub(crate) mod avatars;
 pub(crate) mod diag;
 pub(crate) mod notify;
@@ -449,6 +450,30 @@ pub(crate) struct State {
     /// Poster image of the current Jellyfin item, when fetched.
     pub(crate) jf_poster: Option<rune::Image>,
     pub(crate) jf_poster_for: Option<i64>,
+    // -- media art (state/art.rs) -------------------------------------
+    /// The art fetch worker (same shape as the avatar fetcher;
+    /// a second thread so generations never collide).
+    pub(crate) art_fetcher: Option<avatars::AvatarFetcher>,
+    /// Decoded art by content hash (Dart `ArtCache`, keep 8).
+    pub(crate) art_images: std::collections::HashMap<String, rune::Image>,
+    /// Raw art bytes by hash (the send side's queue-thumb reuse).
+    pub(crate) art_bytes: std::collections::HashMap<String, Vec<u8>>,
+    pub(crate) art_order: std::collections::VecDeque<String>,
+    /// In-flight receive fetches: generation -> hash.
+    pub(crate) art_recv_inflight: std::collections::HashMap<u64, String>,
+    /// Failed receive fetches by hash (10 s retry, Dart `_retryAfter`).
+    pub(crate) art_failed_at: std::collections::HashMap<String, i64>,
+    pub(crate) art_gen: u64,
+    /// Our last swap's art job, awaiting its state landing
+    /// (Dart `_pendingArt`/`_maybeSendArt`).
+    pub(crate) pending_art: Option<art::PendingArt>,
+    /// In-flight send fetches: generation -> (media_id, slot).
+    pub(crate) art_send_jobs: std::collections::HashMap<u64, (i64, art::ArtSlot)>,
+    /// Send accumulation per media id until both slots resolve.
+    pub(crate) art_send_accum: std::collections::HashMap<i64, art::ArtSendAccum>,
+    /// Raw thumbnail jpeg bytes by path (landed via poll_thumbs;
+    /// the file-art send source).
+    pub(crate) thumb_bytes: std::collections::HashMap<String, Vec<u8>>,
     /// A track pick applied at open that may not have stuck yet:
     /// re-applied once the track list settles (the
     /// `waitForTracks` gate; see session_sink).
@@ -886,6 +911,17 @@ impl Default for State {
             jf_adjacent_gen: 0,
             jf_adjacent_loading: false,
             jf_poster: None,
+            art_fetcher: None,
+            art_images: std::collections::HashMap::new(),
+            art_bytes: std::collections::HashMap::new(),
+            art_order: std::collections::VecDeque::new(),
+            art_recv_inflight: std::collections::HashMap::new(),
+            art_failed_at: std::collections::HashMap::new(),
+            art_gen: 0,
+            pending_art: None,
+            art_send_jobs: std::collections::HashMap::new(),
+            art_send_accum: std::collections::HashMap::new(),
+            thumb_bytes: std::collections::HashMap::new(),
             jf_poster_for: None,
             pending_track_pick: None,
             more_menu_open: false,

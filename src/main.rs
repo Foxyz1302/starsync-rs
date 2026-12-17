@@ -187,6 +187,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.host_port_text = rune::TextEdit::new(&s.settings.host_port.clone());
     s.host_secret_text = rune::TextEdit::new(&s.settings.host_secret.clone());
     s.avatar_fetcher = Some(state::avatars::AvatarFetcher::start(waker.clone()));
+    s.art_fetcher = Some(state::avatars::AvatarFetcher::start(waker.clone()));
     s.refresh_cookies_summary();
     // Web links: which yt-dlp this build will run (path + version).
     s.refresh_ytdlp_probe();
@@ -319,6 +320,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if s.poll_avatars(tx) {
+        changed = true;
+    }
+    if s.poll_art(tx.scale()) {
         changed = true;
     }
     if s.poll_ytdlp_probe(now) {
@@ -1016,6 +1020,25 @@ impl sync::coordinator::PlayerSink for DemoSink {
     fn cached_ranges(&self) -> starsync_core::CachedRanges { self.cached_v.clone() }
 }
 
+/// A generated two-tone "poster" for snap scenes (no network, no
+/// fixture files): orange left, blue right, so a rendered cover
+/// is unmistakable next to the placeholder icon.
+fn demo_art_png() -> Vec<u8> {
+    use image::ImageEncoder as _;
+    let img = image::RgbaImage::from_fn(120, 180, |x, _y| {
+        if x < 60 {
+            image::Rgba([215, 110, 30, 255])
+        } else {
+            image::Rgba([35, 80, 190, 255])
+        }
+    });
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(img.as_raw(), 120, 180, image::ExtendedColorType::Rgba8)
+        .expect("demo art encodes");
+    out
+}
+
 /// Demo seed for `--scene minimal-queue`: a welcomed demo room
 /// whose state carries two queued items + a continuation, panel open.
 fn scene_minimal_queue(s: &mut State) {
@@ -1077,6 +1100,7 @@ fn scene_minimal_queue(s: &mut State) {
         title: "ShowA".to_owned(),
         sub: "S1E7".to_owned(),
         duration: 1420.0,
+        thumb: "demoartposter".to_owned(),
         by: "m1".to_owned(),
         by_name: "Me".to_owned(),
         key: "keyfile12345".to_owned(),
@@ -1106,6 +1130,7 @@ fn scene_minimal_queue(s: &mut State) {
             name: "Ep 06.mkv".to_owned(),
             url: Some("https://example.org/ep06.mkv".to_owned()),
             swap_by: Some("m1".to_owned()),
+            art: Some(serde_json::json!({ "poster": "demoartposter" })),
             ..Media::default()
         }),
         members: vec![member("m1", "Me"), member("m2", "Bob")],
@@ -1123,6 +1148,11 @@ fn scene_minimal_queue(s: &mut State) {
     side.conn.on_event(&sync::link::LinkEvent::Frame(pong.clone()), now_ms);
     side.coord.on_server_msg(&pong, now_ms, &mut sink);
     s.sync = Some(side);
+    // Seeded art for the chip cover + queue thumb (hash match).
+    if let Some(cache) = &s.image_cache {
+        let image = cache.load_scaled(demo_art_png(), 320.0, 2.0);
+        s.art_images.insert("demoartposter".to_owned(), image);
+    }
     s.media_opened = true;
     s.queue_panel_open = true;
     s.video_size = (1280.0, 660.0);
@@ -4309,6 +4339,93 @@ mod tests {
         }
         let per = start.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
         eprintln!("frame_time_probe: {per:.2} ms/frame (headless, debug_assertions={})", cfg!(debug_assertions));
+    }
+
+    #[test]
+    fn probe_mini_time_centering() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        // Shrink to the mini over the library body.
+        rt.update(|s, _tx| s.collapse_player());
+        rt.frame(0.0);
+        rt.frame(0.0);
+        for key in ["mini-player", "mini-play", "mini-time", "mini-seek", "mini-title"] {
+            match rt.presented(key) {
+                Some((r, _)) => eprintln!("probe {key}: x={} y={} w={} h={} cy={}", r[0], r[1], r[2], r[3], r[1] + r[3] / 2.0),
+                None => eprintln!("probe {key}: NOT PRESENTED"),
+            }
+        }
+        // Full player capsule children.
+        let mut rt = online_runtime(&RecordingLink::default());
+        for key in ["play-toggle", "volume-icon", "volume-bar", "seek-bar"] {
+            match rt.presented(key) {
+                Some((r, _)) => eprintln!("probe full {key}: x={} y={} w={} h={} cy={}", r[0], r[1], r[2], r[3], r[1] + r[3] / 2.0),
+                None => eprintln!("probe full {key}: NOT PRESENTED"),
+            }
+        }
+    }
+
+    fn solid_png(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(px));
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut out)
+            .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn now_playing_cover_shows_relayed_art_and_queue_thumb() {
+        // Owner finding: the Minimal chip showed the generic film
+        // placeholder while Flutter shows the media art. Dart:
+        // state.media.art hashes -> /i/ bytes -> ArtCover
+        // (now_playing_title.dart:123); queue thumbs ride the
+        // same cache by hash.
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let png = solid_png(120, 180, [200, 90, 40, 255]);
+        rt.update(|s, _tx| {
+            let img = s
+                .image_cache
+                .as_ref()
+                .expect("image cache")
+                .load_scaled(png.clone(), 320.0, 1.0);
+            s.art_images.insert("posterhash".to_owned(), img);
+            s.art_bytes.insert("posterhash".to_owned(), png);
+        });
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().expect("state");
+        st.event_id += 1;
+        st.media.as_mut().expect("media").art = Some(serde_json::json!({
+            "poster": "posterhash",
+            "banner": "bannerhash",
+        }));
+        let mut qitem = starsync_core::QueueItem::default();
+        qitem.id = "qart".to_owned();
+        qitem.title = "Queued art".to_owned();
+        qitem.thumb = "posterhash".to_owned();
+        st.queue = vec![qitem];
+        rec.push(sync::link::LinkEvent::Frame(starsync_core::ServerMsg::State(st)));
+        frames(&mut rt, 3);
+        let now = rt.state.now_playing().expect("now playing");
+        assert_eq!(now.poster_hash, "posterhash");
+        assert_eq!(now.banner_hash, "bannerhash");
+        assert!(!now.thumbnail);
+        // Decode is on the cache worker: wait (bounded) for ready.
+        let mut shown = false;
+        for _ in 0..100 {
+            rt.frame(1.0 / 60.0);
+            if rt.find("now-playing-cover-img").is_some() {
+                shown = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(shown, "cover shows the relayed art image");
+        assert!(rt.find("now-playing-cover-placeholder").is_none(), "no placeholder icon");
+        // Queue thumb rides the same cache.
+        rt.update(|s, _tx| s.queue_panel_open = true);
+        frames(&mut rt, 3);
+        assert!(rt.find("queue-thumb-qart").is_some(), "queue thumb shows the art");
     }
 
     #[test]

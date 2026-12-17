@@ -15,11 +15,25 @@ use starsync_core::{
 use crate::state::{State, file_name_of, lock};
 
 /// What the player shows about the current media (Dart
-/// `NowPlaying`, now_playing.dart): a title and an episode line.
+/// `NowPlaying`, now_playing.dart): a title, an episode line, and
+/// art by content hash (`state.media.art`, fetched from `/i/`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NowPlaying {
     pub title: String,
     pub episode: Option<String>,
+    /// Portrait cover hash ('' = none).
+    pub poster_hash: String,
+    /// Wide banner hash ('' = none).
+    pub banner_hash: String,
+    /// A web video: its art is its thumbnail (same picture as
+    /// cover and banner), shown wide.
+    pub thumbnail: bool,
+}
+
+impl NowPlaying {
+    fn new(title: String, episode: Option<String>, poster_hash: String, banner_hash: String, thumbnail: bool) -> Self {
+        Self { title, episode, poster_hash, banner_hash, thumbnail }
+    }
 }
 
 fn strip_extension(name: &str) -> String {
@@ -120,8 +134,7 @@ fn file_title(name: &str) -> (String, Option<String>) {
     (series, episode)
 }
 
-/// Dart `nowPlayingOf` (now_playing_info.dart:15-36), minus art
-/// (the view reads poster state separately).
+/// Dart `nowPlayingOf` (now_playing_info.dart:15-36).
 pub(crate) fn now_playing_of(media: &Media) -> Option<NowPlaying> {
     let name = media.name.clone();
     // A web video: its name as-is, no episode guessing.
@@ -145,18 +158,18 @@ pub(crate) fn now_playing_of(media: &Media) -> Option<NowPlaying> {
         is_web_video(media)
     };
     if web {
-        return Some(NowPlaying { title: name, episode: None });
+        return Some(NowPlaying::new(name, None, art_poster.to_owned(), art_banner.to_owned(), true));
     }
     if let Some(ref_) = &media.jellyfin {
         let title = if ref_.title.is_empty() { name.clone() } else { ref_.title.clone() };
         let (title, episode) = jellyfin_title(&title, ref_.subtitle.as_deref());
-        return Some(NowPlaying { title, episode });
+        return Some(NowPlaying::new(title, episode, art_poster.to_owned(), art_banner.to_owned(), false));
     }
     if let Some(what) = media_ref_title(media) {
-        return Some(what);
+        return Some(NowPlaying::new(what.0, what.1, art_poster.to_owned(), art_banner.to_owned(), false));
     }
     let (title, episode) = file_title(&name);
-    Some(NowPlaying { title, episode })
+    Some(NowPlaying::new(title, episode, art_poster.to_owned(), art_banner.to_owned(), false))
 }
 
 fn is_web_video(media: &Media) -> bool {
@@ -176,7 +189,7 @@ fn extension_like(name: &str) -> bool {
 
 /// `media.ref`'s title/episode line when the blob names a known
 /// kind with a title (Dart `refTitle`, now_playing_info.dart:49-50).
-fn media_ref_title(media: &Media) -> Option<NowPlaying> {
+fn media_ref_title(media: &Media) -> Option<(String, Option<String>)> {
     let map = media.ref_.as_ref()?.as_object()?;
     let kind = map.get("kind")?.as_str()?;
     if !matches!(kind, "episode" | "movie" | "extra") {
@@ -206,7 +219,7 @@ fn media_ref_title(media: &Media) -> Option<NowPlaying> {
     } else {
         None
     };
-    Some(NowPlaying { title, episode })
+    Some((title, episode))
 }
 
 /// "Bob", "Bob and Mika", "Bob, Mika and Cleo", "Bob, Mika and 3 more"
@@ -226,7 +239,9 @@ impl State {
         if let Some(local) = &self.local_play {
             let (title, episode) = file_title(&file_name_of(&local.path));
             let title = if title.is_empty() { local.title.clone() } else { title };
-            return Some(NowPlaying { title, episode });
+            // Local-only playback has no server art hashes; the
+            // cover falls back to the file's cached thumbnail.
+            return Some(NowPlaying::new(title, episode, String::new(), String::new(), false));
         }
         let state = self.sync.as_ref()?.coord.last_state()?;
         let media = state.media.as_ref()?;

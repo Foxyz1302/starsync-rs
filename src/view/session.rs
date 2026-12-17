@@ -429,9 +429,21 @@ pub(crate) fn queue_clock(secs: f64) -> String {
     }
 }
 
-/// The blank thumb + how icon (Dart `_blank`/`howIcon`); item art
-/// from `/i/` is not fetched yet (flagged in the slice report).
-pub(crate) fn blank_thumb(item: &QueueItem, width: f32, radius: f32) -> El {
+/// The queue item thumb: its `/i/` art by hash when landed
+/// (wide 16:9, cover-fit), else the blank thumb + how icon
+/// (Dart `_blank`/`howIcon`, queue_ui.dart).
+pub(crate) fn blank_thumb(s: &State, item: &QueueItem, width: f32, radius: f32) -> El {
+    if !item.thumb.is_empty() {
+        if let Some(image) = s.art_image(&item.thumb) {
+            return el().key(format!("queue-thumb-{}", item.id))
+                .size(width, width * 9.0 / 16.0)
+                .radius(radius)
+                .clip_rounded(radius)
+                .fill(Color::srgba(0xFFFFFF1F))
+                .a11y_hidden()
+                .child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden());
+        }
+    }
     let glyph = match item.how {
         QueueHow::Through => glyphs::LINK,
         QueueHow::Server => glyphs::SERVER,
@@ -480,23 +492,57 @@ pub(crate) fn meta_line(item: &QueueItem, self_id: &str, font_size: f32) -> El {
         .a11y_hidden()
 }
 
-/// The now-playing cover (Dart `ArtCover`): a local file's thumb, a
-/// fetched Jellyfin poster, else the placeholder box.
-fn cover_el(s: &State, w: f32, h: f32, radius: f32) -> El {
-    let image = if let Some(local) = &s.local_play {
-        s.thumb_image(&local.path).cloned()
-    } else {
-        s.jf_poster.clone()
-    };
-    let mut cover = el().size(w, h).radius(radius).clip_rounded(radius).center();
+/// The cover image by priority (Dart `ArtCover` + the contexts
+/// this app reaches): the media's art hash from `/i/` (poster),
+/// a local file's cached thumbnail (local-only playback), then
+/// our own Jellyfin poster's adjacent fetch for this media id.
+/// None → the film-icon placeholder.
+fn cover_image(s: &State) -> Option<rune::Image> {
+    if let Some(now) = s.now_playing() {
+        if !now.poster_hash.is_empty() {
+            if let Some(image) = s.art_image(&now.poster_hash) {
+                return Some(image.clone());
+            }
+        }
+    }
+    if let Some(local) = &s.local_play {
+        if let Some(image) = s.thumb_image(&local.path) {
+            return Some(image.clone());
+        }
+    }
+    let current = s
+        .sync
+        .as_ref()
+        .and_then(|side| side.coord.last_state())
+        .map(|state| state.media_id);
+    if s.jf_poster_for.is_some() && s.jf_poster_for == current {
+        return s.jf_poster.clone();
+    }
+    None
+}
+
+/// The now-playing cover (Dart `ArtCover`): art when it has
+/// arrived, else the quiet placeholder tile with a film icon.
+fn cover_el(s: &State, w: f32, h: f32, radius: f32, key_base: &str) -> El {
+    let image = cover_image(s);
+    let mut cover = el().key(key_base.to_owned()).size(w, h).radius(radius).clip_rounded(radius).center();
     match image {
         Some(image) => {
-            cover = cover.child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden());
+            cover = cover.child(
+                el().key(format!("{key_base}-img"))
+                    .w_full()
+                    .h_full()
+                    .pixels_fit(image.pixels(), SurfaceFit::Fill)
+                    .a11y_hidden(),
+            );
         }
         None => {
             cover = cover
                 .fill(Color::srgba(0x2A2D35FF))
-                .child(icon_text(glyphs::FILM, w * 0.45, Color::srgba(0xFFFFFF61)));
+                .child(
+                    icon_text(glyphs::FILM, w * 0.45, Color::srgba(0xFFFFFF61))
+                        .key(format!("{key_base}-placeholder")),
+                );
         }
     }
     cover.border(0.5, Color::srgba(0xFFFFFF1F))
@@ -518,8 +564,11 @@ fn top_bar(s: &State, dark: bool, vw: f32) -> El {
     let now = s.now_playing();
     let mut left = row().grow(1.0).min_w(0.0).items_center();
     if let Some(now) = &now {
+        // Dart `ArtCover(..., wide: thumbnail)`: a web thumbnail
+        // shows wide (16:9) at the same height.
+        let cover_w = if now.thumbnail { 48.0 * 16.0 / 9.0 } else { 32.0 };
         left = left
-            .child(cover_el(s, 32.0, 48.0, 4.0))
+            .child(cover_el(s, cover_w, 48.0, 4.0, "now-playing-cover"))
             .child(el().w(12.0));
         let mut texts = col().min_w(0.0).gap(1.0);
         texts = texts.child(
@@ -651,7 +700,7 @@ fn up_next_chip(s: &State, dark: bool) -> El {
         })
         .child(row()
             .items_center()
-            .child(blank_thumb(head, 56.9, 6.0))
+            .child(blank_thumb(s, head, 56.9, 6.0))
             .child(el().w(10.0))
             .child(col()
                 .min_w(0.0)
@@ -1585,7 +1634,7 @@ fn end_card(s: &State, dark: bool) -> Option<El> {
     }
     texts = texts.child(el().h(4.0)).child(meta_line(&item, &self_id, 11.0));
     let head_row = row().items_start().gap(12.0)
-        .child(blank_thumb(&item, 132.0, 6.0))
+        .child(blank_thumb(s, &item, 132.0, 6.0))
         .child(texts);
     card = card.child(head_row);
     if let Some(left) = secs {
@@ -1672,9 +1721,11 @@ fn start_card(s: &State) -> Option<El> {
     };
     let cover_w = (vh * 0.26).clamp(84.0, 240.0) / 1.5;
     let mut bottom_row = row().items_end();
-    if !small {
+    // Dart: a thumbnail already fills the card as the banner —
+    // no separate cover then (start_banner.dart:87).
+    if !small && !now.thumbnail {
         bottom_row = bottom_row
-            .child(cover_el(s, cover_w, cover_w * 1.5, 8.0))
+            .child(cover_el(s, cover_w, cover_w * 1.5, 8.0, "start-card-cover"))
             .child(el().w(24.0));
     }
     let mut texts = col().min_w(0.0);
@@ -1698,8 +1749,33 @@ fn start_card(s: &State) -> Option<El> {
             );
     }
     bottom_row = bottom_row.child(texts);
-    Some(
-        el().key("start-banner")
+    // Backdrop (Dart start_banner.dart: its banner cover-fit,
+    // else a blurred cover at half opacity — pin has no image
+    // blur, so the cover shows flat at 0.5 opacity: flagged).
+    let backdrop = if !now.banner_hash.is_empty() {
+        s.art_image(&now.banner_hash).cloned().map(|img| (img, 1.0f32))
+    } else if !now.poster_hash.is_empty() {
+        s.art_image(&now.poster_hash).cloned().map(|img| (img, 0.5f32))
+    } else {
+        None
+    };
+    let mut card = el().key("start-banner")
+        .w_full()
+        .h_full()
+        .fill(Color::srgba(0x0C0D11FF));
+    if let Some((image, opacity)) = backdrop {
+        card = card.child(
+            el().key("start-card-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .opacity(opacity)
+                .child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden())
+                .a11y_hidden(),
+        );
+    }
+    card = card.child(
+        el().absolute(0.0, 0.0)
             .w_full()
             .h_full()
             .linear_gradient(
@@ -1710,7 +1786,10 @@ fn start_card(s: &State) -> Option<El> {
                     (1.0, Color::BLACK.alpha(0.9)),
                 ],
             )
-            .child(
+            .a11y_hidden(),
+    );
+    Some(
+        card.child(
                 col().w_full().h_full()
                     .child(el().grow(1.0))
                     .child(
