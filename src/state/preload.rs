@@ -208,7 +208,10 @@ impl State {
         let Some(side) = &self.sync else {
             return;
         };
-        if !side.conn.state().online() || side.coord.own_presence().is_out() {
+        if !side.conn.state().online()
+            || side.coord.own_presence().is_out()
+            || side.coord.playback_unloaded()
+        {
             self.preload
                 .poll(None, target, side.audio, side.waker.clone());
             return;
