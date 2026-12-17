@@ -168,6 +168,9 @@ as "complete" when handlers/rows/pages of that surface are absent.
   hosts per pin README; `--stage-only` assembles from a prebuilt
   exe + LGPL `libmpv-2.dll` via `MPV_DLL_PATH`).
 - Test: `cargo test` (headless `Runtime` tests — no window needed)
+- Server tests: `scripts/cargo.sh test -p starsync-server` (library unit
+  tests, binary parse/config tests, all integration suites incl. the
+  real-binary `cli_smoke` and loopback WebSocket `e2e_sync`).
 - Headless proof (debug build): `cargo run -- --snap <png> --tree <json> --realtime`
 - Upstream checkout for reference/examples: `~/sources/rune`
   (`examples/hello` is the minimal pattern this skeleton follows;
@@ -272,6 +275,19 @@ Workspace (pin rev lives in the root `Cargo.toml`):
 - `core/` — `starsync-core`: wire protocol, clock sync, presence,
   invite links, pure sync rules. No Rune, UI, socket, or player
   types; deterministic tests with injected clocks.
+- `server/` — standalone Starsync server (`starsync-server` binary +
+  library), adapted from the friend's MIT-licensed rustysync port.
+  Behavior spec: Flutter `docs/GUIDE.md` (dedicated server),
+  `docs/PROTOCOL.md`, `packages/server`. It depends on `server-core/`,
+  never on the client `core/`.
+- `server-core/` — package `starsync-server-core`, the friend's core
+  vendored privately because its API differs from our client core
+  (`protocol`, `sync_engine`, `relay`, `config`, `logging`, `range`,
+  `link_probe`, `queue`, `jellyfin`, `yt_dlp`, `updater`, …). Server
+  code keeps its upstream `starsync_core::` imports via the renamed
+  Cargo dependency key. Attribution headers + `NOTICE.md` in both
+  server crates; `server/tests/wire_fixtures.rs` gates protocol 17
+  against `fixtures/wire`.
 - `shared/` — reusable crates, derived from runebooru's
   implementations (keep runebooru's crate names where they exist so a
   future common home is a path change, not a rewrite; don't modify
