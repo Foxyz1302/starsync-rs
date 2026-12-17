@@ -282,7 +282,14 @@ around workarounds.
   momentum/decay/stop-on-pause physics; never hand-roll velocity
   sampling or tick loops. Viewports still lack a declarative primary
   mouse-drag pan (upstream issue anomalyco/rune#9334); drop the drag
-  glue when that option lands.
+  glue when that option lands. Home-row glue lives in
+  `state/row_drag.rs` (viewport + card handlers share an owner map,
+  rows set `overscroll_behavior_x(None)`, and leaving a tab/source
+  calls `Tx::stop_scroll` because Rune retains a flung scroll state
+  across unmount). Scroll offsets ride `on_scroll_offset` into a
+  shared cell that does not mark State changed, so virtualized home
+  rows put an `on_layout_tx` observer on the first mounted card that
+  skips `live_only` only when `visible_card_range` changed.
 - Windows export handles: mpv-engine owns the pool buffers' shared
   NT handles and Rune closes what it owns — never hand Rune the
   borrowed handle (double-close). Duplicate once per pool buffer
