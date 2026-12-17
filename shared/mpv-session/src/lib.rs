@@ -928,6 +928,11 @@ mod tests {
             "null",
             "silent session must read back ao=null (device never opened)"
         );
+        #[cfg(target_os = "linux")]
+        {
+            let (_, modifier, _) = session.frame_info().expect("published DMA-BUF layout");
+            assert_ne!(modifier, 0x00ff_ffff_ffff_ffff, "implicit DMA-BUF layout");
+        }
         // hwdec-current readback path works (empty for rawvideo).
         let _ = session.hwdec_current();
         // The settings property wrappers apply without erroring the
