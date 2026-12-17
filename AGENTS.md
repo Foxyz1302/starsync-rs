@@ -144,6 +144,9 @@ as "complete" when handlers/rows/pages of that surface are absent.
   from `docs/ROADMAP.md`. Stop only for owner decisions/verification,
   repeated infra failure, or queue exhaustion. Commit early/often
   (OOM safety); agents commit on their slice branch, never push.
+  Subagents default to `opencode-go/deepseek-v4.1-flash#max`
+  (owner preference, 2026-12-17) unless a task specifically needs
+  the default model — say so in the brief when overriding.
 - Run (desktop): `cargo run`
 - Windows type-check (Linux host): `scripts/cargo.sh check --target
   x86_64-pc-windows-gnu -p starsync -p mpv-session -p starsync-core`
