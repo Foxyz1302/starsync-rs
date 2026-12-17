@@ -145,6 +145,13 @@ as "complete" when handlers/rows/pages of that surface are absent.
   working around a Rune limitation, check upstream and prefer a bump;
   record workarounds with their removal condition. Bump the pin as its
   own commit, gated by tests.
+- **Clean over clever (owner, 2026-12-17):** always pick the best,
+  cleanest implementation, even when that means rewriting existing app
+  code. Do not hack around Rune limitations: report them upstream with
+  a minimal reproduction (owner/runebooru examples:
+  anomalyco/rune#8932 centering, #9275 Wayland HDR10, #8604 Android
+  blank render) and only keep an app-side workaround when truly
+  blocked, marked with its removal condition.
 - **Wayland HDR10 PQ is an upstream item (owner, 2026-12-17):** the
   friend's fork pin (PR #23, `poland4000/rune` `wayland-hdr10`, 10-bit
   AB30 export + SDR inverse tone mapping) is closed — do not adopt a
@@ -240,6 +247,16 @@ around workarounds.
   evidence). Label claims verified/unverified with pin + date.
 - Compiler cache: `kache` wraps rustc machine-globally (do not run
   `kache init`; `KACHE_DISABLED=1` bypasses). Check `df` before builds.
+- **Never run cargo in two worktrees at once** (even targeted tests):
+  Cargo 1.100's `target/debug/build/<pkg>/<hash>/out` artifact paths
+  collide across worktrees and kache can serve the other tree's
+  artifact. Symptom: main fails with missing symbols/modules from a
+  branch (e.g. `starsync_core::captions` missing while an older
+  worktree built core), or runs a foreign test binary. Before any
+  verification run check `ps -eo pid,args | grep cargo test`; wait for
+  agents' builds to finish or serialize. Recovery after a collision:
+  `touch` the implicated crate roots (`core/src/lib.rs`, `src/main.rs`)
+  and rebuild (or `KACHE_DISABLED=1`).
 
 ## Gotchas
 
