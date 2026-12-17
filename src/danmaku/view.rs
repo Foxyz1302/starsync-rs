@@ -2,6 +2,7 @@ use super::{DanmakuStyle, DanmakuStyleLimits, Line, PREVIEW_HEIGHT, State};
 use crate::view::chat::text_on;
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
+use crate::view::interaction::PressFeedback;
 use crate::view::{argb, ease_tween, primary};
 use rune::shape::Gradient;
 use rune::tok;
@@ -325,6 +326,8 @@ fn preview_strip(s: &State, t: &tok::Theme, dark: bool) -> El {
             rune::Cursor::Pointer
         })
         .hover(ix::HOVER)
+        .press(if playing { Color::TRANSPARENT } else { ix::PRESS })
+        .press_motion(ix::press_down(), ix::press_up())
         .on_press(|s: &mut State, tx: &mut Tx| {
             if !s.danmaku.preview.playing {
                 s.play_danmaku_preview(tx);
@@ -560,6 +563,7 @@ fn toggle_knob(
         .fill(if on { primary(dark) } else { t.control_track })
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(move |s: &mut State, tx: &mut Tx| {
             let mut style = DanmakuStyle::read(&s.settings.danmaku_style);
             toggle(&mut style);
@@ -617,6 +621,7 @@ fn reset_row(is_default: bool, t: &tok::Theme, dark: bool) -> El {
         button = button
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(|s: &mut State, tx: &mut Tx| {
                 s.set_danmaku_look(DanmakuStyle::default(), tx.clock());
             });

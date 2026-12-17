@@ -37,6 +37,7 @@ fn mini_button(key: &'static str, glyph: &'static str, label: &str, accent: bool
         .cursor(rune::Cursor::Pointer)
         .scale(0.8)
         .center()
+        .press(ix::PRESS).press_motion(ix::press_down(), ix::press_up())
         .on_press(press)
         .child(icon_text(glyph, if accent { 26.0 } else { 22.0 }, fg).key(format!("{key}-icon")))
 }

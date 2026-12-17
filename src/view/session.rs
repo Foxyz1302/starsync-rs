@@ -34,6 +34,7 @@ use starsync_core::{QueueHow, QueueItem, SkipKind};
 use crate::state::{State, toggle_mute};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
+use crate::view::interaction::PressFeedback;
 use crate::view::{ease_tween, primary};
 
 /// MinimalStyle colours (style.dart + app_menu.dart).
@@ -241,6 +242,9 @@ where
     } else {
         // Dart `MinimalTooltip`: 300 ms above the button.
         button = button.help_above().help_delay(0.3);
+    }
+    if enabled {
+        button = button.press(ix::PRESS).press_motion(ix::press_down(), ix::press_up());
     }
     button = button.center().on_press(press).child(icon_el);
     if has_label {
@@ -796,6 +800,8 @@ fn up_next_chip(s: &State, dark: bool) -> El {
             rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
             rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
         )
+        .press(ix::PRESS)
+        .press_motion(ix::press_down(), ix::press_up())
         .cursor(rune::Cursor::Pointer)
         .items_center()
         .on_press(|s: &mut State| {
@@ -1876,6 +1882,7 @@ pub(crate) fn out_card(s: &State, dark: bool, compact: bool) -> Option<El> {
             .fill(prim)
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
+            .pressable()
             .on_press(|s: &mut State| s.join_self())
             .child(
                 row().gap(10.0).items_center()
@@ -2238,6 +2245,8 @@ fn action_pill(
             .cursor(rune::Cursor::Pointer)
             .hover_group()
             .hover_motion(fade(), fade())
+            .press_brightness(0.82)
+            .press_motion(ix::press_down(), ix::press_up())
             .on_press(press)
             .child(
                 el().px(14.0)
@@ -2371,6 +2380,7 @@ fn end_card(s: &State, dark: bool) -> Option<El> {
                 .radius(8.0)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State| {
                     if let Some(side) = &mut s.sync {
                         let msgs = side.coord.queue_cancel();
@@ -2392,6 +2402,7 @@ fn end_card(s: &State, dark: bool) -> Option<El> {
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
             .items_center()
+            .pressable()
             .on_press(|s: &mut State| {
                 let now = crate::sync::now_ms();
                 if let Some(side) = &mut s.sync {
@@ -2543,7 +2554,8 @@ where
     if enabled {
         row_el = row_el
             .hover_fill(ix::MENU_HOVER)
-            .press_fill(ix::MENU_FOCUS);
+            .press_fill(ix::MENU_FOCUS)
+            .press_motion(ix::press_down(), ix::press_up());
     }
     row_el
         // Dart `appShortcuts` maps Tab and Space to DoNothing: a focused
@@ -2933,6 +2945,7 @@ fn fold_header(s: &State, section: &'static str, title: &str) -> El {
         .items_center()
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(move |s: &mut State, tx: &mut Tx| s.toggle_panel_fold(section, tx.clock()))
         .child(
             text(title.to_uppercase())
@@ -2962,6 +2975,7 @@ fn toggle_switch(key: &'static str, on: bool, label: &str, press: fn(&mut State)
         .items_center()
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(press)
         .child(text(label.to_owned()).font(TextStyle::new(13.0, 400.0)).color(WHITE).min_w(0.0))
         .child(el().grow(1.0))
@@ -3046,6 +3060,7 @@ where
         .items_center()
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
+        .pressable()
         .on_press(move |s: &mut State, _tx: &mut Tx| press(s))
         .child(text(label.to_owned()).font(TextStyle::new(13.0, 400.0)).color(WHITE).min_w(0.0))
         .child(el().grow(1.0))
@@ -3279,6 +3294,7 @@ fn player_panel(s: &State, dark: bool) -> El {
                     .fill(if selected { primary(dark) } else { t.control_track })
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
+                    .pressable()
                     .on_press(move |s: &mut State, tx: &mut Tx| s.set_shader_quality_live(q, tx.clock()))
                     .child(text(label.to_owned()).font(type_::LABEL).color(if selected { WHITE } else { t.text }))
             };
@@ -3367,6 +3383,7 @@ fn player_panel(s: &State, dark: bool) -> El {
                             .fill(t.control_track)
                             .cursor(rune::Cursor::Pointer)
                             .hover(ix::HOVER)
+                            .pressable()
                             .on_press(|s: &mut State, _tx: &mut Tx| s.reload_current())
                             .child(text("Reload video (Ctrl+R)").font(type_::LABEL).color(t.text)),
                     ),
@@ -3512,6 +3529,7 @@ fn player_panel(s: &State, dark: bool) -> El {
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State| {
                             s.player_panel_open = false;
                         })
@@ -3536,6 +3554,7 @@ fn player_panel(s: &State, dark: bool) -> El {
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State, _tx: &mut Tx| s.open_panel_all_settings())
                         .child(
                             row().gap(4.0).items_center()
@@ -3555,6 +3574,7 @@ fn player_panel(s: &State, dark: bool) -> El {
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State, tx: &mut Tx| {
                             let now = tx.clock();
                             s.mark_problem("", now);
@@ -3622,6 +3642,7 @@ fn swap_bar(s: &State, t: &tok::Theme, vw: f32) -> El {
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State| {
                     s.link_relay = match s.link_relay {
                         starsync_core::LinkRelay::Me => starsync_core::LinkRelay::Direct,
@@ -3642,6 +3663,7 @@ fn swap_bar(s: &State, t: &tok::Theme, vw: f32) -> El {
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(State::submit_swap)
                 .child(text("Open").font(type_::LABEL).color(t.text)),
         )
@@ -3656,6 +3678,7 @@ fn swap_bar(s: &State, t: &tok::Theme, vw: f32) -> El {
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
+                .pressable()
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.diag("file dialog request: Open file (file)");
                     let options = rune::FileDialogOptions {

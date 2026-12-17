@@ -13,6 +13,7 @@ use rune::tok::type_;
 use crate::state::State;
 use crate::state::screenshots::{RectF, picture_rect};
 use crate::view::argb;
+use crate::view::interaction::PressFeedback;
 use crate::view::icons::{glyphs, icon_text};
 
 fn key_cap(label: &str) -> El {
@@ -33,7 +34,7 @@ fn tool_button(key: &'static str, glyph: &'static str, label: String, cap: &str,
         .py(6.0)
         .radius(999.0);
     if enabled {
-        b = b.cursor(rune::Cursor::Pointer).hover(crate::view::interaction::HOVER).on_press(press);
+        b = b.cursor(rune::Cursor::Pointer).hover(crate::view::interaction::HOVER).pressable().on_press(press);
     } else {
         b = b.cursor(rune::Cursor::Default);
     }

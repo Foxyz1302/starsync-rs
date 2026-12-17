@@ -12566,6 +12566,82 @@ mod tests {
     }
 
     #[test]
+    fn press_feedback_engages_while_held_and_clears_on_release() {
+        let sample = |rt: &Runtime<State>, key: &str| -> (f32, Option<rune::Color>) {
+            let info = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} mounted"));
+            (info.press, info.effective_fill)
+        };
+        let hold = |rt: &mut Runtime<State>, key: &str, release_inside: bool| -> (f32, Option<rune::Color>) {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} findable"));
+            rt.pointer_move(x, y);
+            frames(rt, 4);
+            assert!(sample(rt, key).0 < 0.01, "{key}: rest press is 0");
+            rt.pointer_down(x, y);
+            // Pointer-down may focus the control once; the held press itself is paint-only.
+            frames(rt, 2);
+            let commits = rt.stats.commits;
+            frames(rt, 10);
+            let (held_press, held_fill) = sample(rt, key);
+            assert!(held_press > 0.8, "{key}: press visual engaged while held ({held_press})");
+            assert_eq!(rt.stats.commits, commits, "{key}: press stays paint-only while held");
+            if release_inside {
+                rt.pointer_up(x, y);
+            } else {
+                rt.pointer_up(4.0, 300.0);
+            }
+            frames(rt, 24);
+            let (rest_press, _) = sample(rt, key);
+            assert!(rest_press < 0.05, "{key}: press clears on release ({rest_press})");
+            (held_press, held_fill)
+        };
+
+        // Icon button: hover overlay -> pressed overlay changes the fill.
+        let mut rt = library_runtime(fake_library());
+        rt.poll = None;
+        rt.check_live_only(false);
+        frames(&mut rt, 30);
+        let (_, rest_icon) = sample(&rt, "library-refresh");
+        let (_, held_icon) = hold(&mut rt, "library-refresh", false);
+        assert_ne!(held_icon, rest_icon, "icon button pressed wash changes its effective fill");
+        // Top-strip tab (hover overlay -> press overlay).
+        hold(&mut rt, "tab-library", true);
+        // Media card (press brightness on the whole card) and the details
+        // filled CTA it opens.
+        let (card_press, _) = hold(&mut rt, "jf-card-ep9", true);
+        assert!(card_press > 0.8);
+        frames(&mut rt, 30);
+        assert!(rt.find("details-play").is_some(), "card click still opens details");
+        let (_, rest_cta) = sample(&rt, "details-play");
+        let (_, held_cta) = hold(&mut rt, "details-play", false);
+        assert_ne!(held_cta, rest_cta, "filled CTA pressed wash changes its effective fill");
+        // Disabled controls show no press feedback.
+        rt.update(|s, _| {
+            s.details_action_busy = Some(crate::state::menu::JellyfinAction::PutUp);
+        });
+        frames(&mut rt, 2);
+        let (px, py) = rt.find("details-play").expect("disabled play mounted");
+        rt.pointer_down(px, py);
+        frames(&mut rt, 12);
+        assert!(sample(&rt, "details-play").0 < 0.01, "disabled CTA stays unpressed");
+        rt.pointer_up(px, py);
+        frames(&mut rt, 4);
+
+        // Menu row (press_fill replacement + press motion).
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.check_live_only(false);
+        tap(&mut rt, "controls-more");
+        frames(&mut rt, 4);
+        let (_, rest_menu) = sample(&rt, "more-copy-link");
+        let (_, held_menu) = hold(&mut rt, "more-copy-link", false);
+        assert_ne!(held_menu, rest_menu, "menu row press fill changes its effective fill");
+    }
+
+    #[test]
     fn more_menu_rows_order_change_video_and_mark_problem() {
         let rec = RecordingLink::default();
         let mut rt = online_runtime(&rec);

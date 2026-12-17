@@ -33,6 +33,7 @@ use rune::{Curve, Cx, Easing, El, Transition, col, el, row, text};
 use crate::state::{ShellTab, State};
 use crate::update::{ChangeKind, ReleaseNotes, UpdatePhase};
 use crate::view::icons::glyphs;
+use crate::view::interaction::PressFeedback;
 
 /// Flutter's one shell curve `fastEaseInToSlowEaseOut`
 /// (`shell/motion.dart:8`, `easeTime` 320 ms), as a Rune cubic-bezier
@@ -355,6 +356,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                                                 .fill(t.control_track)
                                                 .cursor(rune::Cursor::Pointer)
                                                 .hover(interaction::HOVER)
+                                                .pressable()
                                                 .on_press(|s: &mut State| s.cancel_leave_confirm())
                                                 .child(text("Cancel".to_owned()).font(type_::LABEL).color(t.text)),
                                         )
@@ -369,6 +371,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                                                 .fill(primary(dark))
                                                 .cursor(rune::Cursor::Pointer)
                                                 .hover(interaction::HOVER)
+                                                .pressable()
                                                 .on_press(|s: &mut State| s.confirm_leave())
                                                 .child(text("Leave".to_owned()).font(type_::LABEL).color(rune::Color::WHITE)),
                                         ),
@@ -672,6 +675,7 @@ fn text_button(key: &str, label: &str, color: rune::Color, press: impl Fn(&mut S
         .radius(8.0)
         .cursor(rune::Cursor::Pointer)
         .hover(interaction::HOVER)
+        .pressable()
         .on_press(press)
         .child(text(label.to_owned()).font(type_::LABEL).color(color))
 }
@@ -687,6 +691,7 @@ fn filled_button(key: &str, label: &str, _t: &tok::Theme, dark: bool, press: imp
         .fill(primary(dark))
         .cursor(rune::Cursor::Pointer)
         .hover(interaction::HOVER)
+        .pressable()
         .on_press(press)
         .child(text(label.to_owned()).font(type_::LABEL).color(rune::Color::WHITE))
 }
@@ -702,6 +707,7 @@ fn tonal_button(key: &str, label: &str, t: &tok::Theme, press: impl Fn(&mut Stat
         .fill(t.control_track)
         .cursor(rune::Cursor::Pointer)
         .hover(interaction::HOVER)
+        .pressable()
         .on_press(press)
         .child(text(label.to_owned()).font(type_::LABEL).color(t.text))
 }
@@ -889,6 +895,7 @@ fn update_band(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
                     .radius(8.0)
                     .cursor(rune::Cursor::Pointer)
                     .hover(interaction::HOVER)
+                    .pressable()
                     .on_press(|s: &mut State, _tx: &mut rune::Tx| s.open_whats_new_offer())
                     .child(sorted),
             );
@@ -1155,6 +1162,7 @@ fn whats_new_card(s: &State, t: &Theme, dark: bool, win_w: f32, win_h: f32) -> E
                     .radius(8.0)
                     .cursor(rune::Cursor::Pointer)
                     .hover(interaction::HOVER)
+                    .pressable()
                     .on_press(|s: &mut State, _tx: &mut rune::Tx| s.toggle_whats_new_all())
                     .child(
                         row().gap(4.0).items_center()
@@ -1242,6 +1250,7 @@ fn whats_new_card(s: &State, t: &Theme, dark: bool, win_w: f32, win_h: f32) -> E
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
                         .hover(interaction::HOVER)
+                        .pressable()
                         .on_press(|s: &mut State, _tx: &mut rune::Tx| s.dismiss_whats_new())
                         .child(crate::view::icons::icon_text(crate::view::icons::glyphs::CLOSE, 18.0, muted)),
                 ),
@@ -1310,6 +1319,7 @@ fn handoff_card(s: &State, t: &Theme, dark: bool) -> El {
             .fill(if primary_btn { prim } else { t.control_track })
             .cursor(rune::Cursor::Pointer)
             .hover(interaction::HOVER)
+            .pressable()
             .on_press(press)
             .child(text(label.to_owned()).font(type_::LABEL).color(if primary_btn { rune::Color::WHITE } else { t.text }))
     };
