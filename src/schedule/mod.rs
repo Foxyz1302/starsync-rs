@@ -1339,10 +1339,10 @@ impl State {
                 visible_columns(cell, BOARD_COLUMNS)
             };
             let now_ms = crate::sync::now_ms();
-            let width = if self.schedule.compact {
-                view::COMPACT_POSTER_W
+            let poster_box = if self.schedule.compact {
+                crate::state::library::ImageBox::new(view::COMPACT_POSTER_W, view::COMPACT_POSTER_H)
             } else {
-                view::NORMAL_POSTER_W
+                crate::state::library::ImageBox::new(view::NORMAL_POSTER_W, view::NORMAL_POSTER_H)
             };
             let mut wanted: Vec<String> = Vec::new();
             for e in &snapshot.entries {
@@ -1393,7 +1393,7 @@ impl State {
                 }
                 self.jf_image_gen += 1;
                 self.image_inflight
-                    .insert(self.jf_image_gen, (url.clone(), width));
+                    .insert(self.jf_image_gen, (url.clone(), poster_box));
                 service.start_image(self.jf_image_gen, &url);
             }
         }

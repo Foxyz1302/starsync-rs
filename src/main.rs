@@ -399,6 +399,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.poll_art(tx.scale()) {
         changed = true;
     }
+    if s.poll_image_lab(tx.scale()) {
+        changed = true;
+    }
     if s.poll_ytdlp_probe(now) {
         changed = true;
     }
@@ -2485,6 +2488,12 @@ fn scene_offer(s: &mut State) {
     });
 }
 
+/// Debug Image Lab scene (`--scene image-lab`): full-window picture
+/// decode/sampling comparison; never part of normal navigation.
+fn scene_image_lab(s: &mut State) {
+    s.image_lab = Some(state::image_lab::ImageLab::default());
+}
+
 /// `App::on_placement` (X11/Windows): remember the normal bounds for
 /// the debounced save and wake the poll at the debounce deadline.
 fn on_window_placement(s: &mut State, placement: rune::WindowPlacement, tx: &mut Tx) -> bool {
@@ -2771,6 +2780,7 @@ fn main() {
             ("profile-picker-loaded", scene_profile_picker_loaded),
             ("profile-name-card", scene_profile_name_card),
             ("chat-activity", scene_chat_activity),
+            ("image-lab", scene_image_lab),
             ("library-browse", scene_library_browse),
             ("schedule-demo", schedule::demo),
             ("schedule-demo-wrap", |s| {
@@ -14106,5 +14116,111 @@ mod tests {
         });
         assert_eq!(*checked.lock().unwrap(), 1);
         assert!(rt.find("update-bar").is_some(), "band appears with the update");
+    }
+
+    #[test]
+    fn image_lab_scene_renders_every_decode_method_with_decoded_dims() {
+        let mut state = State::default();
+        scene_image_lab(&mut state);
+        let (wake, decoded) = std::sync::mpsc::channel();
+        state.image_cache = Some(rune::ImageCache::new(std::sync::Arc::new(move || {
+            let _ = wake.send(());
+        })));
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(state, view::view, (1440.0, 1200.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        assert!(rt.state.image_lab.is_some(), "scene seeds lab state");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut t = 0.0f64;
+        loop {
+            let ready = rt
+                .state
+                .image_lab
+                .as_ref()
+                .is_some_and(|lab| {
+                    !lab.rows.is_empty()
+                        && lab.rows.iter().flat_map(|r| r.variants.iter()).all(|v| {
+                            v.image.is_ready() && v.image.error().is_none()
+                        })
+                });
+            while decoded.try_recv().is_ok() {}
+            t += 1.0 / 60.0;
+            rt.frame(t);
+            if ready {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "image lab variants decode");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        t += 1.0 / 60.0;
+        rt.frame(t);
+        for key in [
+            "image-lab",
+            "image-lab-title",
+            "lab-row-poster-title",
+            "lab-row-thumb-title",
+            "lab-row-detail-title",
+            "lab-row-backdrop-title",
+            "lab-poster-current",
+            "lab-poster-exact",
+            "lab-poster-exact-nearest",
+            "lab-poster-source",
+            "lab-poster-next-step",
+            "lab-thumb-current",
+            "lab-thumb-exact",
+            "lab-thumb-oversample",
+            "lab-thumb-source",
+            "lab-thumb-next-step",
+            "lab-detail-current",
+            "lab-detail-exact",
+            "lab-detail-oversample",
+            "lab-detail-raw-linear",
+            "lab-detail-raw-nearest",
+            "lab-detail-exact-nearest",
+            "lab-backdrop-current",
+            "lab-backdrop-exact",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} mounted");
+        }
+        let dims = |key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .and_then(|e| e.text)
+                .unwrap_or_default()
+        };
+        assert!(
+            dims("lab-poster-current-dims").contains("decoded 160×240 px"),
+            "current poster decoded dims: {}",
+            dims("lab-poster-current-dims")
+        );
+        assert!(
+            dims("lab-poster-exact-dims").contains("decoded 150×225 px"),
+            "exact poster decoded dims: {}",
+            dims("lab-poster-exact-dims")
+        );
+        assert!(
+            dims("lab-thumb-current-dims").contains("decoded 320×180 px"),
+            "current thumb decoded dims: {}",
+            dims("lab-thumb-current-dims")
+        );
+        assert!(
+            dims("lab-thumb-exact-dims").contains("decoded 260×146 px"),
+            "exact thumb decoded dims: {}",
+            dims("lab-thumb-exact-dims")
+        );
+        let raw_near = dims("lab-detail-raw-nearest-dims");
+        assert!(raw_near.contains("Nearest") && raw_near.contains("1600×900"), "{raw_near}");
+        assert!(
+            dims("lab-backdrop-current-dims").contains("decoded 1280×720 px"),
+            "current backdrop dims: {}",
+            dims("lab-backdrop-current-dims")
+        );
+        assert!(
+            dims("lab-backdrop-exact-dims").contains("decoded 1410×793 px"),
+            "exact backdrop dims: {}",
+            dims("lab-backdrop-exact-dims")
+        );
     }
 }

@@ -184,6 +184,11 @@ as "complete" when handlers/rows/pages of that surface are absent.
   (OOM safety); agents commit on their slice branch, never push.
   (Model selection is the owner's call per task — don't assume.)
 - Run (desktop): `cargo run`
+- Image Lab (debug picture comparison screen, windowed or
+  `--scene image-lab` with `--snap`): `cargo run --release -- --scene
+  image-lab`; installed builds use the binary directly (with the main
+  app running, add `STARSYNC_NO_SINGLE_INSTANCE=1
+  STARSYNC_NO_OWN_SERVER=1`).
 - Windows type-check (Linux host): `scripts/cargo.sh check --target
   x86_64-pc-windows-gnu -p starsync -p mpv-session -p starsync-core`
   — needs mingw-w64 binutils on PATH for full builds (`dlltool`),
@@ -271,11 +276,20 @@ around workarounds.
   settings/recents do not).
 - Rune `ImageCache::load_scaled(bytes, size_pt, scale)` fits a
   **square** (caps the longest side), unlike Flutter's
-  `cacheWidth: step` (caps width): passing a portrait poster's box
-  width decodes it 2/3 as wide as its box. Step-sized Jellyfin/link
-  images go through `state::library::load_image_scaled` (1.5× the
-  URL width step as the longest side) so posters decode at their box
-  width and landscape art at the fetched step, never upscaled.
+  `cacheWidth: step` (caps width); `load_resized(bytes, [w, h], scale,
+  SurfaceFit)` targets the exact physical display box. Library/link/
+  schedule images go through `state::library::load_image_scaled` with
+  the display `ImageBox` (`load_resized(..., Fill)`) so textures decode
+  to exact physical box dimensions (bounded by the source, never
+  upscaled) and `pixels_fit(Fill)` draws 1:1; URL width steps still
+  follow Flutter's `cacheWidth: step` (`maxWidth`). Room artwork:
+  `state/art/series.rs::picture` encodes up an adaptive ladder within
+  `MAX_POSTER_BYTES`/`MAX_BANNER_BYTES` (poster 960→320 edge, banner
+  2560→640 edge, quality 85→60); `state/art.rs::insert_art` decodes the
+  live backdrop at the `video_size` window box (capped 2560 longest
+  side) and other art at the 160×240 cover box. The `--scene image-lab`
+  screen compares the old/new/full-res/Linear/Nearest decode paths
+  side-by-side with decoded dimensions.
 - Mouse drag-to-scroll on horizontal rows/board is glue only: record
   the start offset on `Down`, `scroll_to_instant/x` on `Move`, and
   `tx.fling(key, [drag.velocity()[0], 0.0])` on `Up`. Rune owns all

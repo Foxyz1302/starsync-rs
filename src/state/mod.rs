@@ -121,6 +121,7 @@ fn short_error(message: &str) -> String {
 
 pub(crate) mod art;
 pub(crate) mod avatars;
+pub(crate) mod image_lab;
 pub(crate) mod diag;
 pub(crate) mod notify;
 pub(crate) mod screenshots;
@@ -971,8 +972,8 @@ pub(crate) struct State {
     /// entry left `images`.
     pub(crate) image_bytes: std::collections::HashMap<String, Vec<u8>>,
     pub(crate) image_bytes_order: std::collections::VecDeque<String>,
-    /// In-flight image jobs: generation -> (URL, decode width pt).
-    pub(crate) image_inflight: std::collections::HashMap<u64, (String, f32)>,
+    /// In-flight image jobs: generation -> (URL, display box pt).
+    pub(crate) image_inflight: std::collections::HashMap<u64, (String, library::ImageBox)>,
     /// Failed image URLs with bounded-attempt exponential backoff
     /// (negative cache so a missing/403 poster is not re-queued every
     /// poll or every 10 s forever; explicit refresh clears it).
@@ -981,6 +982,9 @@ pub(crate) struct State {
     /// box width × scale like Dart `JellyfinImage` (images.dart:42-46).
     pub(crate) render_scale: f32,
     pub(crate) image_cache: Option<rune::ImageCache>,
+    /// Debug Image Lab state (`--scene image-lab` only; None in normal
+    /// navigation).
+    pub(crate) image_lab: Option<image_lab::ImageLab>,
     /// Library scroll trackers by viewport key ("" = the rows
     /// page, else a card row's key): `[offset_x, offset_y,
     /// viewport_w, viewport_h]`, fed by `El::on_scroll_offset`
@@ -1541,6 +1545,7 @@ impl Default for State {
             image_failed_at: std::collections::HashMap::new(),
             render_scale: 1.0,
             image_cache: Some(library::new_image_cache()),
+            image_lab: None,
             library_scroll: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             row_drag: Default::default(),
             library_fake: None,

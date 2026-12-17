@@ -31,7 +31,9 @@ use std::borrow::Cow;
 use std::f32::consts::FRAC_PI_4;
 
 pub(crate) const NORMAL_POSTER_W: f32 = 84.0;
+pub(crate) const NORMAL_POSTER_H: f32 = 120.0;
 pub(crate) const COMPACT_POSTER_W: f32 = 34.0;
+pub(crate) const COMPACT_POSTER_H: f32 = 48.0;
 const WAITING_HINT: &str = "Aired in Japan; downloads automatically when a release appears";
 const NO_FLOW_HINT: &str = "Link the Jellyfin server AnimeFlow runs on to use requests";
 
