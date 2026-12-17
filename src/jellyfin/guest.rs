@@ -1,0 +1,452 @@
+//! A protocol-17 Jellyfin source is one seekable file. Prepare it
+//! independently of local playback, only for a claimed item with guests.
+use crate::media::relay_source::{ServeSpec, ServeTrack};
+use crate::media::source::{ByteSource, HttpRangeSource, LocalFileSource};
+use crate::platform::paths;
+use crate::sync::session_sink::JellyfinPlayback;
+use mpv_session::ExternalSubtitle;
+use rune::Waker;
+use starsync_core::{JellyfinRef, MediaSource, StreamType};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::Path,
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+pub(crate) enum Resolution {
+    Waiting,
+    Ready(Input),
+    Unavailable,
+}
+
+#[derive(Clone)]
+pub(crate) struct Input {
+    url: String,
+    tracks: Vec<(ExternalSubtitle, bool)>,
+    embedded: usize,
+}
+
+impl Input {
+    pub fn new(url: &str, source: &MediaSource, tracks: &[ExternalSubtitle]) -> Self {
+        Self {
+            url: url.into(),
+            tracks: tracks
+                .iter()
+                .map(|t| {
+                    let forced = source
+                        .media_streams
+                        .iter()
+                        .any(|s| s.index == t.index && s.is_forced);
+                    (t.clone(), forced)
+                })
+                .collect(),
+            embedded: source
+                .media_streams
+                .iter()
+                .filter(|s| s.stream_type == StreamType::Subtitle && !s.is_external)
+                .count(),
+        }
+    }
+}
+
+struct GuestBytes {
+    // Keep the directory alive through the last outstanding range pull.
+    source: Box<dyn ByteSource>,
+    _dir: Option<TempDir>,
+}
+
+impl ByteSource for GuestBytes {
+    fn len(&self) -> Option<u64> {
+        self.source.len()
+    }
+    fn read_range(&self, start: u64, end: u64) -> Result<Vec<u8>, String> {
+        // Generic HTTP errors may include the signed URL.
+        self.source
+            .read_range(start, end)
+            .map_err(|_| "cannot read Jellyfin range".into())
+    }
+}
+
+pub(crate) struct Pending {
+    spec: Option<ServeSpec>,
+    item: JellyfinRef,
+    link: Option<String>,
+    cancel: Arc<AtomicBool>,
+    result: Option<mpsc::Receiver<(GuestBytes, bool)>>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+impl Pending {
+    pub fn new(spec: ServeSpec, item: JellyfinRef, link: Option<String>) -> Self {
+        Self {
+            spec: Some(spec),
+            item,
+            link,
+            cancel: Arc::default(),
+            result: None,
+        }
+    }
+
+    pub fn poll(
+        &mut self,
+        playback: Option<&JellyfinPlayback>,
+        wake: &Waker,
+    ) -> Result<Option<(ServeSpec, bool)>, ()> {
+        if self.result.is_none() {
+            let input = match playback.map(|p| p.guest_input(&self.item)) {
+                Some(Resolution::Waiting) => return Ok(None),
+                Some(Resolution::Ready(input)) => input,
+                _ => Input {
+                    url: self.link.take().ok_or(())?,
+                    tracks: vec![],
+                    embedded: 0,
+                },
+            };
+            let (tx, rx) = mpsc::channel();
+            let cancel = self.cancel.clone();
+            let wake = wake.clone();
+            std::thread::Builder::new()
+                .name("jellyfin-guest".into())
+                .spawn(move || {
+                    let cache = paths::cache_dir(paths::current(), paths::env());
+                    let output = prepare(input, &cache, &cancel);
+                    if tx.send(output).is_ok() {
+                        wake();
+                    }
+                })
+                .map_err(|_| ())?;
+            self.result = Some(rx);
+        }
+        let (bytes, incomplete) = match self.result.as_ref().unwrap().try_recv() {
+            Ok(data) => data,
+            Err(mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(_) => return Err(()),
+        };
+        let mut spec = self.spec.take().ok_or(())?;
+        let source: Arc<dyn ByteSource> = Arc::new(bytes);
+        spec.tracks.push(ServeTrack {
+            kind: String::new(),
+            source: source.into(),
+        });
+        Ok(Some((spec, incomplete)))
+    }
+}
+
+fn prepare(input: Input, cache: &Path, cancel: &AtomicBool) -> (GuestBytes, bool) {
+    if !input.tracks.is_empty() {
+        if let Some(output) = mux(&input, cache, cancel) {
+            return output;
+        }
+    }
+    (
+        GuestBytes {
+            source: Box::new(HttpRangeSource::jellyfin(input.url)),
+            _dir: None,
+        },
+        !input.tracks.is_empty(),
+    )
+}
+
+fn download(
+    agent: &ureq::Agent,
+    url: &str,
+    path: &Path,
+    limit: u64,
+    cancel: &AtomicBool,
+) -> Option<u64> {
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut response = agent
+        .get(url)
+        .header("Accept-Encoding", "identity")
+        .call()
+        .ok()?;
+    if response.status().as_u16() != 200 {
+        return None;
+    }
+    let size = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if size.is_some_and(|s| s > limit) {
+        return None;
+    }
+    let mut reader = response.body_mut().as_reader();
+    let mut out = File::create(path).ok()?;
+    let mut buffer = [0; 65536];
+    let mut written = 0;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let n = reader.read(&mut buffer).ok()?;
+        if n == 0 {
+            break;
+        }
+        written += n as u64;
+        if written > limit {
+            return None;
+        }
+        out.write_all(&buffer[..n]).ok()?;
+    }
+    (written > 0 && size.is_none_or(|s| s == written)).then_some(written)
+}
+
+fn mux(input: &Input, cache: &Path, cancel: &AtomicBool) -> Option<(GuestBytes, bool)> {
+    let exe = which::which("ffmpeg").ok()?;
+    fs::create_dir_all(cache).ok()?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.prefix("guest-").tempdir_in(cache).ok()?;
+    let root = dir.path();
+    let agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(8)))
+        .timeout_recv_response(Some(Duration::from_secs(20)))
+        .timeout_recv_body(Some(Duration::from_secs(30)))
+        .build()
+        .new_agent();
+    let mut cmd = Command::new(exe);
+    // Only local inputs. Never give FFmpeg URLs, account data or headers.
+    let original = root.join("original");
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpeg,mpegts,flv,asf,ogg",
+            "-i",
+        ])
+        .arg(&original);
+    let limit = fs2::available_space(root).ok()?.saturating_sub(512 << 20) / 3;
+    let mut remaining = limit.min(128 << 20);
+    let mut tracks = vec![];
+    for (i, (track, forced)) in input.tracks.iter().take(32).enumerate() {
+        let format = match track.url.split('?').next()?.rsplit('.').next()? {
+            "srt" => "srt",
+            "ass" => "ass",
+            "vtt" => "webvtt",
+            "sup" => "sup",
+            _ => continue,
+        };
+        let path = root.join(format!("sub-{i}"));
+        let Some(n) = download(&agent, &track.url, &path, remaining.min(32 << 20), cancel) else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        remaining -= n;
+        cmd.args(["-protocol_whitelist", "file", "-f", format, "-i"])
+            .arg(path);
+        tracks.push((track, *forced, format));
+    }
+    if tracks.is_empty() {
+        return None;
+    }
+    let size = download(&agent, &input.url, &original, limit, cancel)?;
+    if fs2::available_space(root).ok()? < size + (512 << 20) {
+        return None;
+    }
+    cmd.args([
+        "-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?", "-c", "copy",
+    ]);
+    for (i, (track, forced, format)) in tracks.iter().enumerate() {
+        let idx = input.embedded + i;
+        cmd.arg("-map")
+            .arg(format!("{}:s:0", i + 1))
+            .arg(format!("-metadata:s:s:{idx}"))
+            .arg(format!("title={}", track.title))
+            .arg(format!("-metadata:s:s:{idx}"))
+            .arg(format!("language={}", track.language))
+            .arg(format!("-disposition:s:{idx}"))
+            .arg(if *forced { "forced" } else { "0" });
+        if *format == "webvtt" {
+            cmd.arg(format!("-c:s:{idx}")).arg("srt");
+        }
+    }
+    let output = root.join("guest.mkv");
+    let mut child = cmd.arg(&output).spawn().ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return None,
+            Ok(None)
+                if !cancel.load(Ordering::Acquire)
+                    && start.elapsed() < Duration::from_secs(600)
+                    && fs2::available_space(root).unwrap_or(0) > (512 << 20) =>
+            {
+                std::thread::sleep(Duration::from_millis(100))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let _ = fs::remove_file(original);
+    let source = LocalFileSource::new(output);
+    if source.len()? == 0 {
+        return None;
+    }
+    Some((
+        GuestBytes {
+            source: Box::new(source),
+            _dir: Some(dir),
+        },
+        tracks.len() != input.tracks.len(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+
+    #[test]
+    fn cancellation_and_failed_mux_fall_back_without_leaking_urls() {
+        let cache = tempfile::tempdir().unwrap();
+        let input = Input {
+            url: "invalid://example.test/?api_key=private".into(),
+            embedded: 0,
+            tracks: vec![(
+                ExternalSubtitle {
+                    index: 1,
+                    url: "https://example.test/sub.srt".into(),
+                    title: "Test".into(),
+                    language: "en".into(),
+                },
+                false,
+            )],
+        };
+        let (bytes, incomplete) = prepare(input, cache.path(), &AtomicBool::new(true));
+        assert!(incomplete);
+        assert!(bytes._dir.is_none());
+        assert_eq!(
+            bytes.read_range(0, 1).unwrap_err(),
+            "cannot read Jellyfin range"
+        );
+        assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn jellyfin_guest_mux_preserves_audio_and_adds_seekable_forced_subtitle() {
+        if which::which("ffmpeg").is_err() || which::which("ffprobe").is_err() {
+            return;
+        }
+        let cache = tempfile::tempdir().unwrap();
+        let fixture = cache.path().join("fixture.mkv");
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=s=64x64:d=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=d=1",
+                    "-c:v",
+                    "ffv1",
+                    "-c:a",
+                    "pcm_s16le"
+                ])
+                .arg(&fixture)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let video = fs::read(fixture).unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            for (path, body) in [
+                (
+                    "/sub.srt",
+                    b"1\n00:00:00,000 --> 00:00:00,900\nHello\n".as_slice(),
+                ),
+                ("/movie", video.as_slice()),
+            ] {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!("GET {path}?api_key=fixture ")));
+                while !line.trim().is_empty() {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                socket.write_all(body).unwrap();
+            }
+        });
+        let input = Input {
+            url: format!("{base}/movie?api_key=fixture"),
+            embedded: 0,
+            tracks: vec![(
+                ExternalSubtitle {
+                    index: 8,
+                    url: format!("{base}/sub.srt?api_key=fixture"),
+                    title: "Spanish".into(),
+                    language: "spa".into(),
+                },
+                true,
+            )],
+        };
+        let (bytes, incomplete) = prepare(input, cache.path(), &AtomicBool::new(false));
+        assert!(!incomplete);
+        worker.join().unwrap();
+        let path = bytes._dir.as_ref().unwrap().path().join("guest.mkv");
+        let end = bytes.len().unwrap() - 1;
+        assert_eq!(
+            bytes.read_range(end - 15, end).unwrap(),
+            fs::read(&path).unwrap()[end as usize - 15..]
+        );
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-show_streams", "-of", "json"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let streams = &info["streams"];
+        assert_eq!(streams[0]["codec_name"], "ffv1");
+        assert_eq!(streams[1]["codec_name"], "pcm_s16le");
+        assert_eq!(streams[2]["codec_name"], "subrip");
+        assert_eq!(streams[2]["tags"]["language"], "spa");
+        assert_eq!(streams[2]["tags"]["title"], "Spanish");
+        assert_eq!(streams[2]["disposition"]["forced"], 1);
+        drop(bytes);
+        assert!(!path.exists());
+    }
+}

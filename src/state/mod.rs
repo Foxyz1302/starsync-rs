@@ -429,6 +429,8 @@ pub(crate) struct State {
     /// The relay source channel handle (created on first serve;
     /// stopped on leave/cancel/new session).
     pub(crate) relay_source: Option<RelaySourceHandle>,
+    guest_feed: Option<crate::jellyfin::guest::Pending>,
+    guest_incomplete: bool,
     /// Source-channel note for the status line (`passing it on…`,
     /// cannot-pass-on, stopped warnings), in plain words.
     pub(crate) source_note: Option<String>,
@@ -978,6 +980,8 @@ impl Default for State {
             swap_open: false,
             swap_url_text: TextEdit::new(""),
             relay_source: None,
+            guest_feed: None,
+            guest_incomplete: false,
             source_note: None,
             put_up_pending: None,
             probe_seq: 0,
@@ -1368,17 +1372,8 @@ fn serve_spec(
                 )),
             })
             .collect(),
-        // A pasted-link Jellyfin swap serves its link's bytes
-        // (Dart origin.link, session_media openJellyfin); a pick
-        // serves the resolved own stream, which this slice does
-        // not wire into a Start yet (see slice report).
-        MediaOrigin::Jellyfin { link, .. } => match link {
-            Some(url) => vec![ServeTrack {
-                kind: String::new(),
-                source: std::sync::Arc::new(HttpRangeSource::new(url.clone(), Vec::new())),
-            }],
-            None => Vec::new(),
-        },
+        // Pending fills the track after the own-account resolve.
+        MediaOrigin::Jellyfin { .. } => Vec::new(),
     };
     ServeSpec {
         host: host.to_owned(),
@@ -4507,6 +4502,8 @@ impl State {
     /// Stop the relay source (leave/cancel/session end) and forget
     /// its note.
     pub(crate) fn stop_source(&mut self) {
+        self.guest_feed = None;
+        self.guest_incomplete = false;
         if let Some(handle) = &mut self.relay_source {
             handle.stop();
         }
@@ -4521,9 +4518,7 @@ impl State {
     pub(crate) fn drain_source_actions(&mut self) {
         let Some(side) = &mut self.sync else { return };
         let actions = side.coord.take_source_actions();
-        if actions.is_empty() {
-            return;
-        }
+        if actions.is_empty() && self.guest_feed.is_none() { return; }
         let host_port = side
             .conn
             .params()
@@ -4531,6 +4526,8 @@ impl State {
         let token = side.coord.own_token().to_owned();
         let waker = side.waker.clone();
         for action in actions {
+            self.guest_feed = None;
+            self.guest_incomplete = false;
             match action {
                 SourceAction::Start {
                     origin,
@@ -4546,6 +4543,12 @@ impl State {
                         continue;
                     }
                     let spec = serve_spec(&origin, &name, duration, &host, port, &token);
+                    if let starsync_core::MediaOrigin::Jellyfin { ref_, link } = origin {
+                        if let Some(handle) = &mut self.relay_source { handle.stop(); }
+                        self.source_note = Some("preparing Jellyfin for guests".into());
+                        self.guest_feed = Some(crate::jellyfin::guest::Pending::new(spec, ref_, link));
+                        continue;
+                    }
                     let handle = self
                         .relay_source
                         .get_or_insert_with(|| RelaySourceHandle::new(waker.clone()));
@@ -4558,6 +4561,17 @@ impl State {
                 }
             }
         }
+        if let Some(feed) = &mut self.guest_feed {
+            match feed.poll(side.jellyfin.as_ref(), &waker) {
+                Ok(None) => return,
+                Ok(Some((spec, incomplete))) => {
+                    self.guest_incomplete = incomplete;
+                    self.relay_source.get_or_insert_with(|| RelaySourceHandle::new(waker)).start(spec);
+                }
+                Err(()) => self.source_note = Some("cannot pass on this Jellyfin item".into()),
+            }
+            self.guest_feed = None;
+        }
     }
 
     /// Fold source-channel events into the status note (the only
@@ -4569,6 +4583,8 @@ impl State {
         };
         for event in handle.poll_events() {
             self.source_note = Some(match event {
+                SourceEvent::Serving if self.guest_incomplete =>
+                    "passing it on without some external subtitles".to_owned(),
                 SourceEvent::Serving => "passing it on through the server".to_owned(),
                 SourceEvent::Failed(e) => format!("cannot pass this on: {e}"),
                 SourceEvent::Stopped { detail, .. } => detail,

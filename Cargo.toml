@@ -30,6 +30,7 @@ name = "starsync-rs"
 path = "src/main.rs"
 
 [dependencies]
+tempfile = "3"
 rune.workspace = true
 rune-notify.workspace = true
 mpv-session = { path = "shared/mpv-session" }
@@ -49,6 +50,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 sha1 = "0.11"
 # yt-dlp self-download checksum verification (SHA2-256SUMS).
 sha2 = "0.10"
+# Seekable Jellyfin guest remux, with a free-space reserve.
+fs2 = "0.4"
 # Diagnostics session-log upload: gzip of each POST /l batch
 # (PROTOCOL "Diagnostics"; already transitive, now direct).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

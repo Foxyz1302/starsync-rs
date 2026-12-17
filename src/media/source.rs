@@ -122,13 +122,13 @@ enum RangeBody {
     Full(Vec<u8>),
 }
 
-fn http_agent() -> ureq::Agent {
+fn http_agent(redirects: u32) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(HTTP_TIMEOUT))
         .timeout_send_request(Some(HTTP_TIMEOUT))
         .timeout_recv_response(Some(HTTP_TIMEOUT))
         .timeout_recv_body(Some(HTTP_TIMEOUT))
-        .max_redirects(MAX_REDIRECTS)
+        .max_redirects(redirects)
         .http_status_as_error(false)
         .user_agent("starsync-rune/0.1")
         .build()
@@ -136,6 +136,10 @@ fn http_agent() -> ureq::Agent {
 }
 
 impl HttpRangeSource {
+    pub(crate) fn jellyfin(url: String) -> Self {
+        Self { agent: http_agent(0), ..Self::new(url, Vec::new()) }
+    }
+
     pub fn new(url: impl Into<String>, headers: Vec<(String, String)>) -> Self {
         Self::with_chunk(url, headers, None)
     }
@@ -152,7 +156,7 @@ impl HttpRangeSource {
             chunk_size: chunk_size
                 .filter(|n| *n > 0)
                 .unwrap_or(RELAY_UPSTREAM_CHUNK_BYTES as u64),
-            agent: http_agent(),
+            agent: http_agent(MAX_REDIRECTS),
             size: Mutex::new(None),
         }
     }

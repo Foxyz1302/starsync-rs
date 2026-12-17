@@ -281,6 +281,7 @@ enum JfPlan {
     },
     Own {
         ref_: JellyfinRef,
+        guest: crate::jellyfin::guest::Input,
     },
     Relay {
         ref_: JellyfinRef,
@@ -345,6 +346,19 @@ pub struct JellyfinPlayback {
 }
 
 impl JellyfinPlayback {
+    // Never feed another item's stream or a
+    // viewer-side relay URL back into the source channel.
+    pub(crate) fn guest_input(&self, item: &JellyfinRef) -> crate::jellyfin::guest::Resolution {
+        use crate::jellyfin::guest::Resolution;
+        let matches = |r: &JellyfinRef| r.server_id == item.server_id
+            && r.item_id == item.item_id && r.media_source_id == item.media_source_id;
+        match &self.plan {
+            JfPlan::Resolving { ref_, .. } if matches(ref_) => Resolution::Waiting,
+            JfPlan::Own { ref_, guest } if matches(ref_) => Resolution::Ready(guest.clone()),
+            _ => Resolution::Unavailable,
+        }
+    }
+
     pub fn new(
         service: JellyfinService,
         accounts: Arc<Mutex<AccountsStore>>,
@@ -563,6 +577,9 @@ impl JellyfinPlayback {
                         let (tracks, preferred) = crate::jellyfin::subtitles::external_tracks(
                             &snap_account, &ref_.item_id, &resolved.source, choice.as_ref(),
                         );
+                        let guest = crate::jellyfin::guest::Input::new(
+                            &resolved.stream_url, &resolved.source, &tracks,
+                        );
                         backend.attach_subtitles(tracks, preferred);
                         let mut reporter = Reporter::new(
                             snap_account,
@@ -575,7 +592,7 @@ impl JellyfinPlayback {
                         let snapshot = self.snapshot(backend);
                         reporter.start(snapshot, self.now_ms());
                         self.reporter = Some(reporter);
-                        self.plan = JfPlan::Own { ref_: ref_.clone() };
+                        self.plan = JfPlan::Own { ref_: ref_.clone(), guest };
                         self.pump_reporter();
                         if let Some(choice) = choice {
                             let (aid, sid, off) = choose_tracks(&choice, Some(&resolved.source));
@@ -1622,6 +1639,11 @@ mod tests {
         );
         assert!(url.ends_with("&api_key=TOK"), "own token in the stream URL: {url}");
         assert!(headers.is_empty(), "no headers needed with api_key");
+        let playback = sink.jellyfin.as_ref().unwrap();
+        use crate::jellyfin::guest::Resolution;
+        assert!(matches!(playback.guest_input(&jf_ref()), Resolution::Ready(_)));
+        let other = JellyfinRef { item_id: "ep2".into(), ..jf_ref() };
+        assert!(matches!(playback.guest_input(&other), Resolution::Unavailable));
         assert_eq!(sink.backend.preferred, Some(8));
         assert_eq!(sink.backend.subtitles.len(), 1);
         let sub = &sink.backend.subtitles[0];
