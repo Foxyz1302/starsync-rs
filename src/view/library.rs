@@ -599,7 +599,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
     }
 
     for (view_id, view_name, items) in home.latest.iter() {
-        let cards_list = crate::state::library::latest_cards(items, s.settings.hide_re_releases);
+        let cards_list = crate::state::library::latest_cards(items, s.settings.hide_re_releases, &home.series_created);
         if cards_list.is_empty() {
             continue;
         }

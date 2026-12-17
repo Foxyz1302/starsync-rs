@@ -5117,6 +5117,7 @@ mod tests {
             next_up: vec![],
             recently_played: vec![ep.clone()],
             latest: vec![("view1".to_owned(), "Shows".to_owned(), vec![ep.clone(), movie])],
+            series_created: std::collections::HashMap::new(),
         };
         fake.details = crate::jellyfin::DetailsData {
             item: series,
@@ -5198,20 +5199,60 @@ mod tests {
     }
 
     #[test]
-    fn hide_rereleases_toggle_filters_latest_row() {
+    fn hide_rereleases_keeps_fresh_old_show_hides_late_episode_and_old_movie() {
         let mut fake = fake_library();
-        // Added 2026, premiered 2020: a re-release (home_rows.dart).
-        let mut old = jf_item("old1", "Old Film", "Movie");
-        old.premiere_date_ms = Some(1_577_836_800_000);
-        old.date_created_ms = Some(1_767_225_600_000);
-        fake.home.latest[0].2.push(old);
+        let now = 1_767_225_600_000;
+        // Kenichi-like freshly imported old show: series and episode
+        // entered the library together (intentional divergence from
+        // Flutter's old added-vs-aired heuristic).
+        let mut kenichi = jf_item("kenichi1", "The Mightiest Disciple", "Episode");
+        kenichi.series_id = Some("kenichi".to_owned());
+        kenichi.series_name = Some("Kenichi: The Mightiest Disciple".to_owned());
+        kenichi.parent_index_number = Some(1);
+        kenichi.index_number = Some(1);
+        kenichi.premiere_date_ms = Some(1_157_000_000_000);
+        kenichi.date_created_ms = Some(now);
+        fake.home.series_created.insert("kenichi".to_owned(), now - 60_000);
+        fake.home.latest[0].2.push(kenichi);
+
+        // Established show in the library, old season added now: hidden.
+        let mut late = jf_item("late1", "Old Season", "Episode");
+        late.series_id = Some("oldshow".to_owned());
+        late.series_name = Some("Old Show".to_owned());
+        late.parent_index_number = Some(2);
+        late.index_number = Some(1);
+        late.premiere_date_ms = Some(1_157_000_000_000);
+        late.date_created_ms = Some(now);
+        fake.home.series_created.insert("oldshow".to_owned(), now - 1000 * 86_400_000);
+        fake.home.latest[0].2.push(late);
+
+        // Old movie freshly added: a new library addition, not hidden.
+        let mut old_movie = jf_item("oldmovie", "Old Film", "Movie");
+        old_movie.premiere_date_ms = Some(1_157_000_000_000);
+        old_movie.date_created_ms = Some(now);
+        fake.home.latest[0].2.push(old_movie);
+
         let mut rt = library_runtime(fake);
         assert!(rt.find("jf-card-movie1").is_some(), "normal latest card shown");
-        assert!(rt.find("jf-card-old1").is_none(), "re-release hidden by default");
+        assert!(rt.find("jf-card-kenichi1").is_some(), "freshly imported old show visible with hide on");
+        assert!(rt.find("jf-card-oldmovie").is_some(), "freshly added old movie visible");
+        assert!(rt.find("jf-card-late1").is_none(), "late-added old episode hidden by default");
+        let title = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("jf-card-title-kenichi1"))
+            .and_then(|e| e.text.clone());
+        assert_eq!(
+            title.as_deref(),
+            Some("Kenichi: The Mightiest Disciple"),
+            "fresh old show card carries the series name"
+        );
         tap(&mut rt, "hide-rereleases-view1");
-        assert!(rt.find("jf-card-old1").is_some(), "toggle off shows re-releases");
+        assert!(rt.find("jf-card-late1").is_some(), "toggle off shows late episodes");
+        assert!(rt.find("jf-card-kenichi1").is_some());
         tap(&mut rt, "hide-rereleases-view1");
-        assert!(rt.find("jf-card-old1").is_none(), "toggle on hides them again");
+        assert!(rt.find("jf-card-late1").is_none(), "toggle on hides them again");
+        assert!(rt.find("jf-card-kenichi1").is_some(), "fresh import stays");
     }
 
     #[test]

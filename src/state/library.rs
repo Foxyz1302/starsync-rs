@@ -78,7 +78,14 @@ pub(crate) struct LibraryFake {
 
 impl Default for HomeData {
     fn default() -> Self {
-        Self { views: Vec::new(), resume: Vec::new(), next_up: Vec::new(), recently_played: Vec::new(), latest: Vec::new() }
+        Self {
+            views: Vec::new(),
+            resume: Vec::new(),
+            next_up: Vec::new(),
+            recently_played: Vec::new(),
+            latest: Vec::new(),
+            series_created: HashMap::new(),
+        }
     }
 }
 
@@ -297,11 +304,29 @@ pub(crate) fn merge_continue(
 
 const RERELEASE_AGE_MS: i64 = 30 * 24 * 3600 * 1000;
 
-fn is_re_release(item: &JellyfinItem) -> bool {
-    match (item.premiere_date_ms, item.date_created_ms) {
-        (Some(aired), Some(added)) => added - aired > RERELEASE_AGE_MS,
-        _ => false,
+/// An old episode added long after its series entered the library:
+/// a late-added season/episode, not a freshly imported show (Dart
+/// home_rows.dart only compared `DateCreated` to `PremiereDate`, which
+/// hid every old show imported for the first time — Kenichi bug).
+/// Non-episodes have no reliable re-add signal in Jellyfin metadata:
+/// an old movie added now is a new library addition, not a re-release.
+fn is_re_release(item: &JellyfinItem, series_created: &HashMap<String, i64>) -> bool {
+    if item.kind() != ItemKind::Episode {
+        return false;
     }
+    let (Some(aired), Some(added)) = (item.premiere_date_ms, item.date_created_ms) else {
+        return false;
+    };
+    if added - aired <= RERELEASE_AGE_MS {
+        return false;
+    }
+    let Some(series_id) = &item.series_id else {
+        return false;
+    };
+    let Some(&series_added) = series_created.get(series_id) else {
+        return false;
+    };
+    added - series_added > RERELEASE_AGE_MS
 }
 
 /// A series item for [episode] (home_rows.dart seriesOf).
@@ -328,13 +353,24 @@ pub(crate) struct LatestCard {
 }
 
 /// "Latest in X" cards: episodes group one-per-series (home_rows.dart
-/// latestCards); with [hide_re_releases] re-releases are left out first
-/// (the Settings toggle, home_page.dart:169-170).
-pub(crate) fn latest_cards(items: &[JellyfinItem], hide_re_releases: bool) -> Vec<LatestCard> {
+/// latestCards); with [hide_re_releases] late-added old episodes are
+/// left out first (the Settings toggle, home_page.dart:169-170).
+/// [series_created] maps series id -> when the series entered the
+/// library (Jellyfin series `DateCreated`); missing entries keep the
+/// episode visible (conservative fallback).
+pub(crate) fn latest_cards(
+    items: &[JellyfinItem],
+    hide_re_releases: bool,
+    series_created: &HashMap<String, i64>,
+) -> Vec<LatestCard> {
     let mut groups: HashMap<String, Vec<JellyfinItem>> = HashMap::new();
     let mut out: Vec<String> = Vec::new(); // series id = group, "" prefix item index marker
     let mut singles: HashMap<usize, JellyfinItem> = HashMap::new();
-    for (idx, item) in items.iter().filter(|i| !hide_re_releases || !is_re_release(i)).enumerate() {
+    for (idx, item) in items
+        .iter()
+        .filter(|i| !hide_re_releases || !is_re_release(i, series_created))
+        .enumerate()
+    {
         if item.kind() == ItemKind::Episode {
             if let Some(sid) = &item.series_id {
                 let g = groups.entry(sid.clone()).or_default();
@@ -3643,7 +3679,7 @@ impl State {
                 y += row_block_stride_h(true);
             }
             for (view_id, _, items) in home.latest.iter() {
-                let cards_list = latest_cards(items, self.settings.hide_re_releases);
+                let cards_list = latest_cards(items, self.settings.hide_re_releases, &home.series_created);
                 if cards_list.is_empty() {
                     continue;
                 }
@@ -4111,6 +4147,7 @@ pub(crate) fn demo_fake_library() -> LibraryFake {
                 ("view2".to_owned(), "Movies".to_owned(), movies),
                 ("view1".to_owned(), "Shows".to_owned(), vec![ep.clone(), series.clone()]),
             ],
+            series_created: HashMap::new(),
         },
         details: DetailsData { item: series.clone(), series: None, seasons: vec![season], next: Some(ep.clone()) },
         episodes: vec![ep, ep2],
@@ -4419,6 +4456,7 @@ mod continue_tests {
             next_up: vec![],
             recently_played: vec![],
             latest: vec![],
+            series_created: HashMap::new(),
         };
         fake.details = DetailsData { item: series, series: None, seasons: vec![], next: Some(resume_ep) };
         let mut s = State::default();
@@ -4437,6 +4475,173 @@ mod continue_tests {
         drop(store);
         assert!(s.continue_items().is_empty(), "row no longer shows the show");
         assert!(!s.details.as_ref().unwrap().next.as_ref().unwrap().user_data.is_resumable());
+    }
+}
+
+#[cfg(test)]
+mod latest_tests {
+    use super::*;
+
+    const DAY_MS: i64 = 24 * 3600 * 1000;
+    const NOW: i64 = 1_767_225_600_000;
+
+    fn episode(id: &str, series: &str, aired: i64, added: i64) -> JellyfinItem {
+        let mut ep = JellyfinItem::default();
+        ep.id = id.to_owned();
+        ep.name = id.to_owned();
+        ep.item_type = "Episode".to_owned();
+        ep.series_id = Some(series.to_owned());
+        ep.series_name = Some(format!("Show {series}"));
+        ep.season_id = Some(format!("{series}-s1"));
+        ep.parent_index_number = Some(1);
+        ep.index_number = Some(1);
+        ep.premiere_date_ms = Some(aired);
+        ep.date_created_ms = Some(added);
+        ep
+    }
+
+    fn movie(id: &str, aired: i64, added: i64) -> JellyfinItem {
+        let mut m = JellyfinItem::default();
+        m.id = id.to_owned();
+        m.name = "Old Film".to_owned();
+        m.item_type = "Movie".to_owned();
+        m.premiere_date_ms = Some(aired);
+        m.date_created_ms = Some(added);
+        m
+    }
+
+    #[test]
+    fn freshly_imported_old_show_is_not_hidden() {
+        // Kenichi: an old show (aired 2006) imported now as a whole
+        // series: its series DateCreated is right next to the episode's.
+        let mut series_created = HashMap::new();
+        series_created.insert("kenichi".to_owned(), NOW - 2_000);
+        let ep = episode("k1", "kenichi", NOW - 7000 * DAY_MS, NOW);
+        let cards = latest_cards(&[ep], true, &series_created);
+        assert_eq!(cards.len(), 1, "fresh whole-show import stays visible");
+        assert_eq!(cards[0].item.id, "k1");
+        assert_eq!(cards[0].display.name, "Show kenichi");
+        assert_eq!(cards[0].subtitle, "S1E1");
+        // A series created after its episode (clock skew/metadata
+        // refresh) is also not a late re-release.
+        let mut later_series = HashMap::new();
+        later_series.insert("kenichi".to_owned(), NOW + 5_000);
+        let cards = latest_cards(&[episode("k1", "kenichi", NOW - 7000 * DAY_MS, NOW)], true, &later_series);
+        assert_eq!(cards.len(), 1);
+    }
+
+    #[test]
+    fn late_episode_of_established_show_is_hidden() {
+        let mut series_created = HashMap::new();
+        series_created.insert("old".to_owned(), NOW - 1000 * DAY_MS);
+        let late = episode("late1", "old", NOW - 3000 * DAY_MS, NOW);
+        assert!(latest_cards(std::slice::from_ref(&late), true, &series_created).is_empty());
+        assert_eq!(latest_cards(&[late.clone()], false, &series_created).len(), 1);
+        // Missing series date: conservative fallback keeps it visible.
+        assert_eq!(latest_cards(std::slice::from_ref(&late), true, &HashMap::new()).len(), 1);
+
+        // A current episode of an established show is news, not a
+        // re-release (aired close to added), even though the series is old.
+        let current = episode("cur1", "old", NOW - 2 * DAY_MS, NOW);
+        assert!(!is_re_release(&current, &series_created));
+        assert_eq!(latest_cards(&[current.clone()], true, &series_created).len(), 1);
+
+        // An old episode added close to the series' own import was part
+        // of that import, not late-added later.
+        let series_added = NOW - 1000 * DAY_MS;
+        let early = episode("early1", "old", series_added - 3000 * DAY_MS, series_added + 10 * DAY_MS);
+        assert!(!is_re_release(&early, &series_created));
+
+        // Same established series with a late old episode plus a new
+        // one: only the late episode drops out of the group.
+        let mixed = [late, current];
+        let cards = latest_cards(&mixed, true, &series_created);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].item.id, "cur1");
+        assert_eq!(cards[0].subtitle, "S1E1");
+    }
+
+    #[test]
+    fn mixed_row_filters_only_late_episodes_and_keeps_order_grouping_subtitles() {
+        let mut series_created = HashMap::new();
+        series_created.insert("new".to_owned(), NOW - 3 * DAY_MS);
+        series_created.insert("old".to_owned(), NOW - 1000 * DAY_MS);
+        series_created.insert("b".to_owned(), NOW - 2_000);
+        let late = episode("late1", "old", NOW - 3000 * DAY_MS, NOW);
+        let mut a1 = episode("a1", "new", NOW - 8 * DAY_MS, NOW - 2 * DAY_MS);
+        a1.index_number = Some(1);
+        let mut a2 = episode("a2", "new", NOW - 1 * DAY_MS, NOW - 1 * DAY_MS);
+        a2.index_number = Some(2);
+        let old_movie = movie("m", NOW - 5000 * DAY_MS, NOW);
+        let b1 = episode("b1", "b", NOW - 4000 * DAY_MS, NOW);
+
+        let items = [late, a2, old_movie, a1, b1];
+        let cards = latest_cards(&items, true, &series_created);
+        assert_eq!(
+            cards.iter().map(|c| c.display.name.as_str()).collect::<Vec<_>>(),
+            vec!["Show new", "Old Film", "Show b"],
+            "late re-release left out; order preserved; movie kept"
+        );
+        assert_eq!(cards[0].item.id, "new");
+        assert_eq!(cards[0].subtitle, "2 new");
+        assert_eq!(cards[1].item.id, "m");
+        assert_eq!(cards[2].item.id, "b1");
+        assert_eq!(cards[2].subtitle, "S1E1");
+
+        let all = latest_cards(&items, false, &series_created);
+        assert_eq!(
+            all.iter().map(|c| c.display.name.as_str()).collect::<Vec<_>>(),
+            vec!["Show old", "Show new", "Old Film", "Show b"]
+        );
+    }
+
+    #[test]
+    fn movies_and_other_non_episodes_are_never_re_releases() {
+        let old_movie = movie("m", NOW - 5000 * DAY_MS, NOW);
+        let empty = HashMap::new();
+        assert!(!is_re_release(&old_movie, &empty));
+        assert_eq!(latest_cards(&[old_movie], true, &empty).len(), 1);
+
+        // A server-grouped series item keeps its "N new" subtitle.
+        let mut grouped = JellyfinItem::default();
+        grouped.id = "s".to_owned();
+        grouped.name = "Grouped".to_owned();
+        grouped.item_type = "Series".to_owned();
+        grouped.is_folder = true;
+        grouped.child_count = Some(4);
+        grouped.premiere_date_ms = Some(NOW - 5000 * DAY_MS);
+        grouped.date_created_ms = Some(NOW);
+        assert!(!is_re_release(&grouped, &empty));
+        let cards = latest_cards(std::slice::from_ref(&grouped), true, &empty);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].subtitle, "4 new");
+    }
+
+    #[test]
+    fn rerelease_thresholds_are_strict_30_days_on_both_axes() {
+        let mut series_created = HashMap::new();
+        let series_added = NOW - 200 * DAY_MS;
+        series_created.insert("s".to_owned(), series_added);
+
+        let added_exact = series_added + 30 * DAY_MS;
+        let aired_exact = added_exact - 30 * DAY_MS;
+        assert!(!is_re_release(&episode("e1", "s", aired_exact, added_exact), &series_created));
+
+        let added_late = series_added + 30 * DAY_MS + 1;
+        let aired_late = added_late - 30 * DAY_MS - 1;
+        assert!(is_re_release(&episode("e2", "s", aired_late, added_late), &series_created));
+
+        // Only one axis overdue is not enough.
+        let aired_only = episode(
+            "e3",
+            "s",
+            series_added + 5 * DAY_MS - 40 * DAY_MS,
+            series_added + 5 * DAY_MS,
+        );
+        assert!(aired_only.date_created_ms.unwrap() - aired_only.premiere_date_ms.unwrap() > 30 * DAY_MS);
+        assert!(!is_re_release(&aired_only, &series_created));
+        let series_only = episode("e4", "s", added_late - 10 * DAY_MS, added_late);
+        assert!(!is_re_release(&series_only, &series_created));
     }
 }
 
@@ -4851,6 +5056,7 @@ mod image_pipeline_tests {
             next_up: vec![],
             recently_played: vec![],
             latest: vec![("lib1".to_owned(), "Movies".to_owned(), items)],
+            series_created: HashMap::new(),
         }
     }
 
