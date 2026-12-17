@@ -75,7 +75,7 @@ impl AvatarFetcher {
     }
 }
 
-fn fetch(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+pub(super) fn fetch(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
     let mut resp = agent
         .get(url)
         .call()
