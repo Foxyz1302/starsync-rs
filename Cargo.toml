@@ -11,11 +11,11 @@ members = [".", "core", "server", "server-core", "shared/mpv-session", "shared/l
 # feature") and windows show nothing (parity-1 owner finding).
 # Pinned to b4a41bc5a plus the opt-in Wayland PQ swapchain patch. Keep
 # both Rune dependencies at the same revision until upstream supports it.
-rune = { git = "https://github.com/poland4000/rune", rev = "743b2666d076fd0915e30d45f08083569eed3b4d", features = ["tooling", "native-file-dialog", "wayland-hdr10"] }
+rune = { git = "https://github.com/poland4000/rune", rev = "22c096c3afd2f685efc0d25869bcdbff30e07a97", features = ["tooling", "native-file-dialog", "wayland-hdr10"] }
 # Desktop notifications at the SAME rev as the rune pin (the
 # crates.io namesake is a different project). Linux: freedesktop
 # notifications over D-Bus; Windows: toasts.
-rune-notify = { git = "https://github.com/poland4000/rune", rev = "743b2666d076fd0915e30d45f08083569eed3b4d" }
+rune-notify = { git = "https://github.com/poland4000/rune", rev = "22c096c3afd2f685efc0d25869bcdbff30e07a97" }
 # Server stack (server/ + vendored server-core/): tokio/axum/reqwest stay out
 # of the client binary's dependency graph. Versions follow rustysync's
 # workspace manifest (MIT), minus deps its server/core did not use.
