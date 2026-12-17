@@ -13,19 +13,12 @@ use starsync_core::{FeedMessage, Presence};
 use crate::state::State;
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::party::{avatar_el, member_color, name_color};
-use crate::view::primary;
+use crate::view::{argb, primary};
 
 /// `ChatPanel.width` (chat_panel.dart:22). The one source for the
 /// panel width: the shell's layout reserve and the mini-player snap
 /// area read it from here too.
 pub(crate) const CHAT_PANEL_WIDTH: f32 = 340.0;
-
-/// A Material colour written Flutter-style (`0xAARRGGBB`, as in
-/// chat_panel.dart's `Colors.green` etc.) as a Rune colour —
-/// `Color::srgba` takes `0xRRGGBBAA`, so the bytes rotate.
-fn mat(argb: u32) -> Color {
-    Color::srgba(((argb & 0x00FF_FFFF) << 8) | (argb >> 24))
-}
 
 /// Icon, colour and wording of a member's feed action
 /// (chat_panel.dart `feedStyle`, glyphs in `view::icons`).
@@ -33,29 +26,29 @@ fn mat(argb: u32) -> Color {
 pub(crate) fn feed_style(f: &FeedMessage, prim: Color) -> (&'static str, Color, String) {
     let target = f.target.as_deref().unwrap_or("");
     match f.action.as_str() {
-        "join" | "in" => (glyphs::LOG_IN, mat(0xFF4CAF50), "joined".to_owned()),
+        "join" | "in" => (glyphs::LOG_IN, argb(0xFF4CAF50), "joined".to_owned()),
         "leave" => {
             let reason = if f.reason == "grace" { " · lost signal too long" } else { "" };
-            (glyphs::LOG_OUT, mat(0xFF9E9E9E), format!("left{reason}"))
+            (glyphs::LOG_OUT, argb(0xFF9E9E9E), format!("left{reason}"))
         }
-        "play" => (glyphs::PLAY, mat(0xFF4CAF50), "pressed play".to_owned()),
-        "pause" => (glyphs::PAUSE, mat(0xFFFF9800), "paused".to_owned()),
+        "play" => (glyphs::PLAY, argb(0xFF4CAF50), "pressed play".to_owned()),
+        "pause" => (glyphs::PAUSE, argb(0xFFFF9800), "paused".to_owned()),
         "brb" => {
             let text = if target.is_empty() {
                 "is BRB".to_owned()
             } else {
                 format!("waits for {target} (BRB)")
             };
-            (glyphs::COFFEE, mat(0xFFFFC107), text)
+            (glyphs::COFFEE, argb(0xFFFFC107), text)
         }
-        "back" => (glyphs::HAND, mat(0xFF4CAF50), "is back".to_owned()),
+        "back" => (glyphs::HAND, argb(0xFF4CAF50), "is back".to_owned()),
         "continue" => {
             let text = if target.is_empty() {
                 "went on without the others".to_owned()
             } else {
                 format!("doesn't wait for {target}")
             };
-            (glyphs::FAST_FORWARD, mat(0xFFFF9800), text)
+            (glyphs::FAST_FORWARD, argb(0xFFFF9800), text)
         }
         "seek" => {
             let text = if f.reason == "live" { "went back to live" } else { "seeked" };
@@ -65,12 +58,12 @@ pub(crate) fn feed_style(f: &FeedMessage, prim: Color) -> (&'static str, Color, 
             let text = if f.reason == "restore" { "put back what was playing" } else { "changed the media" };
             (glyphs::SWAP_HORIZ, prim, text.to_owned())
         }
-        "gone" => (glyphs::CLOUD_OFF, mat(0xFFFF9800), "lost signal".to_owned()),
+        "gone" => (glyphs::CLOUD_OFF, argb(0xFFFF9800), "lost signal".to_owned()),
         // Dart `return` is Material cloud_done (cloud + check); the
         // pinned lucide 0.469.0 subset has no cloud-check glyph, so
         // the check alone stands in (flagged substitution).
-        "return" => (glyphs::CHECK, mat(0xFF4CAF50), "is back".to_owned()),
-        "afk" => (glyphs::MOON, mat(0xFF607D8B), "is AFK".to_owned()),
+        "return" => (glyphs::CHECK, argb(0xFF4CAF50), "is back".to_owned()),
+        "afk" => (glyphs::MOON, argb(0xFF607D8B), "is AFK".to_owned()),
         "out" => {
             let why = match f.reason.as_str() {
                 "minimised" => " · minimised",
@@ -83,13 +76,13 @@ pub(crate) fn feed_style(f: &FeedMessage, prim: Color) -> (&'static str, Color, 
             } else {
                 format!("set {target} out")
             };
-            (glyphs::EYE_OFF, mat(0xFF607D8B), format!("{who}{why}"))
+            (glyphs::EYE_OFF, argb(0xFF607D8B), format!("{who}{why}"))
         }
         "queue-add" => (glyphs::LIST_PLUS, prim, format!("added {target} to Up next")),
-        "queue-remove" => (glyphs::LIST_MINUS, mat(0xFF9E9E9E), format!("removed {target} from Up next")),
+        "queue-remove" => (glyphs::LIST_MINUS, argb(0xFF9E9E9E), format!("removed {target} from Up next")),
         "queue-skip" => {
             let why = if f.reason.is_empty() { String::new() } else { format!(" · {}", f.reason) };
-            (glyphs::REDO, mat(0xFFFF9800), format!("skipped {target}{why}"))
+            (glyphs::REDO, argb(0xFFFF9800), format!("skipped {target}{why}"))
         }
         "advance-cancel" => {
             let what = if target.is_empty() {
@@ -97,15 +90,15 @@ pub(crate) fn feed_style(f: &FeedMessage, prim: Color) -> (&'static str, Color, 
             } else {
                 format!(" ({target} is off Up next)")
             };
-            (glyphs::CANCEL, mat(0xFF9E9E9E), format!("cancelled what plays next{what}"))
+            (glyphs::CANCEL, argb(0xFF9E9E9E), format!("cancelled what plays next{what}"))
         }
         "fetch-fail" => {
             let what = if target.is_empty() { "the video" } else { target };
-            (glyphs::CLOUD_OFF, mat(0xFFF44336), format!("couldn't fetch {what}"))
+            (glyphs::CLOUD_OFF, argb(0xFFF44336), format!("couldn't fetch {what}"))
         }
         _ => {
             let suffix = if target.is_empty() { String::new() } else { format!(" {target}") };
-            (glyphs::INFO, mat(0xFF9E9E9E), format!("{}{suffix}", f.action))
+            (glyphs::INFO, argb(0xFF9E9E9E), format!("{}{suffix}", f.action))
         }
     }
 }
@@ -113,13 +106,13 @@ pub(crate) fn feed_style(f: &FeedMessage, prim: Color) -> (&'static str, Color, 
 /// The server's own lines (chat_panel.dart `serverFeedStyle`).
 pub(crate) fn server_feed_style(f: &FeedMessage) -> (&'static str, Color, String) {
     match f.action.as_str() {
-        "resume" => (glyphs::PLAY, mat(0xFF4CAF50), "Playback resumed".to_owned()),
-        "finished" => (glyphs::STOP_CIRCLE, mat(0xFF9E9E9E), "Finished".to_owned()),
+        "resume" => (glyphs::PLAY, argb(0xFF4CAF50), "Playback resumed".to_owned()),
+        "finished" => (glyphs::STOP_CIRCLE, argb(0xFF9E9E9E), "Finished".to_owned()),
         "queue-skip" => {
             let why = if f.reason.is_empty() { String::new() } else { format!(" · {}", f.reason) };
-            (glyphs::REDO, mat(0xFFFF9800), format!("Skipped {}{why}", f.target.as_deref().unwrap_or("")))
+            (glyphs::REDO, argb(0xFFFF9800), format!("Skipped {}{why}", f.target.as_deref().unwrap_or("")))
         }
-        _ => (glyphs::PAUSE, mat(0xFFFF9800), "Waiting for a video to load".to_owned()),
+        _ => (glyphs::PAUSE, argb(0xFFFF9800), "Waiting for a video to load".to_owned()),
     }
 }
 
@@ -463,7 +456,7 @@ mod tests {
 
     #[test]
     fn feed_style_mapping_matches_dart() {
-        let prim = mat(0xFFD0BCFF);
+        let prim = argb(0xFFD0BCFF);
         let cases: Vec<(&str, &str, Option<&str>, &str, &str, &str)> = vec![
             ("join", "Ann", None, "", "joined", glyphs::LOG_IN),
             ("leave", "Ann", None, "grace", "left · lost signal too long", glyphs::LOG_OUT),
@@ -507,11 +500,11 @@ mod tests {
 
     #[test]
     fn readable_on_lifts_dark_colours_only() {
-        let bg = mat(0xFF1B1B1F);
-        let dark = mat(0xFF311B92); // deep purple: unreadable on the panel
+        let bg = argb(0xFF1B1B1F);
+        let dark = argb(0xFF311B92); // deep purple: unreadable on the panel
         let lifted = readable_on(dark, bg);
         assert!(contrast_ratio(lifted, bg) >= 4.5, "lifted to readable: {lifted:?}");
-        let bright = mat(0xFFFFEB3B);
+        let bright = argb(0xFFFFEB3B);
         assert_eq!(readable_on(bright, bg), bright, "already readable stays itself");
     }
 

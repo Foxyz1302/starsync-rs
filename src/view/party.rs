@@ -15,7 +15,7 @@ use starsync_core::protocol::clean_member_color;
 
 use crate::state::{ShellTab, State};
 use crate::view::icons::{glyphs, icon_text};
-use crate::view::primary;
+use crate::view::{argb, primary};
 
 fn chip_button(key: String, label: &str, t: &tok::Theme, press: fn(&mut State)) -> El {
     el().key(key)
@@ -223,7 +223,7 @@ pub(crate) fn avatar_el(
                 .absolute(1.0, 1.0)
                 .rotate(-0.4)
                 .a11y_hidden()
-                .child(icon_text(glyphs::CROWN, mark, Color::srgba(0xFFFFC107))),
+                .child(icon_text(glyphs::CROWN, mark, argb(0xFFFFC107))),
         );
     }
     if relaying {
@@ -235,12 +235,12 @@ pub(crate) fn avatar_el(
                 .fill(Color { r: 0.008, g: 0.008, b: 0.01, a: 1.0 })
                 .center()
                 .a11y_hidden()
-                .child(icon_text(glyphs::SERVER, mark * 0.8, Color::srgba(0xFF40C4FF))),
+                .child(icon_text(glyphs::SERVER, mark * 0.8, argb(0xFF40C4FF))),
         );
     }
     if loading || gone {
         let spin_color = if gone {
-            Color::srgba(0xFFFFC107)
+            argb(0xFFFFC107)
         } else {
             Color::WHITE.alpha(0.9)
         };
@@ -261,8 +261,8 @@ pub(crate) fn avatar_el(
             .absolute(at, at)
             .h(tile)
             .radius(tile * 0.3)
-            .fill(Color::srgba(0xFF1C1C21))
-            .border(1.0, Color::srgba(0xCC000000))
+            .fill(argb(0xFF1C1C21))
+            .border(1.0, argb(0xCC000000))
             .center()
             .a11y_hidden();
         if words {
@@ -304,7 +304,7 @@ pub(crate) fn avatar_el(
                 .fill(Color { r: 0.008, g: 0.008, b: 0.01, a: 1.0 })
                 .center()
                 .a11y_hidden()
-                .child(text("!").font(TextStyle::new(mark * 0.8, 800.0)).color(Color::srgba(0xFFFF8A80))),
+                .child(text("!").font(TextStyle::new(mark * 0.8, 800.0)).color(argb(0xFFFF8A80))),
         );
     }
     av
@@ -712,20 +712,20 @@ pub(crate) fn presence_text(member: &Member, now_ms: i64) -> (String, Color) {
         } else {
             format!("Reconnecting ({gone_since}){standing}")
         };
-        return (text, Color::srgba(0xFF9E9E9E));
+        return (text, argb(0xFF9E9E9E));
     }
     match member.presence_parsed() {
-        Presence::In if member.loading => ("Loading…".to_owned(), Color::srgba(0xFFFFC107)),
-        Presence::In => ("Watching".to_owned(), Color::srgba(0xFF69F0AE)),
+        Presence::In if member.loading => ("Loading…".to_owned(), argb(0xFFFFC107)),
+        Presence::In => ("Watching".to_owned(), argb(0xFF69F0AE)),
         Presence::Brb => (
             format!("BRB{}", since_suffix(&member.since, now_ms)),
-            Color::srgba(0xFFE8C77A),
+            argb(0xFFE8C77A),
         ),
         Presence::Afk => (
             format!("AFK{}", since_suffix(&member.since, now_ms)),
-            Color::srgba(0xFFB0BEC5),
+            argb(0xFFB0BEC5),
         ),
-        Presence::Out => ("Out".to_owned(), Color::srgba(0xFF9E9E9E)),
+        Presence::Out => ("Out".to_owned(), argb(0xFF9E9E9E)),
     }
 }
 
@@ -770,7 +770,7 @@ where
         .py(6.0)
         .radius(8.0)
         .fill(Color::WHITE.alpha(0.06))
-        .border(0.5, Color::srgba(0x1FFFFFFF))
+        .border(0.5, argb(0x1FFFFFFF))
         .cursor(rune::Cursor::Pointer)
         .on_press(press)
         .child(inner)
@@ -860,13 +860,13 @@ pub(crate) fn person_popover(s: &State, t: &tok::Theme, dark: bool) -> Option<El
     if member.host || relaying {
         let mut pills = row().gap(6.0).pt(2.0);
         if member.host {
-            pills = pills.child(pill("person-host-pill", "host", Color::srgba(0xFFFFC107)));
+            pills = pills.child(pill("person-host-pill", "host", argb(0xFFFFC107)));
         }
         if relaying {
             pills = pills.child(pill(
                 "person-relaying-pill",
                 "passing the video on",
-                Color::srgba(0xFF40C4FF),
+                argb(0xFF40C4FF),
             ));
         }
         header_col = header_col.child(pills);
@@ -882,7 +882,7 @@ pub(crate) fn person_popover(s: &State, t: &tok::Theme, dark: bool) -> Option<El
         facts = facts.child(fact_row(
             "person-error",
             glyphs::ALERT,
-            Color::srgba(0xFFFF8A80),
+            argb(0xFFFF8A80),
             text(format!("Can't play this: {error}"))
                 .wrap()
                 .font(TextStyle::new(12.5, 400.0))
@@ -901,7 +901,7 @@ pub(crate) fn person_popover(s: &State, t: &tok::Theme, dark: bool) -> Option<El
         facts = facts.child(fact_row(
             "person-passing",
             glyphs::SERVER,
-            Color::srgba(0xFF40C4FF),
+            argb(0xFF40C4FF),
             text(line).wrap().font(TextStyle::new(12.5, 400.0)).color(t.text),
         ));
     }

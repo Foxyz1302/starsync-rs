@@ -933,16 +933,17 @@ fn scene_chat_activity(s: &mut State) {
     side.conn.on_event(&sync::link::LinkEvent::Frame(welcome.clone()), 10);
     let mut sink = DemoSink::default();
     side.coord.on_server_msg(&welcome, 10, &mut sink);
-    let member = |id: &str, name: &str| Member {
+    let member = |id: &str, name: &str, host: bool| Member {
         id: id.to_owned(),
         name: name.to_owned(),
         presence: "in".to_owned(),
+        host,
         ..Member::default()
     };
     let state = StateBroadcast {
         event_id: 1,
         transport: "paused".to_owned(),
-        members: vec![member("m1", "Me"), member("m2", "Bob"), member("m3", "Ann")],
+        members: vec![member("m1", "Me", true), member("m2", "Bob", false), member("m3", "Ann", false)],
         ..StateBroadcast::default()
     };
     side.coord.on_server_msg(&ServerMsg::State(state), 10, &mut sink);

@@ -12,7 +12,7 @@ use rune::{Color, Drag, El, Phase, SurfaceFit, TextStyle, Tx, col, el, row, text
 
 use crate::state::{State, MINI_H, MINI_MARGIN, MINI_W};
 use crate::view::icons::{glyphs, icon_text};
-use crate::view::primary;
+use crate::view::{argb, primary};
 
 fn mini_button(key: &'static str, glyph: &'static str, label: &str, accent: bool, dark: bool, press: fn(&mut State, &mut Tx)) -> El {
     let fg = if accent { Color::WHITE } else { Color::WHITE };
@@ -105,7 +105,7 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
                     .px(10.0)
                     .py(4.0)
                     .radius(999.0)
-                    .fill(Color::srgba(0xCC000000))
+                    .fill(argb(0xCC000000))
                     .child(
                         row().items_center().gap(8.0)
                             .child(text("You're out".to_owned()).font(TextStyle::new(12.0, 400.0)).color(Color::WHITE))
