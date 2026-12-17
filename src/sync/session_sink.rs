@@ -664,6 +664,12 @@ impl JellyfinPlayback {
         outcome
     }
 
+    pub(crate) fn watch_timeline(&mut self, duration: f64, ending: Option<f64>) {
+        if let Some(reporter) = &mut self.reporter {
+            reporter.timeline(duration, ending);
+        }
+    }
+
     /// The ~1 s heartbeat: feed the watch rule and the reporter's
     /// due checks, then pump its chain.
     pub fn tick<B: SessionBackend>(&mut self, backend: &B, playing_here: bool, present: bool) {
@@ -673,7 +679,7 @@ impl JellyfinPlayback {
             let duration = backend.duration();
             let playing = backend.is_playing();
             if let Some(reporter) = &mut self.reporter {
-                reporter.timeline(duration, None);
+                reporter.update_duration(duration);
                 reporter.sample_watch(snapshot.position, playing_here && playing, present, now);
                 reporter.update(snapshot, now, false);
             }

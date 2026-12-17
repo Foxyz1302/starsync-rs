@@ -1789,6 +1789,13 @@ mod tests {
         friend.shutdown(StdDuration::from_secs(2));
     }
     fn spawn_origin(payload: Vec<u8>, transferred: Arc<std::sync::atomic::AtomicUsize>) -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+        spawn_reporting_origin(payload, transferred, None)
+    }
+
+    fn spawn_reporting_origin(
+        payload: Vec<u8>, transferred: Arc<std::sync::atomic::AtomicUsize>,
+        reports: Option<std::sync::mpsc::Sender<String>>,
+    ) -> (u16, Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -1837,6 +1844,8 @@ mod tests {
                     &picture
                 } else if path.ends_with("/PlaybackInfo") {
                     br#"{"MediaSources":[{"Id":"preferred","MediaStreams":[{"Index":2,"Type":"Subtitle","IsExternal":true,"Codec":"srt","Language":"eng","IsForced":true}]}]}"#
+                } else if reports.is_some() && path.starts_with("/MediaSegments/") {
+                    br#"{"Items":[{"Type":"Outro","StartTicks":65000000,"EndTicks":130000000}]}"#
                 } else if path.ends_with("/Stream.srt") {
                     b"1\n00:00:00,100 --> 00:00:08,000\nWarm guest\n\n"
                 } else if path.ends_with("/stream") || path.ends_with(".mkv") {
@@ -1844,6 +1853,9 @@ mod tests {
                 } else {
                     b"{}"
                 };
+                if let Some(tx) = &reports && head.starts_with("POST ") {
+                    let _ = tx.send(path.to_owned());
+                }
                 let range = head.lines().find_map(|line| {
                     let (name, value) = line.split_once(':')?;
                     if !name.trim().eq_ignore_ascii_case("range") {
@@ -2138,6 +2150,18 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses ffmpeg and two mpv sessions"]
+    fn local_credits_commit_owner_and_guest_history() {
+        warm_guest_room(starsync_core::QueueHow::File, "/credits");
+    }
+
+    #[test]
+    #[ignore = "uses ffmpeg, a Jellyfin fixture and two mpv sessions"]
+    fn local_outro_marks_jellyfin_played() {
+        warm_guest_room(starsync_core::QueueHow::Jellyfin, "/outro");
+    }
+
+    #[test]
     #[ignore = "uses ffmpeg, two mpv sessions and real-time playback"]
     fn local_room_watch_persists_owner_and_guest_progress() {
         warm_guest_room(starsync_core::QueueHow::File, "/history");
@@ -2175,7 +2199,18 @@ mod tests {
         );
         let transferred = Arc::new(std::sync::atomic::AtomicUsize::default());
         let size = clip.metadata().unwrap().len() as usize;
-        let (origin_port, stop, join) = spawn_origin(std::fs::read(&clip).unwrap(), transferred.clone());
+        if link == "/credits" {
+            let marks = dir.path().join("marks.txt");
+            std::fs::write(&marks, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=6500\ntitle=Part A\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=6500\nEND=14000\ntitle=Credits\n").unwrap();
+            let marked = dir.path().join("marked.mkv");
+            assert!(std::process::Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&clip)
+                .arg("-i").arg(marks).args(["-map_chapters", "1", "-c", "copy"])
+                .arg(&marked).status().unwrap().success());
+            std::fs::rename(marked, &clip).unwrap();
+        }
+        let (tx, reports) = std::sync::mpsc::channel();
+        let (origin_port, stop, join) = spawn_reporting_origin(std::fs::read(&clip).unwrap(),
+            transferred.clone(), (link == "/outro").then_some(tx));
         let base = format!("http://127.0.0.1:{origin_port}");
         let (_dir, mut state, wake) = own_state("Viewer");
         state.no_player = false;
@@ -2307,7 +2342,48 @@ mod tests {
             assert!(Instant::now() < until, "timed out, swapped = {swapped:?}");
             std::thread::sleep(StdDuration::from_millis(15));
         }
-        if link == "/history" {
+        if matches!(link, "/credits" | "/outro") {
+            let history = dir.path().join("owner.txt");
+            let viewer = dir.path().join("viewer.txt");
+            host.state.watch_store = crate::files::WatchStore::load(history.clone());
+            guest.state.watch_store = crate::files::WatchStore::load(viewer.clone());
+            if !host.state.sync.as_ref().unwrap().coord.last_state().unwrap().wants_play() {
+                host.update(|s, _| s.toggle_play_group());
+            }
+            let deadline = Instant::now() + StdDuration::from_secs(20);
+            while host.state.position.min(guest.state.position) < 8.4 {
+                host.frame(1. / 60.);
+                guest.frame(1. / 60.);
+                assert!(Instant::now() < deadline, "playback stopped at {} / {}", host.state.position, guest.state.position);
+                std::thread::sleep(StdDuration::from_millis(15));
+            }
+            assert!(host.state.position.max(guest.state.position) < 9.6, "under 70% watched");
+            if link == "/credits" {
+                host.update(|s, _| s.toggle_play_group());
+                while !history.exists() || !viewer.exists() {
+                    host.frame(1. / 60.);
+                    guest.frame(1. / 60.);
+                    assert!(Instant::now() < deadline);
+                }
+                assert!(crate::files::WatchStore::load(history).is_played(clip.to_str().unwrap()));
+                assert!(crate::files::WatchStore::load(viewer).entries_newest_first()[0].1.played);
+            } else {
+                assert!(!host.state.segments.is_empty(), "missing Outro");
+                host.update(|s, _| {
+                    let msgs = s.sync.as_mut().unwrap().coord.swap_url(&format!("{base}/movie.mkv"));
+                    s.send_msgs(msgs);
+                });
+                let mut sent = Vec::new();
+                while !sent.iter().any(|p: &String| p.ends_with("/UserData")) {
+                    host.frame(1. / 60.);
+                    guest.frame(1. / 60.);
+                    sent.extend(reports.try_iter());
+                    assert!(Instant::now() < deadline, "reports {sent:?}");
+                    std::thread::sleep(StdDuration::from_millis(15));
+                }
+                assert!(sent.iter().any(|p| p.starts_with("/UserPlayedItems/")), "{sent:?}");
+            }
+        } else if link == "/history" {
             let history = dir.path().join("owner.txt");
             let viewer = dir.path().join("viewer.txt");
             host.state.watch_store = crate::files::WatchStore::load(history.clone());

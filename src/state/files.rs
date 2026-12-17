@@ -912,6 +912,7 @@ impl State {
         if self.local_play.is_some() {
             self.checkpoint_local();
         }
+        self.chapters.clear();
         let entry = self.watch_store.entry_for_path(path).cloned();
         let (played_before, resume_before) = match &entry {
             Some(e) => (e.played, e.resume_at),
@@ -1037,7 +1038,8 @@ impl State {
     pub(crate) fn checkpoint_local(&mut self) {
         let Some(lp) = &self.local_play else { return };
         let runtime = if lp.runtime > 0.0 { lp.runtime } else { self.duration };
-        let verdict = lp.watch.verdict(runtime, None);
+        let ending = starsync_core::ending_range(&[], &self.marked_chapters());
+        let verdict = lp.watch.verdict(runtime, ending.map(|range| range.start));
         self.watch_store
             .record_verdict(&lp.path, &verdict, &lp.title, crate::sync::now_ms());
     }
@@ -1648,6 +1650,30 @@ mod tests {
         assert_eq!(scan.videos[0].path, "/lib/new.mkv");
         assert!(s.files_scan_inflight.is_empty());
         assert!(s.files_library().is_some(), "library rebuilt from landed scan");
+    }
+
+    #[test]
+    fn offline_credits_need_watch_time_and_do_not_leak_to_the_next_file() {
+        let mut s = State::default();
+        for (name, seconds, marked, played) in [
+            ("peek.mkv", 10, true, false),
+            ("episode.mkv", 50, true, true),
+            ("unmarked.mkv", 50, false, false),
+        ] {
+            s.start_local_play(name);
+            assert!(s.chapters.is_empty());
+            if marked {
+                s.chapters.push(mpv_session::Chapter { title: "ED".into(), time: 60. });
+            }
+            s.duration = 100.;
+            let lp = s.local_play.as_mut().unwrap();
+            lp.runtime = 100.;
+            for i in 0..=seconds {
+                lp.watch.sample((61 - seconds + i) as f64, true, true, i * 1000);
+            }
+            s.checkpoint_local();
+            assert_eq!(s.watch_store.is_played(name), played, "{name}");
+        }
     }
 
     #[test]
