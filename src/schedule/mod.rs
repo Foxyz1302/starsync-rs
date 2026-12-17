@@ -207,13 +207,15 @@ impl State {
                         continue;
                     };
                     if self.images.contains_key(url)
-                        || self.image_inflight.values().any(|v| v == url)
+                        || self.image_inflight.values().any(|(u, _)| u == url)
                         || !b.posters.insert(url.clone())
                     {
                         continue;
                     }
                     self.jf_image_gen += 1;
-                    self.image_inflight.insert(self.jf_image_gen, url.clone());
+                    // Poster box is 62pt (schedule/view.rs card).
+                    self.image_inflight
+                        .insert(self.jf_image_gen, (url.clone(), 62.0));
                     service.start_image(self.jf_image_gen, url);
                 }
             }
