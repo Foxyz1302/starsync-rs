@@ -21,8 +21,13 @@ fn pick_avatar(_s: &mut State, tx: &mut Tx) {
     }
     .filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif"]);
     tx.open_file(options, |s: &mut State, result, tx| {
-        if let Ok(Some(path)) = result {
-            s.on_avatar_file_picked(&path, tx.scale());
+        match result {
+            Ok(Some(path)) => s.on_avatar_file_picked(&path, tx.scale()),
+            Ok(None) => {}
+            Err(e) => {
+                let now = tx.clock();
+                s.show_toast_at(now, format!("Couldn't open the file picker: {e}"));
+            }
         }
     });
 }
@@ -816,9 +821,14 @@ fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                         ..Default::default()
                     }
                     .filter("Cookies", &["txt", "json"]);
-                    tx.open_file(options, |s: &mut State, result, _tx| {
-                        if let Ok(Some(path)) = result {
-                            s.on_cookies_file_picked(&path);
+                    tx.open_file(options, |s: &mut State, result, tx| {
+                        match result {
+                            Ok(Some(path)) => s.on_cookies_file_picked(&path),
+                            Ok(None) => {}
+                            Err(e) => {
+                                let now = tx.clock();
+                                s.show_toast_at(now, format!("Couldn't open the file picker: {e}"));
+                            }
                         }
                     });
                 })

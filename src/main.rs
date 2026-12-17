@@ -6019,6 +6019,109 @@ mod tests {
         assert!(json["v"].as_str().unwrap().starts_with("Starsync "), "version sent: {json}");
     }
 
+    /// Parity-1 file-dialog audit: every picker button must ask for
+    /// a dialog through its real press handler and apply the answer
+    /// (the windowed failure was the missing `native-file-dialog`
+    /// feature: the pin presenter answered Err and the callbacks
+    /// swallowed it silently).
+    #[test]
+    fn file_dialog_buttons_drive_state_through_real_presses() {
+        // Files → Browse… plays the picked file.
+        let mut rt = library_runtime(fake_library());
+        tap(&mut rt, "source-files");
+        tap(&mut rt, "files-browse");
+        let (kind, options) = rt.file_dialog().expect("Browse asked for a file dialog");
+        assert_eq!(format!("{kind:?}"), "Open");
+        assert_eq!(options.title, "Pick a video");
+        let dir = std::env::temp_dir().join("starsync-parity-dialog-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("picked.mkv");
+        std::fs::write(&video, b"not really a video").unwrap();
+
+        // A second request while one is open answers Err (the pin's
+        // busy rule) — the callback toasts instead of dying silent.
+        tap(&mut rt, "files-browse");
+        assert!(rt.file_dialog().is_some(), "first dialog open");
+        tap(&mut rt, "files-browse");
+        frames(&mut rt, 4);
+        let toast = rt.state.toasts.current().map(|t| t.text.clone()).unwrap_or_default();
+        assert!(toast.contains("Couldn't open the file picker"), "busy dialog toasts: {toast}");
+        // Cancel is silent (Dart): resolve the open one with None,
+        // then pick for real on a fresh press.
+        rt.resolve_file_dialog(None).unwrap();
+        frames(&mut rt, 3);
+        tap(&mut rt, "files-browse");
+        rt.resolve_file_dialog(Some(video.clone())).unwrap();
+        frames(&mut rt, 4);
+        assert!(
+            rt.state.settings.recent_files.iter().any(|p| p == &video.to_string_lossy().into_owned()),
+            "picked file plays (recent recorded): {:?}",
+            rt.state.settings.recent_files
+        );
+        assert!(rt.state.files_error.is_none(), "no error note: {:?}", rt.state.files_error);
+
+        // Settings → Party → Change picture sets the avatar.
+        {
+            use image::ImageEncoder;
+            let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 30, 90, 255]));
+            let mut png = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(img.as_raw(), 8, 8, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            let pic = dir.join("me.png");
+            std::fs::write(&pic, png).unwrap();
+            tap(&mut rt, "tab-settings");
+            tap(&mut rt, "settings-party");
+            tap(&mut rt, "profile-change-picture");
+            let (_, options) = rt.file_dialog().expect("avatar press asked for a dialog");
+            assert_eq!(options.title, "Pick a picture");
+            rt.resolve_file_dialog(Some(pic)).unwrap();
+            frames(&mut rt, 4);
+            assert!(!rt.state.settings.avatar_png_b64.is_empty(), "avatar stored from the picked file");
+            assert!(rt.find("profile-remove-picture").is_some(), "picture row now offers Remove");
+        }
+
+        // Settings → Library & accounts → cookies From a file… sets it.
+        tap(&mut rt, "settings-library");
+        tap(&mut rt, "ytdlp-cookies-file");
+        let (_, options) = rt.file_dialog().expect("cookies press asked for a dialog");
+        assert!(options.title.contains("cookies"), "cookies dialog: {}", options.title);
+        let cookies = dir.join("cookies.txt");
+        std::fs::write(&cookies, "# Netscape\n").unwrap();
+        rt.resolve_file_dialog(Some(cookies.clone())).unwrap();
+        frames(&mut rt, 4);
+        assert_eq!(rt.state.settings.ytdlp_cookies_file, cookies.to_string_lossy().into_owned());
+
+        // Settings → Player → Picture → More → Add .glsl files.
+        // (Rebuild taller: the page scroll offset carried from the
+        // Party page can leave the fold below the 720pt viewport.)
+        let state = std::mem::replace(&mut rt.state, State::default());
+        let env2 = Env { system_dark: true, scale: 1.0 };
+        let mut rt2 = Runtime::new(state, view::view, (1600.0, 1100.0), env2);
+        rt2.poll = Some(poll);
+        rt2.on_key = Some(on_key);
+        rt2.frame(0.0);
+        let mut rt = rt2;
+        tap(&mut rt, "settings-player");
+        assert!(rt.find("settings-fold-picture-more").is_some(), "picture More fold header mounted");
+        tap(&mut rt, "settings-fold-picture-more");
+        frames(&mut rt, 60);
+        assert!(rt.find("add-shaders").is_some(), "shader add button mounted after unfolding");
+        tap(&mut rt, "add-shaders");
+        let (_, options) = rt.file_dialog().expect("shader press asked for a dialog");
+        assert_eq!(options.title, "Pick mpv GLSL shaders");
+        assert!(rt.file_dialog_multiple(), "shader dialog is multi-select");
+        let glsl = dir.join("mine.glsl");
+        std::fs::write(&glsl, "// shader\n").unwrap();
+        rt.resolve_file_dialog_files(Some(vec![glsl.clone()])).unwrap();
+        frames(&mut rt, 4);
+        assert!(
+            rt.state.settings.custom_shaders.iter().any(|p| p == &glsl.to_string_lossy().into_owned()),
+            "custom shader recorded: {:?}",
+            rt.state.settings.custom_shaders
+        );
+    }
+
     #[test]
     fn quick_chat_enter_opens_and_ctrl_r_reloads() {
         let mut rt = online_runtime(&RecordingLink::default());

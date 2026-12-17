@@ -999,9 +999,13 @@ fn files_dialog_add_folder(_s: &mut State, tx: &mut Tx) {
         title: "Add folder".to_owned(),
         ..Default::default()
     };
-    tx.open_folder(options, |s: &mut State, result, _tx| {
-        if let Ok(Some(path)) = result {
-            s.add_files_folder(&path.to_string_lossy());
+    tx.open_folder(options, |s: &mut State, result, tx| {
+        match result {
+            Ok(Some(path)) => s.add_files_folder(&path.to_string_lossy()),
+            Ok(None) => {}
+            Err(e) => {
+                s.show_toast_at(tx.clock(), format!("Couldn't open the file picker: {e}"));
+            }
         }
     });
 }
@@ -1011,9 +1015,13 @@ fn files_browse_press(_s: &mut State, tx: &mut Tx) {
         title: "Pick a video".to_owned(),
         ..Default::default()
     };
-    tx.open_file(options, |s: &mut State, result, _tx| {
-        if let Ok(Some(path)) = result {
-            s.play_file_path(&path.to_string_lossy());
+    tx.open_file(options, |s: &mut State, result, tx| {
+        match result {
+            Ok(Some(path)) => s.play_file_path(&path.to_string_lossy()),
+            Ok(None) => {}
+            Err(e) => {
+                s.show_toast_at(tx.clock(), format!("Couldn't open the file picker: {e}"));
+            }
         }
     });
 }

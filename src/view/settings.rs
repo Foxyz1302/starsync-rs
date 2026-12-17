@@ -616,10 +616,16 @@ fn custom_shader_files(s: &State, t: &tok::Theme, _dark: bool) -> El {
             }
             .filter("GLSL shaders", &["glsl", "hook"]);
             tx.open_files(options, |s: &mut State, result, tx| {
-                if let Ok(Some(paths)) = result {
-                    let picked: Vec<String> =
-                        paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-                    s.add_custom_shader_files(picked, tx.clock());
+                match result {
+                    Ok(Some(paths)) => {
+                        let picked: Vec<String> =
+                            paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                        s.add_custom_shader_files(picked, tx.clock());
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        s.show_toast_at(tx.clock(), format!("Couldn't open the file picker: {e}"));
+                    }
                 }
             });
         })

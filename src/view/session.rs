@@ -2330,9 +2330,13 @@ fn swap_bar(s: &State, t: &tok::Theme, vw: f32) -> El {
                         title: "Open file".to_owned(),
                         ..Default::default()
                     };
-                    tx.open_file(options, |s: &mut State, result, _tx| {
-                        if let Ok(Some(path)) = result {
-                            s.swap_file_path(&path);
+                    tx.open_file(options, |s: &mut State, result, tx| {
+                        match result {
+                            Ok(Some(path)) => s.swap_file_path(&path),
+                            Ok(None) => {}
+                            Err(e) => {
+                                s.show_toast_at(tx.clock(), format!("Couldn't open the file picker: {e}"));
+                            }
                         }
                     });
                 })
