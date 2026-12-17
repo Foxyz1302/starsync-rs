@@ -131,6 +131,7 @@ pub(crate) mod handoff;
 pub(crate) mod health;
 pub(crate) mod player;
 pub(crate) mod preload;
+mod warm_guest;
 pub(crate) mod queue;
 pub(crate) mod library;
 pub(crate) mod menu;
@@ -601,6 +602,7 @@ pub(crate) struct State {
     /// stopped on leave/cancel/new session).
     pub(crate) relay_source: Option<RelaySourceHandle>,
     guest_feed: Option<crate::jellyfin::guest::Pending>,
+    warm_guest: Option<warm_guest::WarmGuest>,
     guest_incomplete: bool,
     /// Source-channel note for the status line (`passing it on…`,
     /// cannot-pass-on, stopped warnings), in plain words.
@@ -1313,6 +1315,7 @@ impl Default for State {
             swap_url_text: TextEdit::new(""),
             relay_source: None,
             guest_feed: None,
+            warm_guest: None,
             guest_incomplete: false,
             source_note: None,
             put_up_pending: None,
@@ -1743,6 +1746,14 @@ fn link_swap_name(url: &str) -> String {
     }
 }
 
+fn guest_serving_note(incomplete: bool) -> String {
+    if incomplete {
+        "passing it on without some external subtitles".to_owned()
+    } else {
+        "passing it on through the server".to_owned()
+    }
+}
+
 /// The serve spec for a claimed origin (the app side of a
 /// coordinator Start): a file reads locally; a link's tracks read
 /// over HTTP ranges (their headers never leave this machine).
@@ -1782,6 +1793,7 @@ fn serve_spec(
         MediaOrigin::Jellyfin { .. } => Vec::new(),
     };
     ServeSpec {
+        queue_id: None,
         host: host.to_owned(),
         port,
         token: token.to_owned(),
@@ -5501,6 +5513,7 @@ impl State {
     /// Stop the relay source (leave/cancel/session end) and forget
     /// its note.
     pub(crate) fn stop_source(&mut self) {
+        self.warm_guest = None;
         self.guest_feed = None;
         self.guest_incomplete = false;
         if let Some(handle) = &mut self.relay_source {
@@ -5543,6 +5556,14 @@ impl State {
                     }
                     let spec = serve_spec(&origin, &name, duration, &host, port, &token);
                     if let starsync_core::MediaOrigin::Jellyfin { ref_, link } = origin {
+                        if let Some(warm) = self.warm_guest.take()
+                            && let Some((handle, incomplete)) = warm.promote(side, &ref_, self.settings.guest_subtitles)
+                        {
+                            self.relay_source = Some(handle);
+                            self.guest_incomplete = incomplete;
+                            self.source_note = Some(guest_serving_note(incomplete));
+                            continue;
+                        }
                         if let Some(handle) = &mut self.relay_source { handle.stop(); }
                         self.source_note = Some("preparing Jellyfin for guests".into());
                         self.guest_feed = Some(crate::jellyfin::guest::Pending::new(spec, ref_, link));
@@ -5582,9 +5603,7 @@ impl State {
         };
         for event in handle.poll_events() {
             self.source_note = Some(match event {
-                SourceEvent::Serving if self.guest_incomplete =>
-                    "passing it on without some external subtitles".to_owned(),
-                SourceEvent::Serving => "passing it on through the server".to_owned(),
+                SourceEvent::Serving => guest_serving_note(self.guest_incomplete),
                 SourceEvent::Failed(e) => format!("cannot pass this on: {e}"),
                 SourceEvent::Stopped { detail, .. } => detail,
             });

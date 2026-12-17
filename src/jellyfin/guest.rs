@@ -77,6 +77,7 @@ impl ByteSource for GuestBytes {
 }
 
 pub(crate) struct Pending {
+    warm_input: Option<Input>,
     spec: Option<ServeSpec>,
     item: JellyfinRef,
     link: Option<String>,
@@ -93,12 +94,19 @@ impl Drop for Pending {
 impl Pending {
     pub fn new(spec: ServeSpec, item: JellyfinRef, link: Option<String>) -> Self {
         Self {
+            warm_input: None,
             spec: Some(spec),
             item,
             link,
             cancel: Arc::default(),
             result: None,
         }
+    }
+
+    pub fn warm(spec: ServeSpec, item: JellyfinRef, input: Input) -> Self {
+        let mut pending = Self::new(spec, item, None);
+        pending.warm_input = Some(input);
+        pending
     }
 
     pub fn poll(
@@ -108,7 +116,9 @@ impl Pending {
         include_subtitles: bool,
     ) -> Result<Option<(ServeSpec, bool)>, ()> {
         if self.result.is_none() {
-            let mut input = match playback.map(|p| p.guest_input(&self.item)) {
+            let resolution = self.warm_input.take().map(Resolution::Ready)
+                .or_else(|| playback.map(|p| p.guest_input(&self.item)));
+            let mut input = match resolution {
                 Some(Resolution::Waiting) => return Ok(None),
                 Some(Resolution::Ready(input)) => input,
                 _ => Input {

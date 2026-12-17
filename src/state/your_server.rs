@@ -1812,6 +1812,17 @@ mod tests {
                     }
                 }
                 let head = String::from_utf8_lossy(&raw);
+                // A small Jellyfin fixture for the two-client queue test.
+                let path = head.split_whitespace().nth(1).unwrap_or("").split('?').next().unwrap();
+                let payload: &[u8] = if path.ends_with("/PlaybackInfo") {
+                    br#"{"MediaSources":[{"Id":"preferred","MediaStreams":[{"Index":2,"Type":"Subtitle","IsExternal":true,"Codec":"srt","Language":"eng","IsForced":true}]}]}"#
+                } else if path.ends_with("/Stream.srt") {
+                    b"1\n00:00:00,100 --> 00:00:08,000\nWarm guest\n\n"
+                } else if path.ends_with("/stream") || path.ends_with(".mkv") {
+                    &payload
+                } else {
+                    b"{}"
+                };
                 let range = head.lines().find_map(|line| {
                     let (name, value) = line.split_once(':')?;
                     if !name.trim().eq_ignore_ascii_case("range") {
@@ -2077,4 +2088,148 @@ mod tests {
         rt.state.shutdown_own_server();
     }
 
+    #[test]
+    #[ignore = "requires ffmpeg, libmpv and native video export"]
+    fn local_warm_guest_room() {
+        use crate::jellyfin::{AccountsStore, JellyfinAccount, JellyfinService};
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("movie.mkv");
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x180:rate=25",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440",
+                    "-t",
+                    "14",
+                    "-c:v",
+                    "mpeg4",
+                    "-c:a",
+                    "aac"
+                ])
+                .arg(&clip)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (origin_port, stop, join) = spawn_origin(std::fs::read(clip).unwrap());
+        let base = format!("http://127.0.0.1:{origin_port}");
+        let (_dir, mut state, wake) = own_state("Viewer");
+        state.no_player = false;
+        state.jellyfin_service = Some(JellyfinService::new(wake));
+        let mut guest = own_runtime(state);
+        wait_home_online(&mut guest);
+        let port = guest.state.your_server.port.unwrap();
+        let (_dir2, state, wake) = own_state("Source");
+        let mut host = own_runtime(state);
+        wait_home_online(&mut host);
+        let mut store = AccountsStore::ephemeral();
+        store.upsert(JellyfinAccount {
+            server_id: "abc123".into(),
+            server_name: "Fake".into(),
+            server_version: "10.11.11".into(),
+            urls: vec![base.clone()],
+            user_id: "u".into(),
+            user_name: "Test".into(),
+            user_image_tag: None,
+            token: "test".into(),
+            expired: false,
+        });
+        host.update(|s, _| {
+            s.no_player = false;
+            s.settings.guest_subtitles = true;
+            s.jellyfin_accounts = Some(Arc::new(std::sync::Mutex::new(store)));
+            s.jellyfin_service = Some(JellyfinService::new(wake.clone()));
+            s.join_address = rune::TextEdit::new("127.0.0.1");
+            s.join_port = rune::TextEdit::new(port.to_string());
+            s.join_password = rune::TextEdit::new("");
+            s.join_open = true;
+            s.connect_from_join();
+        });
+        pump_until(&mut host, 7000, "join", |s| {
+            s.place == Place::Friend
+                && !s.join_open
+                && s.sync.as_ref().is_some_and(|side| !side.coord.is_alone())
+        });
+        host.update(|s, _| {
+            let msgs = s
+                .sync
+                .as_mut()
+                .unwrap()
+                .coord
+                .swap_url(&format!("{base}/movie.mkv"));
+            s.send_msgs(msgs);
+        });
+        pump_until(&mut host, 6000, "initial clip", |s| {
+            s.session.as_ref().is_some_and(|p| p.position().is_some())
+        });
+        let item = starsync_core::JellyfinRef {
+            server_id: "abc123".into(),
+            item_id: "0123456789abcdef0123456789abcdef".into(),
+            title: "Episode".into(),
+            ..Default::default()
+        };
+        host.update(|s, _| s.add_jellyfin_to_queue(&item, 0.).unwrap());
+        let until = Instant::now() + StdDuration::from_secs(22);
+        let mut swapped = None;
+        loop {
+            host.frame(1. / 60.);
+            guest.frame(1. / 60.);
+            let h = &host.state;
+            let g = &guest.state;
+            let room = h.sync.as_ref().unwrap().coord.last_state().unwrap();
+            if swapped.is_none() && g.preload.test_ready() {
+                assert!(g.session.is_some());
+                assert!(room.queue[0].media.relay.as_ref().unwrap().live);
+                let id = room.queue[0].id.clone();
+                host.update(|s, _| s.play_queue_item(&id));
+                swapped = Some(id);
+            } else if let Some(id) = &swapped
+                && g.preload.promotions == 1
+                && g.session.as_ref().is_some_and(|s| s.position().is_some())
+                && h.relay_source.as_ref().is_some_and(|s| s.is_serving())
+            {
+                let relay = room.media.as_ref().unwrap().relay.as_ref().unwrap();
+                assert_eq!(&relay.queue_id, id);
+                assert!(room.queue.is_empty() && relay.live);
+                assert!(!h.guest_incomplete);
+                let active = g.session.as_ref().unwrap();
+                assert!(
+                    active
+                        .tracks()
+                        .iter()
+                        .any(|t| t.ty == mpv_session::TrackKind::Sub)
+                );
+                assert!(
+                    active
+                        .tracks()
+                        .iter()
+                        .any(|t| t.ty == mpv_session::TrackKind::Audio)
+                );
+                assert!(h.warm_guest.is_none());
+                break;
+            }
+            assert!(Instant::now() < until, "timed out, swapped = {swapped:?}");
+            std::thread::sleep(StdDuration::from_millis(15));
+        }
+        let player = guest.state.session.as_mut().unwrap();
+        player.seek(6.);
+        player.play();
+        while !player.has_frame() || player.position().unwrap_or_default() < 6.5 {
+            player.poll();
+            assert!(Instant::now() < until && player.take_error().is_none());
+            std::thread::sleep(StdDuration::from_millis(20));
+        }
+        guest.state.shutdown_own_server();
+        host.state.shutdown_own_server();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        join.join().unwrap();
+    }
 }

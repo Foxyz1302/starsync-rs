@@ -1,6 +1,7 @@
 //! One paused Up next player. Only the coordinator's ordinary open
 //! can promote it. Preparation never starts a progress reporter.
 use super::{State, lock};
+use crate::jellyfin::guest::Input;
 use crate::jellyfin::{AccountSnap, client::JellyfinClient};
 use crate::media::ytdlp::{Page, PageConfig};
 use mpv_session::{Session, SessionOptions};
@@ -23,6 +24,7 @@ struct Resolved {
     url: String,
     headers: Vec<(String, String)>,
     page: Option<Page>,
+    guest: Option<Input>,
 }
 
 impl Source {
@@ -37,19 +39,21 @@ impl Source {
                     url: page.0.load.clone(),
                     headers: page.0.headers.clone(),
                     page: Some(page),
+                    guest: None,
                 })
             }
             Self::Load(url) => Some(Resolved {
                 url,
                 headers: vec![],
                 page: None,
+                guest: None,
             }),
             Self::Own(account, item) => {
                 let client = JellyfinClient::with_auth(
                     &account.base_url,
-                    account.client_info,
-                    Some(account.token),
-                    Some(account.user_id),
+                    account.client_info.clone(),
+                    Some(account.token.clone()),
+                    Some(account.user_id.clone()),
                     Duration::from_secs(10),
                 );
                 let id = item.media_source_id.as_deref();
@@ -58,7 +62,14 @@ impl Source {
                     .and_then(|id| info.media_sources.iter().find(|s| s.id == id))
                     .or_else(|| info.primary_source())?;
                 let url = client.stream_url(&item.item_id, Some(&source.id)).ok()?;
+                let (tracks, _) = crate::jellyfin::subtitles::external_tracks(
+                    &account,
+                    &item.item_id,
+                    source,
+                    None,
+                );
                 Some(Resolved {
+                    guest: Some(Input::new(&url, source, &tracks)),
                     url,
                     headers: vec![],
                     page: None,
@@ -148,6 +159,7 @@ impl Drop for Cancellation {
 struct Prepared {
     player: Session,
     page: Option<Page>,
+    guest: Option<Input>,
 }
 
 #[derive(Default)]
@@ -216,7 +228,12 @@ impl QueuePreload {
             .name("queue-preload".into())
             .spawn(move || {
                 let session = (|| {
-                    let Resolved { url, headers, page } = source.resolve(&lifetime)?;
+                    let Resolved {
+                        url,
+                        headers,
+                        page,
+                        guest,
+                    } = source.resolve(&lifetime)?;
                     if lifetime.load(Ordering::Acquire) {
                         return None;
                     }
@@ -232,12 +249,31 @@ impl QueuePreload {
                         },
                     )
                     .ok()?;
-                    Some(Prepared { player, page })
+                    Some(Prepared {
+                        player,
+                        page,
+                        guest,
+                    })
                 })();
                 if tx.send(session).is_ok() {
                     wake();
                 }
             });
+    }
+
+    pub(super) fn guest_input(
+        &self,
+        id: &str,
+        item: &JellyfinRef,
+    ) -> Option<(&AccountSnap, &Input)> {
+        let want = self.requested.as_ref()?;
+        let Source::Own(account, reference) = &want.source else {
+            return None;
+        };
+        if want.id != id || reference != item {
+            return None;
+        }
+        Some((account, self.prepared.as_ref()?.guest.as_ref()?))
     }
 
     // Transfer the reader and subtitles only on the original page open.
@@ -265,7 +301,9 @@ impl QueuePreload {
         headers: &[(String, String)],
         live: bool,
     ) -> Option<Session> {
-        let Prepared { mut player, page } = self.prepared.take()?;
+        let Prepared {
+            mut player, page, ..
+        } = self.prepared.take()?;
         self.requested = None;
         let (url, fields) = player.opened_load()?;
         if page.is_some()
@@ -686,5 +724,14 @@ mod tests {
             assert!(player.take_error().is_none() && Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+}
+
+#[cfg(test)]
+impl QueuePreload {
+    pub(super) fn test_ready(&self) -> bool {
+        self.prepared
+            .as_ref()
+            .is_some_and(|p| p.player.position().is_some() && p.player.is_paused())
     }
 }
