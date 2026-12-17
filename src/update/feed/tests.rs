@@ -115,9 +115,23 @@ fn mirror_cannot_introduce_an_unsigned_feed() {
         &mut files,
         mirror,
         &signer,
-        json!({"product":"starsync-rs","schema":1,"updates":{"stable":[url],"dev":[]}}),
+        json!({
+            "schema": 1,
+            "serial": 1,
+            "configUrls": [],
+            "updates": {
+                "stable": [url],
+                "dev": ["https://mirror.example/dev.json"]
+            }
+        }),
     );
     publish(&mut files, url, &signer, manifest("2.0.0", "stable"));
+    publish(
+        &mut files,
+        &format!("{ROOT}/manifest.json"),
+        &signer,
+        manifest("3.0.0", "stable"),
+    );
     let check = |f: &HashMap<String, Vec<u8>>| {
         check_with(
             |url, _| f.get(url).cloned().ok_or(MISSING),
@@ -128,11 +142,11 @@ fn mirror_cannot_introduce_an_unsigned_feed() {
             mirror,
         )
     };
-    assert!(check(&files).unwrap().is_some());
+    assert_eq!(check(&files).unwrap().unwrap().version.to_string(), "2.0.0");
     files.remove(&format!("{url}.sig"));
     assert_eq!(check(&files).unwrap_err(), REFUSED);
     files.get_mut(mirror).unwrap().push(b' ');
-    assert_eq!(check(&files).unwrap_err(), REFUSED);
+    assert_eq!(check(&files).unwrap().unwrap().version.to_string(), "3.0.0");
 }
 #[test]
 fn reject_wrong_platform_channel_insecure_or_unbounded_asset() {

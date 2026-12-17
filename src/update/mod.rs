@@ -2,8 +2,10 @@
 //! receiver. Dropping a check cannot deliver a stale offer to another feed.
 mod feed;
 mod install;
+mod remote;
 
 pub(crate) use feed::https as valid_address;
+pub(crate) use remote::{RemoteConfig, RemoteConfigSource};
 
 use crate::state::State;
 use std::{
