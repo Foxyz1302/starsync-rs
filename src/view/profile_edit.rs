@@ -408,6 +408,7 @@ fn color_picker(s: &State, t: &tok::Theme, _dark: bool) -> El {
         .h(32.0)
         .px(0.0)
         .py(0.0)
+        .align_y(rune::Align::Center)
         .fill(Color::TRANSPARENT)
         .grow(1.0)
         .min_w(0.0)
@@ -427,13 +428,19 @@ fn color_picker(s: &State, t: &tok::Theme, _dark: bool) -> El {
                 false
             }
         });
-    let hex_box = row().w(104.0).h(34.0)
+    let hex_box = row().key("color-hex-box")
+        .w(104.0).h(34.0)
         .radius(4.0)
         .border(1.0, t.text_secondary.alpha(0.45))
         .px(8.0)
         .child(
             row().w_full().h_full().items_center().gap(1.0)
-                .child(text("#".to_owned()).font(TextStyle::new(13.0, 400.0)).color(t.text_secondary))
+                .child(
+                    text("#".to_owned())
+                        .key("color-hex-prefix")
+                        .font(TextStyle::new(13.0, 400.0))
+                        .color(t.text_secondary),
+                )
                 .child(hex_input),
         );
     let hint = text("Drag to pick, or type a code".to_owned())

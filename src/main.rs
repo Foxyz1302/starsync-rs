@@ -8705,6 +8705,59 @@ mod tests {
     }
 
     #[test]
+    fn profile_color_hex_input_centres_on_prefix_and_box() {
+        let mut state = State::default();
+        state.settings.name = "Bob".to_owned();
+        state.settings.profile_color = "#af7cb7".to_owned();
+        let mut rt = profile_test_runtime(state);
+        tap(&mut rt, "strip-profile");
+        frames(&mut rt, 2);
+        tap(&mut rt, "color-custom");
+        frames(&mut rt, 2);
+        rt.update(|s, _tx| s.party_hex = rune::TextEdit::new("af7cb7"));
+        frames(&mut rt, 2);
+        let snap = rt.frame_snapshot(1.0 / 60.0).snapshot;
+        let mut runs: std::collections::HashMap<String, ([f32; 2], String, bool)> = std::collections::HashMap::new();
+        for cmd in &snap.commands {
+            if let rune::PaintCommand::Text(run) = cmd {
+                if let Some(key) = run.key.as_deref() {
+                    if key == "color-hex" || key == "color-hex-prefix" {
+                        runs.insert(
+                            key.to_owned(),
+                            (run.baseline_origin, run.display.to_string(), run.placeholder),
+                        );
+                    }
+                }
+            }
+        }
+        let els = rt.elements();
+        let by_key = |key: &str| {
+            els.iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} mounted"))
+        };
+        let box_el = by_key("color-hex-box");
+        let box_cy = box_el.rect[1] + box_el.rect[3] / 2.0;
+        let prefix_el = by_key("color-hex-prefix");
+        let field_el = by_key("color-hex");
+        let prefix_cy = prefix_el.rect[1] + prefix_el.rect[3] / 2.0;
+        let field_cy = field_el.rect[1] + field_el.rect[3] / 2.0;
+        assert!((prefix_cy - box_cy).abs() <= 0.75, "prefix centred in box: {prefix_cy} vs {box_cy}");
+        assert!((field_cy - box_cy).abs() <= 0.75, "field centred in box: {field_cy} vs {box_cy}");
+        let (prefix_base, prefix_display, _) = runs.remove("color-hex-prefix").expect("prefix text run");
+        assert_eq!(prefix_display, "#");
+        let (field_base, field_display, placeholder) = runs.remove("color-hex").expect("hex text run");
+        assert!(!placeholder, "typed hex is content, not placeholder");
+        assert_eq!(field_display, "af7cb7");
+        assert!(
+            (prefix_base[1] - field_base[1]).abs() <= 0.5,
+            "hex text baseline {} vs # baseline {}",
+            field_base[1],
+            prefix_base[1]
+        );
+    }
+
+    #[test]
     fn profile_card_colour_picker_swatches_hex_and_drag() {
         let rec = RecordingLink::default();
         let mut rt = online_runtime(&rec);
@@ -11999,6 +12052,207 @@ mod tests {
         );
         rt.frame(0.05);
         assert!(rt.state.toasts.current().is_none(), "same error does not re-toast");
+    }
+
+    #[test]
+    fn start_card_title_is_bounded_and_truncated() {
+        use starsync_core::{Media, ServerMsg};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let long_title = "The Very Long Series Title That Keeps Going Well Past The Card Edge ".repeat(4);
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().expect("state");
+        st.event_id += 10;
+        st.media_id += 1;
+        st.position = 0.0;
+        st.transport = "held".to_owned();
+        st.media = Some(Media {
+            name: "Ep 06.mkv".to_owned(),
+            url: Some("https://example.org/ep06.mkv".to_owned()),
+            duration: 100.0,
+            ref_: Some(serde_json::json!({
+                "kind": "episode",
+                "title": long_title,
+                "season": 1,
+                "ep": 1,
+            })),
+            ..Media::default()
+        });
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(st)));
+        frames(&mut rt, 5);
+        assert!(rt.state.start_card_showing(), "start card visible before playback");
+        let ([bx, by, bw, bh], _) = rt.presented("start-banner").expect("start banner");
+        let els = rt.elements();
+        let title = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("start-card-title"))
+            .expect("start card title");
+        let title_right = title.rect[0] + title.rect[2];
+        let card_right = bx + bw;
+        assert!(
+            title.rect[0] >= bx - 0.5 && title_right <= card_right + 0.5,
+            "title inside card: title {:?} card {:?}",
+            title.rect,
+            [bx, by, bw, bh]
+        );
+        let style = title.text_style.as_ref().expect("title style");
+        assert!(title.wrap, "title wraps");
+        assert!(title.truncate, "max_lines marks truncate");
+        assert!(title.text_cut, "long title ellipsized");
+        let max_h = style.line_height * 2.0 + 0.75;
+        assert!(
+            title.rect[3] <= max_h,
+            "title clamped to 2 lines: rect {:?} max {max_h}",
+            title.rect
+        );
+        let ep = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("start-card-episode"))
+            .expect("start card episode");
+        assert!(
+            ep.rect[0] >= bx - 0.5 && ep.rect[0] + ep.rect[2] <= card_right + 0.5,
+            "episode inside card: {:?}",
+            ep.rect
+        );
+        assert!(ep.truncate, "episode is single-line truncated");
+        assert!(rt.find("start-card-backdrop-hgrad").is_some(), "left title gradient layer");
+        assert!(rt.find("start-card-backdrop-vgrad").is_some(), "vertical scrim layer");
+    }
+
+    #[test]
+    fn mini_player_backdrop_before_first_frame_and_art_choice() {
+        use starsync_core::ServerMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        tap(&mut rt, "tab-library");
+        frames(&mut rt, 30);
+        assert!(rt.find("mini-player").is_some(), "mini mounted");
+        assert!(rt.find("mini-video").is_none(), "no decoded frame yet");
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        let poster = cache.load_scaled(solid_png(8, 12, [220, 20, 20, 255]), 320.0, 1.0);
+        poster.wait().expect("poster decodes");
+        rt.update(|s, _tx| {
+            s.art_images.insert("posterhash".to_owned(), poster);
+        });
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().expect("state");
+        st.event_id += 20;
+        st.media.as_mut().expect("media").art = Some(serde_json::json!({"poster": "posterhash"}));
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(st)));
+        frames(&mut rt, 20);
+        assert!(rt.find("mini-backdrop").is_some(), "start-card backdrop behind mini");
+        let els = rt.elements();
+        let poster_layer = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("mini-backdrop-img"))
+            .expect("poster backdrop layer");
+        assert!(
+            (poster_layer.opacity - 0.5).abs() <= 0.02,
+            "poster backdrop dimmed 0.5: {}",
+            poster_layer.opacity
+        );
+        let ([mx, my, mw, mh], _) = rt.presented("mini-player").expect("mini");
+        let mini_contains = |r: [f32; 4]| {
+            r[0] >= mx - 1.0
+                && r[1] >= my - 1.0
+                && r[0] + r[2] <= mx + mw + 1.0
+                && r[1] + r[3] <= my + mh + 1.0
+        };
+        let snap = rt.frame_snapshot(1.0 / 60.0).snapshot;
+        let poster_pixels = snap.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                rune::PaintCommand::Image { rect, size_px, rgba8, .. }
+                    if mini_contains(*rect)
+                        && size_px[0] > 0
+                        && size_px[1] > 0
+                        && rgba8.starts_with(&[220, 20, 20, 255])
+            )
+        });
+        assert!(poster_pixels, "poster pixels present inside the mini box");
+
+        let banner = cache.load_scaled(solid_png(16, 9, [20, 220, 20, 255]), 320.0, 1.0);
+        banner.wait().expect("banner decodes");
+        rt.update(|s, _tx| {
+            s.art_images.insert("bannerhash".to_owned(), banner);
+        });
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().expect("state");
+        st.event_id += 1;
+        st.media.as_mut().expect("media").art = Some(serde_json::json!({
+            "poster": "posterhash",
+            "banner": "bannerhash",
+        }));
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(st)));
+        frames(&mut rt, 20);
+        let els = rt.elements();
+        let banner_layer = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("mini-backdrop-img"))
+            .expect("banner backdrop layer");
+        assert!(
+            (banner_layer.opacity - 1.0).abs() <= 0.02,
+            "banner backdrop at full opacity: {}",
+            banner_layer.opacity
+        );
+        let snap = rt.frame_snapshot(1.0 / 60.0).snapshot;
+        let banner_pixels = snap.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                rune::PaintCommand::Image { rect, rgba8, .. }
+                    if mini_contains(*rect)
+                        && rgba8.starts_with(&[20, 220, 20, 255])
+            )
+        });
+        assert!(banner_pixels, "banner pixels replace poster inside the mini box");
+    }
+
+    #[test]
+    fn mini_player_thin_bar_hides_on_hover_paint_only() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.check_live_only(false);
+        tap(&mut rt, "tab-library");
+        frames(&mut rt, 30);
+        rt.poll = None;
+        frames(&mut rt, 4);
+        let opacity = |rt: &Runtime<State>, key: &str| -> f32 {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} mounted"))
+                .opacity
+        };
+        let ([mx, my, mw, mh], _) = rt.presented("mini-player").expect("mini");
+        let seek_rect = rt.presented("mini-seek").expect("seek").0;
+        let track_rect = rt.presented("mini-seek-track").expect("track").0;
+        let thin_rect = rt.presented("mini-thin-bar").expect("thin bar").0;
+        assert!((seek_rect[3] - 16.0).abs() <= 0.5, "seek drag box kept 16pt: {seek_rect:?}");
+        assert!((track_rect[3] - 4.0).abs() <= 0.5, "hover seek bar 4px: {track_rect:?}");
+        assert!(
+            (track_rect[1] + track_rect[3] - (my + mh)).abs() <= 1.0,
+            "hover seek bar sits on the bottom edge: {track_rect:?} mini {my}+{mh}"
+        );
+        assert!(
+            track_rect[0] <= mx + 0.5 && track_rect[0] + track_rect[2] >= mx + mw - 0.5,
+            "hover seek bar full width: {track_rect:?} mini {mx}+{mw}"
+        );
+        assert!((thin_rect[3] - 3.0).abs() <= 0.5, "thin bar 3px: {thin_rect:?}");
+        rt.pointer_move(4.0, 300.0);
+        frames(&mut rt, 20);
+        assert!((opacity(&rt, "mini-thin-bar") - 1.0).abs() <= 0.02, "thin line at rest");
+        let seek_rest = opacity(&rt, "mini-seek");
+        assert!(seek_rest <= 0.02, "hover seek bar hidden at rest: {seek_rest}");
+        rt.pointer_move(mx + mw * 0.5, my + mh * 0.5);
+        frames(&mut rt, 30);
+        let thin_hover = opacity(&rt, "mini-thin-bar");
+        let seek_hover = opacity(&rt, "mini-seek");
+        assert!(thin_hover <= 0.02, "thin line hidden on hover: {thin_hover}");
+        assert!((seek_hover - 1.0).abs() <= 0.02, "hover seek bar shown: {seek_hover}");
+        let commits = rt.stats.commits;
+        rt.pointer_move(mx + mw * 0.42, my + mh * 0.6);
+        frames(&mut rt, 6);
+        assert_eq!(rt.stats.commits, commits, "hover bar state stays paint-only");
+        rt.pointer_move(4.0, 300.0);
+        frames(&mut rt, 30);
+        assert!(opacity(&rt, "mini-thin-bar") > 0.98, "thin line returns at rest");
+        assert!(opacity(&rt, "mini-seek") < 0.02, "hover seek bar hides again");
     }
 
     #[test]
