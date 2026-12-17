@@ -89,6 +89,20 @@ scroll/overflow sweep of every tab body and panel.
   `ScrollBehavior`/physics in source, cited by file/line.
 - Jellyfin connection itself verified working by owner.
 
+## Addendum #3 (owner windowed run, post-packaging)
+
+- **NowPlaying cover thumbnail not working**: Minimal chip shows
+  a generic film-icon placeholder; Flutter shows the actual
+  media art/frame (side-by-side screenshot). Implement Dart's
+  art priority chain (Jellyfin poster / `/i/` media art / local
+  thumb cache / yt-dlp thumbnail / frame grab) into the chip +
+  idle card via the shared image pipeline. Folded into the 9b
+  fix slice.
+- **Cursor behavior differs**: cursor over video/window doesn't
+  match Flutter (hide-on-auto-hide coupling, per-region shapes).
+  Audit Dart cursor handling in source vs pin cursor APIs;
+  implement differences in the fix slice.
+
 ## Addendum (owner windowed run #3, same evening)
 
 After the handshake fix the owner joined the real server (3 members)
