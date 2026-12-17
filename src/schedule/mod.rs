@@ -6,6 +6,7 @@ mod animeflow;
 mod data;
 mod drag;
 mod jellyfin_match;
+mod prefs;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -14,7 +15,7 @@ pub mod view;
 use crate::state::{PlayerMode, SettingsSection, ShellTab, State};
 use anilist::{ANILIST, Airing};
 use animeflow::{AccountInfo, FlowCache, FlowClient, FlowError, jellyfin_account_for};
-use chrono::{DateTime, Days, Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate, TimeZone, Utc};
 use data::{
     Entry, EpisodeWatch, LoadRequest, Me, Request, Result, ScheduleCaches, SearchHit, Snapshot,
     StatusKind,
@@ -47,6 +48,14 @@ pub(super) fn board_content_width() -> f32 {
 
 pub(super) fn board_max_offset(viewport_w: f32) -> f32 {
     (board_content_width() - viewport_w).max(0.0)
+}
+
+pub(super) fn day_column_key(day: NaiveDate) -> String {
+    format!("day-{}-{}-{}", day.year(), day.month(), day.day())
+}
+
+pub(super) fn day_head_key(day: NaiveDate) -> String {
+    format!("day-head-{}-{}-{}", day.year(), day.month(), day.day())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -119,6 +128,9 @@ pub struct Board {
     pub(super) kept_failed: bool,
     pub compact: bool,
     pub niche: bool,
+    pub wrap: bool,
+    prefs_loaded: bool,
+    prefs_path: Option<PathBuf>,
     pub filter: Filter,
     filter_picked: bool,
     requested: HashSet<String>,
@@ -168,6 +180,9 @@ impl Default for Board {
             kept_failed: false,
             compact: false,
             niche: false,
+            wrap: false,
+            prefs_loaded: false,
+            prefs_path: None,
             filter: Filter::All,
             filter_picked: false,
             requested: HashSet::new(),
@@ -290,6 +305,48 @@ pub(super) fn visible_columns(cell: [f32; 4], count: usize) -> Range<usize> {
     start.min(end)..end.max(start.min(end))
 }
 
+fn wrap_visible_columns(cell: [f32; 4], compact: bool, counts: &[usize]) -> Range<usize> {
+    let count = counts.len();
+    if count == 0 || cell[2] <= 0.0 || cell[3] <= 0.0 {
+        return 0..0;
+    }
+    let avail = (cell[2] - BOARD_PAD_X * 2.0).max(COLUMN_WIDTH);
+    let per_row = (((avail + COLUMN_GAP) / (COLUMN_WIDTH + COLUMN_GAP)).floor() as usize).max(1);
+    let card_h = if compact { 60.0 } else { 180.0 };
+    let gap = if compact { 6.0 } else { 10.0 };
+    let view_top = cell[1];
+    let view_bottom = cell[1] + cell[3];
+    let margin = 120.0;
+    let mut y = 4.0;
+    let mut start = count;
+    let mut end = 0;
+    for row in 0..count.div_ceil(per_row) {
+        let mut height = 0.0f32;
+        for j in 0..per_row {
+            let idx = row * per_row + j;
+            if idx >= count {
+                break;
+            }
+            let n = counts[idx] as f32;
+            let col_h = 38.0
+                + if n == 0.0 {
+                    48.0
+                } else {
+                    n * card_h + (n - 1.0) * gap + 10.0
+                };
+            height = height.max(col_h);
+        }
+        let top = y;
+        let bottom = y + height;
+        if bottom >= view_top - margin && top <= view_bottom + margin {
+            start = start.min(row * per_row);
+            end = end.max(((row + 1) * per_row).min(count));
+        }
+        y = bottom + COLUMN_GAP;
+    }
+    if start == count { 0..0 } else { start..end }
+}
+
 fn today_index(start: NaiveDate) -> i64 {
     (Local::now().date_naive() - start).num_days().clamp(0, 27)
 }
@@ -362,6 +419,46 @@ impl SchedEnv {
 }
 
 impl State {
+    fn schedule_prefs_load(&mut self) -> bool {
+        let b = &mut self.schedule;
+        if b.prefs_loaded {
+            return false;
+        }
+        b.prefs_loaded = true;
+        if b.demo {
+            return false;
+        }
+        let path = b.prefs_path.clone().unwrap_or_else(prefs::default_path);
+        let loaded = prefs::load(&path);
+        b.prefs_path = Some(path);
+        if b.wrap != loaded.wrap {
+            b.wrap = loaded.wrap;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn schedule_toggle_wrap(&mut self, tx: &mut rune::Tx) {
+        let _ = self.schedule_prefs_load();
+        let b = &mut self.schedule;
+        b.wrap = !b.wrap;
+        b.drag.cancel_momentum();
+        if let Some(path) = b.prefs_path.clone() {
+            prefs::save(&path, prefs::SchedulePrefs { wrap: b.wrap });
+        }
+        let today = Local::now().date_naive();
+        if b.wrap {
+            tx.scroll_to_instant("schedule-board", 0.0, 0.0);
+            tx.scroll_center_in_instant("schedule-board", day_head_key(today));
+        } else {
+            let x = today_index(b.start) as f32 * COLUMN_PITCH;
+            tx.scroll_to_instant("schedule-board", x, 0.0);
+        }
+        if b.snapshot.as_ref().is_some_and(|s| !s.entries.is_empty()) {
+            b.pending_jump = true;
+        }
+    }
+
     fn schedule_flow_address(&self) -> String {
         if let Ok(address) = std::env::var("STARSYNC_ANIMEFLOW_URL")
             && !address.trim().is_empty()
@@ -532,7 +629,7 @@ impl State {
             self.schedule.pending_jump = true;
         } else if let Some(old_from) = old_from {
             let shift = (from - old_from).num_days();
-            if shift != 0 {
+            if shift != 0 && !self.schedule.wrap {
                 let cell = self.scroll_cell("schedule-board");
                 let mut vals = *cell.lock().unwrap_or_else(|e| e.into_inner());
                 if vals[2] > 0.0 {
@@ -565,9 +662,14 @@ impl State {
             return false;
         }
         if vals[2] > 0.0 {
-            let x = today_index(b.start) as f32 * COLUMN_PITCH;
             b.drag.cancel_momentum();
-            tx.scroll_to_instant("schedule-board", x, 0.0);
+            if b.wrap {
+                let today = Local::now().date_naive();
+                tx.scroll_center_in_instant("schedule-board", day_head_key(today));
+            } else {
+                let x = today_index(b.start) as f32 * COLUMN_PITCH;
+                tx.scroll_to_instant("schedule-board", x, 0.0);
+            }
             tx.wake_after(Duration::from_millis(16));
             b.pending_jump = false;
         } else {
@@ -685,6 +787,9 @@ impl State {
         }
         if self.player_mode() == PlayerMode::Full {
             return changed;
+        }
+        if self.schedule_prefs_load() {
+            changed = true;
         }
         self.schedule.drag.set_now(now);
         if self.schedule_tick_momentum(now, tx) {
@@ -1057,7 +1162,21 @@ impl State {
                 let c = self.scroll_cell("schedule-board");
                 *c.lock().unwrap_or_else(|e| e.into_inner())
             };
-            let cols = visible_columns(cell, 28);
+            let cols = if self.schedule.wrap {
+                let mut counts = [0usize; BOARD_COLUMNS];
+                for e in &snapshot.entries {
+                    if !self.schedule.visible(e) {
+                        continue;
+                    }
+                    let diff = (e.airing.local_day() - self.schedule.start).num_days();
+                    if (0..BOARD_COLUMNS as i64).contains(&diff) {
+                        counts[diff as usize] += 1;
+                    }
+                }
+                wrap_visible_columns(cell, self.schedule.compact, &counts)
+            } else {
+                visible_columns(cell, BOARD_COLUMNS)
+            };
             let now_ms = crate::sync::now_ms();
             let width = if self.schedule.compact {
                 view::COMPACT_POSTER_W

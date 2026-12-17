@@ -2351,6 +2351,10 @@ fn main() {
             ("chat-activity", scene_chat_activity),
             ("library-browse", scene_library_browse),
             ("schedule-demo", schedule::demo),
+            ("schedule-demo-wrap", |s| {
+                schedule::demo(s);
+                s.schedule.wrap = true;
+            }),
         ],
         ..AppSpec::new("Starsync RS", (1280.0, 720.0), State::default, view::view)
     })
