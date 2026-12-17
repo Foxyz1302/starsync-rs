@@ -336,6 +336,7 @@ pub(crate) const FOLD_DURATION_SECS: f64 = 0.32;
 
 pub(crate) struct State {
     pub(crate) session: Option<Session>,
+    pub(crate) page_request: crate::sync::session_sink::PageRequest,
     pub(crate) paused: bool,
     pub(crate) volume: f64,
     pub(crate) muted: bool,
@@ -928,6 +929,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             session: None,
+            page_request: Default::default(),
             paused: false,
             volume: 100.0,
             muted: false,
@@ -1819,6 +1821,7 @@ impl State {
     /// Leave the session: `bye` goes out now, the socket drops, the
     /// home fields come back prefilled with where we were.
     pub(crate) fn leave_session(&mut self) {
+        self.page_request = Default::default();
         // Session-log upload: what waits goes now (best effort).
         self.flush_diag_now();
         self.stop_source();
