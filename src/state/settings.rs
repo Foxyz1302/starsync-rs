@@ -1536,32 +1536,17 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
 
 // -- avatar pipeline (widgets/avatar_pipeline.dart) -------------------
 
-/// Any image's bytes shrunk to fit 128x128 as base64 PNG; the Dart
-/// error strings, user-facing.
+/// Any image's bytes shrunk to fit 128x128 as base64 PNG, or an
+/// animated GIF/WebP re-encoded as a looping GIF shrunk to fit the
+/// wire cap (avatar-sized originals stay untouched); the Dart error
+/// strings, user-facing.
 pub fn encode_avatar_bytes(raw: &[u8]) -> Result<String, String> {
-    use image::ImageEncoder;
-    let decoded = image::load_from_memory(raw)
-        .map_err(|_| "could not read that image — pick a PNG, JPG or WebP photo".to_owned())?;
-    let resized = decoded.thumbnail(128, 128);
-    let mut png = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut png)
-        .write_image(
-            resized.as_bytes(),
-            resized.width(),
-            resized.height(),
-            resized.color().into(),
-        )
-        .map_err(|_| "could not read that image — pick a PNG, JPG or WebP photo".to_owned())?;
-    let b64 = base64_encode(&png);
-    if b64.len() > starsync_core::constants::MAX_AVATAR_BYTES as usize {
-        return Err("that photo is still too large after shrinking — pick a smaller one".to_owned());
-    }
-    Ok(b64)
+    crate::state::avatar_image::encode_avatar_bytes(raw)
 }
 
-/// An image file shrunk to 128px as base64 PNG ('' for an empty
-/// path). The read is bounded (32 MiB+1): a picked photo is never
-/// near it, and an endless file must not grow without bound.
+/// An image file shrunk to avatar size as base64 ('' for an empty
+/// path). The read is bounded (32 MiB+1): generous for large GIFs,
+/// while an endless file must not grow without bound.
 pub fn encode_avatar_file(path: &str) -> Result<String, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -1570,11 +1555,14 @@ pub fn encode_avatar_file(path: &str) -> Result<String, String> {
     let file = std::fs::File::open(trimmed)
         .map_err(|_| "avatar file not found — pick it again".to_owned())?;
     let mut raw = Vec::new();
-    file.take(32 * 1024 * 1024 + 1)
+    file.take(MAX_PICTURE_BYTES as u64 + 1)
         .read_to_end(&mut raw)
         .map_err(|_| "could not read that avatar file — pick it again".to_owned())?;
     if raw.is_empty() {
-        return Err("that avatar file is empty — pick a PNG, JPG or WebP photo".to_owned());
+        return Err("that avatar file is empty — pick a PNG, JPG, GIF or WebP photo".to_owned());
+    }
+    if raw.len() > MAX_PICTURE_BYTES {
+        return Err("that picture is too large — pick a smaller one".to_owned());
     }
     encode_avatar_bytes(&raw)
 }
@@ -1693,6 +1681,9 @@ pub fn is_picture_path(path: &str) -> bool {
 /// Decode bytes into a bounded preview RGBA (max side 1600) for the
 /// crop editor. Returns the original dimensions and the scaled RGBA.
 pub fn picture_preview_rgba(raw: &[u8]) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
+    if crate::state::avatar_image::animated_source_too_large(raw) {
+        return Err("that picture is too large — pick a smaller one".to_owned());
+    }
     let decoded = image::load_from_memory(raw).map_err(|_| "Couldn't read that picture".to_owned())?;
     let (w, h) = (decoded.width(), decoded.height());
     let max_side = 1600u32;
@@ -1709,56 +1700,14 @@ pub fn picture_preview_rgba(raw: &[u8]) -> Result<(u32, u32, u32, u32, Vec<u8>),
 /// viewport at `zoom` (1..6) and `pan` (viewport pixels), matching
 /// Dart's CropPainter mapping.
 pub fn crop_avatar_png(raw: &[u8], zoom: f32, pan: (f32, f32)) -> Result<Vec<u8>, String> {
-    use image::ImageEncoder as _;
-    let decoded = image::load_from_memory(raw).map_err(|_| "Couldn't read that picture".to_owned())?;
-    let rgba = decoded.to_rgba8();
-    let (iw, ih) = (rgba.width() as f32, rgba.height() as f32);
-    if iw <= 0.0 || ih <= 0.0 {
-        return Err("Couldn't read that picture".to_owned());
-    }
-    let view = 300.0f32;
-    let zoom = zoom.clamp(1.0, 6.0);
-    let scale = (view / iw).max(view / ih) * zoom;
-    let left = (view - iw * scale) / 2.0 + pan.0;
-    let top = (view - ih * scale) / 2.0 + pan.1;
-    let out = 256usize;
-    let mut pixels = vec![0u8; out * out * 4];
-    let src = rgba.as_raw();
-    let sw = rgba.width() as i32;
-    let sh = rgba.height() as i32;
-    let sample = |x: i32, y: i32, c: usize| -> f32 {
-        let x = x.clamp(0, sw - 1);
-        let y = y.clamp(0, sh - 1);
-        f32::from(src[((y * sw + x) as usize) * 4 + c])
-    };
-    for oy in 0..out {
-        let vy = (oy as f32 + 0.5) * view / out as f32;
-        let uy = (vy - top) / scale - 0.5;
-        let y0 = uy.floor();
-        let fy = uy - y0;
-        let y0i = y0 as i32;
-        for ox in 0..out {
-            let vx = (ox as f32 + 0.5) * view / out as f32;
-            let ux = (vx - left) / scale - 0.5;
-            let x0 = ux.floor();
-            let fx = ux - x0;
-            let x0i = x0 as i32;
-            let dst = (oy * out + ox) * 4;
-            for c in 0..4 {
-                let v00 = sample(x0i, y0i, c);
-                let v10 = sample(x0i + 1, y0i, c);
-                let v01 = sample(x0i, y0i + 1, c);
-                let v11 = sample(x0i + 1, y0i + 1, c);
-                let v = v00 + (v10 - v00) * fx + (v01 - v00) * fy + (v00 - v10 - v01 + v11) * fx * fy;
-                pixels[dst + c] = v.round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-    let mut png = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut png)
-        .write_image(&pixels, out as u32, out as u32, image::ExtendedColorType::Rgba8)
-        .map_err(|_| "Couldn't make that picture".to_owned())?;
-    Ok(png)
+    crate::state::avatar_image::crop_static_png(raw, zoom, pan)
+}
+
+/// The crop picker's "Use this" for any accepted picture: static
+/// images render the 256 px PNG, animated GIF/WebP/APNG crops every
+/// frame with the same zoom/pan into an adaptive-size animated GIF.
+pub fn crop_avatar_for_picker(raw: &[u8], zoom: f32, pan: (f32, f32)) -> Result<Vec<u8>, String> {
+    crate::state::avatar_image::crop_for_picker(raw, zoom, pan)
 }
 
 #[cfg(test)]
@@ -2167,7 +2116,7 @@ mod tests {
         // Non-image and empty inputs carry Dart's messages.
         assert_eq!(
             encode_avatar_bytes(b"not an image").unwrap_err(),
-            "could not read that image — pick a PNG, JPG or WebP photo"
+            "could not read that image — pick a PNG, JPG, GIF or WebP photo"
         );
         assert_eq!(encode_avatar_file("").unwrap(), "");
         assert_eq!(
@@ -2180,7 +2129,7 @@ mod tests {
         std::fs::write(&empty, b"").unwrap();
         assert_eq!(
             encode_avatar_file(empty.to_str().unwrap()).unwrap_err(),
-            "that avatar file is empty — pick a PNG, JPG or WebP photo"
+            "that avatar file is empty — pick a PNG, JPG, GIF or WebP photo"
         );
         let good = dir.join("me.png");
         std::fs::write(&good, png_bytes(64, 64, (10, 20, 30, 255))).unwrap();

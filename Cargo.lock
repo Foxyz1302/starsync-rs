@@ -3452,6 +3452,7 @@ dependencies = [
  "flate2",
  "fs2",
  "futures-util",
+ "gif",
  "httparse",
  "image",
  "leaf-pasteboard",

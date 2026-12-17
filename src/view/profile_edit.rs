@@ -499,8 +499,19 @@ pub(crate) fn crop_picker_card(s: &State, t: &tok::Theme, dark: bool) -> El {
             )
             .font(TextStyle::new(12.0, 400.0))
             .color(grey()),
-        )
-        .child(el().h(16.0).a11y_hidden());
+        );
+    if let Some(animated) = s.picker_animated {
+        card = card.child(
+            el().pt(4.0).child(
+                text(format!("{} · zoom and pan apply to every frame", animated.label()))
+                    .key("picture-animated-note")
+                    .align(rune::Align::Center)
+                    .font(TextStyle::new(12.0, 500.0))
+                    .color(prim),
+            ),
+        );
+    }
+    card = card.child(el().h(16.0).a11y_hidden());
     let mut stage: Option<El> = None;
     if let Some(preview) = s.picker_preview.as_ref() {
         let (iw, ih) = (s.picker_dims.0 as f32, s.picker_dims.1 as f32);
@@ -717,11 +728,12 @@ pub(crate) fn crop_picker_card(s: &State, t: &tok::Theme, dark: bool) -> El {
         .pressable()
         .on_press(|s: &mut State| s.close_picture_picker())
         .child(text("Cancel".to_owned()).font(TextStyle::new(14.0, 500.0)).color(prim));
-    let use_enabled = has_img;
+    let use_enabled = has_img && !s.picker_use_busy;
+    let use_label = if s.picker_use_busy { "Preparing…" } else { "Use this" };
     let use_this = el().key("picture-use")
         .role("button")
-        .label("Use this".to_owned())
-        .help("Use this")
+        .label(use_label.to_owned())
+        .help(use_label.to_owned())
         .focusable(use_enabled)
         .px(16.0)
         .py(8.0)
@@ -738,7 +750,7 @@ pub(crate) fn crop_picker_card(s: &State, t: &tok::Theme, dark: bool) -> El {
             }
         })
         .child(
-            text("Use this".to_owned())
+            text(use_label.to_owned())
                 .font(TextStyle::new(14.0, 500.0))
                 .color(if use_enabled { Color::WHITE } else { t.text_secondary }),
         );
