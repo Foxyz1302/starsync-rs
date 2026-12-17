@@ -648,7 +648,7 @@ impl State {
 
     /// One event through the policy: toast, sound, and (in the
     /// background) a paced system notification. Returns true when
-    /// a toast went up.
+    /// a toast or flying line went up.
     pub(crate) fn handle_notice(&mut self, event: &NoticeEvent, now: f64) -> bool {
         let self_id = self
             .sync
@@ -660,7 +660,9 @@ impl State {
         let mut showed = false;
         if let Some(text) = &n.toast {
             let life = n.life_secs.unwrap_or(5.0);
-            self.toasts.show(text.clone(), None, None, life, now);
+            if !self.fly_notice(&n, event, text, now) {
+                self.toasts.show(text.clone(), None, None, life, now);
+            }
             showed = true;
         }
         if let Some(kind) = n.sound {
