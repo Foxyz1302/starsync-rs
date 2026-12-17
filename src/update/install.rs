@@ -1213,6 +1213,41 @@ mod tests {
     }
 
     #[test]
+    fn zip_bundle_archive_extracts_modes_and_swaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("install");
+        fake_root(&root);
+        let zip_path = dir.path().join("update.zip");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            for (name, data, mode) in [
+                ("starsync-0.2.0/starsync-rs", &b"new-app"[..], 0o755),
+                ("starsync-0.2.0/starsync-server", &b"new-server"[..], 0o755),
+                ("starsync-0.2.0/update.sh", &b"new-update"[..], 0o755),
+                ("starsync-0.2.0/share/doc/note.txt", &b"zip-note"[..], 0o644),
+            ] {
+                let options = zip::write::SimpleFileOptions::default().unix_permissions(mode);
+                writer.start_file(name, options).unwrap();
+                writer.write_all(data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        apply_bundle(&zip_path, &root).unwrap();
+        assert_eq!(fs::read(root.join("starsync-rs")).unwrap(), b"new-app");
+        assert_eq!(fs::read(root.join("starsync-server")).unwrap(), b"new-server");
+        assert_eq!(fs::read(root.join("update.sh")).unwrap(), b"new-update");
+        assert_eq!(fs::read(root.join("share/doc/note.txt")).unwrap(), b"zip-note");
+        assert!(!root.join(STAGING_DIR).exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(root.join("starsync-rs")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+    }
+
+    #[test]
     fn cleanup_sweeps_leftovers_and_old_files() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("install");
