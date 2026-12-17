@@ -43,15 +43,21 @@ pub(crate) fn with_row_drag_public(el: El, key: &str) -> El {
 
 fn with_row_drag(el: El, key: &str) -> El {
     let drag_key = key.to_owned();
-    el.on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| match drag.phase {
-        Phase::Down => {
-            drag.data = s.scroll_values(&drag_key)[0];
+    el.on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
+        // The handler changes no view-read state (the offset rides the
+        // live scroll cell); scroll requests survive live_only, so a
+        // drag no longer commits the view on every move frame.
+        tx.live_only();
+        match drag.phase {
+            Phase::Down => {
+                drag.data = s.scroll_values(&drag_key)[0];
+            }
+            Phase::Move => {
+                let target = (drag.data - drag.dx).max(0.0);
+                tx.scroll_to_x(&drag_key, target);
+            }
+            Phase::Up => {}
         }
-        Phase::Move => {
-            let target = (drag.data - drag.dx).max(0.0);
-            tx.scroll_to_x(&drag_key, target);
-        }
-        Phase::Up => {}
     })
 }
 
@@ -64,7 +70,7 @@ fn drag_scroll_row(row_el: El, _key: &str) -> El {
 /// the row overflows; click pages by viewport + gap, 280 ms ease).
 #[allow(clippy::too_many_arguments)]
 fn paged_horizontal_row(
-    s: &State,
+    _s: &State,
     t: &tok::Theme,
     key: String,
     scroll: El,
@@ -73,26 +79,25 @@ fn paged_horizontal_row(
     min_card_w: f32,
     viewport_w: f32,
 ) -> El {
-    let hovered = s.hovered_row.as_deref() == Some(key.as_str());
     let cols = (((viewport_w + crate::state::library::CARD_GAP)
         / (min_card_w + crate::state::library::CARD_GAP))
         .floor() as i64)
         .max(1) as usize;
     let overflow = entries_len > cols;
-    let hover_key = key.clone();
+    // Hover is paint-only: the wrap is a hover group and the arrows
+    // ride group_opacity, so scrolling rows under a still pointer no
+    // longer commits the view on every hover change (perf warning).
+    // Focus inside the group lights the arrows too (a11y parity with
+    // the old state hover, which keyboard focus also satisfied via
+    // the focusable arrows mounting only when hovered — now they are
+    // always mounted and Tab reveals them through the group).
     let mut stack = el()
         .key(format!("{key}-wrap"))
         .w_full()
         .h(card_h)
-        .on_hover_change(move |s: &mut State, inside: bool, _tx: &mut Tx| {
-            if inside {
-                s.hovered_row = Some(hover_key.clone());
-            } else if s.hovered_row.as_deref() == Some(hover_key.as_str()) {
-                s.hovered_row = None;
-            }
-        })
+        .hover_group()
         .child(scroll);
-    if hovered && overflow {
+    if overflow {
         let make_arrow = |left: bool| -> El {
             let key_owned = key.clone();
             let page = viewport_w + crate::state::library::CARD_GAP;
@@ -106,6 +111,7 @@ fn paged_horizontal_row(
                 .fill(t.card.alpha(0.92))
                 .border(1.0, t.card_border)
                 .cursor(rune::Cursor::Pointer)
+                .group_opacity(0.0, 1.0)
                 .center()
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     let current = s.scroll_values(&key_owned)[0];
