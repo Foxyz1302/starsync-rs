@@ -18,6 +18,8 @@ const SEARCH: &str = r#"query($q:String!){Page(perPage:12){media(type:ANIME,sear
 pub struct Target {
     pub key: String,
     pub title: String,
+    pub show_key: String,
+    pub folder: String,
     season: Option<i32>,
     name: Option<String>,
     year: Option<i32>,
@@ -50,6 +52,8 @@ impl Target {
         Some(Self {
             key: key.to_string(),
             title: title.clone(),
+            show_key: e.show_key.clone(),
+            folder: e.folder().to_owned(),
             season: e.season,
             name: e.season_name.clone(),
             year: e.parsed.year,
@@ -95,6 +99,10 @@ impl Target {
 pub struct Entry {
     pub id: u64,
     pub title: String,
+    /// The romaji title, when AniList gave one (dialog hit subtitle
+    /// shows it when it differs from `title`, Dart `AniListEntry.romaji`).
+    #[serde(default)]
+    pub romaji: String,
     pub format: String,
     pub year: Option<i32>,
     pub episodes: Option<u32>,
@@ -139,6 +147,7 @@ impl Entry {
             .map(str::to_owned)
             .collect();
         let title = names.first()?.clone();
+        let romaji = m["title"]["romaji"].as_str().unwrap_or_default().trim().to_owned();
         let art = |v: &Value| v.as_str().filter(|u| safe_art(u)).map(str::to_owned);
         let titles = m["streamingEpisodes"]
             .as_array()
@@ -156,6 +165,7 @@ impl Entry {
         Some(Self {
             id,
             title,
+            romaji,
             format,
             year: m["seasonYear"].as_i64().and_then(|v| v.try_into().ok()),
             episodes: m["episodes"].as_u64().and_then(|v| v.try_into().ok()),
@@ -174,6 +184,24 @@ impl Entry {
             parts.push(format!("{n} ep"))
         }
         parts.push(format!("#{}", self.id));
+        parts.join(" · ")
+    }
+    /// Dialog hit subtitle (Dart WrongShowDialog ListTile): romaji
+    /// when different, format with spaces, year, "N eps".
+    pub fn hit_subtitle(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.romaji.is_empty() && self.romaji != self.title {
+            parts.push(self.romaji.clone());
+        }
+        if !self.format.is_empty() {
+            parts.push(self.format.replace('_', " "));
+        }
+        if let Some(year) = self.year {
+            parts.push(year.to_string());
+        }
+        if let Some(n) = self.episodes {
+            parts.push(format!("{n} eps"));
+        }
         parts.join(" · ")
     }
 }
@@ -257,6 +285,67 @@ pub struct Match {
     pub offset: i32,
 }
 pub type Matches = BTreeMap<String, Match>;
+
+/// Everything the Files matcher persists in `file-anilist.json`:
+/// manual matches, folder/show pins (full entries so pinned art and
+/// titles show even with no match row), and per-season episode
+/// offsets (Dart `ShowMatcher`'s `pin:show`, `pin:folder`,
+/// `offset:` keys).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Corrections {
+    #[serde(default)]
+    pub matches: Matches,
+    #[serde(default)]
+    pub show_pins: BTreeMap<String, Entry>,
+    #[serde(default)]
+    pub folder_pins: BTreeMap<String, Entry>,
+    #[serde(default)]
+    pub offsets: BTreeMap<String, i32>,
+}
+
+/// Loads the matcher store. Old files (a bare `{key: Match}` map)
+/// are read as matches with no pins/offsets.
+pub fn load_corrections(file: &Path) -> Corrections {
+    let raw = std::fs::File::open(file)
+        .ok()
+        .and_then(|f| serde_json::from_reader::<_, Value>(f.take(8 << 20)).ok());
+    let Some(raw) = raw else { return Corrections::default() };
+    let is_store = raw
+        .as_object()
+        .is_some_and(|o| o.contains_key("matches") || o.contains_key("showPins") || o.contains_key("folder_pins") || o.contains_key("show_pins"));
+    if is_store {
+        let normalized = {
+            let mut v = raw;
+            if let Some(o) = v.as_object_mut() {
+                // Serde field names are the Rust snake_case ones.
+                if let Some(m) = o.remove("showPins") {
+                    o.entry("show_pins").or_insert(m);
+                }
+                if let Some(m) = o.remove("folderPins") {
+                    o.entry("folder_pins").or_insert(m);
+                }
+            }
+            v
+        };
+        serde_json::from_value(normalized).unwrap_or_default()
+    } else {
+        let matches: Matches = serde_json::from_value(raw).unwrap_or_default();
+        Corrections { matches, ..Corrections::default() }
+    }
+}
+
+pub fn save_corrections(file: &Path, data: &Corrections) -> std::io::Result<()> {
+    let dir = file.parent().unwrap();
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(tmp.as_file_mut(), data)?;
+    if tmp.as_file().metadata()?.len() > 8 << 20 {
+        return Err(std::io::Error::other("match store full"));
+    }
+    tmp.persist(file)?;
+    Ok(())
+}
+
 pub fn load(file: &Path) -> Matches {
     std::fs::File::open(file)
         .ok()
@@ -311,6 +400,8 @@ mod tests {
         Target {
             key: "blue|2|".into(),
             title: "Blue".into(),
+            show_key: "blue".into(),
+            folder: "/demo".into(),
             season: Some(2),
             name: None,
             year: None,
@@ -377,6 +468,36 @@ mod tests {
         assert!(!safe_art("https://s4.anilist.co.attacker.test/file/x"));
         assert!(!safe_art("http://s4.anilist.co/file/x"));
     }
+    #[test]
+    fn corrections_persist_pins_offsets_and_read_old_match_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file-anilist.json");
+        let mut store = Corrections::default();
+        store.matches.insert(
+            show().key.clone(),
+            Match { entry: entry(2, "Blue", "TV"), offset: 1 },
+        );
+        store.show_pins.insert("blue".into(), entry(3, "Blue", "TV"));
+        store
+            .folder_pins
+            .insert("/lib/Blue".into(), entry(4, "Blue", "TV"));
+        store.offsets.insert(format!("offset:{}|2", show().key), -1);
+        save_corrections(&path, &store).unwrap();
+        let loaded = load_corrections(&path);
+        assert_eq!(loaded.matches[&show().key].offset, 1);
+        assert_eq!(loaded.show_pins["blue"].id, 3);
+        assert_eq!(loaded.folder_pins["/lib/Blue"].id, 4);
+        assert_eq!(loaded.offsets[&format!("offset:{}|2", show().key)], -1);
+        // Old bare {key: Match} files still load as matches.
+        let old = dir.path().join("old.json");
+        let mut matches = Matches::new();
+        matches.insert(show().key, Match { entry: entry(5, "Blue", "TV"), offset: 2 });
+        save(&old, &matches).unwrap();
+        let legacy = load_corrections(&old);
+        assert_eq!(legacy.matches[&show().key].entry.id, 5);
+        assert!(legacy.show_pins.is_empty() && legacy.folder_pins.is_empty());
+    }
+
     #[test]
     fn lookup_sends_parsed_title_only() {
         use std::io::{BufRead, BufReader, Write};

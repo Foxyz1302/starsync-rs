@@ -1125,34 +1125,43 @@ impl State {
         self.account_snap(&id)
     }
 
-    /// Server selector press: cycle to the next linked account
-    /// (the dropdown menu is Dart's AppSelect; cycling is the
-    /// interim keyboard-free equivalent — flagged). With no
-    /// account it goes to Settings (the sign-in shortcut).
-    pub(crate) fn cycle_library_account(&mut self) {
-        let ids: Vec<String> = match &self.jellyfin_accounts {
-            Some(store) => lock_store(store).accounts().iter().map(|a| a.server_id.clone()).collect(),
-            None => Vec::new(),
-        };
-        if ids.is_empty() {
-            self.select_tab(crate::state::ShellTab::Settings);
+    /// Server switcher menu pick (Dart `BrowseController.switchServer`,
+    /// browse_scope.dart:211-217): switch the browsed server, restore
+    /// its saved stack, and clear the search (browser `_moved` clears
+    /// search on any server/stack move).
+    pub(crate) fn switch_library_account(&mut self, server_id: &str) {
+        let exists = self
+            .jellyfin_accounts
+            .as_ref()
+            .is_some_and(|store| lock_store(store).account(server_id).is_some());
+        if !exists || self.library_account_id().as_deref() == Some(server_id) {
             return;
         }
-        let current = self.library_account_id().unwrap_or_default();
-        let next = ids
-            .iter()
-            .find(|id| **id != current)
-            .cloned()
-            .unwrap_or_else(|| ids[0].clone());
-        self.library_account = Some(next);
+        self.library_account = Some(server_id.to_owned());
         self.home = None;
         self.home_server = None;
         self.home_error = None;
+        self.home_loading = false;
+        self.library_offline_error = None;
         self.search_results.clear();
+        self.search_error = None;
+        self.search_loading = false;
         self.library_search_term = None;
-        // Dart switchServer restores the new server's saved stack
-        // (browse_scope.dart:203-218).
+        self.library_search = TextEdit::new("");
+        self.library_search_debounce = None;
+        self.library_search_typed = String::new();
+        self.details_action_busy = None;
+        self.details_action_error = None;
+        self.details_action_retry = None;
+        self.details_mark_pending = None;
         self.restore_browse_location();
+    }
+
+    /// "Manage servers…" in the server switcher: open Settings →
+    /// Library & accounts (Dart `_openSettings(SettingsSection.library)`).
+    pub(crate) fn open_manage_servers(&mut self) {
+        self.settings_section = crate::state::SettingsSection::Library;
+        self.select_tab(crate::state::ShellTab::Settings);
     }
 
     /// Refresh button (Dart browser.dart:349-353): drop the server's
@@ -1917,6 +1926,8 @@ impl State {
 
     pub(crate) fn submit_library_search(&mut self) {
         let term = self.library_search.text.trim().to_owned();
+        self.library_search_typed = term.clone();
+        self.library_search_debounce = None;
         if term.is_empty() {
             self.clear_library_search();
             return;
@@ -1925,7 +1936,48 @@ impl State {
         self.start_library_search(&term);
     }
 
+    /// The 300 ms debounce / type-ahead work (Dart browser.dart
+    /// `_onSearchChanged`): any edit of the search field re-arms the
+    /// timer; when it fires the term becomes the query and results
+    /// refresh. Called from `poll_library` with the frame clock.
+    fn poll_library_search_debounce(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let typed = self.library_search.text.trim().to_owned();
+        let mut changed = false;
+        if typed != self.library_search_typed {
+            self.library_search_typed = typed.clone();
+            self.library_search_debounce = Some(now + 0.3);
+            self.search_error = None;
+            changed = true;
+        }
+        let Some(deadline) = self.library_search_debounce else {
+            return changed;
+        };
+        if now < deadline {
+            tx.wake_after(std::time::Duration::from_secs_f64((deadline - now).max(0.0)));
+            return changed;
+        }
+        self.library_search_debounce = None;
+        let term = typed.clone();
+        if term.is_empty() {
+            if self.library_search_term.is_some() || self.search_error.is_some() || self.search_loading {
+                self.library_search_term = None;
+                self.search_results.clear();
+                self.search_error = None;
+                self.search_loading = false;
+                changed = true;
+            }
+        } else if self.library_search_term.as_deref() != Some(term.as_str())
+            || self.search_error.is_some()
+        {
+            self.library_search_term = Some(term.clone());
+            self.start_library_search(&term);
+            changed = true;
+        }
+        changed
+    }
+
     fn start_library_search(&mut self, term: &str) {
+        self.search_error = None;
         if let Some(fake) = &self.library_fake {
             self.search_results = fake.search.clone();
             self.search_loading = false;
@@ -1942,16 +1994,40 @@ impl State {
         }
     }
 
+    /// LoadError's Retry (browse_scope.dart:438-440): run the
+    /// current term's search again.
+    pub(crate) fn retry_library_search(&mut self) {
+        let Some(term) = self.library_search_term.clone() else { return };
+        self.start_library_search(&term);
+    }
+
     pub(crate) fn clear_library_search(&mut self) {
         self.library_search = TextEdit::new("");
+        self.library_search_typed.clear();
+        self.library_search_debounce = None;
         self.library_search_term = None;
         self.search_results.clear();
         self.search_loading = false;
+        self.search_error = None;
+        self.jf_search_gen += 1;
+    }
+
+    /// Retry a failed details load (LoadError's Retry): fetch the
+    /// open item again on its server.
+    pub(crate) fn retry_details_load(&mut self) {
+        let Some(d) = &self.details else { return };
+        let server_id = d.server_id.clone();
+        let item_id = d.item.id.clone();
+        self.open_details(&server_id, &item_id);
     }
 
     /// A card press: open the details panel for [item_id] on
     /// [server_id] (fetches the full item + seasons/next).
     pub(crate) fn open_details(&mut self, server_id: &str, item_id: &str) {
+        self.details_action_busy = None;
+        self.details_action_error = None;
+        self.details_action_retry = None;
+        self.details_mark_pending = None;
         if let Some(fake) = &self.library_fake {
             // Opening an episode item loads its series too (Dart
             // details_panel `_load`: item + item:<seriesId> + seasons
@@ -1996,6 +2072,10 @@ impl State {
 
     pub(crate) fn close_details(&mut self) {
         self.details = None;
+        self.details_action_busy = None;
+        self.details_action_error = None;
+        self.details_action_retry = None;
+        self.details_mark_pending = None;
     }
 
     /// Settings' recents: fill the join fields from a recent and
@@ -2309,6 +2389,219 @@ impl State {
         self.details = None;
     }
 
+    /// Run one details-panel action with per-action busy state, error
+    /// line and Retry (Dart details_panel `_run` + our Retry button).
+    pub(crate) fn run_details_action(
+        &mut self,
+        server_id: &str,
+        item: &JellyfinItem,
+        action: crate::state::menu::JellyfinAction,
+        now: f64,
+        tx: &mut Tx,
+    ) {
+        use crate::state::menu::JellyfinAction;
+        if self.details_action_busy.is_some() {
+            return;
+        }
+        let waits = !matches!(
+            action,
+            JellyfinAction::CopyTitle | JellyfinAction::OpenInJellyfin | JellyfinAction::OpenShow
+        );
+        if waits {
+            self.details_action_busy = Some(action);
+            self.details_action_error = None;
+            self.details_action_retry = None;
+        }
+        let mut error: Option<String> = None;
+        match action {
+            JellyfinAction::PutUp => {
+                if self.sync.is_none() {
+                    error = Some(
+                        "Connect to a server first — then Play puts this up for everyone there."
+                            .to_owned(),
+                    );
+                } else {
+                    self.play_item_ref_on(server_id, item);
+                }
+            }
+            JellyfinAction::AddToQueue | JellyfinAction::PlayNext => {
+                let ref_ = JellyfinRef::from_item(item, server_id);
+                let next = action == JellyfinAction::PlayNext;
+                if let Err(e) = self.add_jellyfin_to_queue_at(&ref_, next, now) {
+                    error = Some(e);
+                }
+            }
+            JellyfinAction::MarkWatched | JellyfinAction::MarkUnwatched => {
+                let played = action == JellyfinAction::MarkWatched;
+                if item.kind() == ItemKind::Series {
+                    self.confirm_show_mark = Some(crate::state::menu::ShowMarkConfirm {
+                        server_id: server_id.to_owned(),
+                        item: item.clone(),
+                        played,
+                    });
+                } else {
+                    let prev = item.user_data.clone();
+                    self.details_mark_pending = Some((item.clone(), prev));
+                    self.mark_item(server_id, item, played);
+                }
+            }
+            JellyfinAction::RemoveFromContinue => {
+                self.remove_from_continue_item(server_id, item);
+            }
+            JellyfinAction::OpenShow => {
+                self.open_show_item(server_id, item);
+            }
+            JellyfinAction::CopyTitle => {
+                let text = crate::state::menu::jellyfin_copy_title(item);
+                self.pasteboard.copy_text(tx, text, Box::new(|s: &mut State, res, tx| {
+                    if res.is_ok() {
+                        s.show_toast_at(tx.clock(), "Title copied");
+                    }
+                }));
+            }
+            JellyfinAction::OpenInJellyfin => {
+                if let Some(snap) = self.account_snap(server_id) {
+                    let url = starsync_core::jellyfin::jellyfin_web_url(&snap.base_url, &item.id, Some(server_id));
+                    self.open_url_external(&url);
+                } else {
+                    error = Some("that Jellyfin server is not linked any more".to_owned());
+                }
+            }
+        }
+        if let Some(e) = error {
+            self.details_action_error = Some(e);
+            self.details_action_retry = Some((action, item.clone()));
+        }
+        // Asynchronous marks keep the busy flag until `poll_marks`
+        // answers (or stay busy for a series' confirm dialog only
+        // while the modal is up; nothing awaits behind it).
+        let mark_waiting = matches!(action, JellyfinAction::MarkWatched | JellyfinAction::MarkUnwatched)
+            && item.kind() != ItemKind::Series
+            && self.jellyfin_service.is_some()
+            && self.account_snap(server_id).is_some()
+            && self.details_action_error.is_none();
+        if waits && !mark_waiting {
+            self.details_action_busy = None;
+        }
+        if matches!(action, JellyfinAction::MarkWatched | JellyfinAction::MarkUnwatched)
+            && !mark_waiting
+        {
+            self.details_mark_pending = None;
+        }
+    }
+
+    /// Retry the last failed details action.
+    pub(crate) fn retry_details_action(&mut self, tx: &mut Tx) {
+        let Some((action, item)) = self.details_action_retry.take() else { return };
+        let Some(d) = &self.details else { return };
+        let server_id = d.server_id.clone();
+        let now = tx.clock();
+        self.run_details_action(&server_id, &item, action, now, tx);
+    }
+
+    /// Land one mark result (from `poll_marks` or tests): optimistic
+    /// local mark on success, rollback + error + Retry for the open
+    /// details panel on failure.
+    pub(crate) fn apply_mark_result(
+        &mut self,
+        item_id: &str,
+        played: bool,
+        result: Result<JfUserData, crate::jellyfin::client::JellyfinError>,
+    ) -> bool {
+        match result {
+            Ok(user_data) => {
+                self.apply_played_local(item_id, &user_data);
+                if let Some((pending, _)) = &self.details_mark_pending {
+                    if pending.id == item_id {
+                        self.details_mark_pending = None;
+                        self.details_action_busy = None;
+                        self.details_action_error = None;
+                        self.details_action_retry = None;
+                    }
+                }
+                true
+            }
+            Err(e) => {
+                let mut changed = false;
+                let is_pending = self
+                    .details_mark_pending
+                    .as_ref()
+                    .is_some_and(|(pending, _)| pending.id == item_id);
+                if is_pending {
+                    let (item, prev) = self.details_mark_pending.take().unwrap();
+                    if self
+                        .jf_marks
+                        .last()
+                        .is_some_and(|(id, mark)| id == item_id && *mark == played)
+                    {
+                        self.jf_marks.pop();
+                    }
+                    self.revert_mark_local(&item, &prev);
+                    let message = if e.is_unauthorized() {
+                        "Jellyfin sign-in expired".to_owned()
+                    } else {
+                        short_error(&e.message)
+                    };
+                    let action = if played {
+                        crate::state::menu::JellyfinAction::MarkUnwatched
+                    } else {
+                        crate::state::menu::JellyfinAction::MarkWatched
+                    };
+                    self.details_action_error = Some(message);
+                    self.details_action_retry = Some((action, item));
+                    self.details_action_busy = None;
+                    changed = true;
+                } else {
+                    self.show_toast_at(self.ui_clock, short_error(&e.message));
+                    changed = true;
+                }
+                changed
+            }
+        }
+    }
+
+    fn revert_mark_local(&mut self, item: &JellyfinItem, prev: &JfUserData) {
+        self.apply_played_local(&item.id, prev);
+        let mut revert = |candidate: &mut JellyfinItem| {
+            if candidate.id == item.id {
+                return;
+            }
+            let matches = match item.kind() {
+                ItemKind::Series => candidate.series_id.as_deref() == Some(item.id.as_str()),
+                ItemKind::Season => candidate.season_id.as_deref() == Some(item.id.as_str()),
+                _ => false,
+            };
+            if matches {
+                candidate.user_data.played = prev.played;
+                candidate.user_data.unplayed_item_count = if prev.played { Some(0) } else { None };
+            }
+        };
+        if let Some(home) = &mut self.home {
+            home.resume.iter_mut().for_each(&mut revert);
+            home.next_up.iter_mut().for_each(&mut revert);
+            for (_, _, items) in &mut home.latest {
+                items.iter_mut().for_each(&mut revert);
+            }
+        }
+        self.search_results.iter_mut().for_each(&mut revert);
+        for route in &mut self.browse_stack {
+            if let BrowseRoute::Library(page) = route {
+                page.items.iter_mut().for_each(&mut revert);
+            }
+        }
+        if let Some(d) = &mut self.details {
+            revert(&mut d.item);
+            if let Some(series) = &mut d.series {
+                revert(series);
+            }
+            d.seasons.iter_mut().for_each(&mut revert);
+            d.episodes.iter_mut().for_each(&mut revert);
+            if let Some(next) = &mut d.next {
+                revert(next);
+            }
+        }
+    }
+
     /// Mark played/unplayed on the panel subject (Dart `subject`: a
     /// show's marks are the whole show's, an opened episode's its
     /// own — details_panel.dart:268-274). Applied locally at once
@@ -2544,6 +2837,11 @@ impl State {
             self.link_preview_changed_at = now;
             self.link_preview_url = url.clone();
             self.link_preview_inflight = false;
+            self.link_note = None;
+            self.link_can_force = false;
+            self.link_busy = false;
+            self.link_open_pending = None;
+            self.link_queue_pending = false;
             match self.known_link_preview(&url) {
                 Some((preview, at)) => {
                     self.link_preview_at_ms = at;
@@ -2600,6 +2898,23 @@ impl State {
                             self.link_preview = Some(preview);
                         }
                     }
+                }
+                // An Open pressed while the preview was still being
+                // probed continues here once it answers (Dart `_go`
+                // awaits previewLink before putting up).
+                if self.link_open_pending.as_deref() == Some(url.as_str()) {
+                    let pending = self.link_open_pending.take();
+                    let _ = pending;
+                    let problem = self.link_preview.as_ref().and_then(|p| p.problem.clone());
+                    if let Some(problem) = problem {
+                        self.link_note = Some(problem);
+                        self.link_can_force = true;
+                        self.link_busy = false;
+                    } else {
+                        self.link_busy = false;
+                        self.submit_library_link_open(&url);
+                    }
+                    changed = true;
                 }
             }
         }
@@ -2662,39 +2977,199 @@ impl State {
             .add_recent_link(url, &title, thumb, subtitle, crate::sync::now_ms());
     }
 
+    /// Request preview / recent link thumbnails through the shared
+    /// image pool (Dart `Image.network` on the Link page; the port's
+    /// `_Thumb` previously read only the cache so they stayed
+    /// placeholders forever). Called from `poll_library`.
+    fn request_link_images(&mut self) -> bool {
+        if self.tab != crate::state::ShellTab::Library
+            || self.library_source != LibrarySource::Link
+            || self.player_mode() == crate::state::PlayerMode::Full
+        {
+            return false;
+        }
+        let Some(service) = self.jellyfin_service.clone() else { return false };
+        let scale = self.render_scale.max(0.01);
+        let now_ms = crate::sync::now_ms();
+        let mut wanted: Vec<(String, f32)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let consider_url = |url: &str,
+                            width_pt: f32,
+                            seen: &mut HashSet<String>,
+                            images: &HashMap<String, Image>,
+                            inflight: &HashMap<u64, (String, f32)>,
+                            failed: &HashMap<String, ImageFailure>,
+                            now_ms: i64,
+                            wanted: &mut Vec<(String, f32)>| {
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return;
+            }
+            if !seen.insert(url.to_owned()) {
+                return;
+            }
+            if images.contains_key(url) || inflight.values().any(|(u, _)| u == url) {
+                return;
+            }
+            if image_backoff_active(failed, url, now_ms) {
+                return;
+            }
+            wanted.push((url.to_owned(), width_pt));
+        };
+        let current = self.link_text.text.trim();
+        if !current.is_empty() && current == self.link_preview_url {
+            if let Some(thumb) = self.link_preview.as_ref().and_then(|p| p.thumb.as_deref()) {
+                consider_url(
+                    thumb, 160.0, &mut seen, &self.images, &self.image_inflight,
+                    &self.image_failed_at, now_ms, &mut wanted,
+                );
+            }
+        }
+        for link in &self.settings.recent_links {
+            if let Some(thumb) = link.thumb.as_deref() {
+                consider_url(
+                    thumb, 240.0, &mut seen, &self.images, &self.image_inflight,
+                    &self.image_failed_at, now_ms, &mut wanted,
+                );
+            }
+        }
+        let mut changed = false;
+        for (url, width_pt) in wanted {
+            if let Some(bytes) = self.image_bytes.get(&url).cloned() {
+                if let Some(cache) = &self.image_cache {
+                    let image = cache.load_scaled(bytes, width_pt, scale);
+                    self.insert_image(url, image);
+                    changed = true;
+                }
+                continue;
+            }
+            if self.image_inflight.len() >= 12 {
+                break;
+            }
+            self.jf_image_gen += 1;
+            let generation = self.jf_image_gen;
+            self.image_inflight.insert(generation, (url.clone(), width_pt));
+            service.start_image(generation, &url);
+            changed = true;
+        }
+        changed
+    }
+
     /// Open the Link tab's URL through the existing swap paths
     /// (Jellyfin-link ref / through-me probe / direct, by the
     /// picker mode). A preview problem refuses it first (Dart
     /// `_go`): "Put it up anyway" is offered instead.
     pub(crate) fn open_link_from_library(&mut self) {
-        self.open_link_inner(false);
+        let now = self.ui_clock;
+        self.open_link_from_library_at(now);
+    }
+
+    pub(crate) fn open_link_from_library_at(&mut self, now: f64) {
+        self.open_link_inner(false, now);
     }
 
     /// "Put it up anyway": the probe's problem does not stop this.
     pub(crate) fn open_link_from_library_anyway(&mut self) {
-        self.open_link_inner(true);
+        let now = self.ui_clock;
+        self.open_link_inner(true, now);
     }
 
-    fn open_link_inner(&mut self, anyway: bool) {
+    /// Put up [url] now (preview decided): busy until the swap/probe
+    /// answer lands, error kept in `link_note` (Dart `_go`).
+    fn submit_library_link_open(&mut self, url: &str) {
+        if self.sync.is_none() {
+            self.link_note = Some(
+                "Connect to a server first — then Open puts this up for everyone there.".to_owned(),
+            );
+            self.link_busy = false;
+            return;
+        }
+        self.link_busy = true;
+        self.swap_url_text = TextEdit::new(url);
+        self.media_opened = true;
+        self.probe_from_library = true;
+        self.submit_swap();
+        // Alone/direct sends the swap synchronously and remembers the
+        // recent: no probe answer will arrive to clear busy.
+        if self.probe_url.is_none() && self.jf_link_pending.is_none() {
+            self.link_busy = false;
+            self.probe_from_library = false;
+        }
+    }
+
+    fn open_link_inner(&mut self, anyway: bool, now: f64) {
+        if self.link_busy {
+            return;
+        }
         let url = self.link_text.text.trim().to_owned();
         if url.is_empty() {
             return;
         }
-        if !anyway && self.link_preview_url == url {
-            if let Some(problem) = self.link_preview.as_ref().and_then(|p| p.problem.clone()) {
-                self.link_note = Some(problem);
+        self.link_note = None;
+        self.link_can_force = false;
+        if !anyway {
+            let have_preview = self.link_preview_url == url && self.link_preview.is_some();
+            if have_preview {
+                if let Some(problem) = self.link_preview.as_ref().and_then(|p| p.problem.clone()) {
+                    self.link_note = Some(problem);
+                    self.link_can_force = true;
+                    return;
+                }
+            } else if self.sync.is_some()
+                && starsync_core::parse_jellyfin_link(&url).is_none()
+                && self.preview_opener.is_some()
+            {
+                // Preview not known yet: wait for the probe while the
+                // Open button shows busy, then decide (Dart `_go`).
+                self.link_busy = true;
+                self.link_open_pending = Some(url.clone());
+                self.link_preview_seen_url = url.clone();
+                self.link_preview_url = url.clone();
+                self.link_preview_changed_at = now - 1.0;
+                if !self.link_preview_inflight {
+                    self.link_preview_seq += 1;
+                    let generation = self.link_preview_seq;
+                    self.link_preview_inflight = true;
+                    self.link_preview_loading = true;
+                    if let Some(opener) = &mut self.preview_opener {
+                        opener.start_probe(&url, generation);
+                    }
+                }
                 return;
             }
         }
         if self.sync.is_none() {
-            self.link_note = Some("Connect to a server first — then Open puts this up for everyone there.".to_owned());
+            self.link_note = Some(
+                "Connect to a server first — then Open puts this up for everyone there.".to_owned(),
+            );
+            return;
+        }
+        self.submit_library_link_open(&url);
+    }
+
+    /// Preview card's Retry: probe [url] again from scratch, clearing
+    /// a problem preview (the Open button keeps working throughout).
+    pub(crate) fn retry_link_preview(&mut self, now: f64) {
+        let url = self.link_text.text.trim().to_owned();
+        if url.is_empty() || starsync_core::parse_jellyfin_link(&url).is_some() {
             return;
         }
         self.link_note = None;
-        self.swap_url_text = TextEdit::new(&url);
-        self.media_opened = true;
-        self.probe_from_library = true;
-        self.submit_swap();
+        self.link_can_force = false;
+        self.link_preview = None;
+        self.link_preview_at_ms = 0;
+        self.link_preview_inflight = false;
+        self.link_preview_url = url.clone();
+        self.link_preview_seen_url = url.clone();
+        self.link_preview_loading = true;
+        self.link_preview_changed_at = now - 1.0;
+        if self.preview_opener.is_some() && !self.link_preview_inflight {
+            self.link_preview_seq += 1;
+            let generation = self.link_preview_seq;
+            self.link_preview_inflight = true;
+            if let Some(opener) = &mut self.preview_opener {
+                opener.start_probe(&url, generation);
+            }
+        }
     }
 
     /// A Recent card tap fills the field (Dart `_RecentGrid.onPick`:
@@ -2717,19 +3192,34 @@ impl State {
     pub(crate) fn queue_recent_link(&mut self, index: usize, next: bool, now: f64) {
         let Some(link) = self.settings.recent_links.get(index).cloned() else { return };
         match self.add_link_to_queue_mode(&link.url, next, now, self.link_relay) {
-            Ok(()) => self.link_note = None,
+            Ok(()) => {
+                self.link_note = None;
+                if self.queue_add_pending.is_some() {
+                    self.link_busy = true;
+                    self.link_queue_pending = true;
+                }
+            }
             Err(e) => self.link_note = Some(e),
         }
     }
 
     /// The Link tab's Add to queue (the field's URL, chosen mode).
     pub(crate) fn queue_link_from_library(&mut self, next: bool, now: f64) {
+        if self.link_busy {
+            return;
+        }
         let url = self.link_text.text.trim().to_owned();
         if url.is_empty() {
             return;
         }
         match self.add_link_to_queue_mode(&url, next, now, self.link_relay) {
-            Ok(()) => self.link_note = None,
+            Ok(()) => {
+                self.link_note = None;
+                if self.queue_add_pending.is_some() {
+                    self.link_busy = true;
+                    self.link_queue_pending = true;
+                }
+            }
             Err(e) => self.link_note = Some(e),
         }
     }
@@ -2744,8 +3234,9 @@ impl State {
     /// Per-frame library work: home load/kick, browse/search/
     /// details/marks/image landings, poster requests. Returns true
     /// on any visible change.
-    pub(crate) fn poll_library(&mut self, _now: f64, tx: &mut Tx) -> bool {
+    pub(crate) fn poll_library(&mut self, now: f64, tx: &mut Tx) -> bool {
         let mut changed = false;
+        changed |= self.poll_library_search_debounce(now, tx);
         // A broadcast media arriving opens the player body (sticky
         // until Leave — see player_open).
         if !self.media_opened
@@ -2770,18 +3261,14 @@ impl State {
                 changed |= self.apply_browse_event(event);
             }
             for (item_id, played, result) in service.poll_marks() {
-                if let Ok(user_data) = result {
-                    self.apply_played_local(&item_id, &user_data);
-                    self.jf_marks.push((item_id, played));
-                    let server_id = self
-                        .details
-                        .as_ref()
-                        .map(|d| d.server_id.clone())
-                        .or_else(|| self.home_server.clone());
-                    if let Some(id) = server_id {
-                        service.invalidate_cache(&id);
-                    }
-                    changed = true;
+                changed |= self.apply_mark_result(&item_id, played, result);
+                if let Some(id) = self
+                    .details
+                    .as_ref()
+                    .map(|d| d.server_id.clone())
+                    .or_else(|| self.home_server.clone())
+                {
+                    service.invalidate_cache(&id);
                 }
             }
             let scale = tx.scale();
@@ -2792,9 +3279,15 @@ impl State {
         if browsing || self.details.is_some() {
             changed |= self.request_posters();
         }
+        changed |= self.request_link_images();
         // Files scans land here too (the Files tab's share of the
         // per-frame library work).
         changed |= self.poll_files(tx.scale());
+        if let Some(due) = self.thumb_wake_at {
+            let wait = (due - now).max(0.0);
+            tx.wake_after(std::time::Duration::from_secs_f64(wait));
+        }
+        self.want_visible_files_titles();
         changed |= self.poll_identification(tx);
         changed
     }
@@ -2869,14 +3362,21 @@ impl State {
                 match result {
                     Ok(items) => {
                         self.search_results = items;
+                        self.search_error = None;
                         self.library_offline_error = None;
                     }
                     Err(e) => {
                         self.search_results.clear();
-                        if !e.is_unauthorized() {
+                        let message = if e.is_unauthorized() {
+                            if let (Some(store), Some(sid)) = (&self.jellyfin_accounts, self.library_account_id()) {
+                                lock_store(store).mark_expired(&sid);
+                            }
+                            "Sign-in expired".to_owned()
+                        } else {
                             self.library_offline_error = Some(short_error(&e.message));
-                        }
-                        self.home_error = Some(short_error(&e.message));
+                            short_error(&e.message)
+                        };
+                        self.search_error = Some(message);
                     }
                 }
                 true
@@ -3169,12 +3669,21 @@ impl State {
                 );
             }
         }
-        // Search results (audit §0.6: never requested before): the
-        // flat grid renders poster cards 150 pt wide.
+        // Search results (grouped sections: shows/movies/other are
+        // 150 pt poster cards, episodes 260 pt thumb cards).
         for item in &self.search_results {
+            let thumb = item.kind() == ItemKind::Episode;
             consider_ref(
-                &snap.base_url, card_image_ref(item, false), 150.0, scale,
-                &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
+                &snap.base_url,
+                card_image_ref(item, thumb),
+                if thumb { 260.0 } else { 150.0 },
+                scale,
+                &mut seen,
+                &self.images,
+                &self.image_inflight,
+                &self.image_failed_at,
+                now_ms,
+                &mut wanted,
             );
         }
         let mut changed = false;

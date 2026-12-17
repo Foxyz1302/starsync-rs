@@ -30,7 +30,8 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -184,8 +185,12 @@ pub struct ThumbOutcome {
     /// remember failures against the same path+size+mtime version).
     pub key: String,
     /// `Some` = poster made/read from cache; `None` = no poster
-    /// (failure remembered, or cancelled — see `generation`).
+    /// (failure remembered, or cancelled — see `cancelled`).
     pub result: Option<ThumbResult>,
+    /// Cancelled because the tile left the viewport (or a rescan):
+    /// not a remembered failure, so the caller can retry when visible
+    /// again.
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -205,30 +210,63 @@ struct Job {
     generation: u64,
 }
 
-/// The thumbnail worker handle (one sequential grabber thread).
+/// The thumbnail worker handle: one or more grabber threads (Dart
+/// runs two players at once, `_maxConcurrent = 2`).
 pub struct ThumbService {
     job_tx: mpsc::Sender<Job>,
     result_rx: mpsc::Receiver<ThumbOutcome>,
     /// Current request generation; bumping cancels queued work.
     generation: Arc<AtomicU64>,
+    /// Paths whose pending job was cancelled because their tile left
+    /// the viewport (not remembered as failures).
+    cancelled_paths: Arc<Mutex<HashSet<String>>>,
     /// Jobs accepted by `request` (diagnostics/tests for request loops).
     requests: Arc<AtomicUsize>,
 }
 
 impl ThumbService {
+    /// One grabber (tests and callers that only need one).
     pub fn new(cache_dir: PathBuf, grabber: Box<dyn ThumbGrabber>, waker: rune::Waker) -> Self {
+        Self::new_with_grabbers(cache_dir, vec![grabber], waker)
+    }
+
+    /// [count] grabbers running in parallel (production: two mpv
+    /// players, Dart `_maxConcurrent`).
+    pub fn new_with_grabbers(
+        cache_dir: PathBuf,
+        grabbers: Vec<Box<dyn ThumbGrabber>>,
+        waker: rune::Waker,
+    ) -> Self {
         let (job_tx, job_rx) = mpsc::channel::<Job>();
         let (result_tx, result_rx) = mpsc::channel::<ThumbOutcome>();
         let generation = Arc::new(AtomicU64::new(0));
-        let worker_gen = Arc::clone(&generation);
+        let cancelled_paths = Arc::new(Mutex::new(HashSet::new()));
         let requests = Arc::new(AtomicUsize::new(0));
-        std::thread::spawn(move || {
-            worker_loop(cache_dir, grabber, job_rx, result_tx, worker_gen, waker);
-        });
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let count = grabbers.len().max(1);
+        let mut handles = Vec::new();
+        for (index, grabber) in grabbers.into_iter().enumerate() {
+            let cache_dir = cache_dir.clone();
+            let rx = Arc::clone(&job_rx);
+            let result_tx = result_tx.clone();
+            let worker_gen = Arc::clone(&generation);
+            let cancelled = Arc::clone(&cancelled_paths);
+            let waker = waker.clone();
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("starsync-thumb-{index}"))
+                .spawn(move || {
+                    worker_loop(cache_dir, grabber, rx, result_tx, worker_gen, cancelled, waker);
+                })
+            {
+                handles.push(handle);
+            }
+        }
+        let _ = count;
         Self {
             job_tx,
             result_rx,
             generation,
+            cancelled_paths,
             requests,
         }
     }
@@ -253,12 +291,26 @@ impl ThumbService {
     /// in-flight paths, like Dart's `_inFlight`).
     pub fn request(&self, path: &str, size: u64, modified_ms: i64, generation: u64) {
         self.requests.fetch_add(1, Ordering::SeqCst);
+        self.cancelled_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path);
         let _ = self.job_tx.send(Job {
             path: path.to_owned(),
             size,
             modified_ms,
             generation,
         });
+    }
+
+    /// Viewport cancel: a tile left the screen before its frame was
+    /// made. The worker skips it without remembering a failure; the
+    /// state re-requests it if the tile comes back.
+    pub fn cancel(&self, path: &str) {
+        self.cancelled_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_owned());
     }
 
     /// Drain finished outcomes.
@@ -274,13 +326,23 @@ impl ThumbService {
 fn worker_loop(
     cache_dir: PathBuf,
     mut grabber: Box<dyn ThumbGrabber>,
-    job_rx: mpsc::Receiver<Job>,
+    job_rx: Arc<Mutex<mpsc::Receiver<Job>>>,
     result_tx: mpsc::Sender<ThumbOutcome>,
     generation: Arc<AtomicU64>,
+    cancelled_paths: Arc<Mutex<HashSet<String>>>,
     waker: rune::Waker,
 ) {
-    while let Ok(job) = job_rx.recv() {
-        let outcome = process_job(&cache_dir, &mut *grabber, &job, &generation);
+    loop {
+        let job = {
+            let guard = job_rx.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.recv_timeout(Duration::from_millis(100)) {
+                Ok(job) => Some(job),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        };
+        let Some(job) = job else { continue };
+        let outcome = process_job(&cache_dir, &mut *grabber, &job, &generation, &cancelled_paths);
         if result_tx.send(outcome).is_err() {
             return;
         }
@@ -293,14 +355,25 @@ fn process_job(
     grabber: &mut dyn ThumbGrabber,
     job: &Job,
     generation: &AtomicU64,
+    cancelled_paths: &Arc<Mutex<HashSet<String>>>,
 ) -> ThumbOutcome {
-    let cancelled = || generation.load(Ordering::SeqCst) != job.generation;
+    let cancelled_path = || {
+        cancelled_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&job.path)
+    };
+    let cancelled = || generation.load(Ordering::SeqCst) != job.generation || cancelled_path();
     let key = thumbnail_key(&job.path, job.size, job.modified_ms);
-    let none = |result| ThumbOutcome {
-        path: job.path.clone(),
-        generation: job.generation,
-        key: key.clone(),
-        result,
+    let none = |result| {
+        let is_cancelled = cancelled();
+        ThumbOutcome {
+            path: job.path.clone(),
+            generation: job.generation,
+            key: key.clone(),
+            result,
+            cancelled: is_cancelled,
+        }
     };
     let base = cache_dir.join(&key);
     let jpg = base.with_extension("jpg");
@@ -569,6 +642,145 @@ mod tests {
         assert!(!dir.join("k0.json").exists(), "pair evicted together");
         assert!(dir.join("k2.jpg").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct SlowGrabber {
+        active: Arc<AtomicUsize>,
+        max: Arc<AtomicUsize>,
+        delay: Duration,
+    }
+
+    impl ThumbGrabber for SlowGrabber {
+        fn grab(&mut self, _path: &str) -> Option<GrabbedPoster> {
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Some(red_frame())
+        }
+    }
+
+    #[test]
+    fn two_grabbers_run_in_parallel() {
+        let dir = temp_cache("parallel");
+        let active = Arc::new(AtomicUsize::new(0));
+        let max = Arc::new(AtomicUsize::new(0));
+        let make = || -> Box<dyn ThumbGrabber> {
+            Box::new(SlowGrabber {
+                active: Arc::clone(&active),
+                max: Arc::clone(&max),
+                delay: Duration::from_millis(150),
+            })
+        };
+        let svc = ThumbService::new_with_grabbers(
+            dir.clone(),
+            vec![make(), make()],
+            Arc::new(|| {}),
+        );
+        let generation = svc.generation();
+        svc.request("/lib/a.mkv", 1, 1, generation);
+        svc.request("/lib/b.mkv", 1, 1, generation);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got = 0;
+        let mut names = Vec::new();
+        while got < 2 {
+            for out in svc.poll_results() {
+                assert!(out.result.is_some());
+                names.push(out.path);
+                got += 1;
+            }
+            assert!(Instant::now() < deadline, "both parallel outcomes landed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(max.load(Ordering::SeqCst), 2, "two grabbers ran at once (Dart _maxConcurrent = 2)");
+        names.sort();
+        assert_eq!(names, vec!["/lib/a.mkv".to_owned(), "/lib/b.mkv".to_owned()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct GateGrabber {
+        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        started: Arc<AtomicUsize>,
+        frame: Option<GrabbedPoster>,
+    }
+
+    impl ThumbGrabber for GateGrabber {
+        fn grab(&mut self, path: &str) -> Option<GrabbedPoster> {
+            if path == "/lib/block.mkv" {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                let (lock, cv) = &*self.gate;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+                return self.frame.clone();
+            }
+            self.frame.clone()
+        }
+    }
+
+    #[test]
+    fn cancelled_job_is_not_a_remembered_failure_and_can_rerun() {
+        let dir = temp_cache("cancel");
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+        let svc = ThumbService::new(
+            dir.clone(),
+            Box::new(GateGrabber {
+                gate: Arc::clone(&gate),
+                started: Arc::clone(&started),
+                frame: Some(red_frame()),
+            }),
+            Arc::new(|| {}),
+        );
+        let generation = svc.generation();
+        svc.request("/lib/block.mkv", 1, 1, generation);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        svc.request("/lib/gone.mkv", 2, 2, generation);
+        svc.cancel("/lib/gone.mkv");
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let mut gone = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            for out in svc.poll_results() {
+                if out.path == "/lib/gone.mkv" {
+                    gone = Some(out);
+                }
+            }
+            if gone.is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "cancelled outcome landed");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let gone = gone.unwrap();
+        assert!(gone.cancelled, "outcome marked cancelled");
+        assert!(gone.result.is_none());
+        let key = thumbnail_key("/lib/gone.mkv", 2, 2);
+        assert!(!dir.join(format!("{key}.json")).exists(), "cancelled job writes no remembered failure");
+        // Re-request: clears the cancel flag and succeeds.
+        svc.request("/lib/gone.mkv", 2, 2, generation);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            for out in svc.poll_results() {
+                if out.path == "/lib/gone.mkv" {
+                    assert!(!out.cancelled);
+                    assert!(out.result.is_some(), "cancelled job reruns when visible again");
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "rerun outcome landed");
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     /// Real libmpv grab (software session): an 8 s clip, red until

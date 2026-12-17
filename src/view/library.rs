@@ -241,9 +241,11 @@ fn library_header_row(
 
 /// Jellyfin server selector + search + refresh row, inside the glass bar.
 fn library_browser_header_row(s: &State, t: &tok::Theme) -> El {
-    let (server_label, expired, has_account) = jellyfin_server_info(s);
+    let (server_label, expired, has_account, offline) = jellyfin_server_info(s);
     let dot = if expired {
-        Color { r: 0.9, g: 0.6, b: 0.2, a: 1.0 }
+        Color { r: 0.95, g: 0.4, b: 0.4, a: 1.0 }
+    } else if offline {
+        Color { r: 0.95, g: 0.6, b: 0.2, a: 1.0 }
     } else {
         Color { r: 0.3, g: 0.85, b: 0.5, a: 1.0 }
     };
@@ -264,7 +266,11 @@ fn library_browser_header_row(s: &State, t: &tok::Theme) -> El {
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
-                .on_press(|s: &mut State| s.cycle_library_account())
+                .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
+                .on_press(|s: &mut State, _tx: &mut Tx| {
+                    let (x, y) = s.menu_anchor;
+                    s.open_context_menu(x, y, crate::state::menu::MenuKind::Servers);
+                })
                 .child(
                     row().gap(7.0).items_center()
                         .child(el().key("library-server-dot").size(8.0, 8.0).radius(4.0).fill(if has_account { dot } else { t.text_secondary }).a11y_hidden())
@@ -293,7 +299,22 @@ fn library_browser_header_row(s: &State, t: &tok::Theme) -> El {
                             .single_line()
                             .on_edit(|s: &mut State| &mut s.library_search)
                             .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_library_search()),
-                    ),
+                    )
+                    .child(if s.library_search.text.is_empty() {
+                        el().a11y_hidden()
+                    } else {
+                        el().key("search-clear")
+                            .role("button")
+                            .label("Clear (Esc)".to_owned())
+                            .focusable(true)
+                            .size(28.0, 28.0)
+                            .radius(8.0)
+                            .cursor(rune::Cursor::Pointer)
+                            .hover(ix::HOVER)
+                            .center()
+                            .on_press(|s: &mut State| s.clear_library_search())
+                            .child(icon_text(glyphs::CLOSE, 15.0, t.text_secondary))
+                    }),
             ),
         )
         .child(
@@ -344,7 +365,7 @@ fn floating_library_bar(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> E
     bar
 }
 
-fn jellyfin_server_info(s: &State) -> (String, bool, bool) {
+fn jellyfin_server_info(s: &State) -> (String, bool, bool, bool) {
     let account_id = s.library_account_id();
     let has_account = account_id.is_some() || s.library_fake.is_some();
     let (server_label, expired) = match (&s.jellyfin_accounts, &account_id) {
@@ -357,7 +378,7 @@ fn jellyfin_server_info(s: &State) -> (String, bool, bool) {
         }
         _ => (String::new(), false),
     };
-    (server_label, expired, has_account)
+    (server_label, expired, has_account, s.library_offline_error.is_some())
 }
 
 /// The Library tab body: source segmented control (Jellyfin / Link /
@@ -384,13 +405,17 @@ pub(crate) fn library_view(s: &State, dark: bool, body_w: f32) -> El {
         LibrarySource::Link => link_body(s, &t, dark, pane_w),
         LibrarySource::Files => files_body(s, &t, dark, pane_w),
     };
-    col()
+    let mut root = col()
         .key("library-screen")
         .w_full()
         .h_full()
         .fill(t.bg)
         .child(body_el)
-        .child(floating_library_bar(s, &t, dark, pane_w))
+        .child(floating_library_bar(s, &t, dark, pane_w));
+    if s.library_source == LibrarySource::Files {
+        root = root.child(super::identification::dialogs(s, &t, dark));
+    }
+    root
 }
 
 /// One way in on the welcome band (Dart `WayCard`, welcome.dart):
@@ -700,7 +725,7 @@ fn no_jellyfin_panel(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_ins
 fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
     let account_id = s.library_account_id();
     let has_account = account_id.is_some() || s.library_fake.is_some();
-    let (server_label, expired, _) = jellyfin_server_info(s);
+    let (server_label, expired, _, _) = jellyfin_server_info(s);
     let offline_error = if expired { None } else { s.library_offline_error.clone() };
     let mut body = col().key("library-jellyfin").w_full().min_h(0.0).grow(1.0);
     // Content top inset matches the floating bar space so the first
@@ -1491,6 +1516,7 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                 s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
                     server_id: series_more_server.clone(),
                     item: series_more_item.clone(),
+                    details: false,
                 });
             })
             .child(icon_text(glyphs::MORE_VERTICAL, 16.0, t.text)),
@@ -1602,6 +1628,7 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                     s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
                         server_id: season_more_server.clone(),
                         item: season_more_item.clone(),
+                        details: false,
                     });
                 })
                 .child(icon_text(glyphs::MORE_VERTICAL, 15.0, t.text)),
@@ -1797,42 +1824,93 @@ fn search_results(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inset:
     let term = s.library_search_term.clone().unwrap_or_default();
     let server_id = s.home_server.clone().unwrap_or_else(|| s.library_account_id().unwrap_or_default());
     let content_w = (pane_w - 2.0 * lib_vis::LIBRARY_PAD_X).max(180.0);
-    let cols = (((content_w + lib_vis::CARD_GAP) / (150.0 + lib_vis::CARD_GAP)).floor() as i64).max(1) as usize;
     let mut body = col().key("search-results").w_full().min_h(0.0).grow(1.0)
         .px(lib_vis::LIBRARY_PAD_X).pt(top_inset).gap(10.0)
         .child(
             row().w_full().items_center().gap(10.0)
-                .child(headline(t, &format!("Results for “{term}”"), "search-title"))
+                .child(headline(t, &format!("Search “{term}”"), "search-title")),
+        );
+    if s.search_loading {
+        body = body.child(
+            row().key("search-loading").gap(8.0).items_center()
+                .child(icon_text(glyphs::LOADER, 16.0, t.text_secondary))
+                .child(text("Searching…").font(type_::BODY).color(t.text_secondary)),
+        );
+        return body;
+    }
+    if let Some(error) = &s.search_error {
+        let shown: String = {
+            let mut chars = error.chars();
+            let head: String = chars.by_ref().take(160).collect();
+            if chars.next().is_some() { format!("{head}…") } else { head }
+        };
+        body = body.child(
+            row().key("search-error").w_full().gap(8.0).items_center()
+                .child(icon_text(glyphs::CLOUD_OFF, 18.0, Color { r: 0.95, g: 0.45, b: 0.45, a: 1.0 }))
+                .child(text(shown).key("search-error-text").grow(1.0).min_w(0.0).wrap().font(type_::BODY).color(t.text_secondary))
                 .child(
-                    el().key("search-clear")
+                    el().key("search-retry")
                         .role("button")
-                        .label("Clear search".to_owned())
+                        .label("Retry".to_owned())
                         .focusable(true)
-                        .px(10.0)
-                        .py(5.0)
+                        .px(12.0)
+                        .py(6.0)
                         .radius(8.0)
                         .fill(t.control_track)
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
-                        .on_press(|s: &mut State| s.clear_library_search())
-                        .child(text("Clear").font(type_::LABEL).color(t.text)),
+                        .on_press(|s: &mut State| s.retry_library_search())
+                        .child(text("Retry").font(type_::LABEL).color(t.text)),
                 ),
         );
-    if s.search_loading {
-        body = body.child(text("Searching…").key("search-loading").font(type_::BODY).color(t.text_secondary));
         return body;
     }
     if s.search_results.is_empty() {
-        body = body.child(text(format!("No results for “{term}”.")).key("search-empty").font(type_::BODY).color(t.text_secondary));
+        body = body.child(
+            text(format!("Nothing found for \"{term}\""))
+                .key("search-empty")
+                .w_full()
+                .align(rune::Align::Center)
+                .pt(14.0)
+                .font(type_::BODY)
+                .color(t.text_secondary),
+        );
         return body;
     }
+    let groups: [(&str, &str, bool, Vec<&JellyfinItem>); 4] = [
+        ("Shows", "shows", false, s.search_results.iter().filter(|i| i.kind() == starsync_core::ItemKind::Series).collect()),
+        ("Movies", "movies", false, s.search_results.iter().filter(|i| i.kind() == starsync_core::ItemKind::Movie).collect()),
+        ("Episodes", "episodes", true, s.search_results.iter().filter(|i| i.kind() == starsync_core::ItemKind::Episode).collect()),
+        (
+            "Other",
+            "other",
+            false,
+            s.search_results
+                .iter()
+                .filter(|i| !matches!(i.kind(), starsync_core::ItemKind::Series | starsync_core::ItemKind::Movie | starsync_core::ItemKind::Episode))
+                .collect(),
+        ),
+    ];
     let mut grid = col().key("search-grid").w_full().gap(16.0);
-    for chunk in s.search_results.chunks(cols.max(1)) {
-        let mut line = row().w_full().gap(lib_vis::CARD_GAP);
-        for item in chunk {
-            line = line.child(card_el(s, t, dark, item, item, None, false, &server_id));
+    for (title, slug, thumb, items) in groups {
+        if items.is_empty() {
+            continue;
         }
-        grid = grid.child(line);
+        let card_w = if thumb { 260.0 } else { 150.0 };
+        let cols = (((content_w + lib_vis::CARD_GAP) / (card_w + lib_vis::CARD_GAP)).floor() as i64)
+            .max(1) as usize;
+        grid = grid.child(
+            row().key(format!("search-section-{slug}")).w_full().gap(8.0).items_center()
+                .child(text(title).key(format!("search-section-title-{slug}")).font(TextStyle::new(15.0, 600.0)).color(t.text))
+                .child(text(items.len().to_string()).key(format!("search-count-{slug}")).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
+        );
+        for chunk in items.chunks(cols.max(1)) {
+            let mut line = row().w_full().gap(lib_vis::CARD_GAP);
+            for item in chunk {
+                line = line.child(card_el(s, t, dark, item, item, None, thumb, &server_id));
+            }
+            grid = grid.child(line);
+        }
     }
     body.child(
         grid.grow(1.0).min_h(0.0).pb(lib_vis::LIBRARY_PAD_BOTTOM)
@@ -1959,13 +2037,18 @@ fn link_mode_card(s: &State, t: &tok::Theme, dark: bool, mode: starsync_core::Li
         )
 }
 
+fn url_matches_open(s: &State, url: &str) -> bool {
+    !url.is_empty() && s.sync.is_some()
+}
+
 fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
     let prim = primary(dark);
     let alone = s.sync.as_ref().is_none_or(|side| side.coord.is_alone());
     let in_server = s.sync.is_some();
     let url = s.link_text.text.trim().to_owned();
     let preview = if s.link_preview_url == url { s.link_preview.clone() } else { None };
-    let can_force = preview.as_ref().and_then(|p| p.problem.as_ref()).is_some();
+    let busy = s.link_busy;
+    let can_force = s.link_can_force || preview.as_ref().and_then(|p| p.problem.as_ref()).is_some();
     // The centred 780 column (Dart: SingleChildScrollView padding
     // 24/32, ConstrainedBox maxWidth 780).
     let mut inner = col().key("link-inner").w_full().max_w(780.0).px(24.0)
@@ -2008,7 +2091,10 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
             .fill(t.control_track)
             .single_line()
             .on_edit(|s: &mut State| &mut s.link_text)
-            .on_submit(|s: &mut State, _tx: &mut Tx| s.open_link_from_library()),
+            .on_submit(|s: &mut State, tx: &mut Tx| {
+                let now = tx.clock();
+                s.open_link_from_library_at(now);
+            }),
     );
     let paste_btn = el().key("link-paste")
         .role("button")
@@ -2036,45 +2122,60 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
         })
         .child(icon_text(glyphs::CLIPBOARD_PASTE, 20.0, t.text_secondary));
     let put_label = if alone { "Play" } else { "Put it up" };
-    let put_btn = el().key("link-open")
+    let put_enabled = !url.is_empty() && !busy;
+    let mut put_btn = el().key("link-open")
         .role("button")
         .label(put_label.to_owned())
         .focusable(true)
+        .disabled(!put_enabled)
         .h(56.0)
         .px(20.0)
         .radius(16.0)
-        .fill(prim)
-        .cursor(rune::Cursor::Pointer)
-        .hover(ix::HOVER)
-        .center()
-        .on_press(|s: &mut State| s.open_link_from_library())
-        .child(
-            row().gap(8.0).items_center()
-                .child(icon_text(glyphs::PLAY, 18.0, Color::WHITE))
-                .child(text(put_label.to_owned()).font(type_::LABEL).color(Color::WHITE)),
-        );
+        .fill(if put_enabled { prim } else { prim.alpha(0.45) });
+    if put_enabled {
+        put_btn = put_btn
+            .cursor(rune::Cursor::Pointer)
+            .hover(ix::HOVER)
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                let now = tx.clock();
+                s.open_link_from_library_at(now);
+            });
+    }
+    let put_icon = if busy {
+        icon_text(glyphs::LOADER, 18.0, Color::WHITE).key("link-open-busy")
+    } else {
+        icon_text(glyphs::PLAY, 18.0, Color::WHITE)
+    };
+    let put_btn = put_btn.child(
+        row().gap(8.0).items_center()
+            .child(put_icon)
+            .child(text(put_label.to_owned()).font(type_::LABEL).color(Color::WHITE)),
+    );
     let queue_btn = if in_server {
+        let q_enabled = !url.is_empty() && !busy;
+        let mut q = el().key("link-add-queue")
+            .role("button")
+            .label("Add to queue".to_owned())
+            .focusable(true)
+            .disabled(!q_enabled)
+            .h(56.0)
+            .px(16.0)
+            .radius(16.0)
+            .border(1.0, t.separator);
+        if q_enabled {
+            q = q.cursor(rune::Cursor::Pointer).hover(ix::HOVER).on_press(|s: &mut State, tx: &mut Tx| {
+                let now = tx.clock();
+                s.queue_link_from_library(false, now);
+            });
+        } else {
+            q = q.opacity(0.55);
+        }
         Some(
-            el().key("link-add-queue")
-                .role("button")
-                .label("Add to queue".to_owned())
-                .focusable(true)
-                .h(56.0)
-                .px(16.0)
-                .radius(16.0)
-                .border(1.0, t.separator)
-                .cursor(rune::Cursor::Pointer)
-                .hover(ix::HOVER)
-                .center()
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    let now = tx.clock();
-                    s.queue_link_from_library(false, now);
-                })
-                .child(
-                    row().gap(7.0).items_center()
-                        .child(icon_text(glyphs::LIST_PLUS, 18.0, t.text))
-                        .child(text("Add to queue").font(type_::LABEL).color(t.text)),
-                ),
+            q.center().child(
+                row().gap(7.0).items_center()
+                    .child(icon_text(glyphs::LIST_PLUS, 18.0, if busy { t.text_secondary } else { t.text }))
+                    .child(text("Add to queue").font(type_::LABEL).color(if busy { t.text_secondary } else { t.text })),
+            ),
         )
     } else {
         None
@@ -2102,7 +2203,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
         inner = inner.child(field_row);
     }
     // Hint / error line (Dart: alone hint or the put-up error,
-    // centred, error colour when present) + Put it up anyway.
+    // centred, error colour when present) + Put it up anyway + Retry.
     let hint: Option<(String, bool)> = if let Some(note) = &s.link_note {
         Some((note.clone(), true))
     } else if alone {
@@ -2113,8 +2214,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
         None
     };
     if let Some((hint_text, is_error)) = hint {
-        inner = inner
-            .child(el().h(8.0))
+        let mut hint_col = col().key("link-hint-wrap").w_full().items_center().gap(4.0)
             .child(
                 text(hint_text)
                     .key("link-hint")
@@ -2124,23 +2224,45 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                     .font(type_::LABEL)
                     .color(if is_error { Color::srgba(0xFFF2B8B5) } else { t.text_secondary }),
             );
-        if can_force {
-            inner = inner.child(
-                row().w_full().justify_center().child(
-                    el().key("link-put-up-anyway")
-                        .role("button")
-                        .label(if alone { "Play it anyway".to_owned() } else { "Put it up anyway".to_owned() })
-                        .focusable(true)
-                        .px(12.0)
-                        .py(6.0)
-                        .radius(8.0)
-                        .cursor(rune::Cursor::Pointer)
-                        .hover(ix::HOVER)
-                        .on_press(|s: &mut State| s.open_link_from_library_anyway())
-                        .child(text(if alone { "Play it anyway" } else { "Put it up anyway" }).font(type_::LABEL).color(prim)),
-                ),
+        let mut actions = row().justify_center().gap(4.0);
+        let retry_enabled = !busy && url_matches_open(s, &url);
+        if is_error && retry_enabled {
+            actions = actions.child(
+                el().key("link-retry")
+                    .role("button")
+                    .label("Retry".to_owned())
+                    .focusable(true)
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(8.0)
+                    .fill(t.control_track)
+                    .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        let now = tx.clock();
+                        s.open_link_from_library_at(now);
+                    })
+                    .child(text("Retry").font(type_::LABEL).color(t.text)),
             );
         }
+        if can_force {
+            let anyway_label = if alone { "Play it anyway" } else { "Put it up anyway" };
+            let mut anyway = el().key("link-put-up-anyway")
+                .role("button")
+                .label(anyway_label.to_owned())
+                .focusable(true)
+                .disabled(busy)
+                .px(12.0)
+                .py(6.0)
+                .radius(8.0);
+            if !busy {
+                anyway = anyway.cursor(rune::Cursor::Pointer).hover(ix::HOVER)
+                    .on_press(|s: &mut State| s.open_link_from_library_anyway());
+            }
+            actions = actions.child(anyway.child(text(anyway_label).font(type_::LABEL).color(prim)));
+        }
+        hint_col = hint_col.child(actions);
+        inner = inner.child(el().h(8.0)).child(hint_col);
     }
     // The preview card (Dart `_PreviewCard`): thumb 160×90, title +
     // subtitle; a spinner while probing (the loader glyph stands in
@@ -2184,6 +2306,29 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                         .font(type_::BODY)
                         .color(if problem.is_some() { Color::srgba(0xFFF2B8B5) } else { t.text_secondary }),
                 );
+            if problem.is_some() && !busy {
+                let retry_url = url.clone();
+                texts = texts.child(
+                    row().pt(6.0).child(
+                        el().key("link-preview-retry")
+                            .role("button")
+                            .label("Retry".to_owned())
+                            .focusable(true)
+                            .px(10.0)
+                            .py(5.0)
+                            .radius(8.0)
+                            .fill(t.control_track)
+                            .cursor(rune::Cursor::Pointer)
+                            .hover(ix::HOVER)
+                            .on_press(move |s: &mut State, tx: &mut Tx| {
+                                let now = tx.clock();
+                                let _ = &retry_url;
+                                s.retry_link_preview(now);
+                            })
+                            .child(text("Retry").font(type_::LABEL).color(t.text)),
+                    ),
+                );
+            }
         }
         inner = inner
             .child(el().h(14.0))
@@ -3195,7 +3340,7 @@ fn files_library_content(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibra
     }
 
     if videos == 0 {
-        let folder_missing = matches!(&place, FilesPlace::Folder(dir) if !std::path::Path::new(dir).exists());
+        let folder_missing = matches!(&place, FilesPlace::Folder(dir) if s.files_folder_missing(dir));
         body = body.child(if folder_missing {
             files_empty(
                 t,
@@ -3304,6 +3449,37 @@ fn poster_image_el(s: &State, t: &tok::Theme, file: Option<&LocalEpisode>, w: f3
     poster
 }
 
+/// Attach the viewport observer that feeds the 120 ms on-screen
+/// thumb delay and cancel (Dart ThumbBuilder's visibility), plus the
+/// card's on-screen tag for lazy auto matching when given.
+fn observe_thumb_tag(el: El, path: &str, card_tag: Option<String>) -> El {
+    let shown_path = path.to_owned();
+    let hidden_path = path.to_owned();
+    let shown_tag = card_tag.clone();
+    let hidden_tag = card_tag;
+    el.on_intersection(
+        rune::IntersectionSpec::default(),
+        move |s: &mut State, entry: rune::IntersectionEntry, _tx: &mut Tx| {
+            if entry.is_intersecting && entry.intersection_ratio > 0.0 {
+                let pos = entry.target_rect[1] * 10000.0 + entry.target_rect[0];
+                s.thumb_shown(&shown_path, s.ui_clock, pos);
+                if let Some(tag) = &shown_tag {
+                    s.files_visible_cards.insert(tag.clone());
+                }
+            } else {
+                s.thumb_hidden(&hidden_path);
+                if let Some(tag) = &hidden_tag {
+                    s.files_visible_cards.remove(tag);
+                }
+            }
+        },
+    )
+}
+
+fn observe_thumb(el: El, path: &str) -> El {
+    observe_thumb_tag(el, path, None)
+}
+
 fn show_card(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, show: &LocalShow, card_w: f32) -> El {
     let prim = primary(dark);
     let last = s.files_last_played(lib, show);
@@ -3345,7 +3521,7 @@ fn show_card(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, show: &L
         };
         (path, what)
     });
-    col()
+    let mut card = col()
         .key(format!("showcard:{}", show.key))
         .role("button")
         .label(show.title.clone())
@@ -3370,24 +3546,33 @@ fn show_card(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, show: &L
         .child(poster)
         .child(
             col().w_full().gap(1.0).pt(6.0)
-                .child(text(first.and_then(|e| super::identification::matched(s, e)).map_or_else(|| show.title.clone(), |m| m.entry.title.clone())).key(format!("showcard-title-{}", show.key))
+                .child(text(s.identification.show_match(show).map_or_else(|| show.title.clone(), |m| m.entry.title.clone())).key(format!("showcard-title-{}", show.key))
                     .font(TextStyle::new(13.0, 600.0))
                     .color(if playing { prim } else { t.text }))
                 .child(text(subtitle).key(format!("showcard-sub-{}", show.key))
                     .font(TextStyle::new(12.0, 400.0))
                     .color(t.text_secondary)),
-        )
+        );
+    if let Some(first) = first {
+        card = observe_thumb_tag(card, first.path(), Some(format!("show:{}", show.key)));
+    }
+    card
 }
 
 fn movie_card(s: &State, t: &tok::Theme, dark: bool, movie: &LocalEpisode, card_w: f32) -> El {
     let prim = primary(dark);
     let playing = s.now_playing_file.as_deref() == Some(movie.path());
-    let title = clean_title(&movie.parsed);
+    let movie_match = super::identification::matched(s, movie);
+    let title = movie_match
+        .map(|m| m.entry.title.clone())
+        .unwrap_or_else(|| clean_title(&movie.parsed));
     let mut sub_parts: Vec<String> = Vec::new();
     if movie.movie_number.is_some() {
         sub_parts.push(movie.label());
     }
-    if let Some(y) = movie.parsed.year {
+    if let Some(y) = movie_match.and_then(|m| m.entry.year) {
+        sub_parts.push(y.to_string());
+    } else if let Some(y) = movie.parsed.year {
         sub_parts.push(y.to_string());
     }
     sub_parts.push(format_size(movie.file.size));
@@ -3407,7 +3592,7 @@ fn movie_card(s: &State, t: &tok::Theme, dark: bool, movie: &LocalEpisode, card_
     }
     let path = movie.path().to_owned();
     let path_menu = path.clone();
-    col()
+    let card = col()
         .key(format!("moviecard:{}", movie.path()))
         .role("button")
         .label(title.clone())
@@ -3425,7 +3610,8 @@ fn movie_card(s: &State, t: &tok::Theme, dark: bool, movie: &LocalEpisode, card_
             col().w_full().gap(1.0).pt(6.0)
                 .child(text(title).font(TextStyle::new(13.0, 600.0)).color(if playing { prim } else { t.text }))
                 .child(text(subtitle).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
-        )
+        );
+    observe_thumb_tag(card, movie.path(), Some(format!("movie:{}", movie.path())))
 }
 
 fn other_grid(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, inner_w: f32) -> El {
@@ -3450,7 +3636,8 @@ fn other_grid(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, inner_w
 
 fn video_card(s: &State, t: &tok::Theme, dark: bool, video: &LocalEpisode, card_w: f32, index: usize) -> El {
     let prim = primary(dark);
-    let playing = s.now_playing_file.as_deref() == Some(video.path());
+    let starting = s.files_starting.as_deref() == Some(video.path());
+    let playing = !starting && s.now_playing_file.as_deref() == Some(video.path());
     let frame_h = card_w * 9.0 / 16.0;
     let mut frame = el()
         .w(card_w)
@@ -3483,9 +3670,27 @@ fn video_card(s: &State, t: &tok::Theme, dark: bool, video: &LocalEpisode, card_
     if playing {
         frame = frame.border(2.0, prim);
     }
+    if starting || playing {
+        let overlay = el()
+            .key(format!(
+                "video-{}-{index}",
+                if starting { "starting" } else { "playing" }
+            ))
+            .absolute(0.0, 0.0)
+            .size(card_w, frame_h)
+            .radius(12.0)
+            .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.38 })
+            .center()
+            .child(if starting {
+                icon_text(glyphs::LOADER, 28.0, Color::WHITE)
+            } else {
+                icon_text(glyphs::AUDIO, 32.0, Color::WHITE)
+            });
+        frame = frame.child(overlay);
+    }
     let path = video.path().to_owned();
     let path_menu = path.clone();
-    col()
+    let card = col()
         .key(format!("videocard:{}", video.path()))
         .role("button")
         .label(clean_title(&video.parsed))
@@ -3508,7 +3713,8 @@ fn video_card(s: &State, t: &tok::Theme, dark: bool, video: &LocalEpisode, card_
                 .child(text(format_size(video.file.size))
                     .font(TextStyle::new(12.0, 400.0))
                     .color(t.text_secondary)),
-        )
+        );
+    observe_thumb(card, video.path())
 }
 
 // -- show page ----------------------------------------------------------
@@ -3560,7 +3766,8 @@ fn files_show_page(
             .unwrap_or_else(|| show.seasons.first().and_then(|x| x.number)),
     };
     let first = show.season(chosen).or_else(|| show.seasons.first()).and_then(|season| season.episodes.first());
-    let matched = first.and_then(|e| super::identification::matched(s, e));
+    let show_m = s.identification.show_match(show);
+    let lookup_busy = s.identification.is_show_busy(&show.key);
     // Header banner: use a frame until artwork is decoded.
     let banner_h = (inner_w * 0.28).clamp(220.0, 340.0);
     let mut meta_parts: Vec<String> = Vec::new();
@@ -3602,9 +3809,59 @@ fn files_show_page(
         }
     };
 
+    let title = show_m
+        .map(|m| m.entry.title.clone())
+        .unwrap_or_else(|| show.title.clone());
+    let match_line = if let Some(m) = show_m {
+        let e = m.entry;
+        let mut what: Vec<String> = Vec::new();
+        if !e.format.is_empty() {
+            what.push(e.format.replace('_', " "));
+        }
+        if let Some(y) = e.year {
+            what.push(y.to_string());
+        }
+        if let Some(n) = e.episodes {
+            what.push(format!("{n} eps"));
+        }
+        let shown_name = if !e.romaji.is_empty() && e.romaji != e.title {
+            e.romaji.clone()
+        } else {
+            e.title.clone()
+        };
+        let mut line = format!(
+            "AniList: {shown_name}{}",
+            if what.is_empty() { String::new() } else { format!(" ({})", what.join(", ")) }
+        );
+        if e.title != show.title {
+            line.push_str(&format!(" · files say \"{}\"", show.title));
+        }
+        line
+    } else if lookup_busy {
+        "Looking it up on AniList…".to_owned()
+    } else {
+        "Not matched on AniList".to_owned()
+    };
+    let mut title_row = row().w_full().gap(8.0).items_center()
+        .child(text(title).key("show-title").font(TextStyle::new(24.0, 600.0)).color(t.text).grow(1.0).min_w(0.0).wrap());
+    if let Some(scope) = show_m.and_then(|m| m.pinned) {
+        let pill_label = match scope {
+            crate::state::identification::PinScope::Folder => "pinned for this folder",
+            crate::state::identification::PinScope::Show => "pinned",
+        };
+        title_row = title_row.child(
+            el().key("show-pin-pill")
+                .px(8.0)
+                .py(2.0)
+                .radius(999.0)
+                .fill(prim.alpha(0.22))
+                .child(text(pill_label).key("show-pin-pill-text").font(TextStyle::new(11.0, 600.0)).color(prim)),
+        );
+    }
     let mut header_texts = col().grow(1.0).min_w(0.0).gap(2.0)
-        .child(text(matched.map_or_else(|| show.title.clone(), |m| m.entry.title.clone())).key("show-title").font(TextStyle::new(24.0, 600.0)).color(t.text))
-        .child(text(meta_line).key("show-meta").font(type_::BODY).color(t.text_secondary));
+        .child(title_row)
+        .child(text(meta_line).key("show-meta").font(type_::BODY).color(t.text_secondary))
+        .child(text(match_line).key("show-match-line").w_full().wrap().max_lines(2).font(type_::LABEL).color(t.text_secondary));
     if let Some(n) = &next {
         if let Some(gap) = &n.skipped {
             let prompt = if started {
@@ -3640,7 +3897,36 @@ fn files_show_page(
             .fill(t.control_track)
             .child(text(next_label).font(type_::LABEL).color(t.text_secondary));
     }
-    header_texts = header_texts.child(el().h(10.0).a11y_hidden()).child(play_btn);
+    let show_wrong = show.clone();
+    let show_numbers = show.clone();
+    let wrong_btn = el().key("show-wrong-show")
+        .role("button")
+        .label("Wrong show?".to_owned())
+        .focusable(true)
+        .px(14.0)
+        .py(8.0)
+        .radius(8.0)
+        .border(1.0, t.separator)
+        .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
+        .on_press(move |s: &mut State| s.open_wrong_show_dialog(&show_wrong))
+        .child(row().gap(7.0).items_center()
+            .child(icon_text(glyphs::SEARCH, 16.0, t.text))
+            .child(text("Wrong show?").font(type_::LABEL).color(t.text)));
+    let numbers_btn = el().key("show-episode-numbers")
+        .role("button")
+        .label("Episode numbers…".to_owned())
+        .focusable(true)
+        .px(14.0)
+        .py(8.0)
+        .radius(8.0)
+        .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
+        .on_press(move |s: &mut State| s.open_episode_numbers_dialog(&show_numbers))
+        .child(text("Episode numbers…").font(type_::LABEL).color(t.text));
+    header_texts = header_texts
+        .child(el().h(10.0).a11y_hidden())
+        .child(row().gap(8.0).flex_wrap().child(play_btn).child(wrong_btn).child(numbers_btn));
 
     let mut banner = el()
         .key("show-banner")
@@ -3649,18 +3935,20 @@ fn files_show_page(
         .radius(12.0)
         .clip_rounded(12.0)
         .fill(t.control_track);
-    if let Some(e) = first {
-        if let Some(image) = super::identification::image(s, e, true).or_else(|| s.thumb_image(e.path())) {
-            banner = banner.child(
-                el().absolute(0.0, 0.0).w_full().h_full()
-                    .pixels_fit(image.pixels(), SurfaceFit::Fill)
-                    .a11y_hidden(),
-            );
-        }
+    let banner_img = show_m
+        .and_then(|m| m.entry.banner.as_deref().or(m.entry.cover.as_deref()))
+        .and_then(|url| s.poster(url))
+        .or_else(|| first.and_then(|e| s.thumb_image(e.path())));
+    if let Some(image) = banner_img {
+        banner = banner.child(
+            el().absolute(0.0, 0.0).w_full().h_full()
+                .pixels_fit(image.pixels(), SurfaceFit::Fill)
+                .a11y_hidden(),
+        );
     }
     let mut header = row().w_full().items_start().gap(18.0);
     if inner_w > 560.0 {
-        if let Some(cover) = matched.and_then(|m| m.entry.cover.as_deref()).and_then(|url| s.poster(url)) {
+        if let Some(cover) = show_m.and_then(|m| m.entry.cover.as_deref()).and_then(|url| s.poster(url)) {
             let h = banner_h - 40.0;
             header = header.child(
                 el().key("show-cover").size(h * 2.0 / 3.0, h).clip_rounded(8.0)
@@ -3722,15 +4010,14 @@ fn files_show_page(
             if n >= expect {
                 expect = n + 1;
             }
-            // Dart with an L2 match: "12. Name"; without: "Episode 12".
-            let title = if let Some(m) = matched {
-                let number = n.saturating_add(m.offset);
-                match m.entry.titles.get(&number) {
-                    Some(name) => format!("{number}. {name}"),
-                    None => format!("Episode {number}"),
-                }
-            } else {
-                format!("Episode {n}")
+            // Dart: offset per season, "12. Name" when AniList knows
+            // the episode title, else "Episode 12".
+            let number = n.saturating_add(s.identification.offset_of(e));
+            let title = match super::identification::matched(s, e)
+                .and_then(|m| m.entry.titles.get(&number).cloned())
+            {
+                Some(name) => format!("{number}. {name}"),
+                None => format!("Episode {number}"),
             };
             rows = rows.child(file_row(s, t, dark, e, &title, e.name(), true, None));
         }
@@ -3793,7 +4080,8 @@ fn file_row(
 ) -> El {
     let prim = primary(dark);
     let path = e.path().to_owned();
-    let playing = s.now_playing_file.as_deref() == Some(e.path());
+    let starting = s.files_starting.as_deref() == Some(e.path());
+    let playing = !starting && s.now_playing_file.as_deref() == Some(e.path());
     let duration_ms = s.thumb_duration_ms(e.path());
     let runtime = duration_ms.map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
     let progress = s.watch_store.progress_of(e.path(), runtime);
@@ -3888,8 +4176,17 @@ fn file_row(
         })
         .child(thumb)
         .child(
-            el().w(20.0).h(20.0).center()
-                .child(icon_text(glyphs::PLAY, 18.0, if playing { prim } else { t.text_secondary })),
+            el().w(20.0).h(20.0).center().child(if starting {
+                icon_text(glyphs::LOADER, 16.0, t.text_secondary)
+                    .key(format!("row-starting:{path}"))
+            } else {
+                icon_text(
+                    if playing { glyphs::AUDIO } else { glyphs::PLAY },
+                    18.0,
+                    if playing { prim } else { t.text_secondary },
+                )
+                .key(format!("row-play:{path}"))
+            }),
         )
         .child(texts);
     if !meta.is_empty() {
@@ -3921,7 +4218,7 @@ fn file_row(
                 .child(icon_text(glyphs::CLOSE, 15.0, t.text_secondary)),
         );
     }
-    row_el
+    observe_thumb(row_el, e.path())
 }
 
 // -- recent -------------------------------------------------------------
@@ -3939,7 +4236,8 @@ fn files_recent(s: &State, t: &tok::Theme, dark: bool) -> El {
     let mut list = col().key("files-recent").w_full().gap(2.0);
     for (index, path) in s.settings.recent_files.iter().enumerate() {
         let e = s.file_details_episode(path);
-        let exists = std::path::Path::new(path).exists();
+        let meta = s.files_recent_meta(path);
+        let exists = meta.exists;
         let episode_like = e.kind == LocalKind::Episode || e.kind == LocalKind::Extra;
         let title = if episode_like {
             format!("{} · {}", e.title, e.label())
@@ -3956,10 +4254,8 @@ fn files_recent(s: &State, t: &tok::Theme, dark: bool) -> El {
             base_name(e.folder())
         };
         let mut row_ep = e.clone();
-        if exists {
-            if let Ok(meta) = std::fs::metadata(path) {
-                row_ep.file.size = meta.len();
-            }
+        if exists && meta.size > 0 {
+            row_ep.file.size = meta.size;
         }
         list = list.child(file_row(
             s, t, dark, &row_ep, &title, &subtitle, false,

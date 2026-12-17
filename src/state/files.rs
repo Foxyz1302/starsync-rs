@@ -64,6 +64,25 @@ pub(crate) struct ThumbEntry {
     pub failed: bool,
 }
 
+/// Cached metadata for a Recent row (presence and size), filled off
+/// the UI thread so the view never stats.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RecentMeta {
+    pub exists: bool,
+    pub size: u64,
+}
+
+pub(crate) mod recent_meta {
+    pub(crate) use super::RecentMeta;
+}
+
+fn stat_recent(path: &str) -> RecentMeta {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => RecentMeta { exists: true, size: meta.len() },
+        _ => RecentMeta { exists: false, size: 0 },
+    }
+}
+
 /// One local-only playback (no room): the file, its watch session
 /// (core `WatchSession`, fed from the poll sampler), and the
 /// resume seek still owed once the duration is known.
@@ -111,6 +130,28 @@ impl State {
         self.files_open_shows
             .insert(self.files_place.key(), show_key.to_owned());
         self.files_season_pick = None;
+        let show = self.files_library().and_then(|lib| lib.show(show_key)).cloned();
+        let mut entries = Vec::new();
+        if let Some(show) = &show {
+            if let Some(m) = self.identification.show_match(show) {
+                entries.push(m.entry.clone());
+            }
+            for season in &show.seasons {
+                if let Some(first) = season.episodes.first() {
+                    if let Some(m) = self.identification.effective_match(first) {
+                        entries.push(m.entry.clone());
+                    }
+                }
+            }
+        }
+        for entry in entries {
+            self.refresh_entry_art(&entry);
+        }
+        if let Some(show) = &show {
+            if self.waker.is_some() || self.identification.search_override.is_some() {
+                self.identification.want_show(show);
+            }
+        }
         let keys: Vec<_> = self.files_library().and_then(|lib| lib.show(show_key))
             .into_iter().flat_map(|show| &show.seasons)
             .filter_map(|season| crate::files::anilist::Target::for_file(season.episodes.first()?))
@@ -150,6 +191,8 @@ impl State {
         for folder in folders {
             self.start_files_scan(&folder, true);
         }
+        self.files_recent_meta.clear();
+        self.files_recent_meta_inflight.clear();
         // Explicit rescan forgets remembered-broken files (Dart
         // `ThumbCache.forget`) so they get one fresh try; successful
         // thumbs stay cached by path+size+mtime.
@@ -200,6 +243,17 @@ impl State {
     /// thumbnails for the place's tiles.
     pub(crate) fn poll_files(&mut self, scale: f32) -> bool {
         let mut changed = false;
+        // Starting spinner (Dart `_starting`): clear once the open had
+        // a moment to land or failed.
+        if let Some(starting) = self.files_starting.clone() {
+            let landed = self.now_playing_file.as_deref() == Some(starting.as_str())
+                || self.local_play.as_ref().is_some_and(|lp| lp.path == starting);
+            if self.files_error.is_some() || (landed && self.ui_clock - self.files_starting_at >= 0.05) {
+                self.files_starting = None;
+                changed = true;
+            }
+        }
+        self.poll_recent_meta();
         self.process_pending_local_open(scale);
         self.ensure_files_scans();
         if let Some(rx) = &self.files_scan_rx {
@@ -234,6 +288,76 @@ impl State {
         changed
     }
 
+    // -- recent metadata (async, no view-time stat) ------------------
+
+    fn poll_recent_meta(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.files_recent_meta_rx {
+            let mut landed = Vec::new();
+            while let Ok(item) = rx.try_recv() {
+                landed.push(item);
+            }
+            for (path, meta) in landed {
+                self.files_recent_meta_inflight.remove(&path);
+                if self.files_recent_meta.get(&path).copied() != Some(meta) {
+                    self.files_recent_meta.insert(path, meta);
+                    changed = true;
+                }
+            }
+        }
+        if self.tab != ShellTab::Library
+            || self.library_source != LibrarySource::Files
+            || self.files_place != FilesPlace::Recent
+        {
+            return changed;
+        }
+        let paths: Vec<String> = self.settings.recent_files.clone();
+        for path in paths {
+            if self.files_recent_meta.contains_key(&path)
+                || self.files_recent_meta_inflight.contains(&path)
+            {
+                continue;
+            }
+            if self.waker.is_none() {
+                let meta = stat_recent(&path);
+                self.files_recent_meta.insert(path, meta);
+                changed = true;
+                continue;
+            }
+            if self.files_recent_meta_rx.is_none() {
+                let (tx, rx) = mpsc::channel::<(String, RecentMeta)>();
+                self.files_recent_meta_tx = Some(tx);
+                self.files_recent_meta_rx = Some(rx);
+            }
+            let Some(tx) = self.files_recent_meta_tx.clone() else { continue };
+            self.files_recent_meta_inflight.insert(path.clone());
+            let waker = self.waker.clone();
+            std::thread::spawn(move || {
+                let meta = stat_recent(&path);
+                let _ = tx.send((path, meta));
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+        }
+        changed
+    }
+
+    /// Cached metadata for a Recent row; absent means "not known yet,
+    /// assume present" (no view-time stat).
+    pub(crate) fn files_recent_meta(&self, path: &str) -> RecentMeta {
+        self.files_recent_meta
+            .get(path)
+            .copied()
+            .unwrap_or(RecentMeta { exists: true, size: 0 })
+    }
+
+    /// The folder is missing/unreadable, from the scan result (no
+    /// view-time stat).
+    pub(crate) fn files_folder_missing(&self, dir: &str) -> bool {
+        self.files_scans.get(dir).is_some_and(|scan| scan.root_missing)
+    }
+
     // -- thumbnails --------------------------------------------------
 
     pub(crate) fn thumb_for(&self, path: &str) -> Option<&ThumbEntry> {
@@ -255,55 +379,117 @@ impl State {
             .map(|entry| entry.duration_ms)
     }
 
+    /// Viewport observer callback (tile became visible): start the
+    /// 120 ms on-screen timer. The first report marks observer mode
+    /// and drops any provisional entries.
+    pub(crate) fn thumb_shown(&mut self, path: &str, now: f64, pos: f32) {
+        if !self.thumb_observer_seen {
+            self.thumb_observer_seen = true;
+            self.thumb_visible.clear();
+            self.thumb_visible_at.clear();
+            self.thumb_visible_pos.clear();
+        }
+        self.thumb_visible.insert(path.to_owned());
+        self.thumb_visible_at.entry(path.to_owned()).or_insert(now);
+        self.thumb_visible_pos.insert(path.to_owned(), pos);
+    }
+
+    /// Viewport observer callback (tile left the screen): cancel a
+    /// queued/in-flight request for it (not remembered as failure).
+    pub(crate) fn thumb_hidden(&mut self, path: &str) {
+        self.thumb_visible.remove(path);
+        self.thumb_visible_at.remove(path);
+        self.thumb_visible_pos.remove(path);
+        if self.thumbs_inflight.contains(path) {
+            if let Some(svc) = &self.thumb_service {
+                svc.cancel(path);
+            }
+        }
+    }
+
     /// Queue posters for the current place's tiles: each show's
     /// first-episode frame and each standalone movie/other video
-    /// (Dart's card frames), plus every file of the open show
-    /// (its episode rows) and the file-details subject.
-    /// Approximation of Dart's lazy per-tile requests (see report).
+    /// (Dart's card frames), every file of the open show, recent rows
+    /// and the file-details subject. In view mode only tiles reported
+    /// visible request, after Dart's 120 ms on-screen delay, in screen
+    /// order; headless state tests without a view keep the eager
+    /// behavior.
     fn request_thumbs(&mut self) {
         if self.thumb_service.is_none() {
             return;
         }
+        let now = self.ui_clock;
+        self.thumb_wake_at = None;
         // The Files page is the only thing that renders local thumbs;
         // don't keep queueing/refreshing them from other tabs or when
-        // the full player hides the shell.
+        // the full player hides the shell. Cancel what was in flight.
         if self.tab != ShellTab::Library
             || self.library_source != LibrarySource::Files
             || self.player_mode() == crate::state::PlayerMode::Full
         {
+            self.thumb_visible.clear();
+            self.thumb_visible_at.clear();
+            self.thumb_visible_pos.clear();
+            if let Some(svc) = &self.thumb_service {
+                for path in &self.thumbs_inflight {
+                    svc.cancel(path);
+                }
+            }
             return;
         }
         let Some(lib) = self.files_library().cloned() else { return };
-        let mut wanted: Vec<(String, u64, i64)> = Vec::new();
-        let add = |e: &LocalEpisode, wanted: &mut Vec<(String, u64, i64)>| {
-            wanted.push((e.file.path.clone(), e.file.size, e.file.modified_ms));
+        let mut candidates: Vec<(String, u64, i64)> = Vec::new();
+        let mut push = |path: &str, size: u64, modified_ms: i64, out: &mut Vec<(String, u64, i64)>| {
+            if !out.iter().any(|(p, _, _)| p == path) {
+                out.push((path.to_owned(), size, modified_ms));
+            }
         };
-        for show in &lib.shows {
-            if let Some(first) = show.episodes().first() {
-                add(first, &mut wanted);
+        if let Some(open) = &self.file_details_path {
+            if let Some(e) = lib.by_path(open) {
+                push(e.path(), e.file.size, e.file.modified_ms, &mut candidates);
             }
         }
-        for m in &lib.movies {
-            add(m, &mut wanted);
-        }
-        for o in &lib.other {
-            add(o, &mut wanted);
-        }
-        if let Some(key) = self.files_open_show_key() {
-            if let Some(show) = lib.show(key) {
-                for e in show.files() {
-                    add(e, &mut wanted);
+        match &self.files_place {
+            FilesPlace::Recent => {
+                for path in &self.settings.recent_files {
+                    if let Some(e) = lib.by_path(path) {
+                        push(e.path(), e.file.size, e.file.modified_ms, &mut candidates);
+                    } else {
+                        push(path, 0, 0, &mut candidates);
+                    }
+                }
+            }
+            _ if self.files_open_show_key().is_some() => {
+                if let Some(show) = lib.show(self.files_open_show_key().unwrap()) {
+                    for e in show.files() {
+                        push(e.path(), e.file.size, e.file.modified_ms, &mut candidates);
+                    }
+                }
+            }
+            _ => {
+                for show in &lib.shows {
+                    if let Some(first) = show.episodes().first() {
+                        push(first.path(), first.file.size, first.file.modified_ms, &mut candidates);
+                    }
+                }
+                for m in &lib.movies {
+                    push(m.path(), m.file.size, m.file.modified_ms, &mut candidates);
+                }
+                for o in &lib.other {
+                    push(o.path(), o.file.size, o.file.modified_ms, &mut candidates);
                 }
             }
         }
-        if let Some(open) = &self.file_details_path {
-            if let Some(e) = lib.by_path(open) {
-                add(e, &mut wanted);
-            }
+        let observer_mode = self.thumb_observer_seen;
+        // In the app (a waker is installed) the view's intersection
+        // observers drive requests; before their first report wait
+        // rather than eagerly grabbing off-screen files. Headless
+        // state tests without a view keep the eager behavior.
+        if !observer_mode && self.waker.is_some() {
+            return;
         }
-        let Some(svc) = &self.thumb_service else { return };
-        let generation = svc.generation();
-        for (path, size, modified_ms) in wanted {
+        let mut wanted: Vec<(String, u64, i64, String)> = Vec::new();
+        for (path, size, modified_ms) in candidates {
             if self.thumbs_inflight.contains(&path) {
                 continue;
             }
@@ -314,9 +500,33 @@ impl State {
             if self.thumbs.get(&path).is_some_and(|t| t.key == key) {
                 continue;
             }
+            if observer_mode {
+                if !self.thumb_visible.contains(&path) {
+                    continue;
+                }
+                let shown_at = self.thumb_visible_at.get(&path).copied().unwrap_or(now);
+                let due = shown_at + 0.12;
+                if now < due {
+                    self.thumb_wake_at = Some(self.thumb_wake_at.map_or(due, |x| x.min(due)));
+                    continue;
+                }
+            }
+            wanted.push((path, size, modified_ms, key));
+        }
+        if observer_mode {
+            wanted.sort_by(|a, b| {
+                let pa = self.thumb_visible_pos.get(&a.0).copied().unwrap_or(f32::MAX);
+                let pb = self.thumb_visible_pos.get(&b.0).copied().unwrap_or(f32::MAX);
+                pa.total_cmp(&pb).then_with(|| a.0.cmp(&b.0))
+            });
+        }
+        let Some(svc) = &self.thumb_service else { return };
+        let generation = svc.generation();
+        for (path, size, modified_ms, key) in wanted {
             self.thumbs.remove(&path);
             self.thumb_bytes.remove(&path);
             self.thumbs_inflight.insert(path.clone());
+            let _ = key;
             svc.request(&path, size, modified_ms, generation);
         }
     }
@@ -335,6 +545,10 @@ impl State {
             }
             self.thumbs_inflight.remove(&outcome.path);
             let path = outcome.path;
+            if outcome.cancelled {
+                changed = true;
+                continue;
+            }
             match outcome.result {
                 Some(result) => {
                     let image = self.image_cache.as_ref().map(|cache| {
@@ -514,8 +728,13 @@ impl State {
     /// Open the file details panel for [path] (tile/row press).
     pub(crate) fn open_file_details(&mut self, path: &str) {
         self.file_details_path = Some(path.to_owned());
-        if let Some(target) = crate::files::anilist::Target::for_file(&self.file_details_episode(path)) {
+        let episode = self.file_details_episode(path);
+        if let Some(target) = crate::files::anilist::Target::for_file(&episode) {
             self.refresh_file_art(&target.key);
+        }
+        if let Some(m) = self.identification.effective_match(&episode) {
+            let entry = m.entry.clone();
+            self.refresh_entry_art(&entry);
         }
     }
 
@@ -549,6 +768,8 @@ impl State {
             return;
         }
         self.files_error = None;
+        self.files_starting = Some(path.to_owned());
+        self.files_starting_at = self.ui_clock;
         self.settings.add_recent_file(path);
         if self.sync.is_some() {
             if self.local_play.is_some() {
@@ -1200,6 +1421,37 @@ mod tests {
                 .collect(),
             ..FolderScan::default()
         }
+    }
+
+    #[test]
+    fn visible_tile_delay_120ms_and_no_request_while_hidden() {
+        let dir = temp_thumb_cache("delay");
+        let path = "/lib/Show - 01.mkv";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut s = files_state(
+            dir.clone(),
+            scan_of(&[path]),
+            Box::new(CountingGrabber { calls: Arc::clone(&calls), frame: true }),
+        );
+        s.thumb_shown(path, 0.0, 0.0);
+        s.ui_clock = 0.0;
+        s.poll_files(1.0);
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 0, "holds during 120 ms");
+        assert!(s.thumb_wake_at.is_some(), "wake scheduled for the deadline");
+        // Gone before the delay expires: cancelled, never requested.
+        s.thumb_hidden(path);
+        s.ui_clock = 0.2;
+        s.poll_files(1.0);
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 0, "hidden tile requests nothing");
+        // Back on screen: timer restarts from the new appearance.
+        s.thumb_shown(path, 0.2, 0.0);
+        s.ui_clock = 0.25;
+        s.poll_files(1.0);
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 0, "restarted delay");
+        s.ui_clock = 0.32;
+        s.poll_files(1.0);
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 1, "request after 120 ms on screen");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
