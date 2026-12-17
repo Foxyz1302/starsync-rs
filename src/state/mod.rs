@@ -117,6 +117,7 @@ pub(crate) mod health;
 pub(crate) mod player;
 pub(crate) mod queue;
 pub(crate) mod library;
+pub(crate) mod menu;
 pub(crate) mod settings;
 pub(crate) use files::FilesPlace;
 pub(crate) use library::{DetailsState, LibraryFake, LibrarySource};
@@ -664,6 +665,24 @@ pub(crate) struct State {
     pub(crate) jf_browse_gen: u64,
     pub(crate) jf_series_gen: u64,
     pub(crate) jf_series_episodes_gen: u64,
+    pub(crate) jf_playable_gen: u64,
+    /// Server id of an in-flight playable-target resolve.
+    pub(crate) jf_playable_server: Option<String>,
+    /// Last episode-card tap (double-click-to-put-up window, Dart
+    /// MediaCard `_lastTap`): (item id, clock secs).
+    pub(crate) card_last_tap: Option<(String, f64)>,
+    /// Where the next anchored menu opens (window points, captured by
+    /// button/row `on_any_press` down observers).
+    pub(crate) menu_anchor: (f32, f32),
+    /// One anchored context menu (Dart `showAppMenu`).
+    pub(crate) context_menu: Option<menu::ContextMenu>,
+    /// Plain-words offline error of the active server (drives the
+    /// status banner: "Can't reach <name>: <error>").
+    pub(crate) library_offline_error: Option<String>,
+    /// NoJellyfinPanel's inline "Link a server" expansion.
+    pub(crate) library_jf_signin_open: bool,
+    /// Confirmed show-mark dialog (`jf-confirm-mark`).
+    pub(crate) confirm_show_mark: Option<menu::ShowMarkConfirm>,
     /// Last episode tile tap on the series page (double-click-to-play
     /// window, Dart `EpisodeTile._lastTap`): (episode id, clock secs).
     pub(crate) series_last_tap: Option<(String, f64)>,
@@ -1111,6 +1130,14 @@ impl Default for State {
             jf_browse_gen: 0,
             jf_series_gen: 0,
             jf_series_episodes_gen: 0,
+            jf_playable_gen: 0,
+            jf_playable_server: None,
+            card_last_tap: None,
+            menu_anchor: (200.0, 120.0),
+            context_menu: None,
+            library_offline_error: None,
+            library_jf_signin_open: false,
+            confirm_show_mark: None,
             series_last_tap: None,
             browse_stack: vec![library::BrowseRoute::Home],
             jf_image_gen: 0,
@@ -3409,6 +3436,7 @@ impl State {
     fn finish_jf_flow(&mut self) {
         self.jf_flow = None;
         self.jf_adding = false;
+        self.library_jf_signin_open = false;
         self.settings_jf_password = TextEdit::new("");
     }
 
@@ -3557,6 +3585,7 @@ impl State {
         self.next_jf_generation();
         self.jf_flow = None;
         self.jf_adding = false;
+        self.library_jf_signin_open = false;
     }
 
     /// Reconnect an expired account: address + username prefilled

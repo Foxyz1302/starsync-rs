@@ -7,7 +7,7 @@
 //! `feed_log` (feed frames + chat frames synthesized into feed lines).
 
 use rune::tok::{self, type_};
-use rune::{Color, El, ScrollSpec, TextStyle, col, el, row, text, text_input};
+use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, text, text_input};
 use starsync_core::{FeedMessage, Presence};
 
 use crate::state::State;
@@ -368,11 +368,15 @@ fn chat_row(
         let id = actor_id.to_owned();
         avatar.on_press(move |s: &mut State| s.select_member(&id))
     };
+    let menu_text = entry.reason.clone();
     row().key(format!("feed-line-{index}"))
         .w_full()
         .py(6.0)
         .gap(10.0)
         .items_start()
+        .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
+            s.open_chat_menu_at(p.x, p.y, menu_text.clone());
+        })
         .child(avatar)
         .child(
             col().grow(1.0).min_w(0.0).gap(1.0)

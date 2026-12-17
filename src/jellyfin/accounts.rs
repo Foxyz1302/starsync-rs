@@ -157,6 +157,9 @@ pub struct AccountsStore {
     /// Continue-row dismissals per server: continueKey → dismissed-at
     /// epoch ms (accounts.dart `dismissed:` values, newest 200 kept).
     dismissed: std::collections::HashMap<String, std::collections::HashMap<String, i64>>,
+    /// Persisted browser route stack per server (Dart `browse:<id>`
+    /// JSON route stack, accounts.dart:476-492; saved on every move).
+    browse: std::collections::HashMap<String, Value>,
 }
 
 impl std::fmt::Debug for AccountsStore {
@@ -186,6 +189,7 @@ impl AccountsStore {
             default_server_id: None,
             accounts: Vec::new(),
             dismissed: std::collections::HashMap::new(),
+            browse: std::collections::HashMap::new(),
         }
     }
 
@@ -216,6 +220,13 @@ impl AccountsStore {
                 // Dismissals (accounts.dart continueDismissed reads):
                 // string keys with integer ms values only; anything
                 // else is skipped, a bad shape reads as empty.
+                if let Some(Value::Object(by_server)) = map.get("browse") {
+                    for (server_id, value) in by_server {
+                        if !value.is_null() {
+                            store.browse.insert(server_id.clone(), value.clone());
+                        }
+                    }
+                }
                 if let Some(Value::Object(by_server)) = map.get("dismissed") {
                     for (server_id, entries) in by_server {
                         if let Value::Object(entries) = entries {
@@ -368,6 +379,18 @@ impl AccountsStore {
         }
     }
 
+    /// The browser's saved route stack on [server_id].
+    pub fn browse_location(&self, server_id: &str) -> Option<&Value> {
+        self.browse.get(server_id)
+    }
+
+    /// Save [location] (encoded route stack) for [server_id]
+    /// (Dart `saveBrowseLocation`, accounts.dart:485-492).
+    pub fn save_browse_location(&mut self, server_id: &str, location: Value) {
+        self.browse.insert(server_id.to_owned(), location);
+        self.persist();
+    }
+
     /// Continue-row entries removed by hand on [server_id]
     /// (key → when, epoch ms) — accounts.dart `continueDismissed`.
     pub fn continue_dismissed(&self, server_id: &str) -> std::collections::HashMap<String, i64> {
@@ -424,6 +447,13 @@ impl AccountsStore {
                 by_server.insert(server_id.clone(), Value::Object(obj));
             }
             map.insert("dismissed".into(), Value::Object(by_server));
+        }
+        if !self.browse.is_empty() {
+            let mut by_server = JsonMap::new();
+            for (server_id, location) in &self.browse {
+                by_server.insert(server_id.clone(), location.clone());
+            }
+            map.insert("browse".into(), Value::Object(by_server));
         }
         let body = serde_json::to_string(&Value::Object(map)).unwrap_or_default();
         write_atomic_0600(path, &body);
@@ -613,6 +643,16 @@ mod tests {
         assert_eq!(a.urls.len(), 2);
         assert_eq!(a.token, "SECRET-TOKEN-3");
 
+        // Browse location per server round-trips in the same JSON.
+        store.save_browse_location("srv1", serde_json::json!([{"r": "lib", "id": "v1", "name": "Shows", "type": "CollectionFolder"}]));
+        let reloaded = AccountsStore::load(path.clone());
+        assert_eq!(
+            reloaded.browse_location("srv1").and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(1),
+            "saved browse location reloads"
+        );
+        assert!(reloaded.browse_location("srv2").is_none());
+        let mut store = reloaded;
         // Expiry drops it from the predicate and the linked set.
         store.mark_expired("srv1");
         assert!(!store.own_jellyfin("srv1"));

@@ -56,8 +56,29 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                 .a11y_hidden(),
         );
     }
+    let subject_menu = subject.clone();
+    let server_menu = d.server_id.clone();
     banner = banner.child(
-        row().w_full().justify_end().padding(4.0).child(
+        row().w_full().justify_end().gap(4.0).items_center().padding(4.0)
+            .child(
+                el().key("details-more")
+                    .role("button")
+                    .label("More".to_owned())
+                    .focusable(true)
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
+                    .on_press(move |s: &mut State, _tx: &mut Tx| {
+                        s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
+                            server_id: server_menu.clone(),
+                            item: subject_menu.clone(),
+                        });
+                    })
+                    .child(icon_text(glyphs::MORE_VERTICAL, 18.0, Color::WHITE)),
+            )
+            .child(
             el().key("details-close")
                 .role("button")
                 .label("Close".to_owned())
@@ -145,6 +166,13 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         })
         .child(icon_text(glyphs::LIST_VIDEO, 16.0, t.text));
     buttons = buttons.child(add_btn);
+    let mark_item_subject = subject.clone();
+    let mark_server = d.server_id.clone();
+    let mark_action = if subject_played {
+        crate::state::menu::JellyfinAction::MarkUnwatched
+    } else {
+        crate::state::menu::JellyfinAction::MarkWatched
+    };
     let mark_btn = el().key(if subject_played { "details-mark-unplayed" } else { "details-mark-played" })
         .role("button")
         .label(mark_label(subject_played))
@@ -154,8 +182,11 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         .radius(8.0)
         .fill(t.control_track)
         .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut State| s.mark_details(!subject_played))
-        .child(icon_text(if subject_played { glyphs::CHECK } else { glyphs::CHECK }, 16.0, t.text));
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            let now = tx.clock();
+            s.run_jellyfin_action(&mark_server, &mark_item_subject, mark_action, now, tx);
+        })
+        .child(icon_text(glyphs::CHECK, 16.0, t.text));
     buttons = buttons.child(mark_btn);
     if s.details_on_show_page() == false && s.details_show_id().is_some() {
         buttons = buttons.child(
@@ -260,9 +291,56 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
 
     if is_series {
         let mut section = col().w_full().px(16.0).gap(8.0);
-        let header = row().w_full().items_center().gap(8.0)
+        let mut header = row().w_full().items_center().gap(8.0)
             .child(text("Episodes").key("details-episodes-title").font(TextStyle::new(14.0, 600.0)).color(t.text))
             .child(el().grow(1.0).a11y_hidden());
+        if let Some(season) = d.season_id.as_deref().and_then(|id| d.seasons.iter().find(|s| s.id == id)).cloned() {
+            let season_played = season.user_data.played;
+            let season_item = season.clone();
+            let season_server = d.server_id.clone();
+            let season_item_more = season.clone();
+            let season_server_more = d.server_id.clone();
+            let season_action = if season_played {
+                crate::state::menu::JellyfinAction::MarkUnwatched
+            } else {
+                crate::state::menu::JellyfinAction::MarkWatched
+            };
+            header = header.child(
+                el().key(if season_played { "details-season-mark-unwatched" } else { "details-season-mark-watched" })
+                    .role("button")
+                    .label(if season_played { "Mark season unwatched".to_owned() } else { "Mark season watched".to_owned() })
+                    .focusable(true)
+                    .px(7.0)
+                    .py(5.0)
+                    .radius(8.0)
+                    .fill(t.control_track)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        let now = tx.clock();
+                        s.run_jellyfin_action(&season_server, &season_item, season_action, now, tx);
+                    })
+                    .child(icon_text(glyphs::CHECK, 15.0, t.text)),
+            );
+            header = header.child(
+                el().key("details-season-more")
+                    .role("button")
+                    .label("More".to_owned())
+                    .focusable(true)
+                    .px(7.0)
+                    .py(5.0)
+                    .radius(8.0)
+                    .fill(t.control_track)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
+                    .on_press(move |s: &mut State, _tx: &mut Tx| {
+                        s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
+                            server_id: season_server_more.clone(),
+                            item: season_item_more.clone(),
+                        });
+                    })
+                    .child(icon_text(glyphs::MORE_VERTICAL, 15.0, t.text)),
+            );
+        }
         section = section.child(header);
         if d.seasons.len() > 1 {
             let mut chips = row().key("details-seasons").gap(6.0);
@@ -453,6 +531,8 @@ fn episode_row(s: &State, t: &tok::Theme, _dark: bool, d: &DetailsState, episode
     }
     let episode_id = episode.id.clone();
     let episode_target = episode.id.clone();
+    let episode_menu = episode.clone();
+    let episode_server = d.server_id.clone();
     let mut texts = col().grow(1.0).gap(1.0)
         .child(
             text(title)
@@ -480,8 +560,9 @@ fn episode_row(s: &State, t: &tok::Theme, _dark: bool, d: &DetailsState, episode
             let id = episode_id.clone();
             s.tap_episode(&id, tx.clock());
         })
-        .on_secondary_press(move |s: &mut State, _p, _tx: &mut Tx| {
+        .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
             s.target_episode(&episode_target);
+            s.open_jellyfin_menu_at(p.x, p.y, &episode_server, episode_menu.clone());
         })
         .child(thumb)
         .child(texts);

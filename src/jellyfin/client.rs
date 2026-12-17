@@ -1023,6 +1023,12 @@ pub enum BrowseEvent {
         generation: u64,
         result: Result<Vec<JellyfinItem>, JellyfinError>,
     },
+    /// A put-up/queue target resolved for a series (Dart
+    /// `playableFor`: next-up else first unplayed else first).
+    Playable {
+        generation: u64,
+        result: Result<Option<JellyfinItem>, JellyfinError>,
+    },
     Adjacent {
         generation: u64,
         result: Result<AdjacentData, JellyfinError>,
@@ -1110,6 +1116,11 @@ enum Job {
         account: AccountSnap,
         series_id: String,
         season_id: String,
+    },
+    ResolvePlayable {
+        generation: u64,
+        account: AccountSnap,
+        item_id: String,
     },
     BrowseAdjacent {
         generation: u64,
@@ -1529,6 +1540,14 @@ impl JellyfinService {
         });
     }
 
+    pub fn start_resolve_playable(&self, generation: u64, account: AccountSnap, item_id: &str) {
+        let _ = self.send(Job::ResolvePlayable {
+            generation,
+            account,
+            item_id: item_id.to_owned(),
+        });
+    }
+
     /// The neighbourhood of the item this member plays with its own
     /// account (player adjacent episodes + poster + segments).
     pub fn start_adjacent(&self, generation: u64, account: AccountSnap, item_id: &str) {
@@ -1750,6 +1769,35 @@ fn run_details(account: &AccountSnap, item_id: &str, memo: &Arc<Mutex<RequestMem
         _ => (Vec::new(), None),
     };
     Ok(DetailsData { item, series, seasons, next })
+}
+
+fn run_playable(
+    account: &AccountSnap,
+    item_id: &str,
+    memo: &Arc<Mutex<RequestMemo>>,
+) -> Result<Option<JellyfinItem>, JellyfinError> {
+    use starsync_core::ItemKind;
+    let client = browse_client(account);
+    let ctx = MemoCtx::new(memo, &account.server_id);
+    let key = format!("item:{item_id}");
+    let item = ctx.item(&client, &key, |c| c.item(item_id))?;
+    let playable = matches!(item.kind(), ItemKind::Movie | ItemKind::Episode | ItemKind::Video)
+        || (!item.is_folder && item.media_type.as_deref() == Some("Video"));
+    if playable {
+        return Ok(Some(item));
+    }
+    if item.kind() != ItemKind::Series {
+        return Ok(None);
+    }
+    let nkey = format!("next:{item_id}");
+    if let Ok(list) = ctx.items(&client, &nkey, |c| c.next_up(1, Some(item_id), None, true)) {
+        if let Some(first) = list.into_iter().next() {
+            return Ok(Some(first));
+        }
+    }
+    let ekey = format!("episodes:{item_id}");
+    let eps = ctx.items(&client, &ekey, |c| c.episodes(item_id, None, false))?;
+    Ok(eps.iter().find(|e| !e.user_data.played).cloned().or_else(|| eps.first().cloned()))
 }
 
 fn run_adjacent(account: &AccountSnap, item_id: &str) -> Result<AdjacentData, JellyfinError> {
@@ -2002,6 +2050,14 @@ fn run_job(job: Job, out: &JobOut) {
             let key = format!("episodes:{series_id}:{season_id}");
             let result = ctx.items(&client, &key, |c| c.episodes(&series_id, Some(&season_id), false));
             let _ = out.browse_tx.send(BrowseEvent::SeriesEpisodes { generation, result });
+        }
+        Job::ResolvePlayable {
+            generation,
+            account,
+            item_id,
+        } => {
+            let result = run_playable(&account, &item_id, &out.memo);
+            let _ = out.browse_tx.send(BrowseEvent::Playable { generation, result });
         }
         Job::BrowseAdjacent {
             generation,

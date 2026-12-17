@@ -819,6 +819,175 @@ pub(crate) fn visible_card_range(count: usize, card_w: f32, cell: [f32; 4]) -> (
     (start, end.max(start))
 }
 
+/// Encode a browse route stack as JSON (Dart `encodeBrowseStack`,
+/// browse_scope.dart:56-100): only ids, names and the fields pages
+/// start from; each page loads the full item itself.
+pub(crate) fn encode_browse_stack(stack: &[BrowseRoute]) -> serde_json::Value {
+    use serde_json::{Map, Value};
+    fn item_json(item: &JellyfinItem) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("id".into(), Value::String(item.id.clone()));
+        m.insert("name".into(), Value::String(item.name.clone()));
+        m.insert("type".into(), Value::String(item.item_type.clone()));
+        if item.is_folder {
+            m.insert("isFolder".into(), Value::Bool(true));
+        }
+        if let Some(v) = &item.collection_type {
+            m.insert("collectionType".into(), Value::String(v.clone()));
+        }
+        if let Some(v) = &item.series_id {
+            m.insert("seriesId".into(), Value::String(v.clone()));
+        }
+        if let Some(v) = &item.series_name {
+            m.insert("seriesName".into(), Value::String(v.clone()));
+        }
+        if let Some(v) = &item.season_id {
+            m.insert("seasonId".into(), Value::String(v.clone()));
+        }
+        if let Some(v) = item.index_number {
+            m.insert("indexNumber".into(), Value::from(v));
+        }
+        if let Some(v) = item.parent_index_number {
+            m.insert("parentIndexNumber".into(), Value::from(v));
+        }
+        m
+    }
+    let list: Vec<Value> = stack
+        .iter()
+        .map(|route| match route {
+            BrowseRoute::Home => {
+                let mut m = Map::new();
+                m.insert("r".into(), Value::String("home".into()));
+                Value::Object(m)
+            }
+            BrowseRoute::Library(page) => {
+                let mut m = item_json(&page.folder);
+                m.insert("r".into(), Value::String("lib".into()));
+                if page.sort != LibrarySort::Name {
+                    let name = match page.sort {
+                        LibrarySort::Added => "added",
+                        LibrarySort::Premiere => "premiere",
+                        LibrarySort::Rating => "rating",
+                        LibrarySort::Random => "random",
+                        LibrarySort::Name => "name",
+                    };
+                    m.insert("sort".into(), Value::String(name.into()));
+                }
+                Value::Object(m)
+            }
+            BrowseRoute::Series(page) => {
+                let mut m = item_json(&page.series);
+                m.insert("r".into(), Value::String("series".into()));
+                if let Some(season) = &page.season_id {
+                    m.insert("seasonId".into(), Value::String(season.clone()));
+                }
+                Value::Object(m)
+            }
+        })
+        .collect();
+    serde_json::Value::Array(list)
+}
+
+fn decode_item_json(e: &serde_json::Map<String, serde_json::Value>, is_series_route: bool) -> Option<JellyfinItem> {
+    let s = |k: &str| -> Option<String> {
+        e.get(k).and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(str::to_owned)
+    };
+    let id = s("id")?;
+    let mut item = JellyfinItem::default();
+    item.id = id;
+    item.name = s("name").unwrap_or_default();
+    item.item_type = s("type").unwrap_or_default();
+    item.is_folder = e.get("isFolder").and_then(|v| v.as_bool()).unwrap_or(false);
+    item.collection_type = s("collectionType");
+    item.series_id = s("seriesId");
+    item.series_name = s("seriesName");
+    if !is_series_route {
+        item.season_id = s("seasonId");
+    }
+    item.index_number = e.get("indexNumber").and_then(|v| v.as_i64());
+    item.parent_index_number = e.get("parentIndexNumber").and_then(|v| v.as_i64());
+    Some(item)
+}
+
+/// Inverse of [`encode_browse_stack`] (Dart `decodeBrowseStack`,
+/// browse_scope.dart:71-87): always starts with Home; unknown routes
+/// and duplicates are skipped; null when [raw] is not an array.
+pub(crate) fn decode_browse_stack(raw: &serde_json::Value) -> Option<Vec<BrowseRoute>> {
+    let list = raw.as_array()?;
+    let mut out = vec![BrowseRoute::Home];
+    for entry in list {
+        let Some(e) = entry.as_object() else { return None };
+        let route_kind = e.get("r").and_then(|v| v.as_str()).unwrap_or("");
+        let route = match route_kind {
+            "lib" => decode_item_json(e, false).map(|item| {
+                let sort = LibrarySort::from_route_name(e.get("sort").and_then(|v| v.as_str()));
+                BrowseRoute::Library(BrowsePageState::new(item, sort))
+            }),
+            "series" => decode_item_json(e, true).map(|item| {
+                let season = e
+                    .get("seasonId")
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned);
+                BrowseRoute::Series(SeriesPageState::new(String::new(), item, season))
+            }),
+            _ => None,
+        };
+        if let Some(route) = route {
+            if out.iter().all(|r| r.key() != route.key()) {
+                out.push(route);
+            }
+        }
+    }
+    Some(out)
+}
+
+impl State {
+    /// Save the current server's route stack (Dart `_remember`,
+    /// browse_scope.dart:207-210).
+    pub(crate) fn remember_browse_location(&mut self) {
+        let Some(server) = self.library_account_id() else { return };
+        let encoded = encode_browse_stack(&self.browse_stack);
+        if let Some(store) = &self.jellyfin_accounts {
+            lock_store(store).save_browse_location(&server, encoded);
+        }
+    }
+
+    /// Restore the current server's saved location (Dart `_restored`,
+    /// browse_scope.dart:203-205): saved stack else Home. Called at
+    /// startup and on server switch.
+    pub(crate) fn restore_browse_location(&mut self) {
+        let Some(server) = self.library_account_id() else {
+            self.browse_stack = vec![BrowseRoute::Home];
+            return;
+        };
+        let saved = self
+            .jellyfin_accounts
+            .as_ref()
+            .and_then(|store| lock_store(store).browse_location(&server).cloned());
+        let stack = saved
+            .as_ref()
+            .and_then(decode_browse_stack)
+            .unwrap_or_else(|| vec![BrowseRoute::Home]);
+        self.browse_stack = stack;
+        if let Some(BrowseRoute::Series(page)) = self.browse_stack.last_mut() {
+            page.server_id = server;
+            page.loading = true;
+        }
+        if self.series_page().is_some() {
+            self.load_series_top();
+        }
+    }
+
+    /// Reconnect an expired account from the library status banner
+    /// (Dart `showReconnectDialog` → JellyfinSignInPanel).
+    pub(crate) fn reconnect_library_account(&mut self) {
+        if let Some(server) = self.library_account_id() {
+            self.open_jf_reconnect(&server);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------
 // State
 
@@ -879,10 +1048,9 @@ impl State {
         self.home_error = None;
         self.search_results.clear();
         self.library_search_term = None;
-        // The open pages belong to the server left behind (Dart
-        // switchServer restores the new server's stack; browse
-        // locations are not persisted by this port yet).
-        self.browse_stack = vec![BrowseRoute::Home];
+        // Dart switchServer restores the new server's saved stack
+        // (browse_scope.dart:203-218).
+        self.restore_browse_location();
     }
 
     /// Refresh button (Dart browser.dart:349-353): drop the server's
@@ -903,12 +1071,28 @@ impl State {
         self.home_error = None;
         self.home_loading = false;
         for route in &mut self.browse_stack {
-            if let BrowseRoute::Library(page) = route {
-                page.items.clear();
-                page.total = None;
-                page.error = None;
-                page.loading = false;
+            match route {
+                BrowseRoute::Library(page) => {
+                    page.items.clear();
+                    page.total = None;
+                    page.error = None;
+                    page.loading = false;
+                }
+                BrowseRoute::Series(page) => {
+                    page.seasons.clear();
+                    page.episodes.clear();
+                    page.next = None;
+                    page.error = None;
+                    page.episodes_error = None;
+                    page.loading = true;
+                    page.episodes_loading = true;
+                    page.episodes_season = None;
+                }
+                BrowseRoute::Home => {}
             }
+        }
+        if self.series_page().is_some() {
+            self.load_series_top();
         }
         if let Some(term) = self.library_search_term.clone() {
             self.start_library_search(&term);
@@ -979,6 +1163,7 @@ impl State {
             return;
         }
         self.browse_stack.push(BrowseRoute::Series(page));
+        self.remember_browse_location();
         self.load_series_top();
     }
 
@@ -1383,6 +1568,7 @@ impl State {
     pub(crate) fn open_top_library(&mut self, folder: JellyfinItem, sort_name: Option<&str>) {
         let sort = LibrarySort::from_route_name(sort_name);
         self.browse_stack = vec![BrowseRoute::Home, BrowseRoute::Library(BrowsePageState::new(folder, sort))];
+        self.remember_browse_location();
     }
 
     /// Push a library page unless it is already on top (`open`).
@@ -1393,6 +1579,7 @@ impl State {
             return;
         }
         self.browse_stack.push(BrowseRoute::Library(page));
+        self.remember_browse_location();
     }
 
     pub(crate) fn browse_back(&mut self) -> bool {
@@ -1400,13 +1587,33 @@ impl State {
             return false;
         }
         self.browse_stack.pop();
+        self.after_stack_move();
         true
     }
 
     pub(crate) fn browse_pop_to(&mut self, index: usize) {
         if index < self.browse_stack.len() {
             self.browse_stack.truncate(index + 1);
+            self.after_stack_move();
         }
+    }
+
+    /// A pop landed on a page: reload a series page that has no data
+    /// yet (restored or invalidated); remember the new location.
+    fn after_stack_move(&mut self) {
+        let server = self.library_account_id().unwrap_or_default();
+        let mut needs_load = false;
+        if let Some(BrowseRoute::Series(page)) = self.browse_stack.last_mut() {
+            page.server_id = server;
+            needs_load = page.seasons.is_empty() && !page.loading;
+            if needs_load {
+                page.loading = true;
+            }
+        }
+        if needs_load {
+            self.load_series_top();
+        }
+        self.remember_browse_location();
     }
 
     /// Click/Enter on a card (browse_scope.dart `activate`): playable
@@ -2043,7 +2250,7 @@ impl State {
         }
     }
 
-    fn apply_played_local(&mut self, item_id: &str, user_data: &JfUserData) {
+    pub(crate) fn apply_played_local(&mut self, item_id: &str, user_data: &JfUserData) {
         let mut set = |item: &mut JellyfinItem| {
             if item.id == item_id {
                 item.user_data = user_data.clone();
@@ -2520,6 +2727,7 @@ impl State {
                     if self.home.is_none() {
                         self.home = Some(fake.home.clone());
                         self.home_server = Some(String::new());
+                        self.library_offline_error = None;
                         return true;
                     }
                 }
@@ -2533,6 +2741,7 @@ impl State {
             self.home = Some(fake.home.clone());
             self.home_server = Some(server_id);
             self.home_error = None;
+            self.library_offline_error = None;
             return true;
         }
         let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(&server_id)) else {
@@ -2557,12 +2766,15 @@ impl State {
                     Ok(data) => {
                         self.home = Some(data);
                         self.home_error = None;
+                        self.library_offline_error = None;
                     }
                     Err(e) => {
                         if e.is_unauthorized() {
                             if let (Some(store), Some(sid)) = (&self.jellyfin_accounts, self.home_server.clone()) {
                                 lock_store(store).mark_expired(&sid);
                             }
+                        } else {
+                            self.library_offline_error = Some(short_error(&e.message));
                         }
                         self.home_error = Some(short_error(&e.message));
                     }
@@ -2575,9 +2787,15 @@ impl State {
                 }
                 self.search_loading = false;
                 match result {
-                    Ok(items) => self.search_results = items,
+                    Ok(items) => {
+                        self.search_results = items;
+                        self.library_offline_error = None;
+                    }
                     Err(e) => {
                         self.search_results.clear();
+                        if !e.is_unauthorized() {
+                            self.library_offline_error = Some(short_error(&e.message));
+                        }
                         self.home_error = Some(short_error(&e.message));
                     }
                 }
@@ -2636,6 +2854,10 @@ impl State {
             BrowseEvent::SeriesEpisodes { generation, result } => {
                 let mapped = result.map_err(|e| short_error(&e.message));
                 self.apply_series_episodes_event(generation, mapped)
+            }
+            BrowseEvent::Playable { generation, result } => {
+                let mapped = result.map_err(|e| short_error(&e.message));
+                self.apply_playable_event(generation, mapped)
             }
         }
     }

@@ -76,33 +76,35 @@ fn segment(
 pub(crate) fn library_view(s: &State, dark: bool, win_w: f32) -> El {
     let t = theme(dark);
     let show_labels = win_w >= 620.0;
+    let mut header = row()
+        .key("library-header")
+        .w_full()
+        .px(20.0)
+        .pt(16.0)
+        .pb(12.0)
+        .gap(16.0)
+        .items_center()
+        .child(
+            el().key("library-source")
+                .radius(12.0)
+                .fill(t.control_track)
+                .padding(3.0)
+                .child(
+                    row().gap(2.0)
+                        .child(segment(s, &t, dark, LibrarySource::Jellyfin, "Jellyfin", glyphs::SERVER, show_labels))
+                        .child(segment(s, &t, dark, LibrarySource::Link, "Link", glyphs::LINK, show_labels))
+                        .child(segment(s, &t, dark, LibrarySource::Files, "Files", glyphs::FOLDER, show_labels)),
+                ),
+        );
+    if s.library_source == LibrarySource::Jellyfin {
+        header = header.child(el().grow(1.0).min_w(0.0).child(library_header_chips(s, &t, dark)));
+    }
     let mut root = col()
         .key("library-screen")
         .w_full()
         .h_full()
         .fill(t.bg)
-        .child(
-            row()
-                .key("library-header")
-                .w_full()
-                .px(20.0)
-                .pt(16.0)
-                .pb(12.0)
-                .gap(16.0)
-                .items_center()
-                .child(
-                    el().key("library-source")
-                        .radius(12.0)
-                        .fill(t.control_track)
-                        .padding(3.0)
-                        .child(
-                            row().gap(2.0)
-                                .child(segment(s, &t, dark, LibrarySource::Jellyfin, "Jellyfin", glyphs::SERVER, show_labels))
-                                .child(segment(s, &t, dark, LibrarySource::Link, "Link", glyphs::LINK, show_labels))
-                                .child(segment(s, &t, dark, LibrarySource::Files, "Files", glyphs::FOLDER, show_labels)),
-                        ),
-                ),
-        );
+        .child(header);
 
     root = match s.library_source {
         LibrarySource::Jellyfin => root.child(jellyfin_body(s, &t, dark, win_w)),
@@ -243,6 +245,169 @@ fn welcome_band(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
     )
 }
 
+/// The Library header's library chips (Dart `_LibraryChips`,
+/// library_tab.dart:389-440): the current server's video libraries as
+/// ChoiceChips in a horizontal scroll row; the open library is
+/// selected and a second click pops back to Home.
+fn library_header_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
+    use crate::state::library::BrowseRoute;
+    let prim = primary(dark);
+    let account = s.library_account_id();
+    if account.is_none() && s.library_fake.is_none() {
+        return el().key("library-header-chips-empty").h(40.0);
+    }
+    let views: Vec<JellyfinItem> = s
+        .home
+        .as_ref()
+        .map(|home| home.views.clone())
+        .unwrap_or_default();
+    let open_id: Option<String> = if s.browse_stack.len() > 1 {
+        match &s.browse_stack[1] {
+            BrowseRoute::Library(page) => Some(page.folder.id.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut chips = row()
+        .key("library-header-chips")
+        .h(40.0)
+        .gap(8.0)
+        .items_center()
+        .scroll_x()
+        .on_scroll_offset(scroll_writer(s, "header-chips"));
+    for view in views {
+        let glyph = match view.collection_type.as_deref() {
+            Some("movies") => glyphs::FILM,
+            Some("tvshows") => glyphs::TV,
+            Some("boxsets") => glyphs::LIBRARY,
+            Some("homevideos") => glyphs::VIDEO,
+            _ => glyphs::FOLDER,
+        };
+        let selected = open_id.as_deref() == Some(view.id.as_str());
+        let folder = view.clone();
+        chips = chips.child(
+            el().key(format!("library-{}", view.id))
+                .role("button")
+                .label(view.name.clone())
+                .focusable(true)
+                .a11y_selected(selected)
+                .px(10.0)
+                .py(6.0)
+                .gap(6.0)
+                .items_center()
+                .radius(16.0)
+                .fill(if selected { prim.alpha(0.25) } else { t.control_track })
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut State| {
+                    if selected {
+                        s.browse_pop_to(0);
+                    } else {
+                        s.open_top_library(folder.clone(), None);
+                    }
+                })
+                .child(
+                    row().gap(6.0).items_center()
+                        .child(icon_text(glyph, 16.0, if selected { prim } else { t.text_secondary }))
+                        .child(text(view.name.clone()).font(type_::LABEL).color(if selected { prim } else { t.text })),
+                ),
+        );
+    }
+    chips
+}
+
+/// No server linked: what plays with nothing set up (Files, Link),
+/// then Jellyfin as an optional extra whose sign-in opens in place
+/// (Dart `NoJellyfinPanel`, welcome.dart:215-350).
+fn no_jellyfin_panel(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
+    let prim = primary(dark);
+    let files_card = way_card(
+        s, t, dark, "no-jf-files", glyphs::FOLDER, "Files",
+        "Videos on this computer. Drop a file or folder anywhere.",
+        false,
+        |s: &mut State, _tx: &mut Tx| s.library_source = LibrarySource::Files,
+    );
+    let link_card = way_card(
+        s, t, dark, "no-jf-link", glyphs::LINK, "Link",
+        "YouTube, X, or any video address. Ctrl+V anywhere.",
+        false,
+        |s: &mut State, _tx: &mut Tx| s.library_source = LibrarySource::Link,
+    );
+    let cards = if win_w - 40.0 < 460.0 {
+        col().w_full().gap(8.0).child(files_card).child(link_card)
+    } else {
+        row().w_full().gap(10.0).items_start()
+            .child(el().grow(1.0).child(files_card))
+            .child(el().grow(1.0).child(link_card))
+    };
+    let mut optional = col()
+        .key("jellyfin-optional")
+        .w_full()
+        .padding(16.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(t.control_track)
+        .border(1.0, t.control_track.alpha(0.5))
+        .child(
+            row().w_full().gap(12.0).items_start()
+                .child(icon_text(glyphs::SERVER, 22.0, t.text_secondary))
+                .child(
+                    col().grow(1.0).min_w(0.0).gap(3.0)
+                        .child(
+                            row().gap(8.0).items_center()
+                                .child(text("Jellyfin").font(TextStyle::new(14.0, 600.0)).color(t.text))
+                                .child(
+                                    el().px(7.0).py(1.0).radius(6.0).fill(t.bg)
+                                        .child(text("optional").font(TextStyle::new(11.0, 400.0)).color(t.text_secondary)),
+                                ),
+                        )
+                        .child(
+                            text("Only if you have a Jellyfin server: browse it here, with progress and next episodes. Joining a friend never needs it.")
+                                .w_full().wrap().font(TextStyle::new(12.0, 400.0)).color(t.text_secondary),
+                        ),
+                ),
+        );
+    if !s.library_jf_signin_open {
+        optional = optional.child(
+            row().w_full().justify_end().child(
+                el().key("jellyfin-link")
+                    .role("button")
+                    .label("Link a server".to_owned())
+                    .focusable(true)
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(|s: &mut State| {
+                        s.library_jf_signin_open = true;
+                        s.open_jf_add();
+                    })
+                    .child(text("Link a server").font(type_::LABEL).color(prim)),
+            ),
+        );
+    } else {
+        optional = optional.child(
+            col().w_full().pt(4.0).child(crate::view::settings_party::jf_flow_view(s, t, dark)),
+        );
+    }
+    col()
+        .key("no-jellyfin-panel")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(20.0)
+        .pt(4.0)
+        .pb(24.0)
+        .gap(10.0)
+        .child(
+            col().w_full().max_w(640.0).gap(10.0)
+                .child(text("Pick something to watch").font(TextStyle::new(16.0, 500.0)).color(t.text))
+                .child(text("No account needed: these work for everyone.").font(type_::BODY).color(t.text_secondary))
+                .child(cards)
+                .child(optional),
+        )
+}
+
 fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
     let account_id = s.library_account_id();
     let has_account = account_id.is_some() || s.library_fake.is_some();
@@ -256,6 +421,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
         }
         _ => (String::new(), false),
     };
+    let offline_error = if expired { None } else { s.library_offline_error.clone() };
     let prim = primary(dark);
     let dot = if expired {
         Color { r: 0.9, g: 0.6, b: 0.2, a: 1.0 }
@@ -283,7 +449,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
                 .child(
                     row().gap(7.0).items_center()
                         .child(el().key("library-server-dot").size(8.0, 8.0).radius(4.0).fill(if has_account { dot } else { t.text_secondary }).a11y_hidden())
-                        .child(text(if server_label.is_empty() { "No server".to_owned() } else { server_label }).key("library-server-name").font(type_::LABEL).color(t.text))
+                        .child(text(if server_label.is_empty() { "No server".to_owned() } else { server_label.clone() }).key("library-server-name").font(type_::LABEL).color(t.text))
                         .child(icon_text(glyphs::CHEVRON_DOWN, 14.0, t.text_secondary)),
                 ),
         )
@@ -326,6 +492,52 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
         );
 
     let mut body = col().key("library-jellyfin").w_full().min_h(0.0).grow(1.0).child(header);
+    if has_account && (expired || offline_error.is_some()) {
+        let (glyph, text_line, action_label) = if expired {
+            (
+                glyphs::LOCK,
+                format!("Sign-in to {server_label} expired. Reconnect to keep browsing."),
+                "Reconnect",
+            )
+        } else {
+            (
+                glyphs::CLOUD_OFF,
+                format!("Can't reach {server_label}: {}", offline_error.unwrap_or_default()),
+                "Retry",
+            )
+        };
+        let fill = if expired {
+            Color { r: 0.85, g: 0.35, b: 0.35, a: 0.35 }
+        } else {
+            Color { r: 0.9, g: 0.5, b: 0.1, a: 0.35 }
+        };
+        body = body.child(
+            row().key("jf-status-banner").w_full().px(20.0).pt(8.0).child(
+                row().w_full().px(12.0).py(6.0).radius(8.0).gap(8.0).items_center().fill(fill)
+                    .child(icon_text(glyph, 18.0, t.text))
+                    .child(text(text_line).key("jf-status-text").grow(1.0).min_w(0.0).wrap().font(type_::BODY).color(t.text))
+                    .child(
+                        el().key("jf-status-action")
+                            .role("button")
+                            .label(action_label.to_owned())
+                            .focusable(true)
+                            .px(12.0)
+                            .py(6.0)
+                            .radius(8.0)
+                            .fill(t.control_track)
+                            .cursor(rune::Cursor::Pointer)
+                            .on_press(move |s: &mut State| {
+                                if expired {
+                                    s.reconnect_library_account();
+                                } else {
+                                    s.refresh_library();
+                                }
+                            })
+                            .child(text(action_label).font(type_::LABEL).color(t.text)),
+                    ),
+            ),
+        );
+    }
 
     if s.library_search_term.is_some() {
         body = body.child(search_results(s, t, dark));
@@ -346,28 +558,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
     }
 
     if !has_account {
-        body = body.child(
-            col().key("library-empty")
-                .w_full().grow(1.0)
-                .center()
-                .gap(10.0)
-                .child(icon_text(glyphs::SERVER, 40.0, t.text_secondary))
-                .child(text("No Jellyfin account yet").key("library-empty-title").font(TextStyle::new(16.0, 600.0)).color(t.text))
-                .child(text("Add a Jellyfin account in Settings to browse your libraries here.").font(type_::BODY).color(t.text_secondary))
-                .child(
-                    el().key("library-empty-signin")
-                        .role("button")
-                        .label("Add account in Settings".to_owned())
-                        .focusable(true)
-                        .px(14.0)
-                        .py(8.0)
-                        .radius(8.0)
-                        .fill(prim)
-                        .cursor(rune::Cursor::Pointer)
-                        .on_press(|s: &mut State| s.select_tab(crate::state::ShellTab::Settings))
-                        .child(text("Add account in Settings").font(type_::LABEL).color(Color::WHITE)),
-                ),
-        );
+        body = body.child(no_jellyfin_panel(s, t, dark, win_w));
         return body;
     }
 
@@ -414,11 +605,9 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
     let page = s.scroll_values("");
     let mut y = 0.0f32;
 
-    // LibraryStrip (home_page.dart:78-101): one ActionChip per video
-    // library above the rows; a click opens that library's browse
-    // page (Dart openTop — the chips navigate, they do not filter
-    // the rows; the Library header's ChoiceChips pop back to Home on
-    // a second click, which the strip's ActionChips do not).
+    // Dart passes libraryStrip:false on the Library tab (the header
+    // chips replace the home strip, library_tab.dart:264); only the
+    // no-video-libraries message stays on Home.
     if home.views.is_empty() {
         rows = rows.child(
             text("No video libraries on this server for your user.")
@@ -427,35 +616,6 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
                 .color(t.text_secondary),
         );
         y += 40.0;
-    } else {
-        let mut strip = row().key("library-strip").w_full().gap(8.0).flex_wrap();
-        for view in &home.views {
-            let glyph = match view.collection_type.as_deref() {
-                Some("movies") => glyphs::FILM,
-                Some("tvshows") => glyphs::TV,
-                Some("boxsets") => glyphs::LIBRARY,
-                Some("homevideos") => glyphs::VIDEO,
-                _ => glyphs::FOLDER,
-            };
-            let folder = view.clone();
-            strip = strip.child(
-                el().key(format!("library-{}", view.id))
-                    .role("button")
-                    .label(view.name.clone())
-                    .focusable(true)
-                    .px(10.0)
-                    .py(6.0)
-                    .radius(8.0)
-                    .fill(t.control_track)
-                    .cursor(rune::Cursor::Pointer)
-                    .on_press(move |s: &mut State| s.open_top_library(folder.clone(), None))
-                    .child(row().gap(6.0).items_center()
-                        .child(icon_text(glyph, 16.0, t.text_secondary))
-                        .child(text(view.name.clone()).font(type_::LABEL).color(t.text))),
-            );
-        }
-        rows = rows.child(strip).child(el().h(20.0).a11y_hidden());
-        y += 52.0;
     }
 
     let continue_items = s.continue_items();
@@ -1034,6 +1194,9 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
             .child(icon_text(glyphs::LIST_VIDEO, 16.0, t.text)),
     );
     let played = series.user_data.played;
+    let series_mark_item = series.clone();
+    let series_mark_server = page.server_id.clone();
+    let mark_action = if played { crate::state::menu::JellyfinAction::MarkUnwatched } else { crate::state::menu::JellyfinAction::MarkWatched };
     actions = actions.child(
         el().key(if played { "series-mark-unwatched" } else { "series-mark-watched" })
             .role("button")
@@ -1044,8 +1207,32 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
             .radius(8.0)
             .fill(t.control_track)
             .cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut State| s.series_mark(!played))
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                let now = tx.clock();
+                s.run_jellyfin_action(&series_mark_server, &series_mark_item, mark_action, now, tx);
+            })
             .child(icon_text(glyphs::CHECK, 16.0, t.text)),
+    );
+    let series_more_item = series.clone();
+    let series_more_server = page.server_id.clone();
+    actions = actions.child(
+        el().key("series-more")
+            .role("button")
+            .label("More".to_owned())
+            .focusable(true)
+            .px(9.0)
+            .py(8.0)
+            .radius(8.0)
+            .fill(t.control_track)
+            .cursor(rune::Cursor::Pointer)
+            .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
+            .on_press(move |s: &mut State, _tx: &mut Tx| {
+                s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
+                    server_id: series_more_server.clone(),
+                    item: series_more_item.clone(),
+                });
+            })
+            .child(icon_text(glyphs::MORE_VERTICAL, 16.0, t.text)),
     );
     if s.series_in_continue() {
         actions = actions.child(
@@ -1078,6 +1265,8 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
     for season in &page.seasons {
         let selected = season_id.as_deref() == Some(season.id.as_str());
         let sid = season.id.clone();
+        let season_menu = season.clone();
+        let season_server = page.server_id.clone();
         let mut chip = row().key(format!("season-{}", season.id))
             .role("button")
             .label(season.name.clone())
@@ -1090,7 +1279,10 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
             .radius(16.0)
             .fill(if selected { prim.alpha(0.25) } else { t.control_track })
             .cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut State| s.select_series_season(&sid));
+            .on_press(move |s: &mut State| s.select_series_season(&sid))
+            .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
+                s.open_jellyfin_menu_at(p.x, p.y, &season_server, season_menu.clone());
+            });
         if season.user_data.played {
             chip = chip.child(icon_text(glyphs::CHECK, 14.0, if selected { prim } else { t.text_secondary }));
         }
@@ -1105,7 +1297,13 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
         .cloned()
     {
         let season_played = season.user_data.played;
-        let season_id_btn = season.id.clone();
+        let season_mark_item = season.clone();
+        let season_mark_server = page.server_id.clone();
+        let season_mark_action = if season_played {
+            crate::state::menu::JellyfinAction::MarkUnwatched
+        } else {
+            crate::state::menu::JellyfinAction::MarkWatched
+        };
         seasons_row = seasons_row.child(
             el().key(if season_played { "season-mark-unwatched" } else { "season-mark-watched" })
                 .role("button")
@@ -1116,8 +1314,32 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
                 .radius(8.0)
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
-                .on_press(move |s: &mut State| s.series_mark_season(&season_id_btn, !season_played))
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    let now = tx.clock();
+                    s.run_jellyfin_action(&season_mark_server, &season_mark_item, season_mark_action, now, tx);
+                })
                 .child(icon_text(glyphs::CHECK, 15.0, t.text)),
+        );
+        let season_more_item = season.clone();
+        let season_more_server = page.server_id.clone();
+        seasons_row = seasons_row.child(
+            el().key("season-more")
+                .role("button")
+                .label("More".to_owned())
+                .focusable(true)
+                .px(9.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
+                .on_press(move |s: &mut State, _tx: &mut Tx| {
+                    s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
+                        server_id: season_more_server.clone(),
+                        item: season_more_item.clone(),
+                    });
+                })
+                .child(icon_text(glyphs::MORE_VERTICAL, 15.0, t.text)),
         );
     }
     root = root.child(seasons_row);
@@ -1271,6 +1493,8 @@ fn episode_tile(
     }
 
     let ep_id = episode.id.clone();
+    let ep_menu = episode.clone();
+    let ep_server = server_id.to_owned();
     row()
         .key(format!("episode-{}", episode.id))
         .role("button")
@@ -1290,6 +1514,9 @@ fn episode_tile(
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State, tx: &mut Tx| {
             s.series_episode_tap(&ep_id, tx.clock());
+        })
+        .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
+            s.open_jellyfin_menu_at(p.x, p.y, &ep_server, ep_menu.clone());
         })
         .child(thumb)
         .child(texts)
@@ -1379,7 +1606,9 @@ fn card_el(
     let title = crate::state::library::card_title(display, thumb);
     let sub = subtitle.unwrap_or_else(|| crate::state::library::card_subtitle(item, false));
     let item_full = item.clone();
+    let item_menu = item.clone();
     let server = server_id.to_owned();
+    let server_menu = server_id.to_owned();
     col().key(format!("jf-card-{}", item.id))
         .role("button")
         .label(item.name.clone())
@@ -1387,9 +1616,15 @@ fn card_el(
         .a11y_selected(selected)
         .w(w)
         .cursor(rune::Cursor::Pointer)
-        // Dart `activate`: selectable items select (details panel);
-        // seasons open their series; libraries/folders open.
-        .on_press(move |s: &mut State| s.activate_card_item(&server, &item_full))
+        // Dart MediaCard._tap: single click activates (select/open),
+        // a second click within 350 ms puts it up.
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            let now = tx.clock();
+            s.tap_card_item(&server, &item_full, now);
+        })
+        .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
+            s.open_jellyfin_menu_at(p.x, p.y, &server_menu, item_menu.clone());
+        })
         .child(poster)
         .child(
             // Dart MediaCard: both lines maxLines 1 + ellipsis
@@ -2776,6 +3011,16 @@ fn show_card(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, show: &L
         poster = poster.border(2.0, prim);
     }
     let show_key = show.key.clone();
+    let show_key_menu = show.key.clone();
+    let next_menu = next.as_ref().map(|n| {
+        let path = n.episode.path().to_owned();
+        let what = if n.episode.season.is_none() {
+            format!("Episode {}", n.episode.episode.unwrap_or_default())
+        } else {
+            episode_number(&n.episode)
+        };
+        (path, what)
+    });
     col()
         .key(format!("showcard:{}", show.key))
         .role("button")
@@ -2785,6 +3030,18 @@ fn show_card(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, show: &L
         .w(card_w)
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State| s.open_files_show(&show_key))
+        .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
+            match &next_menu {
+                Some((path, what)) => s.open_files_menu_at(
+                    p.x,
+                    p.y,
+                    Some(path.clone()),
+                    Some(what.clone()),
+                    Some(show_key_menu.clone()),
+                ),
+                None => s.open_files_menu_at(p.x, p.y, None, None, Some(show_key_menu.clone())),
+            }
+        })
         .child(poster)
         .child(
             col().w_full().gap(1.0).pt(6.0)
@@ -2816,6 +3073,7 @@ fn movie_card(s: &State, t: &tok::Theme, dark: bool, movie: &LocalEpisode, card_
         poster = poster.border(2.0, prim);
     }
     let path = movie.path().to_owned();
+    let path_menu = path.clone();
     col()
         .key(format!("moviecard:{}", movie.path()))
         .role("button")
@@ -2824,7 +3082,10 @@ fn movie_card(s: &State, t: &tok::Theme, dark: bool, movie: &LocalEpisode, card_
         .a11y_selected(playing)
         .w(card_w)
         .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut State| s.open_file_details(&path))
+        .on_press(move |s: &mut State| s.play_file_path(&path))
+        .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
+            s.open_files_menu_at(p.x, p.y, Some(path_menu.clone()), None, None);
+        })
         .child(poster)
         .child(
             col().w_full().gap(1.0).pt(6.0)
@@ -2889,6 +3150,7 @@ fn video_card(s: &State, t: &tok::Theme, dark: bool, video: &LocalEpisode, card_
         frame = frame.border(2.0, prim);
     }
     let path = video.path().to_owned();
+    let path_menu = path.clone();
     col()
         .key(format!("videocard:{}", video.path()))
         .role("button")
@@ -2897,7 +3159,10 @@ fn video_card(s: &State, t: &tok::Theme, dark: bool, video: &LocalEpisode, card_
         .a11y_selected(playing)
         .w(card_w)
         .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut State| s.open_file_details(&path))
+        .on_press(move |s: &mut State| s.play_file_path(&path))
+        .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
+            s.open_files_menu_at(p.x, p.y, Some(path_menu.clone()), None, None);
+        })
         .child(frame)
         .child(
             col().w_full().gap(1.0).pt(6.0)
@@ -3240,6 +3505,7 @@ fn file_row(
     let meta = meta_parts.join(" · ");
 
     let path_press = path.clone();
+    let path_menu = path.clone();
     let mut row_el = row()
         .key(format!("filerow:{path}"))
         .role("button")
@@ -3255,7 +3521,10 @@ fn file_row(
         .radius(10.0)
         .fill(if playing { prim.alpha(0.08) } else { Color::TRANSPARENT })
         .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut State| s.open_file_details(&path_press))
+        .on_press(move |s: &mut State| s.play_file_path(&path_press))
+        .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
+            s.open_files_menu_at(p.x, p.y, Some(path_menu.clone()), None, None);
+        })
         .child(thumb)
         .child(
             el().w(20.0).h(20.0).center()

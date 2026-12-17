@@ -256,6 +256,7 @@ fn setup(s: &mut State, waker: Waker) {
         waker.clone(),
     ));
     s.seed_jellyfin_env(&jellyfin_service);
+    s.restore_browse_location();
     if let Some(source) = plan.clip.clone() {
         let target = (1280, 720);
         eprintln!(
@@ -704,6 +705,25 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.shot_key(shot_key, tx);
         }
         return true;
+    }
+    // Anchored menu / show-mark confirmation / reconnect dialog
+    // claim Esc first.
+    if matches!(key.key, rune::Key::Escape) {
+        if s.confirm_show_mark.is_some() {
+            s.confirm_show_mark_cancel();
+            return true;
+        }
+        if s.context_menu.is_some() {
+            s.close_context_menu();
+            return true;
+        }
+        if s.jf_adding
+            && s.tab != state::ShellTab::Settings
+            && s.jf_flow.as_ref().is_some_and(|f| f.reconnect.is_some())
+        {
+            s.close_jf_add();
+            return true;
+        }
     }
     // Library search Esc (browser.dart `_onKey`): clear the search
     // first — even with the search field focused — then (next Esc)
@@ -2485,7 +2505,11 @@ mod tests {
         // the Library body opens on the source segmented control +
         // the no-account empty state (connect lives in the popover).
         let rt = runtime();
-        for key in ["library-screen", "source-jellyfin", "source-link", "source-files", "library-server", "library-search", "library-empty", "library-empty-signin"] {
+        for key in [
+            "library-screen", "source-jellyfin", "source-link", "source-files",
+            "library-server", "library-search", "no-jellyfin-panel",
+            "jellyfin-optional", "jellyfin-link", "no-jf-files", "no-jf-link",
+        ] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }
         assert!(rt.find("server-field").is_none(), "the home form is gone");
@@ -3889,23 +3913,32 @@ mod tests {
         assert!(rt.find("gap:2 isn't in your folders").is_some(), "gap row for missing ep 2");
         assert!(rt.find(&format!("filerow:{ep1}")).is_some(), "episode row mounted");
 
-        // Episode row → file details (docked at this width): mark
-        // watched lands in the watch store.
-        tap(&mut rt, &format!("filerow:{ep1}"));
-        assert!(rt.find("file-details").is_some(), "details panel");
-        assert!(rt.find("file-details-play").is_some());
-        assert!(rt.find("file-details-mark-played").is_some());
-        assert!(rt.find("file-details-next").is_some(), "next resolves to ep 3");
-        frames(&mut rt, 30); // dock slide-in (320 ms) settles
-        tap(&mut rt, "file-details-mark-played");
+        // Right-click on an episode row: Dart's Files menu (Play,
+        // Copy-free: Add to queue / Play next only in a server) —
+        // no invented file-details panel.
+        let (x, y) = rt.find(&format!("filerow:{ep1}")).unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frames(&mut rt, 3);
+        assert!(rt.find("files-menu").is_some(), "files menu mounted");
+        assert!(rt.find("files-action-play").is_some(), "Play row");
+        assert!(rt.find("files-action-add-queue").is_none(), "no queue rows offline");
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
         frames(&mut rt, 2);
-        assert!(rt.state.watch_store.is_played(&ep1), "mark watched recorded");
-        tap(&mut rt, "file-details-close");
-        assert!(rt.find("file-details").is_none(), "details closed");
+        assert!(rt.find("files-menu").is_none(), "Esc closes menu");
+        assert!(rt.find("file-details").is_none(), "no file details panel");
 
-        // Back to the library sections.
+        // Back to the library sections; show card right-click offers
+        // the next episode + Open the show page.
         tap(&mut rt, "show-back");
         assert!(rt.find("showcard:showa").is_some(), "back to sections");
+        let (x, y) = rt.find("showcard:showa").unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frames(&mut rt, 3);
+        assert!(rt.find("files-action-open-show").is_some(), "show card menu has Open the show page");
+        tap(&mut rt, "files-action-open-show");
+        assert!(rt.find("showpage:showa").is_some(), "menu opened the show page");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3916,8 +3949,9 @@ mod tests {
         let rec = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut rt = files_runtime(&root, fake);
         rt.state.local_open_fake = Some(rec.clone());
+        // Tap on a file row plays it (Dart files tap = play).
         tap(&mut rt, "showcard:showa");
-        tap(&mut rt, "show-next");
+        tap(&mut rt, &format!("filerow:{ep1}"));
         frames(&mut rt, 3);
         assert_eq!(
             rec.lock().unwrap().clone(),
@@ -3962,9 +3996,12 @@ mod tests {
         assert!(entry.resume_at > 250.0, "resume at {}", entry.resume_at);
         assert_eq!(rt.state.settings.recent_files.first().map(|p| p.as_str()), Some(ep1.as_str()));
 
-        // Reopening the file shows the resume state in its details.
+        // Tapping the row again plays it (local open recorded a
+        // second time) with the resume point armed in the watch.
         tap(&mut rt, &format!("filerow:{ep1}"));
-        assert!(rt.find("file-details-state").is_some(), "resume line shows");
+        frames(&mut rt, 2);
+        assert_eq!(rec.lock().unwrap().len(), 2, "row tap plays again");
+        assert!(rt.find("file-details").is_none(), "no file details panel");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3983,10 +4020,8 @@ mod tests {
         assert!(rt.find("showcard:showa").is_some(), "fixture library mounted");
 
         tap(&mut rt, "showcard:showa");
+        // Tap plays directly (Dart Files tap).
         tap(&mut rt, &format!("filerow:{}", ep1.to_string_lossy()));
-        assert!(rt.find("file-details-play").is_some(), "details opened");
-        frames(&mut rt, 30); // dock slide-in settles
-        tap(&mut rt, "file-details-play");
         frames(&mut rt, 3);
         let swaps: Vec<String> = rec
             .sent()
@@ -4002,12 +4037,8 @@ mod tests {
             Some(ep1.to_string_lossy().as_ref())
         );
 
-        // Next episode: reopen ep1's details (Play closed it) and
-        // take its Next — the resolver skips the gap to ep3.
-        tap(&mut rt, &format!("filerow:{}", ep1.to_string_lossy()));
-        assert!(rt.find("file-details-next").is_some(), "next offered in details");
-        frames(&mut rt, 30);
-        tap(&mut rt, "file-details-next");
+        // Next episode: tap the next row (ep3) — put up directly.
+        tap(&mut rt, &format!("filerow:{}", ep3.to_string_lossy()));
         frames(&mut rt, 3);
         let swaps: Vec<String> = rec
             .sent()
@@ -4377,8 +4408,12 @@ mod tests {
         // Season mark acts on the season id.
         tap(&mut rt, "season-mark-watched");
         assert_eq!(rt.state.jf_marks.last(), Some(&("season1".to_owned(), true)));
-        // Show mark acts on the show id and updates episode tiles locally.
+        // Show mark asks first (confirmShowMark), then marks the show.
         tap(&mut rt, "series-mark-watched");
+        assert!(rt.find("jf-confirm-mark").is_some(), "show mark confirmation opens");
+        assert_eq!(rt.state.confirm_show_mark.as_ref().map(|c| c.played), Some(true));
+        tap(&mut rt, "jf-confirm-mark-ok");
+        frames(&mut rt, 2);
         assert_eq!(rt.state.jf_marks.last(), Some(&("series1".to_owned(), true)));
         assert!(rt.state.series_page().unwrap().episodes.iter().all(|e| e.user_data.played));
         // Next button selects the next episode in the details panel.
@@ -4489,6 +4524,413 @@ mod tests {
         let page = s.series_page().expect("season card opens series page");
         assert_eq!(page.season_id.as_deref(), Some("season2"));
         assert_eq!(page.series.id, "series1");
+    }
+
+    fn right_click(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} mounted"));
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frames(rt, 3);
+    }
+
+    #[test]
+    fn jellyfin_card_right_click_menu_and_double_click_put_up() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_idle_runtime(&rec);
+        right_click(&mut rt, "jf-card-ep9");
+        assert!(rt.find("jellyfin-menu").is_some(), "anchored menu mounted");
+        for key in [
+            "jf-action-putUp", "jf-action-addToQueue", "jf-action-playNext",
+            "jf-action-markWatched", "jf-action-removeFromContinue",
+            "jf-action-openShow", "jf-action-copyTitle", "jf-action-openInJellyfin",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} row");
+        }
+        // Esc closes the menu.
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        frames(&mut rt, 2);
+        assert!(rt.find("jellyfin-menu").is_none());
+        // Put up from the menu sends the Jellyfin swap.
+        right_click(&mut rt, "jf-card-ep9");
+        tap(&mut rt, "jf-action-putUp");
+        frames(&mut rt, 3);
+        assert!(rec.sent().iter().any(|m| matches!(m, ClientMsg::Swap(s) if s.media.jellyfin.as_ref().is_some_and(|r| r.item_id == "ep9"))));
+        assert!(rt.find("jellyfin-menu").is_none(), "pick closes the menu");
+
+        // Double-click on a card puts it up (Dart MediaCard._tap 350 ms).
+        let rec = RecordingLink::default();
+        let mut rt = online_idle_runtime(&rec);
+        let (x, y) = rt.find("jf-card-ep9").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        frames(&mut rt, 1);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        frames(&mut rt, 3);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Swap(s) if s.media.jellyfin.as_ref().is_some_and(|r| r.item_id == "ep9"))),
+            "second card click within 350 ms puts ep9 up: {:?}",
+            rec.sent()
+        );
+
+        // Series card menu: mark asks for confirmation first.
+        let mut fake = fake_library();
+        fake.home.resume = vec![];
+        fake.home.latest = vec![("view1".to_owned(), "Shows".to_owned(), vec![fake.details.item.clone()])];
+        let rec = RecordingLink::default();
+        let mut rt = online_idle_runtime(&rec);
+        rt.update(|s, _tx| {
+            s.home = Some(fake.home.clone());
+            s.home_server = Some(String::new());
+            s.library_fake = Some(std::sync::Arc::new(fake));
+        });
+        frames(&mut rt, 4);
+        right_click(&mut rt, "jf-card-series1");
+        assert!(rt.find("jf-action-markWatched").is_some());
+        tap(&mut rt, "jf-action-markWatched");
+        assert!(rt.find("jf-confirm-mark").is_some(), "show mark confirmation");
+        tap(&mut rt, "jf-confirm-mark-cancel");
+        assert!(rt.state.jf_marks.is_empty(), "cancel marks nothing");
+        right_click(&mut rt, "jf-card-series1");
+        tap(&mut rt, "jf-action-markWatched");
+        tap(&mut rt, "jf-confirm-mark-ok");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.jf_marks.last(), Some(&("series1".to_owned(), true)));
+        // Series double-click resolves its next episode.
+        let rec = RecordingLink::default();
+        let mut rt = online_idle_runtime(&rec);
+        let mut fake = fake_library();
+        fake.home.resume = vec![];
+        fake.home.latest = vec![("view1".to_owned(), "Shows".to_owned(), vec![fake.details.item.clone()])];
+        rt.update(|s, _tx| {
+            s.home = Some(fake.home.clone());
+            s.home_server = Some(String::new());
+            s.library_fake = Some(std::sync::Arc::new(fake));
+        });
+        frames(&mut rt, 4);
+        let (x, y) = rt.find("jf-card-series1").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        frames(&mut rt, 1);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        frames(&mut rt, 3);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Swap(s) if s.media.jellyfin.as_ref().is_some_and(|r| r.item_id == "ep9"))),
+            "series double-click puts up next episode: {:?}",
+            rec.sent()
+        );
+        // Open the show page from the card menu.
+        let mut rt = library_runtime(fake_library());
+        right_click(&mut rt, "jf-card-ep9");
+        tap(&mut rt, "jf-action-openShow");
+        assert!(rt.find("series-page").is_some(), "Open the show page opens the series route");
+    }
+
+    #[test]
+    fn episode_row_and_details_more_right_click_menus() {
+        let mut rt = library_runtime(fake_library());
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 20);
+        right_click(&mut rt, "details-episode-ep9");
+        assert_eq!(rt.state.details.as_ref().and_then(|d| d.target_id.as_deref()), Some("ep9"), "right-click targets the row first");
+        assert!(rt.find("jellyfin-menu").is_some());
+        for key in ["jf-action-putUp", "jf-action-markWatched", "jf-action-copyTitle", "jf-action-openInJellyfin"] {
+            assert!(rt.find(key).is_some(), "{key}");
+        }
+        tap(&mut rt, "jf-action-markWatched");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.jf_marks.last(), Some(&("ep9".to_owned(), true)), "mark hits the episode");
+        // Details ⋮ opens the subject's full action list.
+        let (x, y) = rt.find("details-more").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        frames(&mut rt, 3);
+        assert!(rt.find("jellyfin-menu").is_some(), "⋮ menu mounted");
+        assert!(rt.find("jf-action-copyTitle").is_some());
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        frames(&mut rt, 2);
+        assert!(rt.find("jellyfin-menu").is_none());
+    }
+
+    #[test]
+    fn series_page_season_and_tile_right_click_menus() {
+        let mut rt = library_runtime(series_fake_library());
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 10);
+        tap(&mut rt, "details-open-show");
+        right_click(&mut rt, "season-season1");
+        assert!(rt.find("jellyfin-menu").is_some(), "season chip menu");
+        assert!(rt.find("jf-action-markWatched").is_some());
+        assert!(rt.find("jf-action-putUp").is_none(), "season is not playable");
+        assert!(rt.find("jf-action-openShow").is_none(), "already on the show page");
+        assert!(rt.find("jf-action-copyTitle").is_some());
+        tap(&mut rt, "jf-action-markWatched");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.jf_marks.last(), Some(&("season1".to_owned(), true)));
+        right_click(&mut rt, "episode-ep9");
+        assert!(rt.find("jellyfin-menu").is_some(), "episode tile menu");
+        assert!(rt.find("jf-action-putUp").is_some());
+        assert!(rt.find("jf-action-openShow").is_none(), "show page already open");
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        frames(&mut rt, 2);
+        // Series header ⋮ and season ⋮ open menus.
+        tap(&mut rt, "series-more");
+        frames(&mut rt, 3);
+        assert!(rt.find("jellyfin-menu").is_some(), "series more menu");
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        frames(&mut rt, 2);
+    }
+
+    #[test]
+    fn files_connected_menu_queue_chat_menus_fire() {
+        use starsync_core::{ChatNotice, ClientMsg, FeedMessage, ServerMsg, StateBroadcast};
+        // Files right-click menu in a server: Play, Add to queue, Play next.
+        let (root, fake) = files_fixture();
+        let rec = RecordingLink::default();
+        let mut rt = online_idle_runtime(&rec);
+        rt.update(|s, _tx| {
+            s.settings.folders = vec![root.to_string_lossy().into_owned()];
+            s.files_scan_fake = Some(std::sync::Arc::new(std::sync::Mutex::new(fake)));
+            s.library_source = state::LibrarySource::Files;
+            s.files_lib_dirty = true;
+            if let Some(side) = &mut s.sync {
+                let mut sink = sync::coordinator::FakePlayer::default();
+                side.coord.on_server_msg(&ServerMsg::State(StateBroadcast::default()), 10, &mut sink);
+            }
+        });
+        frames(&mut rt, 3);
+        tap(&mut rt, "showcard:showa");
+        let ep1 = root.join("ShowA/[Grp] ShowA - 01.mkv").to_string_lossy().into_owned();
+        right_click(&mut rt, &format!("filerow:{ep1}"));
+        assert!(rt.find("files-menu").is_some());
+        assert!(rt.find("files-action-play").is_some());
+        assert!(rt.find("files-action-add-queue").is_some(), "server: queue rows");
+        assert!(rt.find("files-action-play-next").is_some());
+        tap(&mut rt, "files-action-add-queue");
+        frames(&mut rt, 3);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Queue(q) if q.op == "add")),
+            "files menu add queues: {:?}",
+            rec.sent()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Queue row right-click menu (Play now, Remove, Copy title,
+        // Copy link + Open in browser for a direct link).
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(queue_state(vec![qdirect("q1", "m2")]))));
+        frames(&mut rt, 4);
+        tap(&mut rt, "up-next-button");
+        right_click(&mut rt, "queue-row-q1");
+        assert!(rt.find("queue-menu").is_some(), "queue menu mounted");
+        for key in ["queue-menu-play", "queue-menu-remove", "queue-menu-copy-title", "queue-menu-copy-link", "queue-menu-open"] {
+            assert!(rt.find(key).is_some(), "{key}");
+        }
+        assert!(rt.find("queue-menu-jellyfin").is_none(), "no Jellyfin ref on a direct link");
+        tap(&mut rt, "queue-menu-remove");
+        frames(&mut rt, 3);
+        assert!(
+            rec.sent().iter().any(|m| matches!(m, ClientMsg::Queue(q) if q.op == "remove" && q.id.as_deref() == Some("q1"))),
+            "queue menu remove sent"
+        );
+
+        // Chat message right-click menu: Copy message (+ link rows).
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        tap(&mut rt, "strip-chat");
+        {
+            let coord = &mut rt.state.sync.as_mut().unwrap().coord;
+            coord.on_server_msg(
+                &ServerMsg::Chat(ChatNotice {
+                    text: "watch https://example.org/video please".to_owned(),
+                    from: "Bob".to_owned(),
+                    from_id: "m2".to_owned(),
+                    ..ChatNotice::default()
+                }),
+                1_700_000_060_000,
+                &mut sync::coordinator::FakePlayer::default(),
+            );
+        }
+        tap(&mut rt, "strip-chat");
+        tap(&mut rt, "strip-chat");
+        frames(&mut rt, 4);
+        right_click(&mut rt, "feed-line-0");
+        assert!(rt.find("chat-menu").is_some(), "chat menu mounted");
+        assert!(rt.find("chat-menu-copy-message").is_some());
+        assert!(rt.find("chat-menu-copy-link").is_some(), "message link row");
+        assert!(rt.find("chat-menu-open").is_some());
+        tap(&mut rt, "chat-menu-copy-message");
+        frames(&mut rt, 3);
+        assert!(rt.find("chat-menu").is_none(), "pick closes menu");
+        // A message without a link offers only Copy message.
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        tap(&mut rt, "strip-chat");
+        {
+            let coord = &mut rt.state.sync.as_mut().unwrap().coord;
+            coord.on_server_msg(
+                &ServerMsg::Chat(ChatNotice {
+                    text: "no link here".to_owned(),
+                    from: "Bob".to_owned(),
+                    from_id: "m2".to_owned(),
+                    ..ChatNotice::default()
+                }),
+                1_700_000_060_000,
+                &mut sync::coordinator::FakePlayer::default(),
+            );
+        }
+        tap(&mut rt, "strip-chat");
+        tap(&mut rt, "strip-chat");
+        frames(&mut rt, 4);
+        right_click(&mut rt, "feed-line-0");
+        assert!(rt.find("chat-menu").is_some());
+        assert!(rt.find("chat-menu-copy-link").is_none());
+        let _ = FeedMessage::default();
+    }
+
+    #[test]
+    fn library_header_chips_select_and_second_click_pops_home() {
+        let mut rt = library_runtime(fake_library());
+        assert!(rt.find("library-header-chips").is_some(), "header chips mounted");
+        assert!(rt.find("library-strip").is_none(), "home strip hidden on Library tab (Dart libraryStrip:false)");
+        tap(&mut rt, "library-view1");
+        assert_eq!(rt.state.browse_stack.len(), 2, "chip opens library route");
+        assert!(rt.state.browse_page().is_some());
+        // Selected chip's second click pops to Home (Dart popTo(0)).
+        tap(&mut rt, "library-view1");
+        assert_eq!(rt.state.browse_stack.len(), 1, "second click pops to Home");
+        assert!(rt.state.browse_page().is_none());
+    }
+
+    #[test]
+    fn no_account_panel_switches_sources_and_opens_inline_signin() {
+        let mut rt = runtime();
+        tap(&mut rt, "no-jf-files");
+        assert_eq!(rt.state.library_source, state::LibrarySource::Files, "Files card switches source");
+        tap(&mut rt, "source-jellyfin");
+        tap(&mut rt, "jellyfin-link");
+        assert!(rt.find("jf-sign-in").is_some(), "inline sign-in panel mounted");
+        assert!(rt.find("jf-address").is_some(), "address field mounted");
+        assert!(rt.find("jf-connect").is_some(), "Connect button mounted");
+        assert_eq!(rt.state.tab, state::ShellTab::Library, "stays in the library (no Settings jump)");
+        assert!(rt.state.jf_adding);
+    }
+
+    #[test]
+    fn expired_and_offline_status_banners_reconnect_retry_and_esc() {
+        fn account_state(expired: bool) -> State {
+            let mut s = State::default();
+            let mut store = crate::jellyfin::AccountsStore::ephemeral();
+            store.upsert(crate::jellyfin::JellyfinAccount {
+                server_id: "srv1".to_owned(),
+                server_name: "My Server".to_owned(),
+                server_version: String::new(),
+                urls: vec!["http://jf.example:8096".to_owned()],
+                user_id: "u".to_owned(),
+                user_name: "me".to_owned(),
+                user_image_tag: None,
+                token: "T".to_owned(),
+                expired,
+            });
+            s.jellyfin_accounts = Some(std::sync::Arc::new(std::sync::Mutex::new(store)));
+            s.library_account = Some("srv1".to_owned());
+            s.library_fake = Some(std::sync::Arc::new(fake_library()));
+            s
+        }
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(account_state(true), view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        frames(&mut rt, 6);
+        assert!(rt.find("jf-status-banner").is_some(), "expired banner mounted");
+        let text_of = |rt: &Runtime<State>| {
+            rt.elements().iter().find(|e| e.key.as_deref() == Some("jf-status-text"))
+                .and_then(|e| e.text.as_deref()).unwrap_or_default().to_owned()
+        };
+        assert!(text_of(&rt).contains("Sign-in to My Server expired. Reconnect to keep browsing."), "{}", text_of(&rt));
+        tap(&mut rt, "jf-status-action");
+        assert!(rt.find("jf-reconnect-layer").is_some(), "reconnect dialog opens");
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        frames(&mut rt, 2);
+        assert!(rt.find("jf-reconnect-layer").is_none(), "Esc closes reconnect");
+
+        // Offline: "Can't reach <name>: <error>" + Retry.
+        let mut s = account_state(false);
+        s.home = Some(s.library_fake.as_ref().unwrap().home.clone());
+        s.home_server = Some("srv1".to_owned());
+        s.library_offline_error = Some("connection refused".to_owned());
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(s, view::view, (1280.0, 720.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        frames(&mut rt, 6);
+        assert!(rt.find("jf-status-banner").is_some(), "offline banner mounted");
+        assert_eq!(text_of(&rt), "Can't reach My Server: connection refused");
+        tap(&mut rt, "jf-status-action");
+        frames(&mut rt, 2);
+        assert!(rt.state.library_offline_error.is_none(), "Retry clears the error (refresh)");
+    }
+
+    #[test]
+    fn browse_location_persists_and_restores_per_server() {
+        use crate::state::library::{decode_browse_stack, encode_browse_stack, BrowseRoute, LibrarySort};
+        let mut s = State::default();
+        let mut store = crate::jellyfin::AccountsStore::ephemeral();
+        store.upsert(crate::jellyfin::JellyfinAccount {
+            server_id: "srv1".to_owned(),
+            server_name: "S".to_owned(),
+            server_version: String::new(),
+            urls: vec!["http://jf.example:8096".to_owned()],
+            user_id: "u".to_owned(),
+            user_name: "me".to_owned(),
+            user_image_tag: None,
+            token: "T".to_owned(),
+            expired: false,
+        });
+        s.jellyfin_accounts = Some(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        s.library_account = Some("srv1".to_owned());
+        s.library_fake = Some(std::sync::Arc::new(series_fake_library()));
+        let mut folder = jf_item("view1", "Shows", "CollectionFolder");
+        folder.collection_type = Some("tvshows".to_owned());
+        folder.is_folder = true;
+        s.open_top_library(folder.clone(), Some("added"));
+        let series = s.library_fake.as_ref().unwrap().details.item.clone();
+        s.push_series("srv1", series.clone(), Some("season1".to_owned()));
+        assert_eq!(s.browse_stack.len(), 3);
+        let saved = {
+            let store = s.jellyfin_accounts.as_ref().unwrap().lock().unwrap();
+            store.browse_location("srv1").cloned().expect("saved location")
+        };
+        let decoded = decode_browse_stack(&saved).expect("decodes");
+        assert_eq!(decoded.len(), 3);
+        assert!(matches!(&decoded[1], BrowseRoute::Library(p) if p.folder.id == "view1" && p.sort == LibrarySort::Added));
+        assert!(matches!(&decoded[2], BrowseRoute::Series(p) if p.series.id == "series1" && p.season_id.as_deref() == Some("season1")));
+        // Duplicate/unknown routes are skipped; decodes always start Home.
+        let dirty = serde_json::json!([
+            {"r": "home"},
+            {"r": "lib", "id": "view1", "name": "Shows", "type": "CollectionFolder", "collectionType": "tvshows", "isFolder": true},
+            {"r": "lib", "id": "view1", "name": "Shows", "type": "CollectionFolder", "collectionType": "tvshows"},
+            {"r": "mystery", "id": "x"},
+        ]);
+        let decoded = decode_browse_stack(&dirty).unwrap();
+        assert_eq!(decoded.len(), 2, "dupes and unknown skipped");
+        // A fresh state on the same store restores the saved stack.
+        let mut s2 = State::default();
+        s2.jellyfin_accounts = s.jellyfin_accounts.clone();
+        s2.library_account = Some("srv1".to_owned());
+        s2.library_fake = Some(std::sync::Arc::new(series_fake_library()));
+        s2.restore_browse_location();
+        assert_eq!(s2.browse_stack.len(), 3);
+        assert!(matches!(&s2.browse_stack[1], BrowseRoute::Library(p) if p.folder.id == "view1" && p.sort == LibrarySort::Added));
+        let page = s2.series_page().expect("series route restored");
+        assert_eq!(page.season_id.as_deref(), Some("season1"));
+        assert_eq!(page.episodes.len(), 2, "restored series page loaded its episodes");
+        let _ = encode_browse_stack(&s2.browse_stack);
     }
 
     #[test]

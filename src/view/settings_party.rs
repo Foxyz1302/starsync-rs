@@ -577,7 +577,7 @@ fn jf_account_rows(s: &State, t: &tok::Theme, dark: bool) -> El {
     list
 }
 
-fn jf_flow_view(s: &State, t: &tok::Theme, dark: bool) -> El {
+pub(crate) fn jf_flow_view(s: &State, t: &tok::Theme, dark: bool) -> El {
     use crate::state::JfSignInStep;
     let Some(flow) = &s.jf_flow else { return el().a11y_hidden() };
     let prim = primary(dark);
