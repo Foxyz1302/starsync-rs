@@ -206,3 +206,31 @@ fn later_batch_renders_during_playback() {
     assert!(bright(&shown) > 20);
     assert_eq!(session.external_subtitle_ids().len(), 1);
 }
+
+#[test]
+fn cached_translation_sends_only_after_opt_in_and_can_be_withdrawn() {
+    use crate::sync::{captions::Room, link::LinkEvent};
+    use starsync_core::ClientMsg;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    cache::save(&cache::path(root, ZH, &translate::model()), EN).unwrap();
+    let cached = fixture_in(false, root);
+    let mut room = Room::default();
+    assert!(room.label(Some(&cached)).is_none());
+    room.event(&LinkEvent::Frame(
+        serde_json::from_value(json!({
+            "t":"welcome","memberId":"m1","liveCaptions":true,"state":{"mediaId":8}
+        }))
+        .unwrap(),
+    ));
+    assert!(room.outgoing(Some(&cached)).is_none());
+    room.toggle();
+    let Some(ClientMsg::Captions(c)) = room.outgoing(Some(&cached)) else {
+        panic!("expected cached translation");
+    };
+    assert_eq!(c.media_id, 8);
+    assert_eq!(c.cues, vec![(0, 12000, "Thank you.".into())]);
+    assert!(room.outgoing(Some(&cached)).is_none());
+    room.toggle();
+    assert!(matches!(room.outgoing(None), Some(ClientMsg::Captions(c)) if c.cues.is_empty()));
+}

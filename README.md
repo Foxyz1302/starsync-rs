@@ -47,7 +47,7 @@ seekable HTTP media, Starsync requests bounded byte ranges with separate
 headers for audio and video. In **Player settings → Subtitles & audio →
 Subtitles**, look for English and Chinese tracks, including Bilibili AI.
 The tracks available to yt-dlp depend on the video and your sign-in.
-Relay guests receive audio and video only.
+Relay guests can also receive a shared translation as described below.
 
 If Chinese captions are available without English, select **English ·
 Translate Chinese locally**. Starsync sends caption text to Ollama at
@@ -66,4 +66,24 @@ Starsync saves completed English subtitles as local SRT files under
 captions with the same model name automatically selects the cached track
 without calling Ollama. English captions supplied by Bilibili take
 priority. Delete the cache folder to clear translations. Original and
-partial tracks are temporary. No subtitles are sent to the room.
+partial tracks are temporary.
+
+### Sharing English subtitles
+
+On a supporting server, select **Share translation with room** in
+Subtitles while translating or after loading a cached translation. This
+sends the translated text and timing to everyone using a compatible
+client, including people who join later. Sharing starts off for each
+video. The source captions, browser cookies and model stay local.
+
+Guests select **English · Room translation** in Subtitles. They do not
+need Ollama or a Bilibili sign-in to receive the translation. Each
+viewer controls their own subtitle selection. The shared track grows
+as new cues arrive.
+
+The server keeps the latest track in memory for the current video,
+even if its publisher disconnects. Choose **Stop sharing translation**
+to withdraw it. Changing videos or restarting the server also clears
+the track. One viewer publishes at a time. The limit is 8,192 cues and
+512 KiB of dialogue. Older clients and servers continue using protocol
+17 without this optional feature.

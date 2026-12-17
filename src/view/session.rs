@@ -2717,6 +2717,21 @@ fn more_menu(s: &State) -> Option<El> {
     Some(menu_card("controls-more-menu", rows))
 }
 
+fn room_translation_row(s: &State, key: &'static str) -> Option<El> {
+    let label = s.room_captions.label(s.page_request.bili.as_deref())?;
+    Some(menu_row(key, label.to_owned(), None, false, true, false,
+        |s: &mut State, tx: &mut Tx| {
+            if s.room_captions.offered() {
+                if let Some(bili) = &mut s.page_request.bili {
+                    bili.cancel();
+                }
+            }
+            s.room_captions.toggle();
+            tx.wake_after(std::time::Duration::from_millis(10));
+        },
+    ))
+}
+
 fn translate_row(s: &State, key: &'static str) -> Option<El> {
     let bili = s.page_request.bili.as_ref()?;
     if s.session.as_ref()?.subtitles_pending() && !bili.busy() {
@@ -2789,6 +2804,7 @@ fn track_menu(s: &State, kind: mpv_session::TrackKind) -> Option<El> {
     }
     if kind == mpv_session::TrackKind::Sub {
         rows.extend(translate_row(s, "track-translate"));
+        rows.extend(room_translation_row(s, "track-room-translation"));
     }
     Some(menu_card(
         if kind == mpv_session::TrackKind::Sub {
@@ -2931,6 +2947,9 @@ fn track_pick_rows(s: &State, kind: mpv_session::TrackKind, key_prefix: &'static
         ));
     }
     if kind == mpv_session::TrackKind::Sub {
+        if let Some(row) = room_translation_row(s, "panel-room-translation") {
+            col_el = col_el.child(row);
+        }
         if let Some(row) = translate_row(s, "panel-sub-translate") {
             col_el = col_el.child(row);
         }
@@ -3902,9 +3921,13 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
     }
     if let Some(kind) = s.track_menu {
         if let Some(menu) = track_menu(s, kind) {
-            let rows = s.tracks.iter().filter(|t| t.ty == kind).count()
-                + if kind == mpv_session::TrackKind::Sub { 1 } else { 0 };
-            let card_h = (rows as f32) * 36.0 + 12.0;
+            let mut rows = s.tracks.iter().filter(|t| t.ty == kind).count();
+            if kind == mpv_session::TrackKind::Sub {
+                let bili = s.page_request.bili.as_deref();
+                rows += 1 + usize::from(s.room_captions.label(bili).is_some())
+                    + usize::from(bili.is_some_and(|b| b.item().is_some()));
+            }
+            let card_h = rows.clamp(1, 12) as f32 * 38.0 + 12.0;
             stack = stack.child(
                 el().key("track-menu-layer")
                     .absolute(0.0, 0.0).w_full().h_full()

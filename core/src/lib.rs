@@ -22,6 +22,8 @@ pub mod media_plan;
 pub mod presence;
 pub mod relay;
 pub mod relay_pieces;
+#[path = "../../shared/captions.rs"]
+pub mod captions;
 pub mod protocol;
 pub mod settings_schema;
 pub mod space_gesture;

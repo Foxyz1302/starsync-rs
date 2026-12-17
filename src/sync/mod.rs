@@ -5,6 +5,7 @@
 //! `FakeLink`/`FakePlayer` with injected clocks, never a real socket or
 //! engine.
 
+pub(crate) mod captions;
 pub mod coordinator;
 pub mod link;
 pub mod session_sink;

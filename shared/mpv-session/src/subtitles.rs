@@ -20,7 +20,7 @@ pub(super) struct Subtitles {
     results: Option<mpsc::Receiver<(i64, i64)>>,
     ids: Vec<(i64, i64)>,
     started: usize,
-    reloaded: Option<i64>,
+    reloaded: Vec<i64>,
     lifetime: std::sync::Arc<()>,
 }
 
@@ -44,6 +44,27 @@ impl Session {
         self.1.tracks.push(track);
     }
 
+    /// Called only after the external track worker has drained.
+    pub fn remove_local_subtitle(&mut self, index: i64) {
+        if self.subtitles_pending() {
+            return;
+        }
+        if let Some(&(id, _)) = self.1.ids.iter().find(|(_, i)| *i == index) {
+            let engine = match &self.0 {
+                super::Backend::Exported(s) => &s.engine,
+                super::Backend::Sw(s) => &s.engine,
+            };
+            let _ = engine.command("sub-remove", &[&id.to_string()]);
+        }
+        self.1.ids.retain(|(_, i)| *i != index);
+        self.1.tracks.retain(|t| t.index != index);
+        self.1.started = self.1.tracks.len();
+        self.1.reloaded.retain(|i| *i != index);
+        if self.1.preferred == Some(index) {
+            self.1.preferred = None;
+        }
+    }
+
     /// Refresh an already attached local SRT after an atomic replacement.
     pub fn reload_local_subtitle(&mut self, index: i64) -> bool {
         let Some(&(id, _)) = self.1.ids.iter().find(|(_, i)| *i == index) else {
@@ -56,19 +77,29 @@ impl Session {
         if engine.command("sub-reload", &[&id.to_string()]).is_err() {
             return false;
         }
-        self.1.reloaded = Some(index);
+        if !self.1.reloaded.contains(&index) {
+            self.1.reloaded.push(index);
+        }
         self.set_subtitle_track(Some(id));
         true
     }
 
     // mpv discards the sub-add title and language on sub-reload.
     pub(super) fn restore_reloaded_metadata(&self, tracks: &mut [meta::Track]) {
-        let Some(index) = self.1.reloaded else { return };
-        let Some(&(id, _)) = self.1.ids.iter().find(|(_, i)| *i == index) else { return };
-        let Some(source) = self.1.tracks.iter().find(|s| s.index == index) else { return };
-        if let Some(track) = tracks.iter_mut().find(|t| t.ty == TrackKind::Sub && t.id == id) {
-            track.title.clone_from(&source.title);
-            track.lang.clone_from(&source.language);
+        for &index in &self.1.reloaded {
+            let Some(&(id, _)) = self.1.ids.iter().find(|(_, i)| *i == index) else {
+                continue;
+            };
+            let Some(source) = self.1.tracks.iter().find(|s| s.index == index) else {
+                continue;
+            };
+            if let Some(track) = tracks
+                .iter_mut()
+                .find(|t| t.ty == TrackKind::Sub && t.id == id)
+            {
+                track.title.clone_from(&source.title);
+                track.lang.clone_from(&source.language);
+            }
         }
     }
 

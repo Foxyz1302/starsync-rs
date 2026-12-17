@@ -799,6 +799,7 @@ impl Coordinator {
                 }
                 Vec::new()
             }
+            ServerMsg::Captions(_) => Vec::new(), // handled alongside the local player
             ServerMsg::Chat(chat) => {
                 self.notice_events
                     .push(crate::state::notify::NoticeEvent::Chat(chat.clone()));

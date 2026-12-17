@@ -16,6 +16,8 @@ pub mod link_probe;
 pub mod logging;
 pub mod media_source;
 pub mod presence;
+#[path = "../../shared/captions.rs"]
+pub mod captions;
 pub mod protocol;
 pub mod queue;
 pub mod range;

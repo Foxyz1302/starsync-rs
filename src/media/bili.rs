@@ -63,6 +63,7 @@ pub(crate) struct Playback {
     cache_path: Option<PathBuf>,
     model: String,
     translated: Option<tempfile::TempPath>,
+    revision: u64,
     complete: bool,
     attaching: bool,
     error: Option<&'static str>,
@@ -166,6 +167,15 @@ impl Playback {
             language: "eng".into(),
         }
     }
+    pub(crate) fn translation(&self) -> Option<(u64, &Path)> {
+        if let Some(path) = &self.translated {
+            return Some((self.revision, path.as_ref()));
+        }
+        self.tracks
+            .iter()
+            .find(|t| t.index == ENGLISH)
+            .map(|t| (0, Path::new(&t.url)))
+    }
     pub fn preferred(&self) -> Option<i64> {
         self.tracks
             .iter()
@@ -246,6 +256,7 @@ impl Playback {
             self.translated = Some(file.into_temp_path());
             self.attaching = true;
         }
+        self.revision += 1;
         self.complete = done;
         Ok(done)
     }

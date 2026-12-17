@@ -43,6 +43,8 @@ pub struct ViewerToken {
     pub name: String,
     /// Sent the server's host key in hello: the hosting app's own client.
     pub is_host: bool,
+    pub captions: bool,
+    caption_updates: Vec<DateTime<Utc>>,
     /// Bytes the server served this token (`/m` `/r` `/j` together).
     pub bytes_served: i64,
     pub last_seen: DateTime<Utc>,
@@ -57,10 +59,26 @@ impl ViewerToken {
             token: token.into(),
             name: name.into(),
             is_host: false,
+            captions: false,
+            caption_updates: Vec::new(),
             bytes_served: 0,
             last_seen: Utc::now(),
             nudges: Vec::new(),
         }
+    }
+
+    /// A snapshot fans out to the whole room. Allow bursts but cap the
+    /// number of replacements from one viewer. Withdrawal is always allowed.
+    pub(crate) fn accept_captions(&mut self, now: DateTime<Utc>, withdrawal: bool) -> bool {
+        if !self.captions || withdrawal {
+            return self.captions;
+        }
+        self.caption_updates.retain(|at| now.signed_duration_since(*at).num_milliseconds() < 1000);
+        if self.caption_updates.len() >= 8 {
+            return false;
+        }
+        self.caption_updates.push(now);
+        true
     }
 
     /// Takes one nudge at `now` if under the caps

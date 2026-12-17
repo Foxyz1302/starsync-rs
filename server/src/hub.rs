@@ -723,6 +723,7 @@ pub struct ServerHub {
     /// The `/sync` socket of each member that has one, by token; a `gone`
     /// member has none.
     pub sockets: HashMap<String, SocketHandle>,
+    pub(crate) captions: Option<starsync_core::captions::Captions>,
     /// The server's Jellyfin logins for the `/j/...` relay, at most one per
     /// Jellyfin server (`server_id`); empty = no relay.
     pub jellyfin_logins: Vec<JellyfinCredential>,
@@ -812,6 +813,7 @@ impl ServerHub {
             host_key: options.host_key,
             engine,
             sockets: HashMap::new(),
+            captions: None,
             jellyfin_logins: options.jellyfin.into_iter().collect(),
             yt_dlp: options.yt_dlp,
             instance: random_id(),
@@ -1715,6 +1717,9 @@ impl ServerHub {
 
     /// Broadcasts the current `state` frame to every socket.
     pub fn broadcast_state(&mut self) {
+        if self.captions.as_ref().is_some_and(|c| c.media_id != self.engine.media_id) {
+            self.captions = None;
+        }
         let raw = json_string(&self.state_broadcast().to_json());
         for ws in self.sockets.values() {
             ws.try_send_text(&raw);

@@ -329,6 +329,7 @@ pub fn handle_hello(
     let is_host = hub.is_host_key(&hello.host_key);
     if let Some(viewer) = hub.session_mut().tokens.get_mut(&active_token) {
         viewer.is_host = is_host;
+        viewer.captions = value["liveCaptions"] == true;
     }
     if let Some(member) = hub.engine.members.get_mut(&active_token) {
         member.host = is_host;
@@ -345,10 +346,18 @@ pub fn handle_hello(
         },
         options,
     );
-    let raw_welcome = json_string(&welcome.to_json());
+    let mut wire = welcome.to_json();
+    let captions = value["liveCaptions"] == true;
+    if captions {
+        wire["liveCaptions"] = true.into();
+    }
+    let raw_welcome = json_string(&wire);
     if !ws.send_text(&raw_welcome) {
         ws.try_close();
         return HandshakeOutcome::Closed;
+    }
+    if captions && let Some(c) = hub.captions.as_ref().filter(|c| c.media_id == hub.engine.media_id) {
+        ws.try_send_text(&json_string(&ClientFrame::Captions(c.clone()).to_json()));
     }
     hub.changed();
     HandshakeOutcome::Welcomed(WelcomeResult {
@@ -538,6 +547,38 @@ fn dispatch_frame(
         ClientFrame::Ping(intent) => {
             let pong = PongMessage::new(intent.client_ms, hub.engine.now().timestamp_millis());
             ws.try_send_text(&json_string(&pong.to_json()));
+        }
+        ClientFrame::Captions(mut c) => {
+            let Some(token) = token else { return };
+            let now = hub.engine.now();
+            if c.media_id != hub.engine.media_id || hub.session().media.is_none()
+                || !hub.session_mut().tokens.get_mut(token)
+                    .is_some_and(|v| v.accept_captions(now, c.cues.is_empty())) {
+                return;
+            }
+            let Some(member) = hub.engine.members.get(token) else { return };
+            c.from_id.clone_from(&member.id);
+            // One publisher per item. Only the owner can withdraw. Keep a
+            // snapshot across disconnects, but allow another publisher to take over.
+            let owner = hub.captions.as_ref().filter(|s| s.media_id == c.media_id);
+            if c.cues.is_empty() && !owner.is_some_and(|s| s.from_id == c.from_id) {
+                return;
+            }
+            if let Some(current) = owner {
+                if current.from_id != c.from_id && hub.sockets.keys().any(|k|
+                    hub.engine.members.get(k).is_some_and(|m|m.id == current.from_id)) {
+                    ws.try_send_text(&json_string(&ClientFrame::Captions(current.clone()).to_json()));
+                    return;
+                }
+                if current == &c { return; }
+            }
+            let raw = json_string(&ClientFrame::Captions(c.clone()).to_json());
+            hub.captions = (!c.cues.is_empty()).then_some(c);
+            for (key, socket) in &hub.sockets {
+                if hub.session().tokens.get(key).is_some_and(|v| v.captions) {
+                    socket.try_send_text(&raw);
+                }
+            }
         }
         ClientFrame::Chat(intent) => {
             let from = viewer_name.unwrap_or("?");

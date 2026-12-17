@@ -943,6 +943,8 @@ impl QueueIntent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t")]
 pub enum ClientMsg {
+    #[serde(rename = "captions")]
+    Captions(crate::captions::Captions),
     #[serde(rename = "hello")]
     Hello(HelloMessage),
     #[serde(rename = "play")]
@@ -1579,6 +1581,8 @@ pub struct WelcomeMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t")]
 pub enum ServerMsg {
+    #[serde(rename = "captions")]
+    Captions(crate::captions::Captions),
     #[serde(rename = "welcome")]
     Welcome(WelcomeMessage),
     #[serde(rename = "state")]

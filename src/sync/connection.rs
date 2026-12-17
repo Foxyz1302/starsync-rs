@@ -608,7 +608,7 @@ impl Connection {
             platform: platform_name().to_owned(),
             caps: self.caps,
             feed_after,
-            extra: Default::default(),
+            extra: [("liveCaptions".into(), true.into())].into(),
         })
     }
 

@@ -624,6 +624,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 sink.set_server(&params.0, params.1);
             }
             for event in &events {
+                s.room_captions.event(event);
                 let intents = conn.on_event(event, now);
                 apply_intents(conn, &mut **link, intents);
                 let was_unloaded = coord.playback_unloaded();
@@ -637,6 +638,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let opened = sink.take_opened();
             s.page_request = std::mem::take(&mut sink.page);
             drop(sink);
+            changed |= s.room_captions.apply(session_slot.as_mut(), opened);
+            if let Some(msg) = s.room_captions.outgoing(s.page_request.bili.as_deref()) {
+                out_msgs.push(msg);
+            }
             if session_slot.is_none() {
                 s.page_request.bili = None;
             }

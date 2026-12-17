@@ -1081,3 +1081,86 @@ async fn protocol_17_end_to_end_sync_flow() {
     server.stop().await;
     assert!(!server.is_running());
 }
+
+#[tokio::test]
+async fn room_captions_replay_and_withdraw() {
+    let mut server = SyncServer::with_options(
+        AppConfig::new(0, SECRET, SERVER_NAME),
+        SyncServerOptions {
+            loopback_only: true,
+            ..Default::default()
+        },
+    );
+    server.start().await.unwrap();
+    let port = server.bound_port();
+    let capable = |name: &str| {
+        let mut h = hello(name);
+        h["liveCaptions"] = json!(true);
+        h
+    };
+    let (alice, welcome) = connect_and_hello(port, &capable("alice")).await;
+    assert_eq!(welcome["liveCaptions"], true);
+    let (bob, _) = connect_and_hello(port, &capable("bob")).await;
+    let (legacy, old) = connect_and_hello(port, &hello("old")).await;
+    assert!(old.get("liveCaptions").is_none());
+    let swap = |name: &str| {
+        json!({"t":"swap","media":{"name":name,"duration":600,
+        "url":format!("https://example.org/{name}.mp4")}})
+    };
+    alice.send_json(&swap("first"));
+    bob.wait_state("first", |s| s["mediaId"] == 2).await;
+    let mut frame = json!({"t":"captions","mediaId":2,"fromId":"spoof","cues":[[0,2000,"First"]]});
+    alice.send_json(&json!({"t":"captions","mediaId":2,"cues":[[5,2,"invalid"]]}));
+    alice.send_json(&frame);
+    let first = bob
+        .wait_for("live captions", |f| f["t"] == "captions")
+        .await;
+    assert_eq!(first["fromId"], ALICE);
+    assert_eq!(first["cues"], frame["cues"]);
+    let (late, _) = connect_and_hello(port, &capable("late")).await;
+    assert_eq!(
+        late.wait_for("replay", |f| f["t"] == "captions").await,
+        first
+    );
+    let clear = json!({"t":"captions","mediaId":2,"cues":[]});
+    bob.send_json(&clear);
+    bob.send_json(&json!({"t":"ping","c":1}));
+    bob.wait_for("ordered", |f| f["t"] == "pong").await;
+    frame["cues"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!([2000, 4000, "Second"]));
+    alice.send_json(&frame);
+    assert_eq!(
+        late.wait_for("updated", |f| f["t"] == "captions").await["cues"],
+        frame["cues"]
+    );
+    alice.send_json(&clear);
+    assert_eq!(
+        late.wait_for("withdrawn", |f| f["t"] == "captions").await["cues"],
+        json!([])
+    );
+    alice.send_json(&frame);
+    late.wait_for("published again", |f| f["t"] == "captions")
+        .await;
+    alice.send_json(&swap("second"));
+    alice.wait_state("second", |s| s["mediaId"] == 3).await;
+    alice.send_json(&frame);
+    alice.send_json(&json!({"t":"ping","c":2}));
+    alice.wait_for("ordered", |f| f["t"] == "pong").await;
+    let (next, _) = connect_and_hello(port, &capable("next")).await;
+    for peer in [&legacy, &next] {
+        peer.send_json(&json!({"t":"ping","c":3}));
+        peer.wait_for("ordered", |f| f["t"] == "pong").await;
+        assert!(
+            !peer
+                .inbox
+                .lock()
+                .unwrap()
+                .frames
+                .iter()
+                .any(|f| f["t"] == "captions")
+        );
+    }
+    server.stop().await;
+}

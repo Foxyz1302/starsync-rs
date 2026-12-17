@@ -475,6 +475,7 @@ impl RenderTargetSettle {
 pub(crate) struct State {
     pub(crate) session: Option<Session>,
     pub(crate) shader_open_problem: Option<String>,
+    pub(crate) room_captions: crate::sync::captions::Room,
     pub(crate) page_request: crate::sync::session_sink::PageRequest,
     pub(crate) paused: bool,
     pub(crate) volume: f64,
@@ -1171,6 +1172,7 @@ impl Default for State {
         Self {
             session: None,
             shader_open_problem: None,
+            room_captions: Default::default(),
             page_request: Default::default(),
             paused: false,
             volume: 100.0,
@@ -2149,6 +2151,7 @@ impl State {
     /// Leave the session: `bye` goes out now, the socket drops, the
     /// home fields come back prefilled with where we were.
     pub(crate) fn leave_session(&mut self) {
+        self.room_captions = Default::default();
         self.page_request = Default::default();
         // Session-log upload: what waits goes now (best effort).
         self.flush_diag_now();

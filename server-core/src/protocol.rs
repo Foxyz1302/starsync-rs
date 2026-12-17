@@ -3190,6 +3190,7 @@ impl SyncEvent {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum ClientFrame {
+    Captions(crate::captions::Captions),
     Transport(crate::transport_v17::Intent),
     Hello(HelloMessage),
     Ready(ReadyIntent),
@@ -3218,6 +3219,11 @@ impl ClientFrame {
             ClientFrame::Swap(intent) => intent.to_json(),
             ClientFrame::Report(message) => message.to_json(),
             ClientFrame::Ping(message) => message.to_json(),
+            ClientFrame::Captions(c) => {
+                let mut frame = serde_json::json!(c);
+                frame["t"] = "captions".into();
+                frame
+            }
             ClientFrame::Chat(message) => message.to_json(),
             ClientFrame::Presence(intent) => intent.to_json(),
             ClientFrame::Bye(message) => message.to_json(),
@@ -3458,6 +3464,10 @@ pub fn parse_client_frame(value: &Value) -> ClientFrameParseResult {
             ClientFrame::Report,
         ),
         "ping" => parse_known("ping", PingMessage::from_json(value), ClientFrame::Ping),
+        "captions" => match serde_json::from_value::<crate::captions::Captions>(value.clone()) {
+            Ok(c) if c.valid() => ParseResult::Frame(ClientFrame::Captions(c)),
+            _ => ParseResult::Ignored,
+        },
         "chat" => match ChatMessage::from_json(value) {
             Ok(mut chat) => {
                 chat.text = clean_chat_text(&chat.text);
