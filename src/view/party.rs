@@ -235,6 +235,14 @@ pub(crate) fn avatar_el(
             .border(1.0, argb(0xCC000000))
             .center()
             .a11y_hidden();
+        if !words {
+            // Dart `StateBadge` wraps its glyph in Tooltip(label(presence)).
+            tile_el = tile_el.help(match p {
+                Presence::Brb => "BRB",
+                Presence::Afk => "AFK",
+                _ => "Out",
+            });
+        }
         if words {
             tile_el = tile_el.px(tile * 0.24).child(
                 text(match p {
@@ -293,7 +301,7 @@ fn strip_tab(s: &State, t: &tok::Theme, dark: bool, tab: ShellTab, compact: bool
         ShellTab::Schedule => "tab-schedule",
         ShellTab::Settings => "tab-settings",
     };
-    el().key(key)
+    let mut tab_el = el().key(key)
         .role("button")
         .label(tab.label().to_owned())
         .focusable(true)
@@ -302,7 +310,14 @@ fn strip_tab(s: &State, t: &tok::Theme, dark: bool, tab: ShellTab, compact: bool
         .h_full()
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
-        .on_press(move |s: &mut State| s.select_tab(tab))
+        .on_press(move |s: &mut State| s.select_tab(tab));
+    if tab == ShellTab::Settings {
+        // Dart party_strip.dart:138 ($appName displayVersion(), 600 ms).
+        tab_el = tab_el
+            .help(format!("Starsync RS {}", crate::sync::APP_VERSION))
+            .help_delay(0.6);
+    }
+    tab_el
         .child(
             // Dart (party_strip.dart:416-448): Column centered in
             // the 60pt strip — [3pt spacer, label, 4pt, underline].
@@ -350,9 +365,11 @@ fn invite_button(t: &tok::Theme, dark: bool, compact: bool, enabled: bool, dimme
             .child(icon_text(glyphs::USER_PLUS, 18.0, fg))
             .child(text("Invite".to_owned()).font(type_::LABEL).color(fg))
     };
+    let invite_tip = "Copy an invite friends can join with (opens your server to them)";
     let mut button = el().key("strip-invite")
         .role("button")
-        .label("Copy an invite friends can join with (opens your server to them)".to_owned())
+        .label(invite_tip.to_owned())
+        .help(invite_tip)
         .focusable(true)
         .px(14.0)
         .py(7.0)
@@ -386,9 +403,11 @@ fn sharing_chip(t: &tok::Theme, dark: bool, compact: bool, port: u16) -> El {
                 .color(t.text_secondary),
         );
     }
+    let sharing_tip = "Friends can join with your invite. Click for the invite or to stop sharing.";
     el().key("sharing-chip")
         .role("button")
-        .label("Friends can join with your invite. Click for the invite or to stop sharing.".to_owned())
+        .label(sharing_tip.to_owned())
+        .help(sharing_tip)
         .focusable(true)
         .px(10.0)
         .py(6.0)
@@ -412,6 +431,7 @@ fn strip_button(key: &'static str, label: &str, t: &tok::Theme, filled: bool, da
     el().key(key)
         .role("button")
         .label(label.to_owned())
+        .help(label.to_owned())
         .focusable(true)
         .px(14.0)
         .py(7.0)
@@ -526,6 +546,7 @@ pub(crate) fn party_strip(
         own_member.is_some_and(|m| is_loading(m)),
     )
     .label("Your profile".to_owned())
+    .help("Your profile")
     .on_press(|s: &mut State| s.open_profile_card());
     let own_avatar = avatar_hover_overlay(own_avatar, 48.0, s.settings.avatar_circle);
     strip = strip
@@ -627,6 +648,8 @@ pub(crate) fn party_strip(
                     .key("server-label")
                     .role("button")
                     .label("Members".to_owned())
+                    .help("Everyone in the server")
+                    .help_delay(0.5)
                     .focusable(true)
                     .radius(8.0)
                     .cursor(rune::Cursor::Pointer)
@@ -662,6 +685,7 @@ pub(crate) fn party_strip(
         let mut chat = el().key("strip-chat")
             .role("button")
             .label("Chat & activity (Tab)".to_owned())
+            .help("Chat & activity (Tab)")
             .focusable(true)
             .size(38.0, 38.0)
             .center()
@@ -695,6 +719,7 @@ pub(crate) fn party_strip(
                 el().key("strip-leave")
                     .role("button")
                     .label("Leave".to_owned())
+                    .help("Leave")
                     .focusable(true)
                     .px(14.0)
                     .py(7.0)
@@ -726,6 +751,7 @@ pub(crate) fn party_strip(
             el().key("strip-join")
                 .role("button")
                 .label("Join a friend".to_owned())
+                .help("Join a friend")
                 .focusable(true)
                 .px(14.0)
                 .py(7.0)
@@ -753,6 +779,15 @@ pub(crate) fn party_strip(
     strip
 }
 
+/// Dart `shortVersion()` (screens/home/ui.dart:28).
+pub(crate) fn short_version() -> &'static str {
+    if crate::sync::APP_VERSION == "0.0.0-dev" {
+        "dev run"
+    } else {
+        crate::sync::APP_VERSION
+    }
+}
+
 /// A Starsync version, quiet; amber when it is not the one this
 /// app runs (Dart `VersionText`, party_strip.dart:720+).
 fn version_text(key: String, label: Option<&str>, version: &str) -> El {
@@ -761,10 +796,14 @@ fn version_text(key: String, label: Option<&str>, version: &str) -> El {
         Some(label) => format!("{label} {version}"),
         None => version.to_owned(),
     };
-    text(shown)
+    let mut el = text(shown)
         .key(key)
         .font(TextStyle::new(12.0, 400.0))
-        .color(if differs { argb(0xFFFFC107) } else { Color::WHITE.alpha(0.55) })
+        .color(if differs { argb(0xFFFFC107) } else { Color::WHITE.alpha(0.55) });
+    if differs {
+        el = el.help(format!("You run {}", short_version()));
+    }
+    el
 }
 
 /// The members card's source line (Dart `SourceLine`,
@@ -825,12 +864,15 @@ fn source_line(delivery: &starsync_core::delivery::Delivery) -> El {
                 .child(el().absolute(149.0, -1.0).w(1.5).h(6.0).fill(Color::WHITE.alpha(0.7)).a11y_hidden()),
         );
     }
+    let explain = delivery.explain();
     row().key("source-line")
         .w_full()
         .px(10.0)
         .py(8.0)
         .radius(10.0)
-        .label(delivery.explain())
+        .label(explain.clone())
+        .help(explain)
+        .help_delay(0.4)
         .fill(if delivery.state == SourceState::Ok {
             Color::srgba(0x2A2A32E6)
         } else {
@@ -924,6 +966,7 @@ fn member_tile(
         _ => String::new(),
     };
     let health = delivery.and_then(|d| d.health);
+    let delivery_detail = delivery.map(|d| d.detail()).unwrap_or_default();
     let mut name_row = row().gap(8.0).items_center()
         .child(
             {
@@ -991,6 +1034,9 @@ fn member_tile(
                 .a11y_hidden(),
         );
     }
+    if !delivery_detail.is_empty() {
+        standing_row = standing_row.help(delivery_detail).help_delay(0.4);
+    }
     row().key(format!("member-{}", member.id))
         .w_full()
         .px(16.0)
@@ -1008,6 +1054,7 @@ fn member_tile(
             el().key(format!("member-menu-{}", member.id))
                 .role("button")
                 .label("More".to_owned())
+                .help("More")
                 .focusable(true)
                 .size(32.0, 32.0)
                 .center()
@@ -1045,6 +1092,7 @@ fn your_invite(s: &State, t: &tok::Theme, dark: bool) -> El {
         let mut button = el().key("copy-invite")
             .role("button")
             .label("Invite".to_owned())
+            .help("Invite")
             .focusable(true)
             .px(8.0)
             .py(6.0)
@@ -1075,9 +1123,11 @@ fn your_invite(s: &State, t: &tok::Theme, dark: bool) -> El {
     let note = s.your_server.invite_note(&invite, &choices);
     let busy = s.your_server.busy || s.your_server.port.is_none();
     let at = invite.at(picked.clone());
+    let at_address = at.address();
     let copy = el().key("copy-invite")
         .role("button")
-        .label(format!("Copy invite link at {}", at.address()))
+        .label(format!("Copy invite link at {at_address}"))
+        .help(at_address)
         .focusable(true)
         .px(14.0)
         .py(7.0)
@@ -1092,9 +1142,11 @@ fn your_invite(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .child(text("Copy invite link").font(type_::LABEL).color(Color::WHITE)),
         );
     let stop_fg = if busy { muted } else { prim };
+    let stop_tip = "Sends everyone else out; you and Up next stay";
     let mut stop = el().key("stop-sharing")
         .role("button")
-        .label("Sends everyone else out; you and Up next stay".to_owned())
+        .label(stop_tip.to_owned())
+        .help(stop_tip)
         .focusable(true)
         .px(8.0)
         .py(6.0)
@@ -1340,6 +1392,7 @@ pub(crate) fn members_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                 el().key("copy-invite")
                     .role("button")
                     .label("Copy invite link".to_owned())
+                    .help("Copy invite link")
                     .focusable(true)
                     .px(8.0)
                     .py(6.0)

@@ -294,14 +294,17 @@ fn wrong_show_dialog(s: &State, t: &tok::Theme, dark: bool) -> El {
                         })
                         .on_submit(|s: &mut State, _tx: &mut Tx| s.search_wrong_show()),
                 )
-                .child(action_button(
-                    "wrong-show-search",
-                    "Search",
-                    false,
-                    t,
-                    dark,
-                    |s: &mut State, _tx: &mut Tx| s.search_wrong_show(),
-                )),
+                .child(
+                    action_button(
+                        "wrong-show-search",
+                        "Search",
+                        false,
+                        t,
+                        dark,
+                        |s: &mut State, _tx: &mut Tx| s.search_wrong_show(),
+                    )
+                    .help("Search"),
+                ),
         );
     if d.folders.len() > 1 || !folder_pins.is_empty() {
         let current = match &d.folder {

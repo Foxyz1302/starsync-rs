@@ -103,12 +103,22 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
                     .color(Color::WHITE)
                     .grow(1.0),
             )
-            .child(mini_button("mini-expand", glyphs::MAXIMIZE, "Expand", false, dark, |s: &mut State, _tx: &mut Tx| {
-                s.expand_player();
-            }))
-            .child(mini_button("mini-close", glyphs::CLOSE, "Out (stay in the server)", false, dark, |s: &mut State, _tx: &mut Tx| {
-                s.close_player();
-            })),
+            .child(
+                mini_button("mini-expand", glyphs::MAXIMIZE, "Expand", false, dark, |s: &mut State, _tx: &mut Tx| {
+                    s.expand_player();
+                })
+                .help("Expand")
+                .help_above()
+                .help_delay(0.3),
+            )
+            .child(
+                mini_button("mini-close", glyphs::CLOSE, "Out (stay in the server)", false, dark, |s: &mut State, _tx: &mut Tx| {
+                    s.close_player();
+                })
+                .help("Out (stay in the server)")
+                .help_above()
+                .help_delay(0.3),
+            ),
     );
     overlay = overlay.child(el().grow(1.0).a11y_hidden());
     if is_out {
@@ -123,14 +133,19 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
     }
     overlay = overlay.child(
         row().items_center().gap(8.0)
-            .child(mini_button(
-                "mini-play",
-                if s.paused { glyphs::PLAY } else { glyphs::PAUSE },
-                "Play / pause",
-                true,
-                dark,
-                |s: &mut State, _tx: &mut Tx| s.toggle_play_group(),
-            ))
+            .child(
+                mini_button(
+                    "mini-play",
+                    if s.paused { glyphs::PLAY } else { glyphs::PAUSE },
+                    "Play / pause",
+                    true,
+                    dark,
+                    |s: &mut State, _tx: &mut Tx| s.toggle_play_group(),
+                )
+                .help(crate::view::session::play_tooltip(s))
+                .help_above()
+                .help_delay(0.3),
+            )
             .child(
                 // Box-centred on the play button's centre line: the
                 // text box spans the 38pt button height with its line
