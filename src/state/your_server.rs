@@ -1981,7 +1981,10 @@ mod tests {
                 } else if path == "/MediaSegments/77777777777777777777777777777777" {
                     br#"{"Items":[{"Type":"Outro","StartTicks":40000000,"EndTicks":130000000}]}"#
                 } else if path == "/Items/show1" {
-                    br#"{"Id":"show1","Name":"Blue","Type":"Series","ProviderIds":{"Tvdb":"1234","AniList":"5678"}}"#
+                    br#"{"Id":"show1","Name":"Blue","Type":"Series","ImageTags":{"Banner":"series-banner"},"ProviderIds":{"Tvdb":"1234","AniList":"5678"}}"#
+                } else if path == "/Items/show1/Images/Banner" && head.to_ascii_lowercase().contains("authorization:") {
+                    picture = test_art_png(320, 90);
+                    &picture
                 } else if path.ends_with("/Images/Primary") {
                     picture = crate::demo_art_png();
                     &picture
@@ -2139,6 +2142,45 @@ mod tests {
         rt.state.shutdown_own_server();
         origin_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = origin_join.join();
+    }
+
+    fn test_art_png(w: u32, h: u32) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(w, h).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    #[ignore = "uses ffmpeg and two mpv sessions"]
+    fn local_shared_series_art() {
+        warm_guest_room(starsync_core::QueueHow::Jellyfin, "/series-art");
+    }
+
+    #[test]
+    #[ignore = "uses ffmpeg and two mpv sessions"]
+    fn local_shared_matched_file_art() {
+        warm_guest_room(starsync_core::QueueHow::File, "/file-art");
+    }
+
+    fn seed_file_art(s: &mut State, dir: &std::path::Path) {
+        use sha2::{Digest, Sha256};
+        let folder = dir.to_str().unwrap();
+        let scan = Arc::new(crate::files::scan_folder_sync(folder));
+        s.install_files_library(crate::state::files::group_scans(&[scan], &[folder.to_owned()]));
+        let key = s.files_library().unwrap().shows[0].key.clone();
+        let poster = "https://s4.anilist.co/file/test/poster";
+        let banner = "https://s4.anilist.co/file/test/banner";
+        s.anilist_cache = dir.join("art");
+        std::fs::create_dir_all(&s.anilist_cache).unwrap();
+        for (url, w, h) in [(poster, 80, 120), (banner, 320, 90)] {
+            let path = s.anilist_cache.join(format!("{:x}", Sha256::digest(url.as_bytes())));
+            std::fs::write(path, test_art_png(w, h)).unwrap();
+        }
+        let pin = crate::files::anilist::Entry::parse(&serde_json::json!({
+            "id": 7654, "title": {"english":"Orion"}, "format":"TV",
+            "coverImage":{"large":poster}, "bannerImage":banner,
+        })).unwrap();
+        s.identification.show_pins.insert(key, pin);
     }
 
     #[test]
@@ -2396,7 +2438,7 @@ mod tests {
         use starsync_core::QueueHow;
         use crate::jellyfin::{AccountsStore, JellyfinAccount, JellyfinService};
         let dir = tempfile::tempdir().unwrap();
-        let clip = dir.path().join("movie.mkv");
+        let clip = dir.path().join(if link == "/file-art" { "Orion - 01.mkv" } else { "movie.mkv" });
         assert!(
             std::process::Command::new("ffmpeg")
                 .args([
@@ -2444,6 +2486,10 @@ mod tests {
             state.art_fetcher = Some(crate::state::avatars::AvatarFetcher::start(wake.clone()));
         }
         state.jellyfin_service = Some(JellyfinService::new(wake));
+        if link.ends_with("-art") {
+            state.art_fetcher = Some(crate::state::avatars::AvatarFetcher::start(Arc::new(|| {})));
+            state.image_cache = Some(rune::ImageCache::new(Arc::new(|| {})));
+        }
         let mut guest = own_runtime(state);
         wait_home_online(&mut guest);
         let port = guest.state.your_server.port.unwrap();
@@ -2465,6 +2511,7 @@ mod tests {
         host.update(|s, _| {
             s.no_player = false;
             s.settings.guest_subtitles = true;
+            if link == "/file-art" { seed_file_art(s, dir.path()); }
             s.jellyfin_accounts = Some(Arc::new(std::sync::Mutex::new(store)));
             s.jellyfin_service = Some(JellyfinService::new(wake.clone()));
             s.join_address = rune::TextEdit::new("127.0.0.1");
@@ -2690,6 +2737,32 @@ mod tests {
             assert!(!after[0].1.played);
             assert!((after[0].1.resume_at - entries[0].1.resume_at).abs() < 0.5);
         } else {
+            if link.ends_with("-art") {
+                let deadline = Instant::now() + StdDuration::from_secs(8);
+                loop {
+                    host.frame(1. / 60.);
+                    guest.frame(1. / 60.);
+                    let g = &guest.state;
+                    let now = g.now_playing().unwrap();
+                    if g.art_image(&now.poster_hash).is_some() && g.art_image(&now.banner_hash).is_some() {
+                        assert_ne!(now.poster_hash, now.banner_hash);
+                        assert!(!now.thumbnail);
+                        let banner = image::load_from_memory(&g.art_bytes[&now.banner_hash]).unwrap();
+                        assert_eq!((banner.width(), banner.height()), (320, 90));
+                        let room = g.sync.as_ref().unwrap().coord.last_state().unwrap();
+                        let wire = serde_json::to_string(&room.media).unwrap();
+                        assert!(!wire.contains("s4.anilist.co") && !wire.contains(&base)
+                            && !wire.contains(dir.path().to_str().unwrap()));
+                        assert!(g.account_snap("abc123").is_none());
+                        guest.update(|s, _| s.transport_visible = true);
+                        guest.frame(1. / 60.);
+                        assert!(guest.find("now-playing-cover-img").is_some());
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "guest missing poster or banner, received {} images", g.art_bytes.len());
+                    std::thread::sleep(StdDuration::from_millis(15));
+                }
+            }
             let player = guest.state.session.as_mut().unwrap();
             player.seek(6.);
             player.play();

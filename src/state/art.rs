@@ -9,16 +9,11 @@
 //!   `ImageCache` path as library posters, kept bounded (Dart
 //!   `keep: 8`, non-live evicted first), failures retried after
 //!   10 s. Everyone (guests included) does this.
-//! - Send: when *our* swap lands (`mediaId` advances past the
-//!   pending job's `after` and `swapBy` is us), resolve art by
-//!   source and send `ClientMsg::Art`: Jellyfin items via our own
-//!   account's image URLs (series poster else primary, backdrop
-//!   else own Banner; Dart's series-item banner fetch is the one
-//!   skipped hop), web links via the probe/resolved thumbnail
-//!   (poster = banner = same bytes, shrunk under the poster cap
-//!   like Dart's `thumbnailArt`), local files via the cached
-//!   thumbnail jpeg bytes. AniList art (Dart's file fallback) is
-//!   the deferred extra, as elsewhere.
+//! - Send: the confirmed swapper resolves Jellyfin and matched file
+//!   art in `series`. Web thumbnails, queue pictures, item URLs and
+//!   local frames also work when no series artwork is available.
+
+pub(crate) mod series;
 
 use std::collections::{HashMap, HashSet};
 
@@ -217,6 +212,7 @@ impl State {
                 }
             }
         }
+        changed |= self.poll_series_art();
         changed |= self.poll_art_send();
         self.poll_jf_own_art();
         changed |= self.request_art(now_ms);
@@ -358,10 +354,15 @@ impl State {
         if accum.poster.is_none() && accum.banner.is_none() {
             return;
         }
+        self.send_art_pair(media_id, accum.poster, accum.banner);
+    }
+
+    fn send_art_pair(&mut self, media_id: i64, poster: Option<Vec<u8>>, banner: Option<Vec<u8>>) {
+        if state_media_changed(&self.sync, media_id) { return; }
         let msg = ClientMsg::Art(ArtMessage {
             media_id,
-            poster: accum.poster.as_deref().map(crate::state::settings::base64_encode),
-            banner: accum.banner.as_deref().map(crate::state::settings::base64_encode),
+            poster: poster.as_deref().map(crate::state::settings::base64_encode),
+            banner: banner.as_deref().map(crate::state::settings::base64_encode),
             ..Default::default()
         });
         self.send_msgs(vec![msg]);

@@ -321,6 +321,15 @@ impl Identification {
         }
     }
 
+    /// Resolve the exact mapped season, including a traversed sequel.
+    pub(crate) fn art_entry(&self, id: u64) -> Option<&Entry> {
+        self.episodes.entries.get(&id).into_iter()
+            .chain(self.folder_pins.values())
+            .chain(self.show_pins.values())
+            .chain(self.matches.values().map(|m| &m.entry))
+            .find(|e| e.id == id && (e.cover.is_some() || e.banner.is_some()))
+    }
+
     pub fn queue_entry_art(&mut self, entry: &Entry) {
         for url in [&entry.cover, &entry.banner].into_iter().flatten() {
             if self.seen.insert(url.clone()) {
@@ -884,9 +893,8 @@ impl State {
                 let w = wake.clone();
                 let (send, rx) = mpsc::channel();
                 i.art.push(rx);
+                let dir = self.anilist_cache.clone();
                 std::thread::spawn(move || {
-                    use crate::platform::paths;
-                    let dir = paths::cache_dir(paths::current(), paths::env()).join("anilist");
                     let bytes = anilist::artwork(&url, &dir);
                     let _ = send.send((url, bytes));
                     w();
