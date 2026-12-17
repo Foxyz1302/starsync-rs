@@ -2091,6 +2091,18 @@ mod tests {
     #[test]
     #[ignore = "requires ffmpeg, libmpv and native video export"]
     fn local_warm_guest_room() {
+        warm_guest_room(starsync_core::QueueHow::Jellyfin);
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg, libmpv and native video export"]
+    fn local_warm_file_and_link_room() {
+        warm_guest_room(starsync_core::QueueHow::File);
+        warm_guest_room(starsync_core::QueueHow::Through);
+    }
+
+    fn warm_guest_room(how: starsync_core::QueueHow) {
+        use starsync_core::QueueHow;
         use crate::jellyfin::{AccountsStore, JellyfinAccount, JellyfinService};
         let dir = tempfile::tempdir().unwrap();
         let clip = dir.path().join("movie.mkv");
@@ -2119,7 +2131,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let (origin_port, stop, join) = spawn_origin(std::fs::read(clip).unwrap());
+        let (origin_port, stop, join) = spawn_origin(std::fs::read(&clip).unwrap());
         let base = format!("http://127.0.0.1:{origin_port}");
         let (_dir, mut state, wake) = own_state("Viewer");
         state.no_player = false;
@@ -2176,7 +2188,14 @@ mod tests {
             title: "Episode".into(),
             ..Default::default()
         };
-        host.update(|s, _| s.add_jellyfin_to_queue(&item, 0.).unwrap());
+        host.update(|s, _| match how {
+            QueueHow::File => s.add_file_to_queue(clip.to_str().unwrap(), false, 0.).unwrap(),
+            QueueHow::Through => s.add_link_to_queue_mode(
+                &format!("{base}/next.mkv"), false, 0., starsync_core::LinkRelay::Me,
+            ).unwrap(),
+            QueueHow::Jellyfin => s.add_jellyfin_to_queue(&item, 0.).unwrap(),
+            _ => unreachable!(),
+        });
         let until = Instant::now() + StdDuration::from_secs(22);
         let mut swapped = None;
         loop {
@@ -2187,6 +2206,8 @@ mod tests {
             let room = h.sync.as_ref().unwrap().coord.last_state().unwrap();
             if swapped.is_none() && g.preload.test_ready() {
                 assert!(g.session.is_some());
+                assert_eq!(room.queue[0].how, how);
+                assert!(room.queue[0].media.url.is_none());
                 assert!(room.queue[0].media.relay.as_ref().unwrap().live);
                 let id = room.queue[0].id.clone();
                 host.update(|s, _| s.play_queue_item(&id));
@@ -2201,12 +2222,9 @@ mod tests {
                 assert!(room.queue.is_empty() && relay.live);
                 assert!(!h.guest_incomplete);
                 let active = g.session.as_ref().unwrap();
-                assert!(
-                    active
-                        .tracks()
-                        .iter()
-                        .any(|t| t.ty == mpv_session::TrackKind::Sub)
-                );
+                if how == QueueHow::Jellyfin {
+                    assert!(active.tracks().iter().any(|t| t.ty == mpv_session::TrackKind::Sub));
+                }
                 assert!(
                     active
                         .tracks()
