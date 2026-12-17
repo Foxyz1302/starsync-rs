@@ -560,8 +560,8 @@ impl State {
                         .to_owned(),
                 );
             }
-            if link.tracks.iter().any(|t| t.is_pieces) {
-                return Err("cannot pass this on: segmented streams cannot be relayed yet".to_owned());
+            if let Some(problem) = link.tracks.iter().find_map(|t| t.pieces.as_ref()?.as_ref().err()) {
+                return Err(format!("cannot pass this on: {problem}"));
             }
         }
         if mode == LinkRelay::Server {
@@ -574,9 +574,6 @@ impl State {
                      read. Choose 'Everyone fetches it' instead."
                         .to_owned(),
                 );
-            }
-            if link.tracks.iter().any(|t| t.is_pieces) {
-                return Err("cannot pass this on: segmented streams cannot be relayed yet".to_owned());
             }
         }
         let title = if !link.title.is_empty() {
@@ -650,6 +647,7 @@ impl State {
                     headers: t.headers.clone(),
                     chunk_size: t.chunk_size,
                     known_size: t.size,
+                    pieces: t.pieces.as_ref().and_then(|p| p.as_ref().ok()).cloned(),
                 })
                 .collect();
             let item = QueueItem {

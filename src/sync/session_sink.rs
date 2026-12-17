@@ -102,6 +102,7 @@ pub trait SessionBackend {
 /// The real backend: the shell's session slot, opened exported.
 pub struct RealBackend<'a> {
     pub session: &'a mut Option<Session>,
+    pub(crate) preload: &'a mut crate::state::preload::QueuePreload,
     pub target: (u32, u32),
     pub waker: Waker,
     pub audio: bool,
@@ -167,14 +168,18 @@ impl SessionBackend for RealBackend<'_> {
         // Raw destination: the session fits its render size itself
         // (capped, or screen-size when sharp video is on).
         let target = self.target;
-        let options = SessionOptions { audio: self.audio, live: self.live };
-        match Session::open_exported(
-            load.to_owned(),
-            headers.to_vec(),
-            target,
-            self.waker.clone(),
-            options,
-        ) {
+        let options = SessionOptions { audio: self.audio, live: self.live, start_paused: false };
+        let prepared = self.preload.promote(load, headers, self.live);
+        let opened = match prepared {
+            Some(mut session) => {
+                session.set_target(target);
+                Ok(session)
+            }
+            None => Session::open_exported(
+                load.to_owned(), headers.to_vec(), target, self.waker.clone(), options,
+            ),
+        };
+        match opened {
             Ok(mut session) => {
                 session.set_render_cap(!self.sharp);
                 session.set_sub_scale(self.sub_scale);
@@ -346,6 +351,8 @@ pub struct JellyfinPlayback {
 }
 
 impl JellyfinPlayback {
+    pub(crate) fn resolving_own(&self) -> bool { self.pending.is_some() }
+
     pub fn new(
         service: JellyfinService,
         accounts: Arc<Mutex<AccountsStore>>,
@@ -716,6 +723,40 @@ impl JellyfinPlayback {
     }
 }
 
+/// A page resolver can answer many frames after the requesting sink
+/// was dropped. Keep its cancellation generation across sync drains.
+#[derive(Default)]
+pub(crate) struct PageRequest {
+    generation: u64,
+    pending: Option<u64>,
+}
+
+fn page_subtitles(media: &ResolvedMedia) -> Vec<ExternalSubtitle> {
+    // mpv applies the video's HTTP fields to sub-add too. When those
+    // include credentials, only accept the same unambiguous origin.
+    let private = media.headers.iter().any(|(name, _)| {
+        name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("authorization")
+    });
+    fn origin(url: &str) -> Option<(&str, &str)> {
+        let (scheme, rest) = url.split_once("://")?;
+        let host = rest.split(['/', '?', '#']).next()?;
+        (matches!(scheme, "https" | "http") && !host.is_empty() && !host.contains('@'))
+            .then_some((scheme, host))
+    }
+    media.subtitles.iter().enumerate().filter_map(|(index, sub)| {
+        let site = origin(&sub.url)?;
+        if private && origin(&media.load) != Some(site) {
+            return None;
+        }
+        Some(ExternalSubtitle {
+            index: index as i64,
+            url: sub.url.clone(),
+            title: if sub.name.is_empty() { sub.lang.clone() } else { sub.name.clone() },
+            language: sub.lang.clone(),
+        })
+    }).collect()
+}
+
 /// Borrowing adapter over the shell's session slot and the media
 /// opener. Constructed per sync drain; lives only for the drain.
 pub struct SessionSink<'a, B: SessionBackend = RealBackend<'a>> {
@@ -723,8 +764,7 @@ pub struct SessionSink<'a, B: SessionBackend = RealBackend<'a>> {
     opener: &'a mut dyn MediaOpener,
     pending_error: Option<String>,
     opened: bool,
-    generation: u64,
-    pending: Option<u64>,
+    pub(crate) page: PageRequest,
     resolved: Option<ResolvedMedia>,
     just_opened: bool,
     /// The dialled server's host:port; its own URLs open directly.
@@ -747,8 +787,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
             opener,
             pending_error: None,
             opened: false,
-            generation: 0,
-            pending: None,
+            page: PageRequest::default(),
             resolved: None,
             just_opened: false,
             server: None,
@@ -788,24 +827,26 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
 
     /// Whether a page resolution is in flight.
     pub fn resolving(&self) -> bool {
-        self.pending.is_some()
+        self.page.pending.is_some()
     }
 
     fn apply_pending(&mut self) {
         for (generation, outcome) in self.opener.poll() {
-            if self.pending != Some(generation) {
+            if self.page.pending != Some(generation) {
                 continue; // superseded by a newer open or a stop
             }
             match outcome {
                 ResolveOutcome::Resolved(media) => {
-                    self.pending = None;
+                    self.page.pending = None;
                     let load = media.load.clone();
                     let headers = media.headers.clone();
                     let resolved_live = media.is_live;
+                    let subtitles = page_subtitles(&media);
                     self.resolved = Some(media);
                     self.backend.set_live(self.live_hint || resolved_live);
                     match self.backend.open(&load, &headers) {
                         Ok(()) => {
+                            self.backend.attach_subtitles(subtitles, None);
                             self.opened = true;
                             self.just_opened = true;
                         }
@@ -815,7 +856,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
                     }
                 }
                 ResolveOutcome::Failed(text) => {
-                    self.pending = None;
+                    self.page.pending = None;
                     self.pending_error = Some(text);
                 }
             }
@@ -857,8 +898,8 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
     }
 
     fn open(&mut self, url: &str) {
-        self.generation += 1;
-        self.pending = None;
+        self.page.generation += 1;
+        self.page.pending = None;
         self.resolved = None;
         self.just_opened = false;
         if let Some(jf) = self.jellyfin.as_deref_mut() {
@@ -891,15 +932,15 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
                 // Nobody sees the previous media while the page
                 // resolves (Dart's pipeline stops it at once).
                 self.backend.stop();
-                self.opener.start(url, self.generation);
-                self.pending = Some(self.generation);
+                self.opener.start(url, self.page.generation);
+                self.page.pending = Some(self.page.generation);
             }
         }
     }
 
     fn stop(&mut self) {
-        self.generation += 1;
-        self.pending = None;
+        self.page.generation += 1;
+        self.page.pending = None;
         self.resolved = None;
         self.just_opened = false;
         if let Some(jf) = self.jellyfin.as_deref_mut() {
@@ -942,8 +983,8 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         member_relay: Option<&str>,
         origin_link: Option<&str>,
     ) {
-        self.generation += 1;
-        self.pending = None;
+        self.page.generation += 1;
+        self.page.pending = None;
         self.resolved = None;
         self.just_opened = false;
         // A Jellyfin item is never a live stream.
@@ -1368,6 +1409,45 @@ mod tests {
         assert!(sink.take_opened());
         drop(sink);
         assert_eq!(opener.started(), vec!["https://example.com/watch?v=1"]);
+    }
+
+    #[test]
+    fn page_subtitles_survive_a_new_sink_and_only_attach_to_the_latest_open() {
+        let dump = serde_json::json!({
+            "url":"https://cdn.example/v.mp4", "title":"Page",
+            "requested_subtitles":{
+                "en":{"url":"https://cdn.example/en.vtt","name":"English"},
+                "es":{"url":"https://subs.example/es.srt"},
+                "local":{"url":"file:///tmp/ignored.srt"},
+                "danmaku":{"url":"https://cdn.example/ignored"}
+            }
+        });
+        let mut media = ResolvedMedia::from_dump(&dump).unwrap();
+        assert_eq!(page_subtitles(&media).len(), 2);
+        media.headers.push(("Cookie".into(), "test=1".into()));
+        assert_eq!(page_subtitles(&media).len(), 1);
+        media.headers.clear();
+        let mut opener = FakeOpener::new()
+            .plan_url("https://page/old", OpenPlan::Page)
+            .plan_url("https://page/new", OpenPlan::Page)
+            .outcome_resolved("https://page/old", resolved_page())
+            .outcome_resolved("https://page/new", media);
+        let mut first = SessionSink::new(FakeBackend::new(), &mut opener, None);
+        first.open("https://page/old");
+        let page = first.page;
+        let mut second = SessionSink::new(FakeBackend::new(), &mut opener, None);
+        second.page = page;
+        second.open("https://page/new");
+        let page = second.page;
+        let mut third = SessionSink::new(FakeBackend::new(), &mut opener, None);
+        third.page = page;
+        third.poll_pending();
+        assert_eq!(third.backend.opens.len(), 1);
+        assert_eq!(third.backend.opens[0].0, "https://cdn.example/v.mp4");
+        let tracks = &third.backend.subtitles;
+        assert_eq!(tracks.len(), 2);
+        assert!(tracks.iter().any(|s| s.title == "English" && s.language == "en"));
+        assert!(tracks.iter().any(|s| s.title == "es" && s.language == "es"));
     }
 
     #[test]

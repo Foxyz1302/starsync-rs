@@ -1,6 +1,6 @@
 //! A protocol-17 Jellyfin source is one seekable file. Prepare it
 //! independently of local playback, only for a claimed item with guests.
-use crate::media::relay_source::{ServeSpec, ServeTrack};
+use crate::media::relay_source::{ServeSpec, ServeTrack, TrackSource};
 use crate::media::source::{ByteSource, HttpRangeSource, LocalFileSource};
 use crate::platform::paths;
 use crate::sync::session_sink::JellyfinPlayback;
@@ -139,7 +139,7 @@ impl Pending {
         let source: Arc<dyn ByteSource> = Arc::new(bytes);
         spec.tracks.push(ServeTrack {
             kind: String::new(),
-            source: source.into(),
+            source: TrackSource::Bytes(source),
         });
         Ok(Some((spec, incomplete)))
     }
