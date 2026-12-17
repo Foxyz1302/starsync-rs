@@ -193,6 +193,7 @@ pub fn panel(s: &State, t: &tok::Theme, dark: bool, e: &LocalEpisode) -> El {
                 .focusable(true)
                 .label(label.clone())
                 .cursor(rune::Cursor::Pointer)
+                .hover(crate::view::interaction::HOVER)
                 .on_press(move |s: &mut State| {
                     let i = &mut s.identification;
                     if let Some(entry) = i.results.iter().find(|e| e.id == id).cloned() {

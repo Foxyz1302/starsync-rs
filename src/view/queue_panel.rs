@@ -21,6 +21,7 @@ use starsync_core::QueueItem;
 
 use crate::state::State;
 use crate::view::icons::{glyphs, icon_text};
+use crate::view::interaction as ix;
 use crate::view::session::{blank_thumb, meta_line};
 
 fn glass_card() -> El {
@@ -51,7 +52,12 @@ where
         .focusable(true)
         .size(34.0, 34.0)
         .radius(17.0)
-        .fill(Color::srgba(0xFFFFFF24))
+        .fill(Color::TRANSPARENT)
+        .hover_fill(ix::ROUND_ICON_HOVER)
+        .hover_motion(
+            rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
+            rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
+        )
         .cursor(rune::Cursor::Pointer)
         .center()
         .on_press(press)
@@ -93,6 +99,7 @@ fn queue_row(s: &State, item: &QueueItem, index: usize, count: usize, self_id: &
                 .size(20.0, 18.0)
                 .radius(4.0)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .center()
                 .on_press(move |s: &mut State| {
                     let to = (index.saturating_sub(1)) as i64;
@@ -109,6 +116,7 @@ fn queue_row(s: &State, item: &QueueItem, index: usize, count: usize, self_id: &
                 .size(20.0, 18.0)
                 .radius(4.0)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .center()
                 .on_press(move |s: &mut State| {
                     let to = ((index + 1).min(count.saturating_sub(1))) as i64;
@@ -124,6 +132,7 @@ fn queue_row(s: &State, item: &QueueItem, index: usize, count: usize, self_id: &
         .py(2.0)
         .radius(8.0)
         .fill(Color::srgba(0x222226F2))
+        .group_opacity(0.0, 1.0)
         .child(round_icon(
             format!("queue-play-{id_play}"),
             Some(glyphs::PLAY),
@@ -147,7 +156,11 @@ fn queue_row(s: &State, item: &QueueItem, index: usize, count: usize, self_id: &
         .w_full()
         .h(64.0)
         .pr(8.0)
+        .radius(8.0)
         .items_center()
+        .hover_group()
+        .hover_fill(ix::MENU_HOVER)
+        .hover_motion(ix::motion_120(), ix::motion_120())
         .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
             s.open_queue_menu_at(p.x, p.y, menu_item.clone());
         })
@@ -185,20 +198,26 @@ fn continues_row(s: &State, item: &QueueItem) -> El {
         .h(64.0)
         .pl(22.0)
         .pr(8.0)
+        .radius(8.0)
         .items_center()
-        .opacity(0.7)
-        .child(blank_thumb(s, item, 80.0, 6.0))
-        .child(el().w(12.0))
-        .child(texts)
-        .child(round_icon(
-            format!("queue-play-{id_play}"),
-            Some(glyphs::PLAY),
-            None,
-            "Play now",
-            move |s: &mut State| {
-                s.play_queue_item(&id_play);
-            },
-        ))
+        .hover_group()
+        .hover_fill(ix::MENU_HOVER)
+        .hover_motion(ix::motion_120(), ix::motion_120())
+        .child(
+            row().grow(1.0).items_center().group_opacity(0.7, 0.95)
+                .child(blank_thumb(s, item, 80.0, 6.0))
+                .child(el().w(12.0))
+                .child(texts)
+                .child(round_icon(
+                    format!("queue-play-{id_play}"),
+                    Some(glyphs::PLAY),
+                    None,
+                    "Play now",
+                    move |s: &mut State| {
+                        s.play_queue_item(&id_play);
+                    },
+                )),
+        )
 }
 
 pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
@@ -255,6 +274,11 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
                 .size(34.0, 34.0)
                 .radius(17.0)
                 .cursor(rune::Cursor::Pointer)
+                .hover_fill(ix::ROUND_ICON_HOVER)
+                .hover_motion(
+                    rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
+                    rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
+                )
                 .center()
                 .on_press(|s: &mut State| {
                     s.queue_panel_open = false;
@@ -333,6 +357,7 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
                                 .py(4.0)
                                 .radius(8.0)
                                 .cursor(rune::Cursor::Pointer)
+                                .hover(ix::HOVER)
                                 .on_press(|s: &mut State| {
                                     s.clear_queue_continuation();
                                 })
@@ -377,6 +402,11 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
                     .size(30.0, 30.0)
                     .radius(15.0)
                     .cursor(rune::Cursor::Pointer)
+                    .hover_fill(ix::ROUND_ICON_HOVER)
+                    .hover_motion(
+                        rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
+                        rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
+                    )
                     .center()
                     .on_press(|s: &mut State| {
                         s.queue_add_typing = false;
@@ -395,6 +425,7 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
                     .py(6.0)
                     .radius(8.0)
                     .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
                     .on_press(|s: &mut State| {
                         s.queue_add_typing = true;
                         s.queue_add_note = None;

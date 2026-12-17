@@ -11,6 +11,7 @@ use crate::state::health::RecentHealth;
 use crate::state::{State, parse_address};
 use crate::sync::ConnState;
 use crate::view::icons::{glyphs, icon_text};
+use crate::view::interaction as ix;
 use crate::view::{ease_tween, primary};
 
 fn srgb(r: u8, g: u8, b: u8, a: f32) -> Color {
@@ -100,6 +101,7 @@ fn recent_row(s: &State, t: &tok::Theme, index: usize) -> El {
         .gap(10.0)
         .items_center()
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(move |s: &mut State| s.join_recent(index))
         .child(icon_text(icon, 18.0, t.text_secondary))
         .child(
@@ -117,6 +119,7 @@ fn recent_row(s: &State, t: &tok::Theme, index: usize) -> El {
                 .px(5.0)
                 .py(3.0)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(move |s: &mut State| s.forget_recent(index))
                 .child(icon_text(glyphs::CLOSE, 16.0, t.text_secondary)),
         )
@@ -233,6 +236,7 @@ pub(crate) fn join_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                             .radius(8.0)
                             .fill(t.control_track)
                             .cursor(rune::Cursor::Pointer)
+                            .hover(ix::HOVER)
                             .on_press(State::cancel_connect)
                             .child(text("Cancel").font(type_::LABEL).color(t.text)),
                     ),
@@ -250,6 +254,7 @@ pub(crate) fn join_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .radius(8.0)
                 .fill(prim)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(|s: &mut State| s.connect_from_join())
                 .child(text("Join").font(type_::LABEL).color(Color::WHITE)),
         );
@@ -279,6 +284,7 @@ pub(crate) fn join_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .radius(8.0)
                     .fill(t.card)
                     .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
                     .on_press(State::retry_connect)
                     .child(text("Retry").font(type_::LABEL).color(t.text)),
             );
@@ -387,6 +393,7 @@ pub(crate) fn offer_card(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> O
                     .radius(8.0)
                     .fill(t.control_track)
                     .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
                     .on_press(|s: &mut State| s.dismiss_offer())
                     .child(text("Not now").font(type_::LABEL).color(t.text)),
             )
@@ -400,6 +407,7 @@ pub(crate) fn offer_card(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> O
                     .radius(8.0)
                     .fill(primary(dark))
                     .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
                     .on_press(|s: &mut State| s.join_offer())
                     .child(text("Join").font(type_::LABEL).color(Color::WHITE)),
             ),

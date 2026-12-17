@@ -13,6 +13,7 @@ use starsync_core::library::LocalKind;
 use crate::state::library::{DetailsState, format_runtime_secs, progress_of, time_left};
 use crate::state::State;
 use crate::view::icons::{glyphs, icon_text};
+use crate::view::interaction as ix;
 use crate::view::primary;
 
 fn srgb_green() -> Color {
@@ -69,6 +70,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                     .py(6.0)
                     .radius(8.0)
                     .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
                     .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
                     .on_press(move |s: &mut State, _tx: &mut Tx| {
                         s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
@@ -87,6 +89,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                 .py(6.0)
                 .radius(8.0)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(|s: &mut State| s.close_details())
                 .child(icon_text(glyphs::CLOSE, 18.0, Color::WHITE)),
         ),
@@ -126,7 +129,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         .radius(8.0)
         .fill(if playable.is_some() { prim } else { t.control_track });
     if playable.is_some() {
-        play = play.cursor(rune::Cursor::Pointer).on_press(|s: &mut State| s.play_details());
+        play = play.cursor(rune::Cursor::Pointer).hover(ix::HOVER).on_press(|s: &mut State| s.play_details());
     }
     buttons = buttons.child(
         play.child(
@@ -150,6 +153,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         .radius(8.0)
         .fill(t.control_track)
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(move |s: &mut State, tx: &mut Tx| {
             let ref_ = starsync_core::JellyfinRef::from_item(&add_item, &add_server);
             let now = tx.clock();
@@ -182,6 +186,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         .radius(8.0)
         .fill(t.control_track)
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(move |s: &mut State, tx: &mut Tx| {
             let now = tx.clock();
             s.run_jellyfin_action(&mark_server, &mark_item_subject, mark_action, now, tx);
@@ -199,6 +204,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                 .radius(8.0)
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(|s: &mut State| s.open_show_from_details())
                 .child(icon_text(glyphs::TV, 16.0, t.text)),
         );
@@ -214,6 +220,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                 .radius(8.0)
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(|s: &mut State| s.remove_from_continue_details())
                 .child(icon_text(glyphs::CIRCLE_MINUS, 16.0, t.text)),
         );
@@ -315,6 +322,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                     .radius(8.0)
                     .fill(t.control_track)
                     .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         let now = tx.clock();
                         s.run_jellyfin_action(&season_server, &season_item, season_action, now, tx);
@@ -331,6 +339,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                     .radius(8.0)
                     .fill(t.control_track)
                     .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
                     .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
                     .on_press(move |s: &mut State, _tx: &mut Tx| {
                         s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
@@ -358,6 +367,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                         .radius(8.0)
                         .fill(if selected { prim.alpha(0.25) } else { t.control_track })
                         .cursor(rune::Cursor::Pointer)
+                        .hover(ix::HOVER)
                         .on_press(move |s: &mut State| s.select_season(&sid))
                         .child(text(season.name.clone()).font(type_::LABEL).color(if selected { prim } else { t.text_secondary })),
                     "details-seasons",
@@ -558,6 +568,7 @@ fn episode_row(s: &State, t: &tok::Theme, _dark: bool, d: &DetailsState, episode
         .radius(8.0)
         .fill(if is_target { prim.alpha(0.10) } else { Color::TRANSPARENT })
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(move |s: &mut State, tx: &mut Tx| {
             let id = episode_id.clone();
             s.tap_episode(&id, tx.clock());
@@ -630,6 +641,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
                 .py(6.0)
                 .radius(8.0)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(|s: &mut State| s.close_file_details())
                 .child(icon_text(glyphs::CLOSE, 18.0, Color::WHITE)),
         ),
@@ -700,6 +712,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
                 .radius(8.0)
                 .fill(prim)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(move |s: &mut State| s.play_file_path(&path_play))
                 .child(row().gap(7.0).items_center()
                     .child(icon_text(glyphs::PLAY, 16.0, Color::WHITE))
@@ -716,6 +729,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
             .radius(8.0)
             .fill(t.control_track)
             .cursor(rune::Cursor::Pointer)
+            .hover(ix::HOVER)
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 let now = tx.clock();
                 if let Err(e) = s.add_file_to_queue(&path_queue, false, now) {
@@ -737,6 +751,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
             .radius(8.0)
             .fill(t.control_track)
             .cursor(rune::Cursor::Pointer)
+            .hover(ix::HOVER)
             .on_press(move |s: &mut State| s.mark_file_watched(&path_mark, !played))
             .child(row().gap(7.0).items_center()
                 .child(icon_text(glyphs::CHECK, 15.0, t.text))
@@ -753,6 +768,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
                 .radius(8.0)
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(|s: &mut State| s.play_next_episode())
                 .child(row().gap(7.0).items_center()
                     .child(icon_text(glyphs::SKIP_FORWARD, 15.0, t.text))

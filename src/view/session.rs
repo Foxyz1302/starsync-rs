@@ -33,6 +33,7 @@ use starsync_core::{QueueHow, QueueItem, SkipKind};
 
 use crate::state::{State, toggle_mute};
 use crate::view::icons::{glyphs, icon_text};
+use crate::view::interaction as ix;
 use crate::view::{ease_tween, primary};
 
 /// MinimalStyle colours (style.dart + app_menu.dart).
@@ -207,10 +208,22 @@ where
             rune::Cursor::Pointer
         } else {
             rune::Cursor::Default
-        })
-        .center()
-        .on_press(press)
-        .child(icon_el);
+        });
+    if enabled {
+        if standard {
+            button = button.hover(ix::HOVER);
+        } else {
+            let hover_fill = if accent {
+                ix::lerp_color(primary(dark), WHITE, 0.18)
+            } else {
+                ix::MIN_HOVER
+            };
+            button = button
+                .hover_fill(hover_fill)
+                .hover_motion(ix::motion_120(), ix::motion_120());
+        }
+    }
+    button = button.center().on_press(press).child(icon_el);
     if has_label {
         button = button.h(box_size).min_w(box_size).px(10.0 * ui_scale);
         if standard { button = button.w(110.0 * ui_scale); }
@@ -731,10 +744,15 @@ fn up_next_chip(s: &State, dark: bool) -> El {
         .pr(6.0)
         .radius(14.0)
         .fill(if open {
-            Color::srgba(0xFFFFFF1F)
+            ix::MIN_HOVER
         } else {
             Color::TRANSPARENT
         })
+        .hover_fill(ix::MIN_HOVER)
+        .hover_motion(
+            rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
+            rune::Curve::tween(0.15, rune::Easing::EASE_OUT),
+        )
         .cursor(rune::Cursor::Pointer)
         .items_center()
         .on_press(|s: &mut State| {
@@ -1697,6 +1715,7 @@ pub(crate) fn out_card(s: &State, dark: bool, compact: bool) -> Option<El> {
             .radius(999.0)
             .fill(prim)
             .cursor(rune::Cursor::Pointer)
+            .hover(ix::HOVER)
             .on_press(|s: &mut State| s.join_self())
             .child(
                 row().gap(10.0).items_center()
@@ -2024,26 +2043,38 @@ fn skip_pill(s: &State) -> Option<El> {
         SkipKind::Ending => ("Skip ED", format!("Skip to {} for everyone", fmt_time(offer.target))),
         SkipKind::Fixed => ("Skip 1:30", "Skip 1:30 for everyone (Shift+Right)".to_owned()),
     };
+    // Dart FloatingPill: 0.45 at rest, 1.0 while hovered, white12 fill
+    // fading in over 150 ms.
+    let fade = || rune::Curve::tween(0.15, rune::Easing::EASE_OUT);
     Some(
         el().key("skip-pill")
             .role("button")
             .label(tip)
             .focusable(true)
-            .px(14.0)
-            .py(7.0)
             .radius(999.0)
-            .backdrop_blur(rune::BackdropBlur::new(16.0))
-            .fill(pill_glass())
-            .border(0.5, border_color())
             .cursor(rune::Cursor::Pointer)
+            .hover_group()
+            .hover_motion(fade(), fade())
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 let scale = tx.scale();
                 s.apply_skip_offer(offer, scale);
             })
             .child(
-                row().items_center().gap(6.0)
-                    .child(text(label.to_owned()).font(TextStyle::new(14.0, 600.0)).color(WHITE))
-                    .child(icon_text(glyphs::SKIP_FORWARD, 18.0, WHITE)),
+                el().px(14.0)
+                    .py(7.0)
+                    .radius(999.0)
+                    .backdrop_blur(rune::BackdropBlur::new(16.0))
+                    .fill(pill_glass())
+                    .border(0.5, border_color())
+                    .hover(ix::MIN_HOVER)
+                    .hover_motion(fade(), fade())
+                    .group_opacity(0.45, 1.0)
+                    .group_motion(fade(), fade())
+                    .child(
+                        row().items_center().gap(6.0)
+                            .child(text(label.to_owned()).font(TextStyle::new(14.0, 600.0)).color(WHITE))
+                            .child(icon_text(glyphs::SKIP_FORWARD, 18.0, WHITE)),
+                    ),
             ),
     )
 }
@@ -2160,6 +2191,7 @@ fn end_card(s: &State, dark: bool) -> Option<El> {
                 .py(6.0)
                 .radius(8.0)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(|s: &mut State| {
                     if let Some(side) = &mut s.sync {
                         let msgs = side.coord.queue_cancel();
@@ -2179,6 +2211,7 @@ fn end_card(s: &State, dark: bool) -> Option<El> {
             .radius(8.0)
             .fill(primary(dark))
             .cursor(rune::Cursor::Pointer)
+            .hover(ix::HOVER)
             .items_center()
             .on_press(|s: &mut State| {
                 let now = crate::sync::now_ms();
@@ -2307,7 +2340,7 @@ where
     F: Fn(&mut State, &mut Tx) + 'static,
 {
     let fg = if enabled { WHITE } else { dim().alpha(0.5) };
-    row().key(key.into())
+    let mut row_el = row().key(key.into())
         .role("button")
         .label(label.clone())
         .focusable(enabled)
@@ -2320,7 +2353,13 @@ where
             rune::Cursor::Pointer
         } else {
             rune::Cursor::Default
-        })
+        });
+    if enabled {
+        row_el = row_el
+            .hover_fill(ix::MENU_HOVER)
+            .press_fill(ix::MENU_FOCUS);
+    }
+    row_el
         .on_press(press)
         .child(
             el().w(18.0)
@@ -2626,8 +2665,10 @@ fn fold_header(s: &State, section: &'static str, title: &str) -> El {
         .focusable(true)
         .w_full()
         .h(28.0)
+        .radius(6.0)
         .items_center()
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(move |s: &mut State, tx: &mut Tx| s.toggle_panel_fold(section, tx.clock()))
         .child(
             text(title.to_uppercase())
@@ -2653,8 +2694,10 @@ fn toggle_switch(key: &'static str, on: bool, label: &str, press: fn(&mut State)
         .focusable(true)
         .w_full()
         .h(36.0)
+        .radius(8.0)
         .items_center()
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(press)
         .child(text(label.to_owned()).font(TextStyle::new(13.0, 400.0)).color(WHITE).min_w(0.0))
         .child(el().grow(1.0))
@@ -2724,8 +2767,10 @@ where
         .focusable(true)
         .w_full()
         .h(36.0)
+        .radius(8.0)
         .items_center()
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(move |s: &mut State, _tx: &mut Tx| press(s))
         .child(text(label.to_owned()).font(TextStyle::new(13.0, 400.0)).color(WHITE).min_w(0.0))
         .child(el().grow(1.0))
@@ -2958,6 +3003,7 @@ fn player_panel(s: &State, dark: bool) -> El {
                     .radius(8.0)
                     .fill(if selected { primary(dark) } else { t.control_track })
                     .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
                     .on_press(move |s: &mut State, tx: &mut Tx| s.set_shader_quality_live(q, tx.clock()))
                     .child(text(label.to_owned()).font(type_::LABEL).color(if selected { WHITE } else { t.text }))
             };
@@ -3045,6 +3091,7 @@ fn player_panel(s: &State, dark: bool) -> El {
                             .radius(8.0)
                             .fill(t.control_track)
                             .cursor(rune::Cursor::Pointer)
+                            .hover(ix::HOVER)
                             .on_press(|s: &mut State, _tx: &mut Tx| s.reload_current())
                             .child(text("Reload video (Ctrl+R)").font(type_::LABEL).color(t.text)),
                     ),
@@ -3191,6 +3238,7 @@ fn player_panel(s: &State, dark: bool) -> El {
                         .py(6.0)
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
+                        .hover(ix::HOVER)
                         .on_press(|s: &mut State| {
                             s.player_panel_open = false;
                         })
@@ -3214,6 +3262,7 @@ fn player_panel(s: &State, dark: bool) -> El {
                         .py(6.0)
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
+                        .hover(ix::HOVER)
                         .on_press(|s: &mut State, _tx: &mut Tx| s.open_panel_all_settings())
                         .child(
                             row().gap(4.0).items_center()
@@ -3231,6 +3280,7 @@ fn player_panel(s: &State, dark: bool) -> El {
                         .py(6.0)
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
+                        .hover(ix::HOVER)
                         .on_press(|s: &mut State, tx: &mut Tx| {
                             let now = tx.clock();
                             s.mark_problem("", now);
@@ -3297,6 +3347,7 @@ fn swap_bar(s: &State, t: &tok::Theme, vw: f32) -> El {
                 .radius(8.0)
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(|s: &mut State| {
                     s.link_relay = match s.link_relay {
                         starsync_core::LinkRelay::Me => starsync_core::LinkRelay::Direct,
@@ -3316,6 +3367,7 @@ fn swap_bar(s: &State, t: &tok::Theme, vw: f32) -> El {
                 .radius(8.0)
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(State::submit_swap)
                 .child(text("Open").font(type_::LABEL).color(t.text)),
         )
@@ -3329,6 +3381,7 @@ fn swap_bar(s: &State, t: &tok::Theme, vw: f32) -> El {
                 .radius(8.0)
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.diag("file dialog request: Open file (file)");
                     let options = rune::FileDialogOptions {
@@ -3642,6 +3695,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                     .child(
                         el().key("more-menu-scrim")
                             .absolute(0.0, 0.0).w_full().h_full()
+                            .cursor(rune::Cursor::Default)
                             .on_press(|s: &mut State| {
                                 s.more_menu_open = false;
                             }),
@@ -3658,6 +3712,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                     .child(
                         el().key("chapters-menu-scrim")
                             .absolute(0.0, 0.0).w_full().h_full()
+                            .cursor(rune::Cursor::Default)
                             .on_press(|s: &mut State| {
                                 s.chapters_menu_open = false;
                             }),
@@ -3677,6 +3732,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                     .child(
                         el().key("track-menu-scrim")
                             .absolute(0.0, 0.0).w_full().h_full()
+                            .cursor(rune::Cursor::Default)
                             .on_press(|s: &mut State| {
                                 s.track_menu = None;
                             }),
@@ -3699,6 +3755,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                 .child(
                     el().key("queue-panel-scrim")
                         .absolute(0.0, 0.0).w_full().h_full()
+                        .cursor(rune::Cursor::Default)
                         .on_press(|s: &mut State| {
                             s.queue_panel_open = false;
                         }),

@@ -45,7 +45,8 @@ where
         .px(10.0)
         .radius(8.0)
         .cursor(rune::Cursor::Pointer)
-        .hover_fill(Color::srgba(0xFFFFFF14))
+        .hover_fill(crate::view::interaction::MENU_HOVER)
+        .press_fill(crate::view::interaction::MENU_FOCUS)
         .on_press(press)
         .child(inner)
 }
@@ -277,6 +278,7 @@ pub(crate) fn context_menu_layer(s: &State, t: &tok::Theme, dark: bool, win_w: f
                     .w_full()
                     .h_full()
                     .fill(Color::TRANSPARENT)
+                    .cursor(rune::Cursor::Default)
                     .on_press(|s: &mut State| s.close_context_menu()),
             )
             .child(menu_card(menu_key, rows, x, y, t)),
@@ -330,6 +332,7 @@ pub(crate) fn confirm_show_mark_layer(s: &State, t: &tok::Theme, dark: bool, win
                         .py(8.0)
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
+                        .hover(crate::view::interaction::HOVER)
                         .on_press(|s: &mut State| s.confirm_show_mark_cancel())
                         .child(text("Cancel").font(type_::LABEL).color(prim)),
                 )
@@ -342,6 +345,7 @@ pub(crate) fn confirm_show_mark_layer(s: &State, t: &tok::Theme, dark: bool, win
                         .py(8.0)
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
+                        .hover(crate::view::interaction::HOVER)
                         .on_press(|s: &mut State, tx: &mut Tx| s.confirm_show_mark_ok(tx.clock()))
                         .child(text(ok_label).font(type_::LABEL).color(prim)),
                 ),
@@ -357,6 +361,7 @@ pub(crate) fn confirm_show_mark_layer(s: &State, t: &tok::Theme, dark: bool, win
                     .w_full()
                     .h_full()
                     .fill(Color::BLACK.alpha(0.26))
+                    .cursor(rune::Cursor::Default)
                     .on_press(|s: &mut State| s.confirm_show_mark_cancel()),
             )
             .child(

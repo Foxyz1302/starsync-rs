@@ -10,6 +10,7 @@ use starsync_core::settings_schema::{BadgeStyle, PROFILE_COLORS};
 
 use crate::state::{State, host_port_valid, parse_address};
 use crate::view::icons::{glyphs, icon_text};
+use crate::view::interaction as ix;
 use crate::view::party::{avatar_el, color_from_wire, standing_words};
 use crate::view::settings::{action_button, cycle_select, muted_text, panel, setting_row, text_field};
 use crate::view::primary;
@@ -48,6 +49,7 @@ fn swatch(key: String, wire: &str, selected: bool, t: &tok::Theme) -> El {
         .fill(color)
         .border(if selected { 2.0 } else { 1.0 }, if selected { t.text } else { Color::WHITE.alpha(0.16) })
         .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
         .on_press(move |s: &mut State, _tx: &mut Tx| s.on_party_color_picked(&owned))
 }
 
@@ -67,6 +69,7 @@ fn you_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
     let name = if s.settings.name.trim().is_empty() { s.profile_name() } else { s.settings.name.clone() };
 
     let picture_label = if has_picture { "Change your picture" } else { "Add a picture" };
+    let picture_radius = if s.settings.avatar_circle { 32.0 } else { 64.0 * 0.22 };
     let avatar = avatar_el(
         "profile-picture".to_owned(),
         &name,
@@ -84,6 +87,24 @@ fn you_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
     )
     .label(picture_label.to_owned())
     .on_press(pick_avatar);
+    let avatar = el().size(64.0, 64.0).hover_group()
+        .hover_motion(
+            crate::view::ease_tween(0.32),
+            crate::view::ease_tween(0.32),
+        )
+        .child(avatar)
+        .child(
+            el().absolute(0.0, 0.0).size(64.0, 64.0).radius(picture_radius)
+                .fill(Color::BLACK.alpha(0.54))
+                .group_opacity(0.0, 1.0)
+                .center()
+                .a11y_hidden()
+                .child(
+                    col().items_center().gap(1.0)
+                        .child(icon_text(glyphs::IMAGE, 18.0, Color::WHITE))
+                        .child(text(if has_picture { "Change" } else { "Add" }.to_owned()).font(TextStyle::new(11.0, 400.0)).color(Color::WHITE)),
+                ),
+        );
 
     let mut body = col().w_full().gap(10.0);
     let header = row().w(380.0).gap(14.0).items_center()
@@ -296,6 +317,7 @@ fn recent_servers(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .px(6.0)
                 .py(4.0)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(move |s: &mut State| s.forget_recent(i))
                 .child(icon_text(glyphs::CLOSE, 18.0, t.text_secondary)),
         );
@@ -428,6 +450,7 @@ pub(crate) fn notifications_page(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .px(6.0)
                     .py(4.0)
                     .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
                     .on_press(move |s: &mut State, _tx: &mut Tx| s.preview_sfx(kind))
                     .child(icon_text(glyphs::PLAY, 20.0, t.text)),
             )
@@ -567,6 +590,7 @@ fn jf_account_rows(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .px(10.0)
                     .py(6.0)
                     .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
                     .on_press(move |s: &mut State, _tx: &mut Tx| s.request_jf_signout(&sid))
                     .child(text("Sign out").font(type_::LABEL).color(t.text)),
             );
@@ -619,6 +643,7 @@ pub(crate) fn jf_flow_view(s: &State, t: &tok::Theme, dark: bool) -> El {
             .px(10.0)
             .py(6.0)
             .cursor(rune::Cursor::Pointer)
+            .hover(ix::HOVER)
             .on_press(|s: &mut State, _tx: &mut Tx| s.close_jf_add())
             .child(text(label.to_owned()).font(type_::LABEL).color(t.text))
     };
@@ -678,6 +703,7 @@ pub(crate) fn jf_flow_view(s: &State, t: &tok::Theme, dark: bool) -> El {
                             .px(8.0)
                             .py(6.0)
                             .cursor(rune::Cursor::Pointer)
+                            .hover(ix::HOVER)
                             .on_press(move |s: &mut State, tx: &mut Tx| {
                                 let code = code.clone();
                                 s.pasteboard.copy_text(tx, code, Box::new(|s: &mut State, res, tx| {
@@ -700,6 +726,7 @@ pub(crate) fn jf_flow_view(s: &State, t: &tok::Theme, dark: bool) -> El {
                             .px(10.0)
                             .py(6.0)
                             .cursor(rune::Cursor::Pointer)
+                            .hover(ix::HOVER)
                             .on_press(|s: &mut State, _tx: &mut Tx| s.cancel_qc())
                             .child(text("Cancel").font(type_::LABEL).color(t.text)),
                     ),
@@ -742,6 +769,7 @@ pub(crate) fn jf_flow_view(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .px(10.0)
                         .py(6.0)
                         .cursor(rune::Cursor::Pointer)
+                        .hover(ix::HOVER)
                         .on_press(|s: &mut State, _tx: &mut Tx| s.cancel_qc())
                         .child(text("Back").font(type_::LABEL).color(t.text)),
                 );
@@ -828,6 +856,7 @@ fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .radius(8.0)
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.diag("file dialog request: Pick a cookies.txt or a JSON cookie export (file)");
                     let options = rune::FileDialogOptions {
@@ -1094,6 +1123,7 @@ fn about_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                     .px(8.0)
                     .py(6.0)
                     .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
                     .on_press(|s: &mut State, tx: &mut Tx| {
                         s.pasteboard.copy_text(tx, "https://github.com/Foxyz1302/starsync".to_owned(), Box::new(|s: &mut State, res, tx| {
                             let text = if res.is_ok() { "Link copied" } else { "Couldn't copy the link" };

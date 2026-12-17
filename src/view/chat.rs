@@ -274,6 +274,7 @@ pub(crate) fn chat_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .radius(16.0)
                         .fill(if show_activity { prim.alpha(0.25) } else { t.control_track })
                         .cursor(rune::Cursor::Pointer)
+                        .hover(crate::view::interaction::HOVER)
                         .on_press(|s: &mut State| s.show_activity = !s.show_activity)
                         .child(text("Activity").font(TextStyle::new(12.0, 400.0)).color(if show_activity { prim } else { t.text_secondary })),
                 )
@@ -286,6 +287,7 @@ pub(crate) fn chat_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .py(6.0)
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
+                        .hover(crate::view::interaction::HOVER)
                         .on_press(|s: &mut State| s.close_chat())
                         .child(icon_text(glyphs::CLOSE, 16.0, t.text)),
                 ),
@@ -322,6 +324,7 @@ pub(crate) fn chat_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .radius(8.0)
                         .fill(t.control_track)
                         .cursor(rune::Cursor::Pointer)
+                        .hover(crate::view::interaction::HOVER)
                         .on_press(|s: &mut State| s.send_chat_draft())
                         .center()
                         .child(icon_text(glyphs::SEND, 16.0, t.text)),
@@ -366,7 +369,11 @@ fn chat_row(
         avatar
     } else {
         let id = actor_id.to_owned();
-        avatar.on_press(move |s: &mut State| s.select_member(&id))
+        crate::view::party::avatar_hover_overlay(
+            avatar.on_press(move |s: &mut State| s.select_member(&id)),
+            34.0,
+            s.settings.avatar_circle,
+        )
     };
     let menu_text = entry.reason.clone();
     row().key(format!("feed-line-{index}"))

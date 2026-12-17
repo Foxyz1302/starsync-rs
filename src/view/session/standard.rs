@@ -34,6 +34,7 @@ pub(super) fn clock(s: &State, scale: f32) -> El {
         .label(format!("{label} · Toggle remaining time"))
         .role("button")
         .cursor(rune::Cursor::Pointer)
+        .hover(crate::view::interaction::HOVER)
         .focusable(true)
         .keyboard_focus_only()
         .on_press(|s: &mut State| s.toggle_time_remaining())
