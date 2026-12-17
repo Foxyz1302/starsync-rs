@@ -423,11 +423,10 @@ impl State {
             return;
         }
         let Some(svc) = &self.thumb_service else { return };
-        let Some(lib) = self.files_library().cloned() else { return };
-        let Some(ep) = lib.by_path(path) else { return };
+        let Some(&(size, modified)) = self.files_metadata.get(path) else { return };
         let generation = svc.generation();
         self.thumbs_inflight.insert(path.to_owned());
-        svc.request(path, ep.file.size, ep.file.modified_ms, generation);
+        svc.request(path, size, modified, generation);
     }
 
     /// Record a pending art job for our *next* swap (called at

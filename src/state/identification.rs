@@ -759,22 +759,31 @@ impl State {
         if self.files_place == super::FilesPlace::Recent {
             return;
         }
-        let Some(lib) = self.files_library().cloned() else { return };
-        if let Some(show_key) = self.files_open_show_key().map(str::to_owned) {
-            if let Some(show) = lib.show(&show_key) {
-                let show = show.clone();
-                self.identification.want_show(&show);
+        use super::files::VisibleCard;
+        let key = self.files_place.key();
+        let Some(lib) = self.files_libs.get(&key) else { return };
+        if let Some(show_key) = self.files_open_shows.get(&key) {
+            if let Some(show) = lib.show(show_key) {
+                self.identification.want_show(show);
             }
             return;
         }
-        let visible_only = self.thumb_observer_seen;
-        for show in &lib.shows {
-            if !visible_only || self.files_visible_cards.contains(&format!("show:{}", show.key)) {
+        if self.thumb_observer_seen {
+            // Preserve library order without visiting off-screen cards on every poll.
+            let mut cards: Vec<_> = self.files_visible_cards.iter()
+                .filter_map(|tag| self.files_card_index.get(tag).copied()).collect();
+            cards.sort_unstable();
+            for card in cards {
+                match card {
+                    VisibleCard::Show(i) => self.identification.want_show(&lib.shows[i]),
+                    VisibleCard::Movie(i) => self.identification.want_movie(&lib.movies[i]),
+                }
+            }
+        } else if self.waker.is_none() {
+            for show in &lib.shows {
                 self.identification.want_show(show);
             }
-        }
-        for movie in &lib.movies {
-            if !visible_only || self.files_visible_cards.contains(&format!("movie:{}", movie.path())) {
+            for movie in &lib.movies {
                 self.identification.want_movie(movie);
             }
         }

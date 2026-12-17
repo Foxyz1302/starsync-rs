@@ -18,7 +18,7 @@
 //!
 //! Routes (all merged into one router, cloned for both listeners):
 //! `GET /health` (exact JSON fields below), `GET /sync` (WebSocket upgrade
-//! bridged to [`crate::handlers::drive_sync_connection`]), `GET /m/...`
+//! bridged to [`crate::handlers`]), `GET /m/...`
 //! ([`crate::media_endpoint`]), `GET /r/...` ([`crate::relay_routes`]),
 //! `GET /a/...` + `GET /i/...` ([`crate::assets`]), `GET`/`POST /l/...`
 //! ([`crate::diagnostics`]), `GET /j/...` ([`crate::jellyfin_relay`]),
@@ -42,13 +42,14 @@ use std::time::Duration;
 use axum::extract::ws::{CloseFrame, Message as WsMessage, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::routing::get;
+use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
@@ -64,7 +65,7 @@ use starsync_core::yt_dlp::YtDlp;
 
 use crate::assets::picture_router;
 use crate::diagnostics::{DiagHub, DiagLogSource, mount_session_log_routes};
-use crate::handlers::{HandshakeOutcome, drive_sync_connection};
+use crate::handlers::{self, HandshakeOutcome};
 use crate::hub::{
     ActiveRelay as HubActiveRelay, ChannelSocket, FailFn, RelayFactory, RelayFetchRequest,
     RelayMemberRequest, SESSION_ID, ServerHub, ServerHubOptions, SessionMap, SessionMedia,
@@ -605,6 +606,10 @@ impl SyncServer {
         self.shutdown = Some(shutdown_tx);
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let join = tokio::spawn(async move {
+            // Avoid delaying consecutive small room frames (chat then feed).
+            let listener = listener.tap_io(|tcp| {
+                let _ = tcp.set_nodelay(true);
+            });
             let _ = axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
                     let _ = stop_rx.await;
@@ -719,6 +724,10 @@ impl SyncServer {
         };
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let join = tokio::spawn(async move {
+            // Avoid delaying consecutive small room frames (chat then feed).
+            let listener = listener.tap_io(|tcp| {
+                let _ = tcp.set_nodelay(true);
+            });
             let _ = axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
                     let _ = stop_rx.await;
@@ -1192,7 +1201,7 @@ fn normalize_dialled_host(raw: &str) -> String {
 }
 
 /// The `/sync` WebSocket route: upgrades and bridges the socket to
-/// [`drive_sync_connection`] (hello/welcome and every client frame), with a
+/// [`handlers`] (hello/welcome and every client frame), with a
 /// per-connection [`SyncRouteOptions`] carrying the dialled host and the
 /// URL builders.
 fn sync_router(
@@ -1220,8 +1229,8 @@ fn sync_router(
     )
 }
 
-/// One upgraded `/sync` socket: forwards incoming text frames to the
-/// handler loop and its [`crate::hub::SocketCommand`]s to the WebSocket sink;
+/// One upgraded `/sync` socket dispatches text directly to the hub,
+/// drains the bounded outbox into the WebSocket sink,
 /// sends the server's 5 s ping; closes cleanly on either side's close or the
 /// server's stop signal.
 async fn run_sync_socket(
@@ -1233,17 +1242,12 @@ async fn run_sync_socket(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let _task = sync_tasks.track();
-    let (channel, mut commands) = ChannelSocket::new();
+    let channel = ChannelSocket::default();
     let socket_handle: SocketHandle = Arc::new(channel.clone());
-    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel::<String>();
-
-    let drive_hub = Arc::clone(&hub);
-    let drive_socket = Arc::clone(&socket_handle);
-    let drive = tokio::spawn(async move {
-        let _: Option<HandshakeOutcome> =
-            drive_sync_connection(&drive_hub, drive_socket, incoming_rx, options).await;
-    });
-
+    let mut state = None;
+    let mut reading = true;
+    let hello = tokio::time::sleep(handlers::HELLO_TIMEOUT);
+    tokio::pin!(hello);
     let (mut sink, mut stream) = socket.split();
     let mut ping = if ping_interval.is_zero() {
         None
@@ -1255,67 +1259,54 @@ async fn run_sync_socket(
     };
 
     loop {
-        tokio::select! {
-            message = stream.next() => {
-                match message {
+        // Never buffer a second queue of incoming frames or hold the room
+        // lock across a socket write. Refusals still drain error then close.
+        let message = tokio::select! {
+            _ = &mut hello, if reading && state.is_none() => WsMessage::Close(None),
+            frame = stream.next(), if reading => {
+                match frame {
                     Some(Ok(WsMessage::Text(text))) => {
-                        let _ = incoming_tx.send(text.as_str().to_owned());
-                    }
-                    Some(Ok(WsMessage::Close(_))) | None => break,
-                    Some(Ok(_)) => {}
-                    Some(Err(_)) => break,
-                }
-            }
-            command = commands.recv() => {
-                match command {
-                    Some(SocketCommand::Text(text)) => {
-                        if sink.send(WsMessage::Text(text.into())).await.is_err() {
-                            break;
+                        let mut hub = hub.lock();
+                        if let Some(state) = &mut state {
+                            handlers::handle_sync_text(&mut hub, state, &socket_handle, text.as_str());
+                        } else {
+                            match handlers::handle_hello(&mut hub, &socket_handle, text.as_str(), &options) {
+                                HandshakeOutcome::Welcomed(result) => state = Some(result.state),
+                                HandshakeOutcome::Refused { .. } => reading = false,
+                                HandshakeOutcome::Closed => break,
+                            }
                         }
                     }
-                    Some(SocketCommand::Close { code, reason }) => {
-                        let frame = CloseFrame {
-                            code,
-                            reason: Utf8Bytes::from(reason.as_str()),
-                        };
-                        let _ = sink.send(WsMessage::Close(Some(frame))).await;
-                        let _ = sink.flush().await;
-                        break;
-                    }
-                    Some(SocketCommand::TryClose) => {
-                        let frame = CloseFrame {
-                            code: 1000,
-                            reason: Utf8Bytes::from_static(""),
-                        };
-                        let _ = sink.send(WsMessage::Close(Some(frame))).await;
-                        let _ = sink.flush().await;
-                        break;
-                    }
-                    None => break,
+                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
                 }
+                continue;
             }
-            _ = ping_tick(&mut ping) => {
-                if sink.send(WsMessage::Ping(bytes::Bytes::new())).await.is_err() {
-                    break;
-                }
-            }
-            stop = shutdown_requested(&mut shutdown) => {
-                if stop {
-                    let frame = CloseFrame {
-                        code: 1000,
-                        reason: Utf8Bytes::from_static(""),
-                    };
-                    let _ = sink.send(WsMessage::Close(Some(frame))).await;
-                    let _ = sink.flush().await;
-                    break;
-                }
-            }
+            command = channel.recv() => match command {
+                SocketCommand::Text(text, _) => WsMessage::Text(text),
+                SocketCommand::Close { code, reason } => WsMessage::Close(Some(CloseFrame {
+                    code,
+                    reason: Utf8Bytes::from(reason),
+                })),
+                SocketCommand::TryClose => WsMessage::Close(Some(CloseFrame {
+                    code: 1000,
+                    reason: Utf8Bytes::from_static(""),
+                })),
+            },
+            _ = ping_tick(&mut ping) => WsMessage::Ping(bytes::Bytes::new()),
+            _ = shutdown_requested(&mut shutdown) => WsMessage::Close(None),
+        };
+        let closing = matches!(message, WsMessage::Close(_));
+        let sent = tokio::time::timeout(Duration::from_secs(5), sink.send(message)).await;
+        if closing || !matches!(sent, Ok(Ok(()))) {
+            break;
         }
     }
 
     channel.mark_closed();
-    drop(incoming_tx);
-    let _ = drive.await;
+    if let Some(state) = state {
+        handlers::connection_closed(&mut hub.lock(), &state, &socket_handle);
+    }
 }
 
 async fn ping_tick(ping: &mut Option<tokio::time::Interval>) {

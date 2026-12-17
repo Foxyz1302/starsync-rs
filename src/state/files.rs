@@ -98,6 +98,32 @@ pub(crate) struct LocalPlay {
     pub at_end: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum VisibleCard {
+    Show(usize),
+    Movie(usize),
+}
+
+pub(crate) struct GroupedFiles {
+    cards: HashMap<String, VisibleCard>,
+    library: LocalLibrary,
+    metadata: HashMap<String, (u64, i64)>,
+}
+
+pub(crate) fn group_scans(scans: &[Arc<FolderScan>], folders: &[String]) -> GroupedFiles {
+    let videos: Vec<_> = scans.iter().flat_map(|scan| scan.videos.iter().cloned()).collect();
+    let metadata = videos.iter().map(|f| (f.path.clone(), (f.size, f.modified_ms))).collect();
+    let library = group_local(&videos, folders);
+    let mut cards = HashMap::new();
+    for (i, show) in library.shows.iter().enumerate() {
+        cards.insert(format!("show:{}", show.key), VisibleCard::Show(i));
+    }
+    for (i, movie) in library.movies.iter().enumerate() {
+        cards.insert(format!("movie:{}", movie.path()), VisibleCard::Movie(i));
+    }
+    GroupedFiles { library, metadata, cards }
+}
+
 impl State {
     // -- place -------------------------------------------------------
 
@@ -206,11 +232,11 @@ impl State {
             let found = lock_fake_scan(fake).get(folder).cloned();
             match found {
                 Some(scan) => {
-                    self.files_scans.insert(folder.to_owned(), scan);
+                    self.files_scans.insert(folder.to_owned(), Arc::new(scan));
                     self.files_lib_dirty = true;
                 }
                 None => {
-                    self.files_scans.insert(folder.to_owned(), FolderScan::empty());
+                    self.files_scans.insert(folder.to_owned(), Arc::new(FolderScan::empty()));
                     self.files_lib_dirty = true;
                 }
             }
@@ -264,14 +290,33 @@ impl State {
             for (generation, folder, scan) in landings {
                 if self.files_scan_inflight.get(&folder) == Some(&generation) {
                     self.files_scan_inflight.remove(&folder);
-                    self.files_scans.insert(folder, scan);
+                    self.files_scans.insert(folder, Arc::new(scan));
                     self.files_lib_dirty = true;
                     changed = true;
                 }
                 // else: superseded or folder removed — dropped.
             }
         }
-        if self.files_lib_dirty {
+        // Only one grouping job at a time. While it runs, dirty records
+        // *any* change of place or scan. Never install a superseded result.
+        if let Some(rx) = &self.files_grouping {
+            match rx.try_recv() {
+                Ok(grouped) => {
+                    self.files_grouping = None;
+                    if !self.files_lib_dirty {
+                        self.install_files_library(grouped);
+                    }
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.files_grouping = None;
+                    self.files_error = Some("Could not group files".into());
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.files_lib_dirty && self.files_grouping.is_none() {
             self.rebuild_files_library();
             // A new library view supersedes queued thumbnail work
             // (Dart's cancelled-tile rule, at rescan granularity);
@@ -437,55 +482,41 @@ impl State {
             }
             return;
         }
-        let Some(lib) = self.files_library().cloned() else { return };
-        let mut candidates: Vec<(String, u64, i64)> = Vec::new();
-        let mut push = |path: &str, size: u64, modified_ms: i64, out: &mut Vec<(String, u64, i64)>| {
-            if !out.iter().any(|(p, _, _)| p == path) {
-                out.push((path.to_owned(), size, modified_ms));
-            }
-        };
-        if let Some(open) = &self.file_details_path {
-            if let Some(e) = lib.by_path(open) {
-                push(e.path(), e.file.size, e.file.modified_ms, &mut candidates);
-            }
-        }
-        match &self.files_place {
-            FilesPlace::Recent => {
-                for path in &self.settings.recent_files {
-                    if let Some(e) = lib.by_path(path) {
-                        push(e.path(), e.file.size, e.file.modified_ms, &mut candidates);
-                    } else {
-                        push(path, 0, 0, &mut candidates);
-                    }
-                }
-            }
-            _ if self.files_open_show_key().is_some() => {
-                if let Some(show) = lib.show(self.files_open_show_key().unwrap()) {
-                    for e in show.files() {
-                        push(e.path(), e.file.size, e.file.modified_ms, &mut candidates);
-                    }
-                }
-            }
-            _ => {
-                for show in &lib.shows {
-                    if let Some(first) = show.episodes().first() {
-                        push(first.path(), first.file.size, first.file.modified_ms, &mut candidates);
-                    }
-                }
-                for m in &lib.movies {
-                    push(m.path(), m.file.size, m.file.modified_ms, &mut candidates);
-                }
-                for o in &lib.other {
-                    push(o.path(), o.file.size, o.file.modified_ms, &mut candidates);
-                }
-            }
-        }
         let observer_mode = self.thumb_observer_seen;
-        // In the app (a waker is installed) the view's intersection
-        // observers drive requests; before their first report wait
-        // rather than eagerly grabbing off-screen files. Headless
-        // state tests without a view keep the eager behavior.
-        if !observer_mode && self.waker.is_some() {
+        let mut candidates = Vec::new();
+        if observer_mode {
+            // The observer set is already unique. Look up only visible tiles,
+            // before hashing cache keys or traversing any show/episode lists.
+            for path in &self.thumb_visible {
+                if let Some(&(size, modified)) = self.files_metadata.get(path) {
+                    candidates.push((path.clone(), size, modified));
+                }
+            }
+        } else if self.waker.is_none() {
+            // Headless state tests have no intersection observer.
+            let Some(lib) = self.files_library() else { return };
+            let mut seen = std::collections::HashSet::new();
+            let mut push = |e: &LocalEpisode| {
+                if seen.insert(e.path().to_owned()) {
+                    candidates.push((e.path().to_owned(), e.file.size, e.file.modified_ms));
+                }
+            };
+            if let Some(open) = &self.file_details_path {
+                if let Some(e) = lib.by_path(open) { push(e); }
+            }
+            if let Some(key) = self.files_open_show_key() {
+                if let Some(show) = lib.show(key) {
+                    for e in show.files() { push(e); }
+                }
+            } else {
+                for show in &lib.shows {
+                    if let Some(first) = show.seasons.iter().find_map(|season| season.episodes.first()) {
+                        push(first);
+                    }
+                }
+                for e in lib.movies.iter().chain(&lib.other) { push(e); }
+            }
+        } else {
             return;
         }
         let mut wanted: Vec<(String, u64, i64, String)> = Vec::new();
@@ -501,9 +532,6 @@ impl State {
                 continue;
             }
             if observer_mode {
-                if !self.thumb_visible.contains(&path) {
-                    continue;
-                }
                 let shown_at = self.thumb_visible_at.get(&path).copied().unwrap_or(now);
                 let due = shown_at + 0.12;
                 if now < due {
@@ -591,23 +619,41 @@ impl State {
     /// place with no scan yet has no library (the spinner shows).
     fn rebuild_files_library(&mut self) {
         self.files_lib_dirty = false;
-        self.files_libs.clear();
-        let place = self.files_place.clone();
-        if place == FilesPlace::Recent {
+        let old = std::mem::take(&mut self.files_libs);
+        let old_metadata = std::mem::take(&mut self.files_metadata);
+        let old_cards = std::mem::take(&mut self.files_card_index);
+        let place = &self.files_place;
+        if *place == FilesPlace::Recent {
             return;
         }
-        let folders = self.files_folders_of(&place);
-        let scans: Vec<FolderScan> = folders
-            .iter()
-            .filter_map(|f| self.files_scans.get(f).cloned())
-            .collect();
-        if place != FilesPlace::Library && scans.is_empty() {
+        let folders = self.files_folders_of(place);
+        let scans: Vec<_> = folders.iter()
+            .filter_map(|f| self.files_scans.get(f).cloned()).collect();
+        if *place != FilesPlace::Library && scans.is_empty() {
             return;
         }
-        let videos: Vec<starsync_core::library::LocalFile> =
-            scans.iter().flat_map(|s| s.videos.iter().cloned()).collect();
-        let lib = group_local(&videos, &folders);
-        self.files_libs.insert(place.key(), lib);
+        // Tiny sets are cheaper to group inline. Share immutable scans with
+        // the worker so the UI never duplicates a scan's sidecar map.
+        if scans.iter().map(|s| s.videos.len()).sum::<usize>() < 256 {
+            self.install_files_library(group_scans(&scans, &folders));
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.files_grouping = Some(rx);
+        let wake = self.waker.clone();
+        std::thread::spawn(move || {
+            drop((old, old_metadata, old_cards));
+            let grouped = group_scans(&scans, &folders);
+            if tx.send(grouped).is_ok() {
+                if let Some(wake) = wake { wake(); }
+            }
+        });
+    }
+
+    pub(crate) fn install_files_library(&mut self, grouped: GroupedFiles) {
+        self.files_metadata = grouped.metadata;
+        self.files_card_index = grouped.cards;
+        self.files_libs.insert(self.files_place.key(), grouped.library);
         self.queue_library_art();
     }
 
@@ -667,6 +713,7 @@ impl State {
     }
 
     pub(crate) fn files_scanning(&self) -> bool {
+        if self.files_grouping.is_some() { return true; }
         self.files_folders_of(&self.files_place.clone())
             .iter()
             .any(|f| self.files_scan_inflight.contains_key(f))
@@ -1452,6 +1499,35 @@ mod tests {
         s.poll_files(1.0);
         assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 1, "request after 120 ms on screen");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_grouping_yields_and_displaced_results_do_not_replace_the_new_place() {
+        let mut s = State::default();
+        s.settings.folders = vec!["/lib".into()];
+        let videos = (0..512).map(|i| LocalFile::new(format!("/lib/movie{i}.mkv"), 10, 7)).collect();
+        s.files_scans.insert("/lib".into(), Arc::new(FolderScan { videos, ..Default::default() }));
+        s.poll_files(1.0);
+        assert!(s.files_grouping.is_some() && s.files_scanning());
+        s.select_files_place(FilesPlace::Recent);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while s.files_grouping.is_some() {
+            s.poll_files(1.0);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(s.files_libs.is_empty() && s.files_metadata.is_empty());
+        s.select_files_place(FilesPlace::Library);
+        s.poll_files(1.0);
+        while s.files_grouping.is_some() {
+            s.poll_files(1.0);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(s.files_metadata.len(), 512);
+        let lib = s.files_library().unwrap();
+        assert_eq!(s.files_card_index.len(), lib.shows.len() + lib.movies.len());
+        assert!(s.files_library().is_some());
     }
 
     #[test]

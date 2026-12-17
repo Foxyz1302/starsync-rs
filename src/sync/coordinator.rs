@@ -1431,10 +1431,10 @@ impl Coordinator {
         if self.live_back_at_live_until.is_some_and(|until| now_ms >= until) {
             self.live_back_at_live_until = None;
         }
-        let Some(state) = self.last_state.clone() else {
+        let Some(state) = self.last_state.as_ref() else {
             return;
         };
-        if !is_live_state(&state) {
+        if !is_live_state(state) {
             return;
         }
         if self.live_start.is_none() && self.opened_media_id == Some(state.media_id) {
@@ -1455,7 +1455,7 @@ impl Coordinator {
         }
         if self.live_loading && self.live_seek_target.is_none() {
             let group = if state.transport == "playing" {
-                server_position_at(&state, self.clock.server_now(now_ms))
+                server_position_at(state, self.clock.server_now(now_ms))
             } else {
                 state.position
             };
@@ -1524,7 +1524,7 @@ impl Coordinator {
         // The Jellyfin watch/progress heartbeat (~1 s, Dart
         // `_tickJellyfin`): only for the media this member holds.
         if self.last_jf_tick_at.is_none_or(|t| now_ms - t >= 1_000) {
-            if let Some(state) = self.last_state.clone() {
+            if let Some(state) = self.last_state.as_ref() {
                 let is_current = self
                     .jf_current
                     .as_ref()
@@ -1532,7 +1532,7 @@ impl Coordinator {
                 if is_current {
                     self.last_jf_tick_at = Some(now_ms);
                     let playing_here = state.transport == "playing"
-                        && local_play_allowed(&state, &self.own_member_id);
+                        && local_play_allowed(state, &self.own_member_id);
                     let present = self.own_presence == Presence::In;
                     sink.jellyfin_tick(now_ms, playing_here, present);
                 }
@@ -1577,14 +1577,14 @@ impl Coordinator {
             }));
         }
 
-        if let Some(state) = self.last_state.clone() {
+        if let Some(state) = self.last_state.as_ref() {
             let server_now = self.clock.server_now(now_ms);
             // Live positions are stream time; the player-time retry
             // and just-opened landings below are VOD only (a live
             // open lands through the follow step).
-            let live = is_live_state(&state);
+            let live = is_live_state(state);
             let holds = self.opened_media_id == Some(state.media_id);
-            let target = server_position_at(&state, server_now);
+            let target = server_position_at(state, server_now);
             // A page resolution just opened (after the coordinator's
             // own open+seek): land at the group's moment at once;
             // the next state diff keeps transport from there.
@@ -1596,7 +1596,7 @@ impl Coordinator {
                 // before this late open existed, so a paused/held room
                 // must pause it here or mpv autoplays out of turn).
                 let should_play =
-                    state.transport == "playing" && local_play_allowed(&state, &self.own_member_id);
+                    state.transport == "playing" && local_play_allowed(state, &self.own_member_id);
                 if should_play {
                     sink.play();
                 } else {

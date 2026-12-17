@@ -988,7 +988,7 @@ pub(crate) struct State {
     /// Plain-words error banner text (Files page).
     pub(crate) files_error: Option<String>,
     /// Session scans by folder (Dart `_scans`).
-    pub(crate) files_scans: std::collections::HashMap<String, crate::files::FolderScan>,
+    pub(crate) files_scans: std::collections::HashMap<String, Arc<crate::files::FolderScan>>,
     /// In-flight scans: folder -> generation.
     pub(crate) files_scan_inflight: std::collections::HashMap<String, u64>,
     pub(crate) files_scan_gen: u64,
@@ -1000,6 +1000,9 @@ pub(crate) struct State {
     /// Grouped library per place key (`_Library` cache).
     pub(crate) files_libs: std::collections::HashMap<String, starsync_core::library::LocalLibrary>,
     pub(crate) files_lib_dirty: bool,
+    pub(crate) files_grouping: Option<std::sync::mpsc::Receiver<files::GroupedFiles>>,
+    pub(crate) files_card_index: std::collections::HashMap<String, files::VisibleCard>,
+    pub(crate) files_metadata: std::collections::HashMap<String, (u64, i64)>,
     /// Device watch history for local files (persisted after setup).
     pub(crate) watch_store: crate::files::WatchStore,
     /// The thumbnail worker (created in `setup`; tests inject fakes).
@@ -1514,6 +1517,9 @@ impl Default for State {
             files_scan_fake: None,
             files_libs: std::collections::HashMap::new(),
             files_lib_dirty: true,
+            files_grouping: None,
+            files_card_index: Default::default(),
+            files_metadata: Default::default(),
             watch_store: crate::files::WatchStore::ephemeral(),
             thumb_service: None,
             thumbs: std::collections::HashMap::new(),
