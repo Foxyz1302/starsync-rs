@@ -3,6 +3,7 @@
 //! stream URLs + headers. The player sink owns the pending state;
 //! this module owns classification and resolution.
 
+pub(crate) mod bili;
 pub mod cookies;
 pub mod relay_source;
 pub mod pieces;
@@ -25,7 +26,7 @@ pub enum OpenPlan {
 /// A finished resolution, addressed by the generation of the open
 /// that asked for it (a superseded open's result is dropped).
 pub enum ResolveOutcome {
-    Resolved(ResolvedMedia),
+    Resolved(ResolvedMedia, Option<Box<bili::Playback>>),
     /// Plain words, ready for the status line / report.
     Failed(String),
 }
@@ -162,7 +163,7 @@ impl FakeOpener {
     }
 
     pub fn outcome_resolved(mut self, url: &str, media: ResolvedMedia) -> Self {
-        self.outcomes.insert(url.to_owned(), ResolveOutcome::Resolved(media));
+        self.outcomes.insert(url.to_owned(), ResolveOutcome::Resolved(media, None));
         self
     }
 
@@ -198,7 +199,7 @@ impl MediaOpener for FakeOpener {
     fn start(&mut self, url: &str, generation: u64) {
         self.queued.push_back((generation, url.to_owned()));
         let outcome = match self.outcomes.get(url) {
-            Some(ResolveOutcome::Resolved(m)) => ResolveOutcome::Resolved(m.clone()),
+            Some(ResolveOutcome::Resolved(m, _)) => ResolveOutcome::Resolved(m.clone(), None),
             Some(ResolveOutcome::Failed(t)) => ResolveOutcome::Failed(t.clone()),
             None => ResolveOutcome::Failed("no scripted outcome".to_owned()),
         };
@@ -208,7 +209,7 @@ impl MediaOpener for FakeOpener {
     fn poll(&mut self) -> Vec<(u64, ResolveOutcome)> {
         let out: Vec<(u64, ResolveOutcome)> = self.ready.drain(..).collect();
         for (_, outcome) in &out {
-            if let ResolveOutcome::Resolved(m) = outcome {
+            if let ResolveOutcome::Resolved(m, _) = outcome {
                 self.resolved = Some(m.clone());
             }
         }

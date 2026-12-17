@@ -159,7 +159,7 @@ impl MediaOpener for YtDlpResolver {
             out.push(item);
         }
         for (_, outcome) in &out {
-            if let ResolveOutcome::Resolved(m) = outcome {
+            if let ResolveOutcome::Resolved(m, _) = outcome {
                 self.resolved = Some(m.clone());
             }
         }
@@ -342,6 +342,8 @@ fn worker_loop(
     }
 }
 
+type Page = (ResolvedMedia, Option<Box<super::bili::Playback>>);
+
 /// Run one resolve and map its failure to plain words for the sink:
 /// spawn failure and timeout keep yt-dlp's own texts (Dart
 /// yt_dlp.dart:711), a non-zero exit goes through
@@ -349,9 +351,9 @@ fn worker_loop(
 /// note attached when the error may be about signing in (Dart
 /// :717-721; the note here is only "which source" — counting the
 /// file's cookies for the site is the settings slice's job).
-fn plain_outcome(raw: Result<ResolvedMedia, String>, cookies_note: &str) -> ResolveOutcome {
+fn plain_outcome(raw: Result<Page, String>, cookies_note: &str) -> ResolveOutcome {
     match raw {
-        Ok(media) => ResolveOutcome::Resolved(media),
+        Ok((media, playback)) => ResolveOutcome::Resolved(media, playback),
         Err(text) => {
             let plain = starsync_core::play_error_text(&text);
             let note = if starsync_core::may_need_sign_in(&text) {
@@ -394,9 +396,30 @@ fn run_resolve(
     cookies: Option<&std::path::Path>,
     cookies_browser: Option<&str>,
     shutdown: &AtomicBool,
-) -> Result<ResolvedMedia, String> {
+) -> Result<Page, String> {
     let parsed = run_dump(exe, url, cookies, cookies_browser, shutdown)?;
-    ResolvedMedia::from_dump(&parsed)
+    let mut media = ResolvedMedia::from_dump(&parsed)?;
+    if !super::bili::is_bili(url) {
+        return Ok((media, None));
+    }
+    // Resolver drop joins this worker. A slow CDN probe must not hold
+    // the UI open on shutdown. Unclaimed playback resources drop here.
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("bili-prepare".into())
+        .spawn(move || {
+            let playback = super::bili::Playback::prepare(&parsed, &mut media);
+            let _ = tx.send((media, Some(playback)));
+        })
+        .map_err(|_| "Cannot start Bilibili playback")?;
+    while !shutdown.load(Ordering::Acquire) {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(page) => return Ok(page),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    Err("yt-dlp interrupted".to_owned())
 }
 
 /// Probe a link for a through-me swap (Dart `probeLink` +
@@ -756,4 +779,38 @@ with sqlite3.connect(sys.argv[1]) as db:
         let _ = killer.join();
         assert_eq!(err, "yt-dlp interrupted");
     }
+}
+
+#[test]
+#[ignore = "requires yt-dlp, a public Bilibili video and network access"]
+fn bili_live_playback() {
+    use mpv_session::{Session, SessionOptions, TrackKind};
+    let url = std::env::var("STARSYNC_TEST_BILI_URL").unwrap();
+    assert!(super::bili::is_bili(&url));
+    let (media, playback) = run_resolve(
+        &locate_binary().unwrap(), &url, None, None, &AtomicBool::new(false),
+    ).expect("resolve Bilibili");
+    assert!(media.load.starts_with("edl://") && media.load.contains("127.0.0.1:"));
+    assert!(media.headers.is_empty());
+    let mut player = Session::open_sw(media.load, media.headers, (320, 180),
+        Arc::new(|| {}), SessionOptions::silent()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut sought = false;
+    loop {
+        player.poll();
+        assert!(player.take_error().is_none(), "playback failed");
+        if player.has_frame() && player.position().unwrap_or_default() > 0.1 {
+            if !sought {
+                assert!(player.tracks().iter().any(|t| t.ty == TrackKind::Audio));
+                player.seek(4.0);
+                sought = true;
+            } else if player.position().unwrap_or_default() >= 4.0 && !player.seeking() {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "no playback after opening or seeking");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(player);
+    drop(playback);
 }

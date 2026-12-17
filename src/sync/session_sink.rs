@@ -725,6 +725,7 @@ impl JellyfinPlayback {
 /// was dropped. Keep its cancellation generation across sync drains.
 #[derive(Default)]
 pub(crate) struct PageRequest {
+    pub(crate) bili: Option<Box<crate::media::bili::Playback>>,
     generation: u64,
     pending: Option<u64>,
 }
@@ -836,17 +837,22 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
                 continue; // superseded by a newer open or a stop
             }
             match outcome {
-                ResolveOutcome::Resolved(media) => {
+                ResolveOutcome::Resolved(media, mut bili) => {
                     self.page.pending = None;
                     let load = media.load.clone();
                     let headers = media.headers.clone();
                     let resolved_live = media.is_live;
-                    let subtitles = page_subtitles(&media);
+                    let mut subtitles = page_subtitles(&media);
+                    if let Some(player) = bili.as_mut() {
+                        player.tracks.append(&mut subtitles);
+                        subtitles = player.tracks.clone();
+                    }
                     self.resolved = Some(media);
                     self.backend.set_live(self.live_hint || resolved_live);
                     match self.backend.open(&load, &headers) {
                         Ok(()) => {
                             self.backend.attach_subtitles(subtitles, None);
+                            self.page.bili = bili;
                             self.opened = true;
                             self.just_opened = true;
                         }
@@ -905,6 +911,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
     }
 
     fn open(&mut self, url: &str) {
+        self.page.bili = None;
         self.page.generation += 1;
         self.page.pending = None;
         self.resolved = None;
@@ -946,6 +953,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
     }
 
     fn stop(&mut self) {
+        self.page.bili = None;
         self.page.generation += 1;
         self.page.pending = None;
         self.resolved = None;
@@ -990,6 +998,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         member_relay: Option<&str>,
         origin_link: Option<&str>,
     ) {
+        self.page.bili = None;
         self.page.generation += 1;
         self.page.pending = None;
         self.resolved = None;

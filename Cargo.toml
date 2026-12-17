@@ -83,6 +83,7 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 # Blocking HTTP for relay-source range reads (docs/notes/2026-12-16-rust-libs-net.md):
 # rustls + webpki-roots only (no platform-verifier, no gzip/json extras).
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+httparse = "1"
 which = "8.0.7"
 crc32fast = "1"
 tempfile = "3"

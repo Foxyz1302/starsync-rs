@@ -19,7 +19,7 @@ pub(super) struct Subtitles {
     pub(super) preferred: Option<i64>,
     results: Option<mpsc::Receiver<(i64, i64)>>,
     ids: Vec<(i64, i64)>,
-    started: bool,
+    started: usize,
     lifetime: std::sync::Arc<()>,
 }
 
@@ -36,12 +36,27 @@ impl Session {
         &self.1.ids
     }
 
+    /// Queue another local track without reattaching the existing ones. A later
+    /// manual pick clears the pending automatic selection.
+    pub fn append_subtitle(&mut self, track: ExternalSubtitle) {
+        self.1.preferred = Some(track.index);
+        self.1.tracks.push(track);
+    }
+
+    pub fn subtitles_pending(&self) -> bool {
+        self.1.started < self.1.tracks.len() || self.1.results.is_some()
+    }
+
     pub(super) fn poll_subtitles(&mut self) {
         if self.1.tracks.is_empty() {
             return;
         }
-        if !self.1.started && self.position().is_some() {
-            self.1.started = true;
+        if self.1.results.is_none()
+            && self.1.started < self.1.tracks.len()
+            && self.position().is_some()
+        {
+            let tracks = self.1.tracks[self.1.started..].to_vec();
+            self.1.started = self.1.tracks.len();
             let engine = match &self.0 {
                 super::Backend::Exported(s) => s.engine.clone(),
                 super::Backend::Sw(s) => s.engine.clone(),
@@ -49,7 +64,6 @@ impl Session {
             let (tx, rx) = mpsc::channel();
             self.1.results = Some(rx);
             let lifetime = std::sync::Arc::downgrade(&self.1.lifetime);
-            let tracks = self.1.tracks.clone();
             let _ = std::thread::Builder::new()
                 .name("mpv-subtitles".into())
                 .spawn(move || {
@@ -81,7 +95,15 @@ impl Session {
                     }
                 });
         }
-        while let Some(result) = self.1.results.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        while let Some(rx) = &self.1.results {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.1.results = None;
+                    break;
+                }
+            };
             self.1.ids.push(result);
             if self.1.preferred == Some(result.1) {
                 self.set_subtitle_track(Some(result.0));

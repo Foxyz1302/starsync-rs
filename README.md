@@ -39,3 +39,24 @@ Corrupt frames, unsupported Hive types and boxes over 32 MiB stop
 conversion before installation. Unsupported settings and malformed
 individual JSON entries are skipped. Each file is installed separately.
 If writing fails partway through, fix the error and rerun the command.
+
+## Bilibili playback and subtitles
+
+Open a Bilibili link in Direct mode or as the Through me sender. For
+seekable HTTP media, Starsync requests bounded byte ranges with separate
+headers for audio and video. In **Player settings → Subtitles & audio →
+Subtitles**, look for English and Chinese tracks, including Bilibili AI.
+The tracks available to yt-dlp depend on the video and your sign-in.
+Relay guests receive audio and video only.
+
+If Chinese captions are available without English, select **English ·
+Translate Chinese locally**. Starsync sends caption text to Ollama at
+`127.0.0.1:11434`. Install `qwen3.8-27b:latest` locally or set
+`STARSYNC_TRANSLATION_MODEL` to another installed local model that
+supports structured JSON output.
+
+Playback continues during translation. Reopen Subtitles to see progress.
+The English track is selected when ready. Select Off, choose another
+subtitle track or change media to cancel. A batch already running in
+Ollama may finish, but its result is discarded. Caption files are
+temporary and stay on the viewer's computer.

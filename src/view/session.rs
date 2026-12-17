@@ -2717,6 +2717,21 @@ fn more_menu(s: &State) -> Option<El> {
     Some(menu_card("controls-more-menu", rows))
 }
 
+fn translate_row(s: &State, key: &'static str) -> Option<El> {
+    let bili = s.page_request.bili.as_ref()?;
+    if s.session.as_ref()?.subtitles_pending() && !bili.busy() {
+        return None;
+    }
+    Some(menu_row(key, bili.item()?, None, false, !bili.busy(), false,
+        |s: &mut State, tx: &mut Tx| {
+            if let Some(bili) = &mut s.page_request.bili {
+                bili.start();
+                tx.wake_after(std::time::Duration::from_millis(100));
+            }
+        },
+    ))
+}
+
 fn track_menu(s: &State, kind: mpv_session::TrackKind) -> Option<El> {
     let tracks: Vec<&mpv_session::Track> =
         s.tracks.iter().filter(|t| t.ty == kind).collect();
@@ -2771,6 +2786,9 @@ fn track_menu(s: &State, kind: mpv_session::TrackKind) -> Option<El> {
                 s.pick_track(kind, Some(id));
             },
         ));
+    }
+    if kind == mpv_session::TrackKind::Sub {
+        rows.extend(translate_row(s, "track-translate"));
     }
     Some(menu_card(
         if kind == mpv_session::TrackKind::Sub {
@@ -2911,6 +2929,11 @@ fn track_pick_rows(s: &State, kind: mpv_session::TrackKind, key_prefix: &'static
                 s.pick_track(kind, Some(id));
             },
         ));
+    }
+    if kind == mpv_session::TrackKind::Sub {
+        if let Some(row) = translate_row(s, "panel-sub-translate") {
+            col_el = col_el.child(row);
+        }
     }
     col_el
 }
