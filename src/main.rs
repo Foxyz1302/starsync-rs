@@ -2431,6 +2431,7 @@ mod tests {
             views: vec![view],
             resume: vec![ep.clone()],
             next_up: vec![],
+            recently_played: vec![ep.clone()],
             latest: vec![("view1".to_owned(), "Shows".to_owned(), vec![ep.clone(), movie])],
         };
         fake.details = crate::jellyfin::DetailsData {

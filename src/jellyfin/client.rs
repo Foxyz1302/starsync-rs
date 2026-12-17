@@ -925,7 +925,10 @@ pub struct HomeData {
     pub views: Vec<JellyfinItem>,
     pub resume: Vec<JellyfinItem>,
     pub next_up: Vec<JellyfinItem>,
-    /// (view id, view name, items) for the first video views.
+    /// Finished episodes/movies, most recently played first
+    /// (ordering input for the Continue merge; fetch failure → []).
+    pub recently_played: Vec<JellyfinItem>,
+    /// (view id, view name, items) per video view, in view order.
     pub latest: Vec<(String, String, Vec<JellyfinItem>)>,
 }
 
@@ -1408,13 +1411,16 @@ fn run_home(account: &AccountSnap) -> Result<HomeData, JellyfinError> {
     let views: Vec<JellyfinItem> = client.user_views()?.into_iter().filter(is_video_library).collect();
     let resume = client.resume(40, None)?;
     let next_up = client.next_up(40, None, None, true)?;
+    // Only for ordering: a failure leaves the row as it is
+    // (home_page.dart:114-116).
+    let recently_played = client.recently_played(150).unwrap_or_default();
     let mut latest = Vec::new();
     // Every video view gets a Latest row (home_page.dart:58 — no cap).
     for view in views.iter() {
         let items = client.latest(&view.id, 100, false).unwrap_or_default();
         latest.push((view.id.clone(), view.name.clone(), items));
     }
-    Ok(HomeData { views, resume, next_up, latest })
+    Ok(HomeData { views, resume, next_up, recently_played, latest })
 }
 
 fn run_details(account: &AccountSnap, item_id: &str) -> Result<DetailsData, JellyfinError> {

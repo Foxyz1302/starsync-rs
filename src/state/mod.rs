@@ -617,6 +617,9 @@ pub(crate) struct State {
     pub(crate) library_fake: Option<Arc<LibraryFake>>,
     /// Marks landed (item id, played) — diagnostic/test record.
     pub(crate) jf_marks: Vec<(String, bool)>,
+    /// Resume positions cleared by Remove from Continue (item ids,
+    /// in order) — diagnostic/test record.
+    pub(crate) jf_cleared_resume: Vec<String>,
     /// Link tab field + note (plain words when it cannot open).
     pub(crate) link_text: TextEdit,
     pub(crate) link_note: Option<String>,
@@ -1001,6 +1004,7 @@ impl Default for State {
             library_scroll: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             library_fake: None,
             jf_marks: Vec::new(),
+            jf_cleared_resume: Vec::new(),
             link_text: TextEdit::new(""),
             link_note: None,
             media_opened: false,

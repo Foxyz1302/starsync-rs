@@ -145,7 +145,30 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                                         .child(text(if subject_played { "Mark unwatched" } else { "Mark watched" }).font(type_::LABEL).color(t.text)),
                                 ),
                         ),
-                ),
+                )
+                // Remove from Continue (item_actions.dart:100-105 —
+                // in Dart an icon button beside these, and in the ⋮
+                // menu; here a labelled button under the row, the
+                // panel's established stand-in for its menus).
+                .child(if s.details_in_continue() {
+                    el().key("details-remove-continue")
+                        .role("button")
+                        .label("Remove from Continue".to_owned())
+                        .focusable(true)
+                        .px(12.0)
+                        .py(9.0)
+                        .radius(8.0)
+                        .fill(t.control_track)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut State| s.remove_from_continue_details())
+                        .child(
+                            row().gap(7.0).items_center()
+                                .child(icon_text(glyphs::CIRCLE_MINUS, 15.0, t.text))
+                                .child(text("Remove from Continue").font(type_::LABEL).color(t.text)),
+                        )
+                } else {
+                    el().a11y_hidden()
+                }),
         );
 
     if d.loading {
