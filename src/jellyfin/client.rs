@@ -983,14 +983,14 @@ pub struct DetailsData {
 }
 
 /// What playing an item with our own account learns about its
-/// neighbourhood (the player's adjacent episodes, poster and media
-/// segments; Dart `_findEpisodes` + `_loadSegments` +
-/// `nowPlayingOf`'s art). Poster/segments are best-effort.
+/// neighbourhood (the player's adjacent episodes and media segments;
+/// Dart `findAdjacentEpisodes` + `_loadSegments`). No cover art here:
+/// playable art arrives as the swapping client's Art message (Dart
+/// `jellyfinArt` via `_sendArt`). Best-effort.
 #[derive(Debug, Clone)]
 pub struct AdjacentData {
     pub previous: Option<JellyfinItem>,
     pub next: Option<JellyfinItem>,
-    pub poster: Option<Vec<u8>>,
     pub segments: Vec<MediaSegment>,
 }
 
@@ -1549,7 +1549,7 @@ impl JellyfinService {
     }
 
     /// The neighbourhood of the item this member plays with its own
-    /// account (player adjacent episodes + poster + segments).
+    /// account (player adjacent episodes + segments).
     pub fn start_adjacent(&self, generation: u64, account: AccountSnap, item_id: &str) {
         let _ = self.send(Job::BrowseAdjacent {
             generation,
@@ -1807,28 +1807,7 @@ fn run_adjacent(account: &AccountSnap, item_id: &str) -> Result<AdjacentData, Je
     // MediaSegments (own account only; a server without the endpoint
     // or a segment provider gives none — Dart `_loadSegments`).
     let segments = client.media_segments(item_id).unwrap_or_default();
-    // Poster: an episode's own still, else thumb/backdrop/primary
-    // (Dart `_jellyfinThumb`, queue_controller.dart:303-312), bounded.
-    let poster_ref = if item.kind() == starsync_core::ItemKind::Episode {
-        item.own_image(ImageType::Primary, 0)
-    } else {
-        None
-    }
-    .or_else(|| item.image(ImageType::Thumb))
-    .or_else(|| item.image(ImageType::Backdrop))
-    .or_else(|| item.image(ImageType::Primary));
-    let poster = poster_ref.and_then(|image_ref| {
-        let url = client.image_url(&image_ref, Some(480), None, 80);
-        fetch_image(&url).ok()
-    });
-    Ok(AdjacentData { previous, next, poster, segments })
-}
-
-/// Fetch one image URL's bytes, bounded (take, never read-to-EOF on
-/// an unbounded body: 4 MiB+1 then fail honestly).
-fn fetch_image(url: &str) -> Result<Vec<u8>, JellyfinError> {
-    let agent = agent_with_timeout(Duration::from_secs(10));
-    fetch_image_with_agent(&agent, url)
+    Ok(AdjacentData { previous, next, segments })
 }
 
 /// One image fetch reusing a long-lived agent (keep-alive connection
@@ -2765,6 +2744,73 @@ mod memo_and_image_pool_tests {
         shared.lock().unwrap().invalidate_server("srv1");
         ctx.store("item:x", MemoValue::Item(item("x")));
         assert!(shared.lock().unwrap().get("srv1", "item:x", now).is_none(), "stale in-flight answer fenced");
+    }
+
+    #[test]
+    fn adjacent_lookup_returns_neighbours_without_fetching_art() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hits_thread = Arc::clone(&hits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        listener.set_nonblocking(true).unwrap();
+        let join = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        let _ = reader.read_line(&mut line);
+                        loop {
+                            let mut h = String::new();
+                            if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                                break;
+                            }
+                        }
+                        let target = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                        let path = target.split('?').next().unwrap_or("").to_owned();
+                        hits_thread.lock().unwrap().push(path.clone());
+                        let payload = match path.as_str() {
+                            "/Items/ep1" => r#"{"Id":"ep1","Name":"Ep 2","Type":"Episode","SeriesId":"show1","SeriesPrimaryImageTag":"seriesTag","ImageTags":{"Primary":"stillTag"},"IndexNumber":2,"ParentIndexNumber":1}"#.to_owned(),
+                            "/Shows/show1/Episodes" => r#"{"Items":[{"Id":"ep0","Name":"Ep 1","Type":"Episode","SeriesId":"show1","IndexNumber":1,"ParentIndexNumber":1},{"Id":"ep1","Name":"Ep 2","Type":"Episode","SeriesId":"show1","IndexNumber":2,"ParentIndexNumber":1},{"Id":"ep2","Name":"Ep 3","Type":"Episode","SeriesId":"show1","IndexNumber":3,"ParentIndexNumber":1}]}"#.to_owned(),
+                            "/MediaSegments/ep1" => r#"{"Items":[]}"#.to_owned(),
+                            _ => r#"{"Items":[]}"#.to_owned(),
+                        };
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(4)),
+                    Err(_) => break,
+                }
+            }
+        });
+        let account = AccountSnap {
+            server_id: "srv1".to_owned(),
+            base_url: format!("http://{addr}"),
+            token: "TOK".to_owned(),
+            user_id: "u1".to_owned(),
+            client_info: JellyfinClientInfo { client: "Watch Together".into(), device: "T".into(), device_id: "d".into(), version: "1".into() },
+        };
+        let data = run_adjacent(&account, "ep1").unwrap();
+        assert_eq!(data.previous.as_ref().map(|i| i.id.as_str()), Some("ep0"));
+        assert_eq!(data.next.as_ref().map(|i| i.id.as_str()), Some("ep2"));
+        assert!(data.segments.is_empty());
+        let hits = hits.lock().unwrap().clone();
+        assert!(hits.iter().any(|p| p == "/Items/ep1"), "item fetched: {hits:?}");
+        assert!(hits.iter().any(|p| p == "/Shows/show1/Episodes"), "episodes fetched: {hits:?}");
+        assert!(
+            !hits.iter().any(|p| p.contains("/Images/")),
+            "adjacent lookup fetches no cover/still art: {hits:?}"
+        );
+        stop.store(true, Ordering::Release);
+        let _ = join.join();
     }
 
     #[test]

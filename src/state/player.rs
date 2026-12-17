@@ -493,8 +493,6 @@ impl State {
         // Media changed (or first jellyfin item): stale neighbourhood goes.
         self.jf_adjacent = None;
         self.segments.clear();
-        self.jf_poster = None;
-        self.jf_poster_for = None;
         let Some(server_id) = (!ref_.server_id.is_empty()).then(|| ref_.server_id.clone()) else {
             return false;
         };
@@ -529,12 +527,6 @@ impl State {
             Ok(data) => {
                 self.segments = data.segments;
                 self.jf_adjacent = Some((data.previous, data.next));
-                if let Some(bytes) = data.poster {
-                    if let Some(cache) = &self.image_cache {
-                        self.jf_poster = Some(cache.load_scaled(bytes, 320.0, 2.0));
-                        self.jf_poster_for = self.jf_adjacent_for;
-                    }
-                }
             }
             Err(_) => {
                 self.jf_adjacent = Some((None, None));

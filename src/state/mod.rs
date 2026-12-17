@@ -713,9 +713,6 @@ pub(crate) struct State {
     pub(crate) jf_adjacent_for: Option<i64>,
     pub(crate) jf_adjacent_gen: u64,
     pub(crate) jf_adjacent_loading: bool,
-    /// Poster image of the current Jellyfin item, when fetched.
-    pub(crate) jf_poster: Option<rune::Image>,
-    pub(crate) jf_poster_for: Option<i64>,
     // -- media art (state/art.rs) -------------------------------------
     /// The art fetch worker (same shape as the avatar fetcher;
     /// a second thread so generations never collide).
@@ -737,6 +734,13 @@ pub(crate) struct State {
     pub(crate) art_send_jobs: std::collections::HashMap<u64, (i64, art::ArtSlot)>,
     /// Send accumulation per media id until both slots resolve.
     pub(crate) art_send_accum: std::collections::HashMap<i64, art::ArtSendAccum>,
+    /// Jellyfin item fetch for an own swap's art when no item was at
+    /// hand at swap time (queue swaps, restart restore; Dart
+    /// `_sendArt`'s `jellyfinArt` fetch).
+    pub(crate) jf_art_fetch: Option<art::JfArtFetch>,
+    /// The own swap (own member id, media id) whose art was already
+    /// started or found (sent at most once per swap).
+    pub(crate) jf_art_handled: Option<(String, i64)>,
     /// Raw thumbnail jpeg bytes by path (landed via poll_thumbs;
     /// the file-art send source).
     pub(crate) thumb_bytes: std::collections::HashMap<String, Vec<u8>>,
@@ -845,7 +849,8 @@ pub(crate) struct State {
     pub(crate) jellyfin_prefs: Option<Arc<std::sync::Mutex<TrackPrefsStore>>>,
     /// Auth job counter (env seeding + startup validation).
     pub(crate) jf_auth_seq: u64,
-    /// Jellyfin-link swap generation counter.
+    /// Jellyfin item-fetch generation counter (pasted-link swaps
+    /// and own-swap cover art share the worker's item channel).
     pub(crate) jf_link_seq: u64,
     /// Jellyfin-link swap in flight, if any.
     pub(crate) jf_link_pending: Option<JfLinkPending>,
@@ -1396,7 +1401,6 @@ impl Default for State {
             jf_adjacent_for: None,
             jf_adjacent_gen: 0,
             jf_adjacent_loading: false,
-            jf_poster: None,
             art_fetcher: None,
             art_images: std::collections::HashMap::new(),
             art_bytes: std::collections::HashMap::new(),
@@ -1407,8 +1411,9 @@ impl Default for State {
             pending_art: None,
             art_send_jobs: std::collections::HashMap::new(),
             art_send_accum: std::collections::HashMap::new(),
+            jf_art_fetch: None,
+            jf_art_handled: None,
             thumb_bytes: std::collections::HashMap::new(),
-            jf_poster_for: None,
             pending_track_pick: None,
             more_menu_open: false,
             track_menu: None,
@@ -2257,6 +2262,8 @@ impl State {
         self.notice_seen_held.clear();
         self.notice_started.clear();
         self.notice_member_errors.clear();
+        self.jf_art_fetch = None;
+        self.jf_art_handled = None;
         self.sync = Some(side);
         self.refresh_resolve_capability();
         self.offer = None;
@@ -4052,6 +4059,14 @@ impl State {
             }
         }
         for (generation, result) in service.poll_items() {
+            if self
+                .jf_art_fetch
+                .as_ref()
+                .is_some_and(|fetch| fetch.generation == generation)
+            {
+                self.finish_jf_art_item(generation, result);
+                continue;
+            }
             let server_id = match &self.jf_link_pending {
                 Some(p) if p.generation == generation => p.server_id.clone(),
                 _ => continue,

@@ -88,6 +88,17 @@ pub(crate) struct ArtSendAccum {
     pub missing: u32,
 }
 
+/// Our own Jellyfin swap whose art needs an item fetch first (queue
+/// swaps, restart restore: no item at hand at swap time; Dart
+/// `jellyfinArt` fetches it in `_sendArt`).
+#[derive(Debug, Clone)]
+pub(crate) struct JfArtFetch {
+    pub generation: u64,
+    pub server_id: String,
+    pub media_id: i64,
+    pub own_id: String,
+}
+
 /// Dart `_shrinkThumbnail`: shrink to a JPEG under the poster cap
 /// (widths 1280/960/640, quality 82); None when undecodable. Runs
 /// on the poll thread once per link thumb (bounded 1 MiB input).
@@ -204,8 +215,89 @@ impl State {
             }
         }
         changed |= self.poll_art_send();
+        self.poll_jf_own_art();
         changed |= self.request_art(now_ms);
         changed
+    }
+
+    /// Start the Jellyfin item fetch for an own swap's art when no
+    /// pending job or state art covered it. Runs after
+    /// `poll_art_send`, so a direct swap-site `Urls`/other pending
+    /// art marks the swap handled first.
+    fn poll_jf_own_art(&mut self) {
+        let current = {
+            let Some(side) = &self.sync else { return };
+            let own_id = side.coord.own_member_id().to_owned();
+            if own_id.is_empty() {
+                return;
+            }
+            let Some(state) = side.coord.last_state() else { return };
+            let media_id = state.media_id;
+            let Some(media) = &state.media else { return };
+            let Some(ref_) = &media.jellyfin else { return };
+            if media.swap_by.as_deref() != Some(own_id.as_str()) {
+                return;
+            }
+            let has_art = media.art.as_ref().is_some_and(|art| {
+                ["poster", "banner"].iter().any(|key| {
+                    art.get(*key)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|hash| !hash.is_empty())
+                })
+            });
+            (own_id, media_id, ref_.server_id.clone(), ref_.item_id.clone(), has_art)
+        };
+        let (own_id, media_id, server_id, item_id, has_art) = current;
+        if self
+            .jf_art_handled
+            .as_ref()
+            .is_some_and(|(id, mid)| id == &own_id && *mid == media_id)
+        {
+            return;
+        }
+        self.jf_art_handled = Some((own_id.clone(), media_id));
+        if has_art {
+            return;
+        }
+        let Some(service) = self.jellyfin_service.clone() else { return };
+        let Some(snap) = self.account_snap(&server_id) else { return };
+        self.jf_link_seq += 1;
+        let generation = self.jf_link_seq;
+        service.start_fetch_item(generation, snap, &item_id);
+        self.jf_art_fetch = Some(JfArtFetch { generation, server_id, media_id, own_id });
+    }
+
+    /// The item fetch for an own swap's Jellyfin art landed: build
+    /// the series-poster/banner URLs and start sending if our swap is
+    /// still the current media.
+    pub(crate) fn finish_jf_art_item(
+        &mut self,
+        generation: u64,
+        result: Result<starsync_core::JellyfinItem, crate::jellyfin::client::JellyfinError>,
+    ) {
+        let Some(fetch) = self.jf_art_fetch.take() else { return };
+        if fetch.generation != generation {
+            self.jf_art_fetch = Some(fetch);
+            return;
+        }
+        let Ok(item) = result else { return };
+        let still_ours = self
+            .sync
+            .as_ref()
+            .and_then(|side| side.coord.last_state())
+            .is_some_and(|state| {
+                state.media_id == fetch.media_id
+                    && state.media.as_ref().is_some_and(|media| {
+                        media.jellyfin.is_some()
+                            && media.swap_by.as_deref() == Some(fetch.own_id.as_str())
+                    })
+            });
+        if !still_ours {
+            return;
+        }
+        if let Some((poster, banner)) = self.jellyfin_art_urls(&fetch.server_id, &item) {
+            self.begin_urls_send(fetch.media_id, poster, banner);
+        }
     }
 
     /// Queue receive fetches for hashes the state wants but the
@@ -288,12 +380,13 @@ impl State {
     /// swap lands in state, resolve the pending art by kind.
     fn poll_art_send(&mut self) -> bool {
         let Some(mut pending) = self.pending_art.take() else { return false };
-        let (media_id, own_id, swap_by) = match &self.sync {
+        let (media_id, own_id, swap_by, media_is_jellyfin) = match &self.sync {
             Some(side) => match side.coord.last_state() {
                 Some(state) => (
                     state.media_id,
                     side.coord.own_member_id().to_owned(),
                     state.media.as_ref().and_then(|m| m.swap_by.clone()),
+                    state.media.as_ref().is_some_and(|m| m.jellyfin.is_some()),
                 ),
                 None => {
                     self.pending_art = Some(pending);
@@ -307,7 +400,14 @@ impl State {
                 self.pending_art = Some(pending);
                 return false;
             }
+            // A Jellyfin own swap's art comes from `Urls` or the item
+            // fetch; another pending job is stale from a superseded swap.
+            if media_is_jellyfin && !matches!(&pending.kind, ArtKind::Urls { .. }) {
+                self.pending_art = None;
+                return false;
+            }
             pending.triggered = Some(media_id);
+            self.jf_art_handled = Some((own_id.clone(), media_id));
         }
         let media_id = pending.triggered.expect("set above");
         if media_id != pending.triggered.unwrap() || state_media_changed(&self.sync, media_id) {
@@ -326,32 +426,7 @@ impl State {
                     self.pending_art = Some(pending);
                     return false;
                 }
-                let mut missing = 0u32;
-                if poster.is_some() {
-                    missing += 1;
-                }
-                if banner.is_some() {
-                    missing += 1;
-                }
-                if missing == 0 {
-                    return false;
-                }
-                self.art_send_accum.insert(media_id, ArtSendAccum { missing, ..Default::default() });
-                if let Some(url) = poster.clone() {
-                    self.start_send_fetch(media_id, ArtSlot::Poster, &url, &mut missing);
-                }
-                if let Some(url) = banner.clone() {
-                    self.start_send_fetch(media_id, ArtSlot::Banner, &url, &mut missing);
-                }
-                // Slots that never started (no fetcher) were
-                // decremented in start_send_fetch via `missing`;
-                // reconcile against the accum entry.
-                if let Some(accum) = self.art_send_accum.get_mut(&media_id) {
-                    accum.missing = missing;
-                    if missing == 0 {
-                        self.land_send_bytes(media_id, ArtSlot::Poster, None);
-                    }
-                }
+                self.begin_urls_send(media_id, poster.clone(), banner.clone());
                 false
             }
             ArtKind::ThumbUrl(url) => {
@@ -405,6 +480,43 @@ impl State {
                 self.request_file_thumb(&path);
                 self.pending_art = Some(pending);
                 false
+            }
+        }
+    }
+
+    /// Start the two-slot send fetches for [media_id]'s poster and
+    /// banner URLs; sends the Art message once both resolve (or the
+    /// ones that exist). Does nothing when neither URL is present.
+    pub(crate) fn begin_urls_send(
+        &mut self,
+        media_id: i64,
+        poster: Option<String>,
+        banner: Option<String>,
+    ) {
+        let mut missing = 0u32;
+        if poster.is_some() {
+            missing += 1;
+        }
+        if banner.is_some() {
+            missing += 1;
+        }
+        if missing == 0 {
+            return;
+        }
+        self.art_send_accum.insert(media_id, ArtSendAccum { missing, ..Default::default() });
+        if let Some(url) = poster {
+            self.start_send_fetch(media_id, ArtSlot::Poster, &url, &mut missing);
+        }
+        if let Some(url) = banner {
+            self.start_send_fetch(media_id, ArtSlot::Banner, &url, &mut missing);
+        }
+        // Slots that never started (no fetcher) were decremented in
+        // start_send_fetch via `missing`; reconcile against the accum
+        // entry.
+        if let Some(accum) = self.art_send_accum.get_mut(&media_id) {
+            accum.missing = missing;
+            if missing == 0 {
+                self.land_send_bytes(media_id, ArtSlot::Poster, None);
             }
         }
     }
@@ -502,5 +614,40 @@ mod tests {
             "http://example.org:9000/i/default/tok123/abc123"
         );
         assert_eq!(art_url("::1", 9000, "t", "h"), "http://[::1]:9000/i/default/t/h");
+    }
+
+    #[test]
+    fn jellyfin_art_urls_prefer_series_poster_over_episode_still() {
+        let s = State::default();
+        if let Some(store) = &s.jellyfin_accounts {
+            store.lock().unwrap().upsert(crate::jellyfin::JellyfinAccount {
+                server_id: "srv1".to_owned(),
+                server_name: "Home Jelly".to_owned(),
+                server_version: "10.11.0".to_owned(),
+                urls: vec!["http://jf.example:8096".to_owned()],
+                user_id: "u1".to_owned(),
+                user_name: "me".to_owned(),
+                user_image_tag: None,
+                token: "T".to_owned(),
+                expired: false,
+            });
+        }
+        let mut episode = JellyfinItem::default();
+        episode.id = "ep1".to_owned();
+        episode.name = "Episode 1".to_owned();
+        episode.item_type = "Episode".to_owned();
+        episode.series_id = Some("show1".to_owned());
+        episode.series_primary_image_tag = Some("seriesTag".to_owned());
+        episode.image_tags.insert("Primary".to_owned(), "stillTag".to_owned());
+        episode.backdrop_image_tags.push("backdropTag".to_owned());
+        let (poster, banner) = s.jellyfin_art_urls("srv1", &episode).expect("art urls");
+        let poster = poster.expect("poster url");
+        assert!(poster.contains("/Items/show1/Images/Primary?"), "series poster: {poster}");
+        assert!(poster.contains("tag=seriesTag"), "series poster tag: {poster}");
+        assert!(!poster.contains("/Items/ep1/"), "not the episode still: {poster}");
+        assert!(!poster.contains("stillTag"), "not the episode primary tag: {poster}");
+        let banner = banner.expect("banner url");
+        assert!(banner.contains("/Items/ep1/Images/Backdrop/0?"), "backdrop: {banner}");
+        assert!(banner.contains("tag=backdropTag"), "backdrop tag: {banner}");
     }
 }
