@@ -378,10 +378,12 @@ impl Session {
     /// The playing source's audio/subtitle tracks (video tracks are
     /// not listed), read on demand the same way.
     pub fn tracks(&self) -> Vec<Track> {
-        match &self.0 {
+        let mut tracks = match &self.0 {
             Backend::Exported(session) => session.tracks(),
             Backend::Sw(session) => session.tracks(),
-        }
+        };
+        self.restore_reloaded_metadata(&mut tracks);
+        tracks
     }
 
     /// Whether the track list has settled enough to apply a saved

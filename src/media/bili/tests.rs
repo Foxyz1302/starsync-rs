@@ -7,6 +7,9 @@ const ZH: &str = "1\n00:00:00,000 --> 00:00:12,000\n谢谢你。\n\n";
 const EN: &str = "1\n00:00:00,000 --> 00:00:12,000\nThank you.\n\n";
 
 fn fixture(english: bool) -> Box<Playback> {
+    fixture_in(english, tempfile::tempdir().unwrap().path())
+}
+fn fixture_in(english: bool, dir: &Path) -> Box<Playback> {
     let mut dump = json!({"url":"https://example.org/movie", "protocol":"m3u8_native",
     "requested_subtitles":{
         "ai-zh":{"ext":"srt","data":ZH},
@@ -18,9 +21,10 @@ fn fixture(english: bool) -> Box<Playback> {
         dump["requested_subtitles"]["ai-en"] = json!({"ext":"srt","data":EN});
     }
     let mut media = starsync_core::ResolvedMedia::from_dump(&dump).unwrap();
-    Playback::prepare(
+    Playback::prepare_in(
         &json!({"_type":"playlist","entries":[null,dump]}),
         &mut media,
+        dir,
     )
 }
 
@@ -80,8 +84,9 @@ fn check_player(native: bool, ollama: bool) {
         result,
     });
     p.cancel();
-    assert!(tx.send(Ok(file(EN).unwrap())).is_err());
+    assert!(tx.send(Ok((file(EN).unwrap(), true))).is_err());
     if ollama {
+        p.cache_path = None;
         p.start();
     } else {
         let (tx, result) = mpsc::channel();
@@ -89,7 +94,25 @@ fn check_player(native: bool, ollama: bool) {
             progress: Arc::default(),
             result,
         });
-        tx.send(Ok(file(EN).unwrap())).unwrap();
+        tx.send(Ok((file(EN).unwrap(), false))).unwrap();
+        while session.external_subtitle_ids().len() < 3 || session.subtitles_pending() {
+            session.poll();
+            p.poll(&mut session);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(p.busy());
+        assert!(
+            session
+                .tracks()
+                .iter()
+                .any(|t| t.selected && t.title == "Translated from Chinese")
+        );
+        tx.send(Ok((
+            file(&format!("{EN}2\n00:00:12,000 --> 00:00:14,000\nBye!\n\n")).unwrap(),
+            true,
+        )))
+        .unwrap();
     }
     wait(&mut p, &mut session);
     assert!(p.item().is_none(), "{:?}", p.item());
@@ -112,4 +135,74 @@ fn native_english_or_appended_translation() {
 #[ignore = "requires a running Ollama with the configured local model"]
 fn local_ollama_in_player() {
     check_player(false, true)
+}
+
+#[test]
+fn cached_translation_is_preferred_only_for_matching_chinese_and_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let p = fixture_in(false, root);
+    let path = p.cache_path.as_ref().unwrap();
+    assert_ne!(*path, cache::path(root, ZH, "other-model"));
+    assert_ne!(
+        *path,
+        cache::path(root, &ZH.replace("谢谢你", "再见"), &p.model)
+    );
+    assert_eq!(p.preferred(), None);
+    cache::save(path, EN).unwrap();
+    let cached = fixture_in(false, root);
+    assert_eq!(cached.preferred(), Some(ENGLISH));
+    assert_eq!(cached.tracks.len(), 3);
+    assert_eq!(std::fs::read_to_string(&cached.tracks[2].url).unwrap(), EN);
+    let native = fixture_in(true, root);
+    assert_eq!(native.preferred(), None);
+    assert_eq!(native.tracks.len(), 3);
+    assert!(
+        cache::load(
+            path,
+            &format!("{ZH}2\n00:00:12,000 --> 00:00:14,000\n再见\n\n")
+        )
+        .is_none()
+    );
+    cache::save(path, &EN.replace("12,000", "10,000")).unwrap();
+    assert_eq!(fixture_in(false, root).preferred(), None);
+    std::fs::write(path, "bad file").unwrap();
+    assert_eq!(fixture_in(false, root).preferred(), None);
+}
+
+#[test]
+fn later_batch_renders_during_playback() {
+    let mut p = fixture(false);
+    let mut session = Session::open_sw(
+        "av://lavfi:color=c=black:size=640x360:rate=24:duration=15".into(),
+        vec![],
+        (640, 360),
+        Arc::new(|| {}),
+        SessionOptions::silent(),
+    )
+    .unwrap();
+    let first = "1\n00:00:00,000 --> 00:00:00,400\nHello!\n\n";
+    p.publish(&mut session, file(first).unwrap(), false)
+        .unwrap();
+    let start = Instant::now();
+    let until = |s: &mut Session, time: f64| {
+        loop {
+            s.poll();
+            assert!(start.elapsed() < Duration::from_secs(10));
+            if s.has_frame() && s.position().unwrap_or_default() > time && !s.subtitles_pending() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    until(&mut session, 0.9);
+    let dark = session.pixels().unwrap().to_rgba().unwrap().2;
+    let full = format!("{first}2\n00:00:01,100 --> 00:00:14,000\nLater batch!\n\n");
+    p.publish(&mut session, file(&full).unwrap(), true).unwrap();
+    until(&mut session, 1.7);
+    let shown = session.pixels().unwrap().to_rgba().unwrap().2;
+    let bright = |frame: &[u8]| frame.chunks_exact(4).filter(|px| px[0] > 150).count();
+    assert_eq!(bright(&dark), 0);
+    assert!(bright(&shown) > 20);
+    assert_eq!(session.external_subtitle_ids().len(), 1);
 }

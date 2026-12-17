@@ -55,8 +55,15 @@ Translate Chinese locally**. Starsync sends caption text to Ollama at
 `STARSYNC_TRANSLATION_MODEL` to another installed local model that
 supports structured JSON output.
 
-Playback continues during translation. Reopen Subtitles to see progress.
-The English track is selected when ready. Select Off, choose another
-subtitle track or change media to cancel. A batch already running in
-Ollama may finish, but its result is discarded. Caption files are
-temporary and stay on the viewer's computer.
+The first four cues appear as soon as they are translated. Starsync
+selects English and adds later batches to the same track during playback.
+Reopen Subtitles to check progress. If you seek ahead of the translation,
+captions will appear when it catches up. Select Off, pick another track
+or change media to cancel. Ollama may finish the current batch.
+
+Starsync saves completed English subtitles as local SRT files under
+`bili-translations` in its cache directory. Reopening the same Chinese
+captions with the same model name automatically selects the cached track
+without calling Ollama. English captions supplied by Bilibili take
+priority. Delete the cache folder to clear translations. Original and
+partial tracks are temporary. No subtitles are sent to the room.
