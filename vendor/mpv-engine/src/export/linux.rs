@@ -65,6 +65,14 @@ unsafe extern "C" {
         format: u32,
         flags: u32,
     ) -> *mut GbmBo;
+    fn gbm_bo_create_with_modifiers(
+        gbm: *mut GbmDevice,
+        width: u32,
+        height: u32,
+        format: u32,
+        modifiers: *const u64,
+        count: u32,
+    ) -> *mut GbmBo;
     fn gbm_bo_destroy(bo: *mut GbmBo);
     fn gbm_bo_get_fd(bo: *mut GbmBo) -> c_int;
     fn gbm_bo_get_fd_for_plane(bo: *mut GbmBo, plane: c_int) -> c_int;
@@ -185,6 +193,9 @@ pub(crate) const FOURCC_XRGB8888: u32 = 0x3432_5258;
 /// `DRM_FORMAT_MOD_LINEAR` — the layout of the fallback allocation, and
 /// the only modifier that needs no EGL modifier attributes.
 pub(crate) const MODIFIER_LINEAR: u64 = 0;
+/// DRM_FORMAT_MOD_INVALID means an implicit layout. Vulkan needs the
+/// actual modifier even for a one-plane image with a plausible stride.
+const MODIFIER_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 #[allow(non_snake_case)]
 struct GlFns {
@@ -567,37 +578,44 @@ struct GbmAlloc {
     planes: Vec<PlaneLayout>,
 }
 
-/// Allocate the exportable bo, letting the driver choose its native
-/// layout: `GBM_BO_USE_RENDERING` alone, no `GBM_BO_USE_LINEAR`.
-///
-/// This is a correctness fix, not a bandwidth tweak. NVIDIA's GBM
-/// backend refuses the `RENDERING | LINEAR` combination with EINVAL
-/// (`gbm_bo_create` returns NULL), which made every export attach fall
-/// back to software. Render-only allocation succeeds there and yields a
-/// block-linear modifier; the modifier is then passed through the EGL
-/// import and out to the frame consumer, so tiled memory is described
-/// honestly instead of being imported as if it were linear.
-///
-/// Some drivers may only offer linear-flagged renderable bo; the caller
-/// retries with `force_linear` when the preferred path fails. AR24
-/// first, XR24 for drivers that won't render to AR24.
+/// Preserve native explicit layouts (including NVIDIA scanout tiling).
+/// Retry the entire EGL setup with linear storage if this attempt fails.
 fn create_bo(gbm: *mut GbmDevice, width: u32, height: u32, force_linear: bool) -> Result<GbmAlloc> {
-    let flags = if force_linear {
-        GBM_USE_RENDERING | GBM_USE_LINEAR
-    } else {
-        // Starsync GPU-spike experiment (see const docs above): prefer
-        // the scanout-capable allocation on NVIDIA.
-        GBM_USE_RENDERING | GBM_USE_SCANOUT
-    };
     for fourcc in [FOURCC_ARGB8888, FOURCC_XRGB8888] {
-        let bo = unsafe { gbm_bo_create(gbm, width, height, fourcc, flags) };
+        // Mesa can return an implicit layout even with GBM_USE_LINEAR.
+        // Request fresh, explicitly linear storage instead of guessing the
+        // layout of an implicit buffer. Keep the flag path for drivers
+        // without modifier allocation support.
+        // SAFETY: the device lives through pool teardown and GBM consumes
+        // the single modifier synchronously.
+        let bo = unsafe {
+            if force_linear {
+                let linear = gbm_bo_create_with_modifiers(
+                    gbm, width, height, fourcc, &MODIFIER_LINEAR, 1,
+                );
+                if linear.is_null() {
+                    gbm_bo_create(gbm, width, height, fourcc, GBM_USE_RENDERING | GBM_USE_LINEAR)
+                } else {
+                    linear
+                }
+            } else {
+                gbm_bo_create(gbm, width, height, fourcc, GBM_USE_RENDERING | GBM_USE_SCANOUT)
+            }
+        };
         if bo.is_null() {
             continue;
         }
         // SAFETY: `bo` is a live bo from the call above; every query below
         // only reads its layout.
         let modifier = unsafe { gbm_bo_get_modifier(bo) };
-        let plane_count = unsafe { gbm_bo_get_plane_count(bo) }.max(1);
+        let plane_count = unsafe { gbm_bo_get_plane_count(bo) };
+        if modifier == MODIFIER_INVALID
+            || !(1..=4).contains(&plane_count)
+            || (force_linear && (modifier != MODIFIER_LINEAR || plane_count != 1))
+        {
+            unsafe { gbm_bo_destroy(bo) };
+            continue;
+        }
         let mut planes = Vec::with_capacity(plane_count as usize);
         for plane in 0..plane_count {
             let mut stride = unsafe { gbm_bo_get_stride_for_plane(bo, plane) };
@@ -617,7 +635,7 @@ fn create_bo(gbm: *mut GbmDevice, width: u32, height: u32, force_linear: bool) -
         });
     }
     Err(Error::ExportSetup(format!(
-        "gbm_bo_create failed for {width}x{height} {}AR24/XR24",
+        "no explicit GBM layout for {width}x{height} {}AR24/XR24",
         if force_linear { "linear " } else { "" }
     )))
 }

@@ -175,3 +175,17 @@ render failure. `--at` + `--realtime` is required for content.)
 None prepared and none needed at pin `f1e6c9abc`: the pin's importer
 already handles explicit tiled modifiers, and the blocker was purely
 which modifier GBM hands out. No `[patch]` scaffolding in the app.
+
+## AMD Mesa implicit layouts (2026-12-17)
+
+On Mesa 26.3.2 both the RX 9070 XT and Ryzen 9 9950X3D integrated
+GPU returned DRM_FORMAT_MOD_INVALID for AR24 with either scanout
+or linear usage flags. Both returned one plane with modifier zero
+when given an explicit linear modifier list. Reject implicit layouts
+before EGL import and let the existing linear retry allocate fresh
+storage. Preserve explicit native scanout modifiers on the first try.
+
+To check the full path, run a local H.264 clip with STARSYNC_DMABUF_LOG=1
+and capture a headless snapshot. On the RX 9070 XT the player reported
+vaapi, Rune imported AR24 with modifier zero and the clip was visible.
+A successful decoder probe alone missed the original black frame.
