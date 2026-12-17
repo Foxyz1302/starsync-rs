@@ -88,8 +88,9 @@ layout when a better Rune-native approach is approved. Also don't port
 Flutter bugs blindly: match intended behavior, flag the diverge when
 the original was buggy.
 
-Session handover notes (`docs/notes/*-handover.md`) are read-only
-consumption for fresh sessions — do not spend time updating them.
+Session handover notes (`docs/notes/*-handover*.md`) are read-only
+consumption for fresh sessions — write or update one only when the
+owner asks for a handover.
 
 ## UI fidelity (owner, 2026-12-16)
 
