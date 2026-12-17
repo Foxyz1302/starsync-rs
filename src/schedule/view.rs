@@ -6,6 +6,7 @@
 //! full-width action.
 
 use super::{
+    day_column_key, day_head_key,
     drag::DragOwner,
     store::{kept_schedule_is_old, kept_when},
     *,
@@ -30,12 +31,14 @@ const WAITING_HINT: &str = "Aired in Japan; downloads automatically when a relea
 const NO_FLOW_HINT: &str = "Link the Jellyfin server AnimeFlow runs on to use requests";
 
 fn schedule_drag(el: El, owner: DragOwner) -> El {
-    el.on_drag(move |s: &mut State, drag: &mut rune::Drag, tx: &mut Tx| {
-        // The drag state is polled, not drawn: live-only keeps drag moves
-        // from committing the whole view every frame.
-        tx.live_only();
-        s.schedule_drag_step(owner, drag, tx);
-    })
+    el.claims_drag_axis(true)
+        .drag_threshold(4.0)
+        .on_drag(move |s: &mut State, drag: &mut rune::Drag, tx: &mut Tx| {
+            // The drag state is polled, not drawn: live-only keeps drag moves
+            // from committing the whole view every frame.
+            tx.live_only();
+            s.schedule_drag_step(owner, drag, tx);
+        })
 }
 
 fn green_accent() -> Color {
@@ -300,7 +303,7 @@ fn filter_chip(
     selected: bool,
     t: &tok::Theme,
     dark: bool,
-    press: impl Fn(&mut State) + 'static,
+    press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     let prim = primary(dark);
     let mut inner = row().gap(5.0).items_center();
@@ -425,8 +428,19 @@ fn header(s: &State, t: &tok::Theme, dark: bool) -> El {
         b.compact,
         t,
         dark,
-        |s: &mut State| s.schedule.compact = !s.schedule.compact,
+        |s: &mut State, _tx: &mut Tx| s.schedule.compact = !s.schedule.compact,
     ));
+    wrap = wrap.child(
+        filter_chip(
+            "schedule-wrap",
+            "Wrap",
+            b.wrap,
+            t,
+            dark,
+            |s: &mut State, tx: &mut Tx| s.schedule_toggle_wrap(tx),
+        )
+        .help("Wrap days into rows instead of scrolling sideways"),
+    );
     if b.filter == Filter::All {
         wrap = wrap.child(filter_chip(
             "schedule-niche",
@@ -434,7 +448,7 @@ fn header(s: &State, t: &tok::Theme, dark: bool) -> El {
             b.niche,
             t,
             dark,
-            |s: &mut State| s.schedule.niche = !s.schedule.niche,
+            |s: &mut State, _tx: &mut Tx| s.schedule.niche = !s.schedule.niche,
         ));
     }
     let prim = primary(dark);
@@ -449,9 +463,14 @@ fn header(s: &State, t: &tok::Theme, dark: bool) -> El {
             .fill(Color::TRANSPARENT)
             .cursor(rune::Cursor::Pointer)
             .on_press(|s: &mut State, tx: &mut Tx| {
-                let x = s.schedule_today_x();
                 s.schedule.drag.cancel_momentum();
-                tx.scroll_to_x("schedule-board", x);
+                if s.schedule.wrap {
+                    let today = Local::now().date_naive();
+                    tx.scroll_center_in("schedule-board", day_head_key(today));
+                } else {
+                    let x = s.schedule_today_x();
+                    tx.scroll_to_x("schedule-board", x);
+                }
             })
             .child(
                 row()
@@ -808,18 +827,18 @@ fn card(
     let badge = status_badge(e, now);
 
     if b.compact {
-        let mut root = schedule_drag(
-            row()
-                .key(card_key)
-                .w_full()
-                .radius(10.0)
-                .fill(t.card)
-                .clip_rounded(10.0)
-                .padding(6.0)
-                .gap(8.0)
-                .items_center(),
-            DragOwner::Card,
-        );
+        let mut root = row()
+            .key(card_key)
+            .w_full()
+            .radius(10.0)
+            .fill(t.card)
+            .clip_rounded(10.0)
+            .padding(6.0)
+            .gap(8.0)
+            .items_center();
+        if !b.wrap {
+            root = schedule_drag(root, DragOwner::Card);
+        }
         if tap {
             root = root.cursor(rune::Cursor::Pointer).on_press(move |s: &mut State, tx: &mut Tx| {
                 s.schedule_action(index, ActionMode::PlayOrPutUp, tx.clock());
@@ -905,17 +924,17 @@ fn card(
         return root;
     }
 
-    let mut root = schedule_drag(
-        col()
-            .key(card_key)
-            .w_full()
-            .radius(12.0)
-            .fill(t.card)
-            .clip_rounded(12.0)
-            .padding(8.0)
-            .gap(8.0),
-        DragOwner::Card,
-    );
+    let mut root = col()
+        .key(card_key)
+        .w_full()
+        .radius(12.0)
+        .fill(t.card)
+        .clip_rounded(12.0)
+        .padding(8.0)
+        .gap(8.0);
+    if !b.wrap {
+        root = schedule_drag(root, DragOwner::Card);
+    }
     if tap {
         root = root.cursor(rune::Cursor::Pointer).on_press(move |s: &mut State, tx: &mut Tx| {
             s.schedule_action(index, ActionMode::PlayOrPutUp, tx.clock());
@@ -996,6 +1015,7 @@ fn day_column(
     dark: bool,
     index: usize,
     today: NaiveDate,
+    wrap: bool,
 ) -> El {
     let b = &s.schedule;
     let day = b.start + chrono::Days::new(index as u64);
@@ -1016,10 +1036,8 @@ fn day_column(
         })
         .unwrap_or_default();
     let mut column = col()
-        .key(format!("day-{}-{}-{}", day.year(), day.month(), day.day()))
+        .key(day_column_key(day))
         .w(COLUMN_WIDTH)
-        .h_full()
-        .min_h(0.0)
         .radius(14.0)
         .clip_rounded(14.0)
         .fill(if is_today {
@@ -1027,12 +1045,16 @@ fn day_column(
         } else {
             t.card.alpha(0.5)
         });
+    if !wrap {
+        column = column.h_full().min_h(0.0);
+    }
     if is_today {
         column = column.border(1.0, prim.alpha(0.5));
     }
     let wd = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
         [day.weekday().num_days_from_monday() as usize];
     let mut head = row()
+        .key(day_head_key(day))
         .w_full()
         .items_center()
         .gap(6.0)
@@ -1059,12 +1081,14 @@ fn day_column(
         );
     }
     column = column.child(head);
-    let mut body = el()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .opacity(if past { 0.85 } else { 1.0 });
+    let mut body = el().w_full().opacity(if past { 0.85 } else { 1.0 });
+    if !wrap {
+        body = body.grow(1.0).min_h(0.0);
+    }
     if items.is_empty() {
+        if wrap {
+            body = body.py(14.0);
+        }
         body = body.center().child(
             text("—")
                 .font(TextStyle::new(14.0, 400.0))
@@ -1072,22 +1096,35 @@ fn day_column(
         );
     } else {
         let mut list = col()
-            .key(format!("schedule-cards-{}-{}-{}", day.year(), day.month(), day.day()))
+            .key(format!(
+                "schedule-cards-{}-{}-{}",
+                day.year(),
+                day.month(),
+                day.day()
+            ))
             .w_full()
-            .h_full()
-            .min_h(0.0)
             .pl(8.0)
             .pr(8.0)
             .pb(10.0)
-            .gap(if b.compact { 6.0 } else { 10.0 })
-            .scroll(ScrollSpec { stick_bottom: false });
+            .gap(if b.compact { 6.0 } else { 10.0 });
+        if !wrap {
+            list = list
+                .h_full()
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false });
+        }
         let now = Local::now();
         for (idx, e) in items {
             list = list.child(card(s, t, dark, idx, e, now));
         }
         body = body.child(list);
     }
-    schedule_drag(column.child(body), DragOwner::Column)
+    let column = column.child(body);
+    if wrap {
+        column
+    } else {
+        schedule_drag(column, DragOwner::Column)
+    }
 }
 
 fn scroll_writer(s: &State) -> impl Fn(rune::ScrollPos) + 'static {
@@ -1168,6 +1205,32 @@ fn board_view(s: &State, t: &tok::Theme, dark: bool) -> El {
     }
     let today = Local::now().date_naive();
     let theme_val = *t;
+    if s.schedule.wrap {
+        let mut cols = row()
+            .key("schedule-columns")
+            .w_full()
+            .min_w(0.0)
+            .gap(COLUMN_GAP)
+            .flex_wrap()
+            .items_start()
+            .align_content(rune::AlignContent::Start);
+        for i in 0..BOARD_COLUMNS {
+            cols = cols.child(day_column(s, t, dark, i, today, true));
+        }
+        return col()
+            .key("schedule-board")
+            .w_full()
+            .min_w(0.0)
+            .grow(1.0)
+            .min_h(0.0)
+            .pl(BOARD_PAD_X)
+            .pr(BOARD_PAD_X)
+            .pt(4.0)
+            .pb(16.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .on_scroll_offset(scroll_writer(s))
+            .child(cols);
+    }
     let board = row()
         .key("schedule-board")
         .w_full()
@@ -1179,6 +1242,8 @@ fn board_view(s: &State, t: &tok::Theme, dark: bool) -> El {
         .pt(4.0)
         .pb(16.0)
         .scroll_x()
+        .claims_drag_axis(true)
+        .drag_threshold(4.0)
         .on_scroll_offset(scroll_writer(s))
         .on_drag(|s: &mut State, drag: &mut rune::Drag, tx: &mut Tx| {
             tx.live_only();
@@ -1215,9 +1280,9 @@ fn board_view(s: &State, t: &tok::Theme, dark: bool) -> El {
                     COLUMN_WIDTH,
                     |s: &State, i: usize| -> Cow<'_, str> {
                         let day = s.schedule.start + chrono::Days::new(i as u64);
-                        Cow::Owned(format!("day-{}-{}-{}", day.year(), day.month(), day.day()))
+                        Cow::Owned(day_column_key(day))
                     },
-                    move |s: &State, i: usize| day_column(s, &theme_val, dark, i, today),
+                    move |s: &State, i: usize| day_column(s, &theme_val, dark, i, today, false),
                 ),
         );
     board

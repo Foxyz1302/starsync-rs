@@ -2601,6 +2601,10 @@ fn main() {
             ("chat-activity", scene_chat_activity),
             ("library-browse", scene_library_browse),
             ("schedule-demo", schedule::demo),
+            ("schedule-demo-wrap", |s| {
+                schedule::demo(s);
+                s.schedule.wrap = true;
+            }),
         ],
         min_size: Some(platform::window_memory::MIN_SIZE),
         ..AppSpec::new("Starsync RS", window_startup.size, State::default, view::view)
