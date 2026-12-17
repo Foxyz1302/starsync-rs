@@ -83,8 +83,14 @@ def main() -> None:
     for name in font.getGlyphOrder():
         glyph = glyf[name]
         if getattr(glyph, "numberOfContours", 0) != 0 and hasattr(glyph, "xMin"):
-            advance, _lsb = hmtx[name]
-            hmtx[name] = (advance, glyph.xMin)
+            # Advance = ink bbox width so the ink's centre is the
+            # advance box's centre; icon glyphs are laid out as boxes
+            # centred in buttons (play's triangle sits at x 6..20 of
+            # the 24 viewBox: centred ink is what Flutter/Material
+            # yields, and it measured +1pt off without this).
+            advance = glyph.xMin + glyph.xMax
+            if advance > 0:
+                hmtx[name] = (advance, glyph.xMin)
     font.save(out)
     print(f"wrote {out}: {len(font.getGlyphOrder())} glyphs")
 
