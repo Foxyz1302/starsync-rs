@@ -121,6 +121,7 @@ pub trait PlayerSink {
         _origin_link: Option<&str>,
     ) {
     }
+    fn set_member_relay_live(&mut self, _live: bool) {}
     /// How the current Jellyfin media plays here, for `report.jf`:
     /// `Some(true)` own account, `Some(false)` relayed, `None` no
     /// plan yet or blocked (Dart `jfAccess`).
@@ -958,6 +959,9 @@ impl Coordinator {
                 // The backend opens a live media live (never
                 // cache-paused at its edge).
                 sink.set_live_hint(media.live);
+                let relay_live = !media.relay.as_ref().is_some_and(|relay|
+                    starsync_core::relay_waits_for_source(&state.members, relay));
+                sink.set_member_relay_live(relay_live);
                 // Claim a pending origin when the state names this
                 // member as the relay's source (media_pipeline.dart
                 // plan(), :400-405); the claimed (media id, origin)
@@ -966,16 +970,16 @@ impl Coordinator {
                     if !relay.source.is_empty() && relay.source == self.own_member_id {
                         // An in-flight state can still name us as source of
                         // the previous episode after we sent the next swap.
+                        let new_media = !before.as_ref().is_some_and(|s| s.media_id == state.media_id);
                         let matches_pick = match &self.pending_origin {
                             Some(MediaOrigin::Jellyfin { ref_, .. }) => {
-                                !before.as_ref().is_some_and(|s| s.media_id == state.media_id)
-                                    && media.jellyfin.as_ref().is_some_and(|item| {
-                                        item.server_id == ref_.server_id
-                                            && item.item_id == ref_.item_id
-                                            && item.media_source_id == ref_.media_source_id
-                                    })
+                                new_media && media.jellyfin.as_ref().is_some_and(|item| {
+                                    item.server_id == ref_.server_id
+                                        && item.item_id == ref_.item_id
+                                        && item.media_source_id == ref_.media_source_id
+                                })
                             }
-                            _ => true,
+                            _ => new_media,
                         };
                         if matches_pick && let Some(pending) = self.pending_origin.take() {
                             self.active_origin = Some((state.media_id, pending));
@@ -1139,9 +1143,7 @@ impl Coordinator {
                         server_login: None,
                         member_relay: Some(_),
                         ..
-                    } if !is_opened && media.relay.as_ref().is_some_and(|relay|
-                        starsync_core::relay_waits_for_source(&state.members, relay)
-                    ) => {
+                    } if !is_opened && !relay_live => {
                         self.set_pending_note(state.media_id, WAITING_SOURCE_NOTE);
                         None
                     }
@@ -2198,6 +2200,7 @@ impl Coordinator {
         }
         self.pending_resume = None;
         self.pending_origin = None;
+        self.active_origin = None;
         if self.serving_media_id.take().is_some() {
             self.source_actions.push(SourceAction::Stop);
         }
@@ -3010,6 +3013,8 @@ pub struct FakePlayer {
         pub jf_opens: Vec<starsync_core::JellyfinRef>,
         /// Scripted `jellyfin_access` answer.
         pub jf_access_v: Option<bool>,
+        /// Last member-relay readiness hint.
+        pub relay_live_v: bool,
         /// Scripted `jellyfin_blocked_message` answer.
         pub jf_blocked: Option<String>,
         /// `(now_ms, playing_here, present)` heartbeats received.
@@ -3083,6 +3088,9 @@ impl PlayerSink for FakePlayer {
             _origin_link: Option<&str>,
         ) {
             self.jf_opens.push(ref_.clone());
+        }
+        fn set_member_relay_live(&mut self, live: bool) {
+            self.relay_live_v = live;
         }
         fn jellyfin_access(&self) -> Option<bool> {
             self.jf_access_v
@@ -3920,19 +3928,61 @@ mod tests {
         let mut c = welcomed();
         c.set_server_endpoint("127.0.0.1", 18084);
         let mut sink = FakePlayer::default();
+        sink.relay_live_v = true;
         let mut st = jellyfin_state(1, 5, "srv1", "ep1");
         st.media.as_mut().unwrap().relay = Some(relay("m2", false));
         c.on_server_msg(&ServerMsg::State(st.clone()), t0(), &mut sink);
         assert!(sink.opened.is_empty());
+        assert!(!sink.relay_live_v);
         assert_eq!(c.pending_media_note(), Some(WAITING_SOURCE_NOTE));
         let report = report_of(&c.tick(t0() + 1000, &mut sink)).unwrap();
         assert_eq!(report.jf.unwrap().get("srv1"), Some(&false));
 
         st.media.as_mut().unwrap().relay.as_mut().unwrap().live = true;
         c.on_server_msg(&ServerMsg::State(st.clone()), t0() + 1100, &mut sink);
+        assert!(sink.relay_live_v);
         c.on_server_msg(&ServerMsg::State(st), t0() + 1200, &mut sink);
         assert_eq!(sink.opened, ["http://127.0.0.1:18084/r/default/tok1/5/Ep"]);
         assert_eq!(c.pending_media_note(), None);
+    }
+
+    #[test]
+    fn jellyfin_server_login_opens_while_member_relay_waits() {
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        let mut st = jellyfin_state(1, 5, "srv1", "ep1");
+        st.relay = true;
+        st.media.as_mut().unwrap().relay = Some(relay("m2", false));
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        assert_eq!(sink.opened, ["http://127.0.0.1:18084/j/default/tok1/ep1"]);
+        assert_eq!(c.pending_media_note(), None);
+    }
+
+    #[test]
+    fn jellyfin_origin_claim_requires_same_media_source() {
+        let mut c = welcomed();
+        c.set_jellyfin_servers(vec!["srv1".into()]);
+        let mut sink = FakePlayer::default();
+        let pick = starsync_core::JellyfinRef {
+            server_id: "srv1".into(),
+            item_id: "ep1".into(),
+            media_source_id: Some("src2".into()),
+            ..Default::default()
+        };
+        c.swap_jellyfin(&pick, None);
+        let mut old = jellyfin_state(1, 9, "srv1", "ep1");
+        old.media.as_mut().unwrap().jellyfin.as_mut().unwrap().media_source_id = Some("src1".into());
+        old.media.as_mut().unwrap().relay = Some(relay("m1", false));
+        c.on_server_msg(&ServerMsg::State(old), t0(), &mut sink);
+        assert!(c.take_source_actions().is_empty());
+        let mut next = jellyfin_state(2, 10, "srv1", "ep1");
+        next.media.as_mut().unwrap().jellyfin.as_mut().unwrap().media_source_id = Some("src2".into());
+        next.media.as_mut().unwrap().relay = Some(relay("m1", false));
+        c.on_server_msg(&ServerMsg::State(next), t0() + 1, &mut sink);
+        assert!(matches!(c.take_source_actions().last(),
+            Some(SourceAction::Start { origin: MediaOrigin::Jellyfin { ref_, .. }, .. })
+                if ref_.media_source_id.as_deref() == Some("src2")));
     }
 
     #[test]
@@ -4012,13 +4062,36 @@ mod tests {
         let mut next = jellyfin_state(2, 10, "srv1", "ep2");
         next.media.as_mut().unwrap().relay = Some(relay("m1", false));
         c.swap_jellyfin(next.media.as_ref().unwrap().jellyfin.as_ref().unwrap(), None);
+        assert_eq!(c.take_source_actions(), [SourceAction::Stop]);
         // A periodic state already in flight still names us as source.
         c.on_server_msg(&ServerMsg::State(old), t0() + 1, &mut sink);
-        c.take_source_actions();
+        assert!(c.take_source_actions().is_empty(), "stale state must not re-serve ep1");
         c.on_server_msg(&ServerMsg::State(next), t0() + 2, &mut sink);
         assert!(matches!(c.take_source_actions().last(),
             Some(SourceAction::Start { origin: MediaOrigin::Jellyfin { ref_, .. }, .. })
                 if ref_.item_id == "ep2"));
+    }
+
+    #[test]
+    fn file_previous_state_cannot_reclaim_next_swap() {
+        let mut c = welcomed();
+        c.set_server_endpoint("127.0.0.1", 18084);
+        let mut sink = FakePlayer::default();
+        c.swap_file("/media/a.mkv", "a.mkv", 10);
+        let old = relay_state(1, 7, relay("m1", true), "a.mkv");
+        c.on_server_msg(&ServerMsg::State(old.clone()), t0(), &mut sink);
+        c.take_source_actions();
+
+        c.swap_file("/media/b.mkv", "b.mkv", 20);
+        assert_eq!(c.take_source_actions(), [SourceAction::Stop]);
+        c.on_server_msg(&ServerMsg::State(old), t0() + 1, &mut sink);
+        assert!(c.take_source_actions().is_empty(), "stale state must not re-serve a.mkv");
+        let next = relay_state(2, 8, relay("m1", true), "b.mkv");
+        c.on_server_msg(&ServerMsg::State(next), t0() + 2, &mut sink);
+        assert!(matches!(c.take_source_actions().as_slice(),
+            [SourceAction::Start { origin: MediaOrigin::File { path }, .. }]
+                if path.as_str() == "/media/b.mkv"));
+        assert_eq!(sink.opened.last().map(String::as_str), Some("/media/b.mkv"));
     }
 
     #[test]

@@ -278,6 +278,7 @@ pub enum JfStart {
     /// A fallback URL opened at once (the server's `/j/` login, a
     /// member's `/r/`, or this member's own pasted link).
     RelayOpened,
+    RelayWaiting,
     /// No route: the blocked message is on the plan.
     Blocked,
     /// A fallback open failed; the error rides the sink's.
@@ -291,6 +292,12 @@ enum JfPlan {
         account: AccountSnap,
         fallback: Option<String>,
         via_member: bool,
+    },
+    WaitingRelay {
+        ref_: JellyfinRef,
+        fallback: String,
+        via_member: bool,
+        problem: Option<&'static str>,
     },
     Own {
         ref_: JellyfinRef,
@@ -357,6 +364,7 @@ pub struct JellyfinPlayback {
     /// per-series track-choice save key; Dart `selectTrack` saves
     /// under `own.item.seriesId`).
     current_series: Option<String>,
+    member_relay_live: bool,
 }
 
 impl JellyfinPlayback {
@@ -378,7 +386,12 @@ impl JellyfinPlayback {
             started_at: Instant::now(),
             pending_tracks: None,
             current_series: None,
+            member_relay_live: true,
         }
+    }
+
+    pub fn set_member_relay_live(&mut self, live: bool) {
+        self.member_relay_live = live;
     }
 
     // Never feed another item's stream or a
@@ -522,6 +535,15 @@ impl JellyfinPlayback {
             return JfStart::ResolvingOwn;
         }
         if let Some(url) = fallback {
+            if via_member && !self.member_relay_live {
+                self.plan = JfPlan::WaitingRelay {
+                    ref_: ref_.clone(),
+                    fallback: url,
+                    via_member,
+                    problem: None,
+                };
+                return JfStart::RelayWaiting;
+            }
             return match backend.open(&url, &[]) {
                 Ok(()) => {
                     self.plan = JfPlan::Relay { ref_: ref_.clone(), via_member };
@@ -550,6 +572,26 @@ impl JellyfinPlayback {
             opened_now: false,
             error: None,
         };
+        if self.member_relay_live && matches!(&self.plan, JfPlan::WaitingRelay { .. }) {
+            let JfPlan::WaitingRelay { ref_, fallback, via_member, problem } =
+                std::mem::replace(&mut self.plan, JfPlan::None)
+            else {
+                unreachable!()
+            };
+            match backend.open(&fallback, &[]) {
+                Ok(()) => {
+                    self.plan = JfPlan::Relay { ref_, via_member };
+                    outcome.opened_now = true;
+                }
+                Err(e) => {
+                    outcome.error = Some(e);
+                    let display = self.display_name_for(&ref_.server_id);
+                    self.plan = JfPlan::Blocked {
+                        message: blocked_message(display.as_deref(), problem),
+                    };
+                }
+            }
+        }
         if let Some(reporter) = &mut self.reporter {
             backend.subtitle_ids().clone_into(&mut reporter.external_subtitles);
         }
@@ -640,6 +682,9 @@ impl JellyfinPlayback {
                     };
                     let display = self.display_name_for(&ref_.server_id);
                     match fallback {
+                        Some(url) if via_member && !self.member_relay_live => {
+                            self.plan = JfPlan::WaitingRelay { ref_, fallback: url, via_member, problem: Some(problem) };
+                        }
                         Some(url) => match backend.open(&url, &[]) {
                             Ok(()) => {
                                 self.plan = JfPlan::Relay { ref_, via_member };
@@ -718,7 +763,7 @@ impl JellyfinPlayback {
     pub fn access(&self) -> Option<bool> {
         match &self.plan {
             JfPlan::Own { .. } => Some(true),
-            JfPlan::Relay { .. } => Some(false),
+            JfPlan::Relay { .. } | JfPlan::WaitingRelay { .. } => Some(false),
             _ => None,
         }
     }
@@ -1057,6 +1102,9 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
                 JfStart::RelayOpened => {
                     self.opened = true;
                 }
+                JfStart::RelayWaiting => {
+                    self.backend.stop();
+                }
                 JfStart::Blocked => {}
                 JfStart::OpenFailed(e) => {
                     self.pending_error = Some(e);
@@ -1071,6 +1119,12 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
                     self.pending_error = Some(e);
                 }
             }
+        }
+    }
+
+    fn set_member_relay_live(&mut self, live: bool) {
+        if let Some(jf) = self.jellyfin.as_deref_mut() {
+            jf.set_member_relay_live(live);
         }
     }
 
@@ -1859,6 +1913,64 @@ mod tests {
         assert!(sink.take_just_opened(), "late relay fallback needs timeline sync");
         assert_eq!(sink.backend.opens, vec![("http://relay/ep".to_owned(), Vec::new())]);
         assert_eq!(sink.jellyfin_blocked_message(), None);
+    }
+
+    #[test]
+    fn own_account_failure_waits_for_member_relay_live() {
+        let stub = jf_stub(|head| {
+            if head.contains("/Items/ep1/PlaybackInfo") {
+                (404, "Not found")
+            } else {
+                (200, "{}")
+            }
+        });
+        let waker: Waker = Arc::new(|| {});
+        let service = JellyfinService::new(waker);
+        let accounts = Arc::new(Mutex::new(AccountsStore::ephemeral()));
+        lock(&accounts).upsert(jf_account(&stub.base, false));
+        let mut playback = jf_playback(service, accounts);
+        let mut opener = FakeOpener::new();
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, Some(&mut playback));
+
+        sink.set_member_relay_live(false);
+        sink.open_jellyfin(&jf_ref(), None, Some("http://relay/ep"), None);
+        poll_until(|| {
+            sink.poll_pending();
+            matches!(&sink.jellyfin.as_ref().unwrap().plan, JfPlan::WaitingRelay { .. })
+        });
+        assert!(sink.backend.opens.is_empty(), "relay URL waits for relay.live");
+        assert_eq!(sink.jellyfin_access(), Some(false));
+        assert!(!sink.jellyfin_member_relay());
+        assert!(!sink.take_just_opened());
+        assert_eq!(sink.jellyfin_blocked_message(), None);
+
+        sink.set_member_relay_live(true);
+        sink.poll_pending();
+        assert!(sink.jellyfin_member_relay());
+        assert!(sink.take_just_opened(), "deferred relay fallback needs timeline sync");
+        assert_eq!(sink.backend.opens, vec![("http://relay/ep".to_owned(), Vec::new())]);
+    }
+
+    #[test]
+    fn member_relay_fallback_without_own_account_waits_for_live() {
+        let waker: Waker = Arc::new(|| {});
+        let service = JellyfinService::new(waker);
+        let accounts = Arc::new(Mutex::new(AccountsStore::ephemeral()));
+        let mut playback = jf_playback(service, accounts);
+        let mut opener = FakeOpener::new();
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, Some(&mut playback));
+
+        sink.set_member_relay_live(false);
+        sink.open_jellyfin(&jf_ref(), None, Some("http://relay/ep"), None);
+        assert!(sink.backend.opens.is_empty());
+        assert_eq!(sink.jellyfin_access(), Some(false));
+        assert_eq!(sink.jellyfin_blocked_message(), None);
+
+        sink.set_member_relay_live(true);
+        sink.poll_pending();
+        assert!(sink.jellyfin_member_relay());
+        assert!(sink.take_just_opened());
+        assert_eq!(sink.backend.opens, vec![("http://relay/ep".to_owned(), Vec::new())]);
     }
 
     #[test]

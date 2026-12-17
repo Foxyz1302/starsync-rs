@@ -2514,6 +2514,8 @@ mod tests {
             assert!(Instant::now() < deadline, "stale={stale_capability} live={live} source={:?}", owner.state.source_note);
             std::thread::sleep(StdDuration::from_millis(15));
         }
+        viewer.state.shutdown_own_server();
+        owner.state.shutdown_own_server();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         join.join().unwrap();
     }
