@@ -104,6 +104,13 @@ impl State {
         self.files_open_shows
             .insert(self.files_place.key(), show_key.to_owned());
         self.files_season_pick = None;
+        let keys: Vec<_> = self.files_library().and_then(|lib| lib.show(show_key))
+            .into_iter().flat_map(|show| &show.seasons)
+            .filter_map(|season| crate::files::anilist::Target::for_file(season.episodes.first()?))
+            .map(|target| target.key).collect();
+        for key in keys {
+            self.refresh_file_art(&key);
+        }
     }
 
     pub(crate) fn close_files_show(&mut self) {
@@ -343,6 +350,7 @@ impl State {
             scans.iter().flat_map(|s| s.videos.iter().cloned()).collect();
         let lib = group_local(&videos, &folders);
         self.files_libs.insert(place.key(), lib);
+        self.queue_library_art();
     }
 
     /// The current place's grouped library, if built (see
@@ -462,6 +470,9 @@ impl State {
     /// Open the file details panel for [path] (tile/row press).
     pub(crate) fn open_file_details(&mut self, path: &str) {
         self.file_details_path = Some(path.to_owned());
+        if let Some(target) = crate::files::anilist::Target::for_file(&self.file_details_episode(path)) {
+            self.refresh_file_art(&target.key);
+        }
     }
 
     pub(crate) fn close_file_details(&mut self) {

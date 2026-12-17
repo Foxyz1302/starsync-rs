@@ -111,6 +111,7 @@ pub(crate) mod diag;
 pub(crate) mod notify;
 pub(crate) mod screenshots;
 pub(crate) mod sfx;
+pub(crate) mod identification;
 pub(crate) mod files;
 pub(crate) mod handoff;
 pub(crate) mod health;
@@ -735,6 +736,7 @@ pub(crate) struct State {
     // -- files (local library) ---------------------------------------
     /// The Files page's open place (Library/Recent/folder).
     pub(crate) files_place: FilesPlace,
+    pub(crate) identification: identification::Identification,
     /// Show open per place key (the Files page's inner page).
     pub(crate) files_open_shows: std::collections::HashMap<String, String>,
     /// The folder place's "show some" hidden-files expander.
@@ -1177,6 +1179,7 @@ impl Default for State {
             link_note: None,
             media_opened: false,
             files_place: FilesPlace::default(),
+            identification: Default::default(),
             files_open_shows: std::collections::HashMap::new(),
             files_show_hidden: false,
             files_error: None,

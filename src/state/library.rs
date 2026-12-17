@@ -2716,6 +2716,7 @@ impl State {
         // Files scans land here too (the Files tab's share of the
         // per-frame library work).
         changed |= self.poll_files(tx.scale());
+        changed |= self.poll_identification(tx);
         changed
     }
 

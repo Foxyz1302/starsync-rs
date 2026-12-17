@@ -611,7 +611,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
         .h(180.0)
         .fill(t.control_track)
         .clip_rounded(0.0);
-    if let Some(image) = s.thumb_image(&path) {
+    if let Some(image) = super::identification::image(s, &e, true).or_else(|| s.thumb_image(&path)) {
         banner = banner.child(
             el().absolute(0.0, 0.0).w_full().h_full()
                 .pixels_fit(image.pixels(), SurfaceFit::Fill)
@@ -678,6 +678,9 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
                 .child(text(meta).key("file-details-meta").font(type_::LABEL).color(t.text_secondary))
                 .child(text(path.clone()).key("file-details-path").w_full().wrap().font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
         );
+    if e.kind == LocalKind::Movie {
+        content = content.child(col().w_full().px(16.0).child(super::identification::panel(s, t, dark, &e)));
+    }
     if !state_line.is_empty() {
         content = content.child(
             col().px(16.0).child(

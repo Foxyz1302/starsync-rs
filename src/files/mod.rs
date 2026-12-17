@@ -5,6 +5,7 @@
 //! `view/library.rs` builds the Files tab from it. Logic here never
 //! builds `El`s.
 
+pub mod anilist;
 pub mod scanner;
 pub mod store;
 pub mod thumbnails;
