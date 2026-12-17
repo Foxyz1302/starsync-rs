@@ -60,6 +60,7 @@ impl Input {
 struct GuestBytes {
     // Keep the directory alive through the last outstanding range pull.
     source: Box<dyn ByteSource>,
+    _lease: Option<File>,
     _dir: Option<TempDir>,
 }
 
@@ -104,9 +105,10 @@ impl Pending {
         &mut self,
         playback: Option<&JellyfinPlayback>,
         wake: &Waker,
+        include_subtitles: bool,
     ) -> Result<Option<(ServeSpec, bool)>, ()> {
         if self.result.is_none() {
-            let input = match playback.map(|p| p.guest_input(&self.item)) {
+            let mut input = match playback.map(|p| p.guest_input(&self.item)) {
                 Some(Resolution::Waiting) => return Ok(None),
                 Some(Resolution::Ready(input)) => input,
                 _ => Input {
@@ -115,6 +117,9 @@ impl Pending {
                     embedded: 0,
                 },
             };
+            if !include_subtitles {
+                input.tracks.clear();
+            }
             let (tx, rx) = mpsc::channel();
             let cancel = self.cancel.clone();
             let wake = wake.clone();
@@ -154,6 +159,7 @@ fn prepare(input: Input, cache: &Path, cancel: &AtomicBool) -> (GuestBytes, bool
     (
         GuestBytes {
             source: Box::new(HttpRangeSource::jellyfin(input.url)),
+            _lease: None,
             _dir: None,
         },
         !input.tracks.is_empty(),
@@ -206,9 +212,42 @@ fn download(
     (written > 0 && size.is_none_or(|s| s == written)).then_some(written)
 }
 
+// A crash bypasses TempDir::drop. Only reclaim our marked directories,
+// and only when no preparation or outstanding pull still holds the lock.
+fn cleanup_abandoned(cache: &Path) {
+    let Ok(entries) = fs::read_dir(cache) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir())
+            || !entry.file_name().to_string_lossy().starts_with("guest-")
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(lease) = File::options()
+            .read(true)
+            .write(true)
+            .open(path.join(".starsync-relay-lock"))
+        else {
+            continue;
+        };
+        if fs2::FileExt::try_lock_exclusive(&lease).is_ok() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn acquire(dir: &Path) -> Option<File> {
+    let lease = File::create_new(dir.join(".starsync-relay-lock")).ok()?;
+    fs2::FileExt::try_lock_exclusive(&lease).ok()?;
+    Some(lease)
+}
+
 fn mux(input: &Input, cache: &Path, cancel: &AtomicBool) -> Option<(GuestBytes, bool)> {
     let exe = which::which("ffmpeg").ok()?;
     fs::create_dir_all(cache).ok()?;
+    cleanup_abandoned(cache);
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
@@ -217,6 +256,7 @@ fn mux(input: &Input, cache: &Path, cancel: &AtomicBool) -> Option<(GuestBytes, 
     }
     let dir = builder.prefix("guest-").tempdir_in(cache).ok()?;
     let root = dir.path();
+    let lease = acquire(root)?;
     let agent = ureq::Agent::config_builder()
         .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(8)))
@@ -315,6 +355,7 @@ fn mux(input: &Input, cache: &Path, cancel: &AtomicBool) -> Option<(GuestBytes, 
     Some((
         GuestBytes {
             source: Box::new(source),
+            _lease: Some(lease),
             _dir: Some(dir),
         },
         tracks.len() != input.tracks.len(),
@@ -325,6 +366,22 @@ fn mux(input: &Input, cache: &Path, cancel: &AtomicBool) -> Option<(GuestBytes, 
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
+
+    #[test]
+    fn cleanup_only_reclaims_abandoned_guest_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let active = root.join("guest-active");
+        let other = root.join("guest-private");
+        fs::create_dir(&active).unwrap();
+        fs::create_dir(&other).unwrap();
+        let handle = acquire(&active).unwrap();
+        cleanup_abandoned(root);
+        assert!(active.exists() && other.exists());
+        drop(handle);
+        cleanup_abandoned(root);
+        assert!(!active.exists() && other.exists());
+    }
 
     #[test]
     fn cancellation_and_failed_mux_fall_back_without_leaking_urls() {

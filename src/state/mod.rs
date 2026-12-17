@@ -4566,7 +4566,7 @@ impl State {
             }
         }
         if let Some(feed) = &mut self.guest_feed {
-            match feed.poll(side.jellyfin.as_ref(), &waker) {
+            match feed.poll(side.jellyfin.as_ref(), &waker, self.settings.guest_subtitles) {
                 Ok(None) => return,
                 Ok(Some((spec, incomplete))) => {
                     self.guest_incomplete = incomplete;

@@ -124,6 +124,8 @@ pub struct ConnectSettings {
     /// An episode this install puts up is continued by the next one
     /// (Dart `autoAdvance`, settings.dart:159; default on).
     pub auto_advance: bool,
+    /// Prepare a complete Matroska file before guests start playing.
+    pub guest_subtitles: bool,
     /// The timeline's right-hand time counts down instead of
     /// showing the total (Dart `timeDisplay`, default elapsed).
     pub time_remaining: bool,
@@ -271,6 +273,7 @@ impl ConnectSettings {
             recent_links: Vec::new(),
             link_previews: Vec::new(),
             auto_advance: true,
+            guest_subtitles: false,
             time_remaining: false,
             player_volume: PLAYER_VOLUME_DEFAULT,
             sub_scale: SUB_SCALE_DEFAULT,
@@ -410,6 +413,7 @@ impl ConnectSettings {
                             }
                         }
                     }
+                    "guestSubtitles" => settings.guest_subtitles = parse_bool(&value),
                     "auto-advance" | "autoAdvance" => settings.auto_advance = value != "0",
                     "sharp-video" => legacy_sharp = Some(parse_bool(&value)),
                     "screenResVideo" => screen_res = Some(parse_bool(&value)),
@@ -723,6 +727,11 @@ impl ConnectSettings {
     /// Dart — only per-row forget; kept for parity of the store API).
     pub fn clear_recents(&mut self) {
         self.recents.clear();
+        self.persist();
+    }
+
+    pub fn set_guest_subtitles(&mut self, on: bool) {
+        self.guest_subtitles = on;
         self.persist();
     }
 
@@ -1162,6 +1171,7 @@ impl ConnectSettings {
             ));
         }
         let flag = |on: bool| if on { 1 } else { 0 };
+        body.push_str(&format!("guestSubtitles={}\n", flag(self.guest_subtitles)));
         body.push_str(&format!(
             "auto-advance={}\nsharp-video={}\ntime-remaining={}\n",
             flag(self.auto_advance),
