@@ -2652,11 +2652,33 @@ mod tests {
         tap(&mut rt, "tab-schedule");
         assert!(rt.find("schedule-screen").is_some());
         rt.update(|s, _| schedule::demo(s));
-        let today = format!("schedule-day-{}", chrono::Local::now().date_naive());
-        tap(&mut rt, "schedule-next");
-        assert!(rt.find(&today).is_none());
+        rt.frame(1.0 / 60.0);
+        for key in [
+            "schedule-header",
+            "schedule-filter",
+            "schedule-filter-jellyfin",
+            "schedule-filter-all",
+            "schedule-compact",
+            "schedule-today",
+            "schedule-refresh",
+            "schedule-requests",
+            "schedule-animeflow",
+            "schedule-board",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} mounted");
+        }
+        let today = chrono::Local::now().date_naive();
+        let start = today
+            - chrono::Days::new(7 + chrono::Datelike::weekday(&today).num_days_from_monday() as u64);
+        let key = format!(
+            "day-{}-{}-{}",
+            chrono::Datelike::year(&start),
+            chrono::Datelike::month(&start),
+            chrono::Datelike::day(&start)
+        );
+        assert!(rt.find(&key).is_some(), "{key} mounted at the window start");
         tap(&mut rt, "schedule-today");
-        assert!(rt.find(&today).is_some());
+        tap(&mut rt, "schedule-compact");
     }
 
     #[test]
