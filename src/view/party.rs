@@ -688,12 +688,17 @@ fn pill(key: &'static str, label: &str, color: Color) -> El {
 }
 
 fn fact_row(key: &'static str, glyph: &str, color: Color, body: El) -> El {
+    // No `.wrap()` here: wrap is a text-only setting (ignored on
+    // this flex container — the pin warning at party.rs:687).
+    // The text bodies wrap themselves (call sites); the grow
+    // child gets min_w(0) so it can shrink instead of pushing
+    // the row past the card.
     row().key(key)
         .pt(6.0)
         .gap(8.0)
         .items_start()
         .child(icon_text(glyph, 15.0, color))
-        .child(body.grow(1.0).wrap())
+        .child(body.grow(1.0).min_w(0.0))
 }
 
 fn action_chip<F>(key: String, label: String, glyph: Option<&'static str>, t: &tok::Theme, dark: bool, press: F) -> El
@@ -827,6 +832,7 @@ pub(crate) fn person_popover(s: &State, t: &tok::Theme, dark: bool) -> Option<El
             glyphs::ALERT,
             Color::srgba(0xFFFF8A80),
             text(format!("Can't play this: {error}"))
+                .wrap()
                 .font(TextStyle::new(12.5, 400.0))
                 .color(t.text),
         ));
@@ -844,7 +850,7 @@ pub(crate) fn person_popover(s: &State, t: &tok::Theme, dark: bool) -> Option<El
             "person-passing",
             glyphs::SERVER,
             Color::srgba(0xFF40C4FF),
-            text(line).font(TextStyle::new(12.5, 400.0)).color(t.text),
+            text(line).wrap().font(TextStyle::new(12.5, 400.0)).color(t.text),
         ));
     }
     if let Some(app) = member.app.as_deref().filter(|a| !a.is_empty()) {

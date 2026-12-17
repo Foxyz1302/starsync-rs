@@ -4065,6 +4065,74 @@ mod tests {
     }
 
     #[test]
+    fn leave_from_connecting_online_and_reconnecting_closes_without_redial() {
+        // Owner finding class: leaving must be terminal from every
+        // connection state (the stuck-at-Reconnecting symptom).
+        // Connecting: dial in flight, no welcome yet.
+        {
+            let rec = RecordingLink::default();
+            let mut rt = runtime();
+            rt.update(|s, _tx| {
+                s.inject_link = Some(Box::new(rec.clone()));
+                s.home_address = rune::TextEdit::new("example.org:9000");
+                s.home_name = rune::TextEdit::new("Bob");
+                s.connect_from_home();
+            });
+            frames(&mut rt, 2);
+            assert_eq!(rec.connects().len(), 1, "dial started");
+            let state = rt.state.sync.as_ref().map(|side| side.conn.state().clone());
+            assert!(matches!(state, Some(sync::ConnState::Connecting)), "connecting: {state:?}");
+            rt.update(|s, _tx| s.leave_session());
+            assert!(rt.state.sync.is_none(), "leave drops the sync side");
+            frames(&mut rt, 30);
+            assert_eq!(rec.connects().len(), 1, "no redial after leave from Connecting");
+        }
+        // Online: bye goes out, then nothing redials.
+        {
+            let rec = RecordingLink::default();
+            let mut rt = online_runtime(&rec);
+            rec.clear_sent();
+            let dials = rec.connects().len();
+            rt.update(|s, _tx| s.leave_session());
+            assert!(rt.state.sync.is_none());
+            assert!(
+                rec.sent().iter().any(|m| matches!(m, starsync_core::ClientMsg::Bye)),
+                "bye sent on leave from Online: {:?}",
+                rec.sent()
+            );
+            frames(&mut rt, 30);
+            assert_eq!(rec.connects().len(), dials, "no redial after leave from Online");
+        }
+        // Reconnecting: socket lost, backoff elapsed, redial in
+        // flight — leave still terminates (no further attempts).
+        {
+            let rec = RecordingLink::default();
+            let mut rt = online_runtime(&rec);
+            rec.push(sync::link::LinkEvent::Closed { detail: "lost".to_owned(), code: None });
+            frames(&mut rt, 3);
+            rt.update(|s, _tx| {
+                if let Some(side) = &mut s.sync {
+                    let intents = side.conn.tick(crate::sync::now_ms() + 60_000, false);
+                    for intent in intents {
+                        state::apply_conn_intent(side, intent);
+                    }
+                }
+            });
+            frames(&mut rt, 2);
+            let state = rt.state.sync.as_ref().map(|side| side.conn.state().clone());
+            assert!(
+                matches!(state, Some(sync::ConnState::Reconnecting { .. })),
+                "reconnecting: {state:?}"
+            );
+            let dials = rec.connects().len();
+            rt.update(|s, _tx| s.leave_session());
+            assert!(rt.state.sync.is_none(), "leave from Reconnecting drops the side");
+            frames(&mut rt, 30);
+            assert_eq!(rec.connects().len(), dials, "no redial after leave from Reconnecting");
+        }
+    }
+
+    #[test]
     fn volume_bar_drag_sets_volume_and_leave_returns_home() {
         use starsync_core::ClientMsg;
         let rec = RecordingLink::default();

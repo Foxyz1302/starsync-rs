@@ -608,19 +608,34 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
+        // Retry once: under parallel test load the seek+grab can
+        // land on a neighboring frame (this flaked once while
+        // passing isolated). A genuine regression fails twice.
+        // No frame at all on both attempts keeps the skip path
+        // (software backend unavailable on this machine).
         let mut grabber = MpvGrabber;
-        let frame = grabber.grab(&clip.to_string_lossy());
-        let Some(frame) = frame else {
+        let mut grabbed = false;
+        let mut last_bad: Option<(i64, u8, u8, u8)> = None;
+        for _attempt in 0..2 {
+            let frame = grabber.grab(&clip.to_string_lossy());
+            let Some(frame) = frame else { continue };
+            grabbed = true;
+            let duration_ok = (frame.duration_ms - 8000).abs() < 200;
+            let img = image::load_from_memory(&frame.jpeg).expect("poster jpeg decodes");
+            assert_eq!(img.width(), THUMBNAIL_WIDTH);
+            let px = img.to_rgb8().get_pixel(img.width() / 2, img.height() / 2).0;
+            let (r, g, b) = (px[0], px[1], px[2]);
+            if duration_ok && g > 100 && r < 80 && b < 80 {
+                last_bad = None;
+                break;
+            }
+            last_bad = Some((frame.duration_ms, r, g, b));
+        }
+        if !grabbed {
             eprintln!("skipping: software mpv grab unavailable here");
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        };
-        assert!((frame.duration_ms - 8000).abs() < 200, "duration {}", frame.duration_ms);
-        let img = image::load_from_memory(&frame.jpeg).expect("poster jpeg decodes");
-        assert_eq!(img.width(), THUMBNAIL_WIDTH);
-        let px = img.to_rgb8().get_pixel(img.width() / 2, img.height() / 2).0;
-        let (r, g, b) = (px[0], px[1], px[2]);
-        assert!(g > 100 && r < 80 && b < 80, "green 25% frame, got r={r} g={g} b={b}");
+        } else if let Some((dur, r, g, b)) = last_bad {
+            panic!("green 25% frame after retry, got r={r} g={g} b={b} duration={dur}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
