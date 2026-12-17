@@ -2717,8 +2717,9 @@ impl Coordinator {
     }
 }
 
-/// Recording player for tests (also used by the app's runtime test).
-#[cfg(test)]
+/// Recording player for tests (also used by the app's runtime
+/// test and the headless snap scenes, hence debug builds too).
+#[cfg(any(test, debug_assertions))]
 #[derive(Default)]
 pub struct FakePlayer {
         pub position_v: f64,
@@ -2760,7 +2761,7 @@ pub struct FakePlayer {
         pub live_hints: Vec<bool>,
     }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl PlayerSink for FakePlayer {
         fn position(&self) -> f64 {
             self.position_v

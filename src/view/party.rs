@@ -569,19 +569,39 @@ pub(crate) fn party_strip(
         }
         strip = strip.child(stack).child(el().w(10.0).h_full().a11y_hidden());
         if !compact {
-            let ready = members
-                .iter()
-                .filter(|m| !m.gone() && m.error.is_none() && !m.loading && m.presence_parsed() != Presence::Out)
-                .count();
-            let server = s
-                .sync
-                .as_ref()
-                .and_then(|side| side.conn.params())
-                .map(|p| p.host.clone())
-                .unwrap_or_default();
+            // Server name (the health probe's name, else the host)
+            // + the party line (Dart `status.party`); clicking opens
+            // the members card (party_strip.dart:162).
+            let (server, party_text) = match &s.sync {
+                Some(side) => {
+                    let host = side.conn.params().map(|p| p.host.clone()).unwrap_or_default();
+                    let port = side.conn.params().map(|p| p.port).unwrap_or(0);
+                    let named = match s.health_for(&host, port) {
+                        crate::state::RecentHealth::Online { name, .. } if !name.is_empty() => name,
+                        _ => host,
+                    };
+                    let party = match side.coord.last_state() {
+                        None => "connecting…".to_owned(),
+                        Some(_) if side.conn.state().retrying() => "reconnecting…".to_owned(),
+                        Some(state) => starsync_core::delivery::party_line(&state.members),
+                    };
+                    (named, party)
+                }
+                None => (String::new(), String::new()),
+            };
             strip = strip.child(
                 col()
                     .key("server-label")
+                    .role("button")
+                    .label("Members".to_owned())
+                    .focusable(true)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(|s: &mut State| {
+                        s.members_open = !s.members_open;
+                        if s.members_open {
+                            s.selected_member = None;
+                        }
+                    })
                     .gap(1.0)
                     .px(6.0)
                     .child(
@@ -590,7 +610,7 @@ pub(crate) fn party_strip(
                             .color(t.text),
                     )
                     .child(
-                        text(format!("ready {ready}/{}", members.len()))
+                        text(party_text)
                             .key("server-ready")
                             .font(TextStyle::new(12.0, 400.0))
                             .color(t.text_secondary),
@@ -774,6 +794,372 @@ where
         .cursor(rune::Cursor::Pointer)
         .on_press(press)
         .child(inner)
+}
+
+/// A Starsync version, quiet; amber when it is not the one this
+/// app runs (Dart `VersionText`, party_strip.dart:720+).
+fn version_text(key: String, label: Option<&str>, version: &str) -> El {
+    let differs = version != crate::sync::APP_VERSION;
+    let shown = match label {
+        Some(label) => format!("{label} {version}"),
+        None => version.to_owned(),
+    };
+    text(shown)
+        .key(key)
+        .font(TextStyle::new(12.0, 400.0))
+        .color(if differs { argb(0xFFFFC107) } else { Color::WHITE.alpha(0.55) })
+}
+
+/// The members card's source line (Dart `SourceLine`,
+/// delivery_line.dart:33-84): where the media comes from, the
+/// counts/rates, and the headroom bar (speed against the video's
+/// bitrate, mark in the middle). The explain text rides the
+/// element's label (no tooltip element at this pin in our shell).
+fn source_line(delivery: &starsync_core::delivery::Delivery) -> El {
+    use starsync_core::delivery::{DeliveryKind, SourceState};
+    let tone = match delivery.state {
+        SourceState::Ok => primary(true),
+        SourceState::Slow | SourceState::Waiting | SourceState::Gone => argb(0xFFFFC107),
+        SourceState::Left => argb(0xFFFF8A80),
+    };
+    let glyph = match delivery.state {
+        SourceState::Left => glyphs::UNLINK,
+        SourceState::Waiting => glyphs::HOURGLASS,
+        SourceState::Gone => glyphs::WIFI_OFF,
+        _ => match delivery.kind {
+            DeliveryKind::MemberRelay => glyphs::RADIO_TOWER,
+            DeliveryKind::ServerFetch => glyphs::CLOUD_DOWNLOAD,
+            DeliveryKind::HostFile => glyphs::FOLDER_GIT,
+            DeliveryKind::ServerFile => glyphs::SERVER,
+            DeliveryKind::Link => glyphs::GLOBE,
+            DeliveryKind::Jellyfin => glyphs::LIBRARY,
+        },
+    };
+    let mut col_inner = col().grow(1.0).min_w(0.0).gap(2.0)
+        .child(
+            text(delivery.title())
+                .key("source-line-title")
+                .w_full()
+                .wrap()
+                .font(TextStyle::new(13.0, 600.0))
+                .color(Color::WHITE),
+        );
+    let detail = delivery.detail();
+    if !detail.is_empty() {
+        col_inner = col_inner.child(
+            text(detail).key("source-line-detail").w_full().wrap().font(TextStyle::new(11.5, 400.0)).color(Color::WHITE.alpha(0.6)),
+        );
+    }
+    if let Some(headroom) = delivery.headroom() {
+        let fill = (headroom / 2.0).clamp(0.04, 1.0);
+        let bar_color = if delivery.state == SourceState::Slow {
+            argb(0xFFFFC107)
+        } else {
+            argb(0xFF69F0AE)
+        };
+        col_inner = col_inner.child(
+            el().key("headroom-bar").w_full().h(4.0).radius(2.0).fill(Color::WHITE.alpha(0.16))
+                .child(
+                    el().absolute(0.0, 0.0).h(4.0).w(300.0 * fill as f32)
+                        .radius(2.0)
+                        .fill(bar_color)
+                        .a11y_hidden(),
+                )
+                .child(el().absolute(149.0, -1.0).w(1.5).h(6.0).fill(Color::WHITE.alpha(0.7)).a11y_hidden()),
+        );
+    }
+    row().key("source-line")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .radius(10.0)
+        .label(delivery.explain())
+        .fill(if delivery.state == SourceState::Ok {
+            Color::srgba(0x2A2A32E6)
+        } else {
+            tone.alpha(0.12)
+        })
+        .gap(10.0)
+        .items_start()
+        .child(icon_text(glyph, 18.0, tone))
+        .child(col_inner)
+}
+
+/// One member row of the members card (Dart `_MemberTile`,
+/// party_strip.dart:590-695): 40px avatar, name + you + host pill
+/// + version, standing + route + buffer dot, ⋮ (opens the person
+/// card here — Dart's menu carries the same actions directly).
+#[allow(clippy::too_many_arguments)]
+fn member_tile(
+    s: &State,
+    t: &tok::Theme,
+    dark: bool,
+    member: &Member,
+    delivery: Option<&starsync_core::delivery::MemberDelivery>,
+    server_now_ms: i64,
+    relay_source: &str,
+    is_loading: bool,
+) -> El {
+    use starsync_core::delivery::BufferHealth;
+    let id = member.id.clone();
+    let is_self = member.id == s.sync.as_ref().map(|side| side.coord.own_member_id()).unwrap_or_default()
+        && !member.id.is_empty();
+    let image = member.avatar_hash.as_deref().and_then(|h| s.member_avatar(h));
+    let avatar = avatar_el(
+        format!("member-tile-avatar-{}", member.id),
+        &member.name,
+        member_color(member),
+        image,
+        member.presence_parsed(),
+        member.gone(),
+        member.error.is_some(),
+        s.settings.badge_style == starsync_core::settings_schema::BadgeStyle::Words,
+        s.settings.avatar_circle,
+        40.0,
+        member.host,
+        !relay_source.is_empty() && relay_source == member.id,
+        is_loading,
+    )
+    .on_press(move |s: &mut State| s.select_member(&id));
+    // Standing + tone (Dart _MemberTile).
+    let (standing, tone) = if member.gone() {
+        let since = member
+            .gone_since
+            .as_deref()
+            .and_then(starsync_core::parse_iso8601_utc_ms)
+            .map(|at| format!(" ({})", starsync_core::delivery::since_text(at, server_now_ms)))
+            .unwrap_or_default();
+        (format!("reconnecting…{since}"), argb(0xFFFFC107))
+    } else {
+        match member.presence_parsed() {
+            Presence::Brb => ("BRB".to_owned(), presence_badge_color(Presence::Brb)),
+            Presence::Afk => ("AFK".to_owned(), presence_badge_color(Presence::Afk)),
+            Presence::Out => ("out".to_owned(), presence_badge_color(Presence::Out)),
+            _ => {
+                if let Some(error) = member.error.as_deref().filter(|e| !e.is_empty()) {
+                    (format!("can't play this: {error}"), argb(0xFFFFCDD2))
+                } else if is_loading {
+                    ("loading…".to_owned(), t.text)
+                } else {
+                    ("watching".to_owned(), t.text_secondary)
+                }
+            }
+        }
+    };
+    let route = match delivery {
+        Some(d) if !matches!(d.route, Some(starsync_core::delivery::DeliveryRoute::Source))
+            && !member.gone()
+            && !member.presence_parsed().is_out() =>
+        {
+            let short = d.short();
+            if short.is_empty() { String::new() } else { format!(" · {short}") }
+        }
+        _ => String::new(),
+    };
+    let health = delivery.and_then(|d| d.health);
+    let mut name_row = row().gap(8.0).items_center()
+        .child(text(member.name.clone()).w_full().truncate().font(TextStyle::new(14.0, 600.0)).color(t.text));
+    if is_self {
+        name_row = name_row.child(text("you").font(TextStyle::new(12.0, 500.0)).color(t.text_secondary));
+    }
+    if member.host {
+        name_row = name_row.child(
+            el().key(format!("member-host-{}", member.id))
+                .px(6.0)
+                .py(1.0)
+                .radius(6.0)
+                .fill(argb(0xFFFFC107).alpha(0.15))
+                .child(text("host").font(TextStyle::new(10.0, 600.0)).color(argb(0xFFFFC107))),
+        );
+    }
+    if let Some(app) = member.app.as_deref().filter(|a| !a.is_empty()) {
+        name_row = name_row.child(version_text(format!("version-{}", member.id), None, app));
+    }
+    let menu_id = member.id.clone();
+    let mut standing_row = row().gap(8.0).items_center()
+        .child(
+            text(format!("{standing}{route}"))
+                .key(format!("member-standing-{}", member.id))
+                .w_full()
+                .truncate()
+                .font(TextStyle::new(12.0, 400.0))
+                .color(tone),
+        );
+    if let Some(health) = health {
+        let dot_color = match health {
+            BufferHealth::Good => argb(0xFF69F0AE),
+            BufferHealth::Low => argb(0xFFFFC107),
+            BufferHealth::Starving => argb(0xFFFF8A80),
+        };
+        standing_row = standing_row.child(
+            el().key(format!("member-health-{}", member.id))
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(dot_color)
+                .a11y_hidden(),
+        );
+    }
+    row().key(format!("member-{}", member.id))
+        .w_full()
+        .px(16.0)
+        .py(5.0)
+        .pr(8.0)
+        .gap(14.0)
+        .items_center()
+        .child(avatar)
+        .child(
+            col().grow(1.0).min_w(0.0).gap(2.0)
+                .child(name_row)
+                .child(standing_row),
+        )
+        .child(
+            el().key(format!("member-menu-{}", member.id))
+                .role("button")
+                .label("More".to_owned())
+                .focusable(true)
+                .size(32.0, 32.0)
+                .center()
+                .radius(8.0)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut State| s.select_member(&menu_id))
+                .child(icon_text(glyphs::MORE_VERTICAL, 18.0, t.text_secondary)),
+        )
+}
+
+/// The members card (Dart `MembersCard`, party_strip.dart:468-578):
+/// server + version header, the delivery source line, one tile
+/// per member (host, watching, BRB, out, gone — you first among
+/// equals), then the invite line.
+pub(crate) fn members_card(s: &State, t: &tok::Theme, dark: bool) -> El {
+    let prim = primary(dark);
+    let muted = t.text_secondary;
+    let Some(side) = &s.sync else {
+        return el().key("members-card").a11y_hidden();
+    };
+    let state = side.coord.last_state();
+    let own_id = side.coord.own_member_id().to_owned();
+    let now_ms = crate::sync::now_ms();
+    let server_now = side.coord.server_now_ms(now_ms);
+    let names = &s.member_names;
+    let delivery = state
+        .as_ref()
+        .and_then(|st| starsync_core::delivery::delivery_of(st, &own_id, &|id| names.get(id).cloned(), server_now));
+    let (host, port) = side
+        .conn
+        .params()
+        .map(|p| (p.host.clone(), p.port))
+        .unwrap_or_default();
+    let (server_name, server_version) = match s.health_for(&host, port) {
+        crate::state::RecentHealth::Online { name, version, .. } => {
+            (if name.is_empty() { host.clone() } else { name }, version)
+        }
+        _ => (host.clone(), String::new()),
+    };
+    let party_text = match state.as_ref() {
+        None => String::new(),
+        Some(_) if side.conn.state().retrying() => "reconnecting…".to_owned(),
+        Some(st) => starsync_core::delivery::party_line(&st.members),
+    };
+    let mut card = col().key("members-card")
+        .w(360.0)
+        .radius(14.0)
+        .clip_rounded(14.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(0.0, 8.0, Color::BLACK.alpha(0.4))
+        .role("dialog")
+        .modal(true, |s: &mut State| {
+            s.members_open = false;
+        });
+    let mut header = col().w_full().px(20.0).pt(16.0).pb(12.0).gap(2.0)
+        .child(text(server_name).key("members-title").w_full().truncate().font(TextStyle::new(16.0, 700.0)).color(t.text));
+    if !party_text.is_empty() {
+        header = header.child(text(party_text).font(TextStyle::new(13.0, 400.0)).color(t.text));
+    }
+    let address = format!("{host}:{port}");
+    if !host.is_empty() || !server_version.is_empty() {
+        let mut line = row().gap(2.0).items_center();
+        if !host.is_empty() {
+            line = line.child(text(address).font(TextStyle::new(12.0, 400.0)).color(muted));
+        }
+        if !host.is_empty() && !server_version.is_empty() {
+            line = line.child(text(" · ").font(TextStyle::new(12.0, 400.0)).color(muted));
+        }
+        if !server_version.is_empty() {
+            line = line.child(version_text("server-version".to_owned(), Some("Server"), &server_version));
+        }
+        header = header.child(line);
+    }
+    card = card.child(header);
+    if let Some(delivery) = &delivery {
+        card = card.child(row().w_full().px(12.0).pb(6.0).child(source_line(delivery)));
+    }
+    card = card.child(el().h(4.0));
+    match state.as_ref() {
+        None => {
+            card = card.child(
+                col().px(20.0).pb(16.0).child(text("connecting…").font(type_::BODY).color(muted)),
+            );
+        }
+        Some(st) => {
+            let relay_source = st
+                .media
+                .as_ref()
+                .and_then(|m| m.relay.as_ref())
+                .map(|r| r.source.clone())
+                .unwrap_or_default();
+            let hold_video = st.hold.as_ref().map(|h| h.video.clone()).unwrap_or_default();
+            let has_media = st.media.is_some();
+            let mut rows: Vec<&Member> = st.members.iter().collect();
+            let rank = |m: &Member| -> i32 {
+                let base = if m.host {
+                    0
+                } else if m.gone() {
+                    8
+                } else if m.presence_parsed().is_out() {
+                    6
+                } else if m.presence_parsed() == Presence::Brb {
+                    4
+                } else {
+                    2
+                };
+                base + if m.id == own_id && !own_id.is_empty() { 0 } else { 1 }
+            };
+            rows.sort_by_key(|m| rank(m));
+            for member in rows {
+                let is_loading = !member.gone()
+                    && has_media
+                    && !member.presence_parsed().is_out()
+                    && (member.loading || hold_video.iter().any(|id| id == &member.id));
+                let md = delivery
+                    .as_ref()
+                    .map(|d| starsync_core::delivery::member_delivery_of(member, st, d, server_now));
+                card = card.child(member_tile(s, t, dark, member, md.as_ref(), server_now, &relay_source, is_loading));
+            }
+        }
+    }
+    card = card
+        .child(el().h(4.0))
+        .child(el().key("members-divider").w_full().h(1.0).fill(t.separator.alpha(0.5)))
+        .child(
+            row().w_full().px(12.0).py(6.0).child(
+                el().key("copy-invite")
+                    .role("button")
+                    .label("Copy invite link".to_owned())
+                    .focusable(true)
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(|s: &mut State, tx: &mut Tx| s.invite_pressed(tx))
+                    .child(
+                        row().gap(8.0).items_center()
+                            .child(icon_text(glyphs::COPY, 16.0, prim))
+                            .child(text("Copy invite link").font(type_::LABEL).color(prim)),
+                    ),
+            ),
+        );
+    card
 }
 
 /// The pinned person card (Dart `PersonCard` 328 px): anchored

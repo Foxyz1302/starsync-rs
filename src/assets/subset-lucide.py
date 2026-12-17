@@ -57,7 +57,7 @@ circle-minus send
 # delivery line icons, and the what's-new highlight star.
 PARITY2 = """
 radio-tower clipboard-paste cloud-download unlink hourglass wifi-off
-folder-git star sparkles
+folder-git star sparkles ellipsis-vertical
 """.split()
 
 

@@ -453,6 +453,12 @@ pub(crate) struct State {
     pub(crate) link_other_ways: bool,
     /// Member id whose person panel is open, if any.
     pub(crate) selected_member: Option<String>,
+    /// The members card open (strip server label).
+    pub(crate) members_open: bool,
+    /// Members' names by id, kept after they leave (Dart
+    /// `MemberNames` for the delivery source line).
+    pub(crate) member_names: std::collections::HashMap<String, String>,
+    pub(crate) member_names_event: i64,
     /// Local scrub preview position while the seek bar is dragged.
     pub(crate) scrub_pos: Option<f64>,
     /// Live scrub preview: seconds from the live window's start
@@ -969,6 +975,9 @@ impl Default for State {
             probe_from_library: false,
             link_other_ways: false,
             selected_member: None,
+            members_open: false,
+            member_names: std::collections::HashMap::new(),
+            member_names_event: -1,
             scrub_pos: None,
             live_scrub: None,
             cached_ranges: starsync_core::CachedRanges::default(),
@@ -2844,6 +2853,14 @@ impl State {
         }
     }
 
+    /// Join back in (Dart coordinator `join`): presence In again.
+    pub(crate) fn join_self(&mut self) {
+        if let Some(side) = &mut self.sync {
+            let msgs = side.coord.join_self();
+            self.send_msgs(msgs);
+        }
+    }
+
     pub(crate) fn person_nudge(&mut self, id: &str) {
         if let Some(side) = &mut self.sync {
             let msgs = side.coord.nudge_member(id);
@@ -3920,6 +3937,23 @@ impl State {
                 self.ytdlp_downloading = false;
                 true
             }
+        }
+    }
+
+    /// Remember members' names by id (Dart `MemberNames.observe`):
+    /// the delivery source line names a source that left.
+    pub(crate) fn observe_member_names(&mut self) {
+        let Some(side) = &self.sync else { return };
+        let Some(state) = side.coord.last_state() else { return };
+        if state.event_id == self.member_names_event {
+            return;
+        }
+        self.member_names_event = state.event_id;
+        if self.member_names.len() > 256 {
+            self.member_names.clear();
+        }
+        for m in &state.members {
+            self.member_names.insert(m.id.clone(), m.name.clone());
         }
     }
 

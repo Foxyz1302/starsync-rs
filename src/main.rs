@@ -345,6 +345,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.poll_ytdlp_download(now) {
         changed = true;
     }
+    s.observe_member_names();
     if s.poll_profile_pushes_at(state::wall_secs()) {
         changed = true;
     }
@@ -778,6 +779,14 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.close_player_overlays();
             return true;
         }
+        if s.members_open {
+            s.members_open = false;
+            return true;
+        }
+        if s.link_menu_url.is_some() {
+            s.link_menu_url = None;
+            return true;
+        }
         if s.selected_member.is_some() {
             s.close_person();
             return true;
@@ -1005,6 +1014,89 @@ fn scene_details_demo(s: &mut State) {
 fn scene_episode_page(s: &mut State) {
     scene_details_demo(s);
     s.tap_episode("ep1", 1.0);
+}
+
+/// Seed a welcomed two-member room for snap scenes (members card,
+/// out card): a relayed media up, Bob watching behind on the
+/// buffer, self in.
+fn scene_online_room(s: &mut State) {
+    use starsync_core::{Media, MediaRelay, Member, StateBroadcast, WelcomeMessage};
+    let waker: rune::Waker = std::sync::Arc::new(|| {});
+    let mut side = state::SyncSide {
+        link: Box::new(crate::sync::link::WsLink::new(waker.clone())),
+        conn: sync::Connection::with_seed(
+            sync::ConnectParams {
+                host: "demo.example.org".to_owned(),
+                port: 9000,
+                secret: "pw".to_owned(),
+                name: "Rune".to_owned(),
+            },
+            sync::IdentityStore::ephemeral(),
+            3,
+        ),
+        coord: sync::coordinator::Coordinator::new(),
+        waker: waker.clone(),
+        audio: false,
+        opener: Box::new(media::YtDlpResolver::new(waker.clone())),
+        jellyfin: None,
+    };
+    let seed_now = crate::sync::now_ms();
+    side.conn.begin(seed_now);
+    let welcome = starsync_core::ServerMsg::Welcome(WelcomeMessage {
+        token: "tok".to_owned(),
+        member_id: "m1".to_owned(),
+        instance: "boot".to_owned(),
+        ..WelcomeMessage::default()
+    });
+    side.conn.on_event(&crate::sync::link::LinkEvent::Frame(welcome.clone()), seed_now);
+    let mut sink = sync::coordinator::FakePlayer::default();
+    side.coord.on_server_msg(&welcome, seed_now, &mut sink);
+    let mut bob = Member { id: "m2".to_owned(), name: "Bob".to_owned(), buffered: 0.5, rate: 3_200_000, ..Member::default() };
+    let relay = MediaRelay {
+        source: "m2".to_owned(),
+        live: true,
+        rate: 4_100_000,
+        need: 2_300_000,
+        ..MediaRelay::default()
+    };
+    let _ = &mut bob;
+    let st = StateBroadcast {
+        event_id: 1,
+        transport: "playing".to_owned(),
+        position: 600.0,
+        server_time: starsync_core::format_iso8601_utc_ms(seed_now),
+        media_id: 1,
+        media: Some(Media {
+            name: "The Ninth".to_owned(),
+            duration: 1440.0,
+            relay: Some(relay),
+            ..Media::default()
+        }),
+        members: vec![
+            Member { id: "m1".to_owned(), name: "Rune".to_owned(), buffered: 9.0, rate: 3_200_000, ..Member::default() },
+            bob,
+        ],
+        ..StateBroadcast::default()
+    };
+    side.coord.on_server_msg(&starsync_core::ServerMsg::State(st), seed_now, &mut sink);
+    s.sync = Some(side);
+    s.media_opened = true;
+    s.video_size = (1280.0, 660.0);
+}
+
+/// Demo seed for `--scene members-card` (parity-2).
+fn scene_members_card(s: &mut State) {
+    scene_online_room(s);
+    s.members_open = true;
+}
+
+/// Demo seed for `--scene out-card` (parity-2): self out in the
+/// full player.
+fn scene_out_card(s: &mut State) {
+    scene_online_room(s);
+    if let Some(side) = &mut s.sync {
+        let _ = side.coord.set_out_self(None);
+    }
 }
 
 /// Demo seed for `--scene player-panel`: the ⚙ panel open over the
@@ -1637,6 +1729,8 @@ fn main() {
             ("details-demo", scene_details_demo),
             ("episode-page", scene_episode_page),
             ("link-demo", scene_link_demo),
+            ("members-card", scene_members_card),
+            ("out-card", scene_out_card),
             ("player-panel", scene_player_panel),
             ("offer", scene_offer),
             ("files-demo", scene_files_demo),
@@ -4094,6 +4188,87 @@ mod tests {
                 "details float left of the chat dock at {w}x{h}: float={float:?} chat={chat:?}"
             );
         }
+    }
+
+    #[test]
+    fn members_card_opens_from_strip_label_with_delivery_line() {
+        use starsync_core::Presence;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime_brb_w(&rec, true, 1280.0, 720.0);
+        frames(&mut rt, 6);
+        assert!(rt.find("server-label").is_some(), "strip label mounted wide");
+        let label = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("server-ready"))
+            .and_then(|e| e.text.as_deref())
+            .unwrap_or_default()
+            .to_owned();
+        // The seeded connection reads retrying after the rebuild
+        // frames (party_line itself is core-tested); either way the
+        // second line is the party standing, not "ready x/y".
+        assert!(
+            label.contains("watching") || label == "reconnecting…",
+            "party line under the server name: {label}"
+        );
+        assert!(!label.starts_with("ready"), "no ready-count wording: {label}");
+        tap(&mut rt, "server-label");
+        frames(&mut rt, 4);
+        assert!(rt.state.members_open, "label opens the members card");
+        assert!(rt.find("members-card").is_some(), "members card mounted");
+        assert!(rt.find("members-title").is_some(), "server header mounted");
+        assert!(rt.find("source-line").is_some(), "delivery source line mounted");
+        // One tile per member (self m1 + Bob m2 in the seed).
+        assert!(rt.find("member-m1").is_some(), "self tile");
+        assert!(rt.find("member-m2").is_some(), "Bob tile");
+        let standing = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("member-standing-m2"))
+            .and_then(|e| e.text.as_deref())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(standing.starts_with("BRB"), "Bob's standing: {standing}");
+        assert!(rt.find("member-health-m2").is_some(), "buffer dot for a watching member");
+        assert!(rt.find("copy-invite").is_some(), "invite line mounted");
+        // Esc closes.
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        frames(&mut rt, 3);
+        assert!(!rt.state.members_open, "Esc closes the card");
+        let _ = Presence::In;
+    }
+
+    #[test]
+    fn out_scrim_and_card_mount_in_player_and_join_fires() {
+        use starsync_core::{ClientMsg, Presence, PresenceIntent};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        assert!(rt.find("out-card").is_none(), "no card while in");
+        // Sit out (the coordinator's own set-out path).
+        rt.update(|s, _tx| {
+            let side = s.sync.as_mut().unwrap();
+            let msgs = side.coord.set_out_self(None);
+            s.send_msgs(msgs);
+        });
+        frames(&mut rt, 4);
+        assert!(rt.find("out-scrim").is_some(), "out scrim mounted");
+        assert!(rt.find("out-card").is_some(), "out card mounted");
+        assert!(rt.find("out-title").is_some(), "You're out title");
+        assert!(rt.find("player-status-pill").is_none(), "status pill suppressed while out");
+        tap(&mut rt, "out-join");
+        frames(&mut rt, 4);
+        assert!(
+            rec.sent().iter().any(|m| matches!(
+                m,
+                ClientMsg::Presence(PresenceIntent { state: Presence::In, .. })
+            )),
+            "Join sends presence in: {:?}",
+            rec.sent()
+        );
+        // Back in: card gone (presence state lands with our own
+        // broadcast echo in the seed; the local flag flipped).
+        assert!(!rt.state.self_is_out(), "join flips own presence back in");
+        assert!(rt.find("out-card").is_none(), "card gone once in");
     }
 
     #[test]

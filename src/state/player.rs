@@ -795,6 +795,14 @@ impl State {
     /// second line Dart shows under it (only the paused live detail
     /// is modeled; other details stay dropped as before this slice).
     /// `None`: playing, nothing to say.
+    /// Whether this member sits out (Dart `selfOutNow`): presence
+    /// exactly Out (AFK keeps the status pill instead).
+    pub(crate) fn self_is_out(&self) -> bool {
+        self.sync
+            .as_ref()
+            .is_some_and(|side| side.coord.own_presence() == starsync_core::Presence::Out)
+    }
+
     pub(crate) fn status_line(&self) -> Option<String> {
         self.status_text_detail().map(|(text, _)| text)
     }

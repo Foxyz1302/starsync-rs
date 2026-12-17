@@ -9,6 +9,7 @@
 pub mod afk_watch;
 pub mod clock_sync;
 pub mod constants;
+pub mod delivery;
 pub mod invite;
 pub mod jellyfin;
 pub mod library;

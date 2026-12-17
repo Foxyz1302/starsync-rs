@@ -111,6 +111,8 @@ pub(crate) mod glyphs {
     pub const STAR: &str = "\u{e179}";
     /// Lucide `sparkles` (what's-new Added bullet).
     pub const SPARKLES: &str = "\u{e416}";
+    /// Lucide `ellipsis-vertical` (Dart `more_vert`).
+    pub const MORE_VERTICAL: &str = "\u{e0bb}";
 }
 
 /// One Lucide glyph as a text element in the bundled icon font.

@@ -136,20 +136,18 @@ fn http_agent(timeout: Duration, max_redirects: u32) -> ureq::Agent {
 fn latest_tag(cfg: &DownloadConfig) -> Result<String, String> {
     let url = format!("{}/latest", cfg.releases_base.trim_end_matches('/'));
     let agent = http_agent(Duration::from_secs(20), 0);
-    match agent.get(&url).header("User-Agent", "starsync").call() {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            if (300..400).contains(&status) {
-                if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
-                    let tag = loc.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-                    if !tag.is_empty() && tag != "latest" {
-                        return Ok(tag.to_owned());
-                    }
-                }
-            }
-            Err(format!("no latest release (HTTP {status})"))
-        }
-        Err(_) => {
+    let redirect_tag = match agent.get(&url).header("User-Agent", "starsync").call() {
+        Ok(resp) if (300..400).contains(&resp.status().as_u16()) => resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .map(|loc| loc.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_owned())
+            .filter(|tag| !tag.is_empty() && tag != "latest"),
+        _ => None,
+    };
+    match redirect_tag {
+        Some(tag) => Ok(tag),
+        None => {
             // Redirects refused as errors (agent config variance):
             // ask the API for the same answer.
             let agent = http_agent(Duration::from_secs(20), 5);
@@ -388,7 +386,7 @@ mod tests {
         let base = format!("http://127.0.0.1:{port}/releases");
         let api = format!("http://127.0.0.1:{port}/api/latest");
         std::thread::spawn(move || {
-            for _ in 0..16 {
+            for _ in 0..64 {
                 let Ok((mut stream, _)) = listener.accept() else { break };
                 let mut req = [0u8; 2048];
                 let n = stream.read(&mut req).unwrap_or(0);

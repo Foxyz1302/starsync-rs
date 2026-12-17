@@ -409,6 +409,34 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         );
     }
+    // Members card (Dart `showMembersCard`, popover at
+    // Alignment(0.7,-0.84)): top-right layer under the strip with a
+    // click-away scrim; the card itself is modal (Esc closes).
+    if s.members_open && s.sync.is_some() {
+        root = root.child(
+            el().key("members-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .child(
+                    el().key("members-scrim")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .on_press(|s: &mut State| s.members_open = false),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .h_full()
+                        .pt(68.0)
+                        .pr(16.0)
+                        .justify_end()
+                        .items_start()
+                        .child(party::members_card(s, &t, dark)),
+                ),
+        );
+    }
     // Recent-link context menu (Dart `_linkMenu`): a centred card
     // over a dim scrim (placement deviates from Dart's anchored
     // menu; the actions are Dart's).

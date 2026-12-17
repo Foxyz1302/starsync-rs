@@ -1573,6 +1573,138 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
     band
 }
 
+/// The out card (Dart `OutCard`, shell/out_card.dart): "You're
+/// out", what the others watch and where, and Join (Space too).
+/// [compact] is the mini player's smaller form (no title line).
+pub(crate) fn out_card(s: &State, dark: bool, compact: bool) -> Option<El> {
+    if !s.self_is_out() {
+        return None;
+    }
+    let prim = primary(dark);
+    let dim = Color::WHITE.alpha(0.6);
+    let mut inner = col().w_full().gap(if compact { 6.0 } else { 10.0 })
+        .child(
+            row().gap(if compact { 6.0 } else { 8.0 }).items_center()
+                .child(icon_text(glyphs::EYE_OFF, if compact { 15.0 } else { 18.0 }, dim))
+                .child(
+                    text("You're out")
+                        .key("out-title")
+                        .font(TextStyle::new(if compact { 14.0 } else { 17.0 }, 700.0))
+                        .color(Color::WHITE),
+                ),
+        );
+    let media_up = match s.sync.as_ref().and_then(|side| side.coord.last_state()) {
+        Some(state) if state.media.is_some() => {
+            let media = state.media.as_ref().unwrap();
+            let duration = media.duration;
+            let server_now = crate::sync::now_ms();
+            let at = if media.live {
+                starsync_core::live_time_text(starsync_core::sync_rules::live_behind_at(state, server_now))
+            } else {
+                let pos = starsync_core::state_diff::server_position_at(state, server_now);
+                if duration > 0.0 {
+                    format!(
+                        "{} / {}",
+                        fmt_time(pos.clamp(0.0, duration)),
+                        fmt_time(duration)
+                    )
+                } else {
+                    fmt_time(pos)
+                }
+            };
+            let (glyph, word) = match state.transport.as_str() {
+                "playing" => (glyphs::PLAY, "playing"),
+                "finished" => (glyphs::STOP_CIRCLE, "finished"),
+                _ => (glyphs::PAUSE, "paused"),
+            };
+            Some((glyph, word, at))
+        }
+        _ => None,
+    };
+    match media_up {
+        None => {
+            inner = inner.child(
+                text("Nothing is on right now")
+                    .key("out-nothing")
+                    .font(TextStyle::new(12.5, 400.0).lh(15.6))
+                    .color(dim),
+            );
+        }
+        Some((glyph, word, at)) => {
+            if !compact {
+                if let Some(np) = s.now_playing() {
+                    let title = [Some(np.title.as_str()), np.episode.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .filter(|p| !p.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    if !title.is_empty() {
+                        inner = inner.child(
+                            text(format!("The others are watching {title}"))
+                                .key("out-title-line")
+                                .w_full()
+                                .wrap()
+                                .max_lines(2)
+                                .font(TextStyle::new(12.5, 400.0).lh(15.6))
+                                .color(Color::WHITE.alpha(0.7)),
+                        );
+                    }
+                }
+            }
+            inner = inner.child(
+                row().gap(4.0).items_center()
+                    .child(icon_text(glyph, 16.0, Color::WHITE.alpha(0.7)))
+                    .child(
+                        text(format!("{at} · {word}"))
+                            .key("out-where")
+                            .font(TextStyle::new(12.5, 400.0).lh(15.6))
+                            .color(dim),
+                    ),
+            );
+        }
+    }
+    inner = inner.child(el().h(if compact { 4.0 } else { 6.0 }));
+    inner = inner.child(row().child(
+        el().key("out-join")
+            .role("button")
+            .label("Join".to_owned())
+            .focusable(true)
+            .px(if compact { 12.0 } else { 16.0 })
+            .py(if compact { 5.0 } else { 9.0 })
+            .pr(if compact { 8.0 } else { 10.0 })
+            .radius(999.0)
+            .fill(prim)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut State| s.join_self())
+            .child(
+                row().gap(10.0).items_center()
+                    .child(text("Join").font(type_::LABEL).color(Color::WHITE))
+                    .child(
+                        el().key("out-join-keycap")
+                            .px(6.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .border(1.0, Color::WHITE.alpha(0.65))
+                            .child(text("Space").font(TextStyle::new(11.0, 600.0)).color(Color::WHITE)),
+                    ),
+            ),
+    ));
+    let mut card = el().key("out-card")
+        .w_full()
+        .max_w(if compact { 260.0 } else { 360.0 })
+        .radius(if compact { 10.0 } else { 14.0 })
+        .backdrop_blur(rune::BackdropBlur::new(16.0))
+        .fill(menu_glass())
+        .border(0.5, border_color());
+    card = if compact {
+        card.pl(14.0).pr(14.0).pt(10.0).pb(12.0)
+    } else {
+        card.pl(20.0).pr(20.0).pt(16.0).pb(18.0)
+    };
+    Some(card.child(inner))
+}
+
 fn status_pill(s: &State) -> Option<El> {
     let (line, detail) = s.status_text_detail()?;
     // Main text, then the muted detail under it when there is one
@@ -3055,9 +3187,31 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         );
     }
 
+    // Out: the dim scrim over the picture + the centred out card
+    // (Dart `OutScrim`/`OutCard`); the scrim takes no clicks, the
+    // controls stay usable over it.
+    if s.self_is_out() {
+        stack = stack.child(
+            el().key("out-scrim")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(crate::view::argb(0x99000000))
+                .a11y_hidden(),
+        );
+        if let Some(card) = out_card(s, dark, false) {
+            stack = stack.child(
+                row().w_full().h_full().justify_center().items_center().padding(16.0)
+                    .absolute(0.0, 0.0)
+                    .child(card),
+            );
+        }
+    }
+
     // Status pill (centre above the bottom cluster) and the action
     // pills/card at the right (end card wins over the skip pill).
-    if visible {
+    // Out suppresses the pill: the card says it (player_status).
+    if visible && !s.self_is_out() {
         if let Some(pill) = status_pill(s) {
             stack = stack.child(
                 row().w_full().justify_center()

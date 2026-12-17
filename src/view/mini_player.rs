@@ -81,7 +81,7 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
     );
     let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
 
-    let is_out = s.sync.as_ref().is_some_and(|side| side.coord.own_presence().is_out());
+    let is_out = s.self_is_out();
     let mut overlay = col().w_full().h_full().px(12.0).pt(6.0).pb(2.0);
     overlay = overlay.child(
         row().items_start().gap(4.0)
@@ -103,34 +103,11 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
     );
     overlay = overlay.child(el().grow(1.0).a11y_hidden());
     if is_out {
-        overlay = overlay.child(
-            row().justify_center().pb(2.0).child(
-                el().key("mini-out-pill")
-                    .px(10.0)
-                    .py(4.0)
-                    .radius(999.0)
-                    .fill(argb(0xCC000000))
-                    .child(
-                        row().items_center().gap(8.0)
-                            .child(text("You're out".to_owned()).font(TextStyle::new(12.0, 400.0)).color(Color::WHITE))
-                            .child(
-                                el().key("mini-join")
-                                    .role("button")
-                                    .label("Join".to_owned())
-                                    .focusable(true)
-                                    .px(8.0)
-                                    .py(2.0)
-                                    .radius(999.0)
-                                    .fill(primary(dark))
-                                    .cursor(rune::Cursor::Pointer)
-                                    .on_press(|s: &mut State, _tx: &mut Tx| {
-                                        s.person_back_self();
-                                    })
-                                    .child(text("Join".to_owned()).font(TextStyle::new(12.0, 600.0)).color(Color::WHITE)),
-                            ),
-                    ),
-            ),
-        );
+        // Dart mini shows the compact OutCard centred over the
+        // picture (its hover bar keeps the title).
+        if let Some(card) = crate::view::session::out_card(s, dark, true) {
+            overlay = overlay.child(row().w_full().justify_center().pb(2.0).child(card));
+        }
     }
     overlay = overlay.child(
         row().items_center().gap(8.0)
