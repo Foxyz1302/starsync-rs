@@ -1,7 +1,10 @@
 //! The Flutter publisher's detached signature format (signing.dart).
 //! This client requires a different product and raw executable assets.
 //! A valid Flutter archive must never replace a Rune executable.
-use super::Result;
+use super::{
+    Result,
+    remote::{self, RemoteConfig, RemoteConfigSource},
+};
 use crate::state::settings::{base64_decode, base64_encode};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use semver::Version;
@@ -60,7 +63,7 @@ pub fn agent(seconds: u64) -> ureq::Agent {
         .new_agent()
 }
 
-fn fetch(address: &str, limit: usize) -> Result<Vec<u8>> {
+pub(super) fn fetch(address: &str, limit: usize) -> Result<Vec<u8>> {
     let mut res = agent(12).get(address).call().map_err(|_| MISSING)?;
     if res.status().as_u16() != 200 {
         return Err(MISSING);
@@ -82,14 +85,33 @@ fn decode(text: &str, len: usize) -> Option<Vec<u8>> {
     (data.len() == len && base64_encode(&data) == text.trim()).then_some(data)
 }
 
-fn signed(key: &str, data: &[u8], sig: &[u8]) -> Result<Value> {
-    let key = UnparsedPublicKey::new(&ED25519, decode(key, 32).ok_or(REFUSED)?);
-    let verified = std::str::from_utf8(sig)
-        .map_err(|_| REFUSED)?
-        .lines()
+pub(super) fn decode_public_key(key: &str) -> Option<Vec<u8>> {
+    decode(key, 32)
+}
+
+/// Index of the key (oldest first) that made a signature in `sig` (one
+/// base64 signature per line, signing.dart `verifyDetached`); the last
+/// matching key wins so a handover retires the keys before it.
+pub(super) fn verify_detached(data: &[u8], sig: &[u8], keys: &[String]) -> Option<usize> {
+    let sigs: Vec<Vec<u8>> = String::from_utf8_lossy(sig)
+        .split(['\n', '\r'])
         .filter_map(|line| decode(line, 64))
-        .any(|signature| key.verify(data, &signature).is_ok());
-    if !verified {
+        .collect();
+    for (index, key) in keys.iter().enumerate().rev() {
+        let Some(key) = decode(key, 32) else { continue };
+        let key = UnparsedPublicKey::new(&ED25519, key);
+        if sigs
+            .iter()
+            .any(|signature| key.verify(data, signature).is_ok())
+        {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn signed_with(keys: &[String], data: &[u8], sig: &[u8]) -> Result<Value> {
+    if verify_detached(data, sig, keys).is_none() {
         return Err(REFUSED);
     }
     let value: Value = serde_json::from_slice(data).map_err(|_| INVALID)?;
@@ -99,13 +121,21 @@ fn signed(key: &str, data: &[u8], sig: &[u8]) -> Result<Value> {
     Ok(value)
 }
 
-fn document(get: &impl Fn(&str, usize) -> Result<Vec<u8>>, key: &str, url: &str) -> Result<Value> {
+fn signed(key: &str, data: &[u8], sig: &[u8]) -> Result<Value> {
+    signed_with(&[key.to_owned()], data, sig)
+}
+
+fn document(
+    get: &impl Fn(&str, usize) -> Result<Vec<u8>>,
+    keys: &[String],
+    url: &str,
+) -> Result<Value> {
     if !https(url) {
         return Err("Use an HTTPS update address without credentials, query or fragment.");
     }
     let body = get(url, 256 * 1024)?;
     let signature = get(&format!("{url}.sig"), 4096).map_err(|_| REFUSED)?;
-    signed(key, &body, &signature)
+    signed_with(keys, &body, &signature)
 }
 
 fn release(value: &Value, channel: &str, platform: &str) -> Result<Release> {
@@ -145,13 +175,19 @@ fn release(value: &Value, channel: &str, platform: &str) -> Result<Release> {
 }
 
 pub fn check(dev: bool, mirror: &str) -> Result<Option<Release>> {
-    check_with(
-        fetch,
-        PUBLIC_KEY,
+    let mut source = RemoteConfigSource::with_defaults(
+        Some(crate::platform::paths::data_dir_current()),
+        Some(mirror.to_owned()),
+    );
+    let config = source.refresh();
+    let keys = source.keys().to_vec();
+    check_resolved(
+        &fetch,
+        &keys,
         platform()?,
         crate::sync::APP_VERSION,
         dev,
-        mirror,
+        &config,
     )
 }
 
@@ -163,16 +199,27 @@ fn check_with(
     dev: bool,
     mirror: &str,
 ) -> Result<Option<Release>> {
+    let mut source = RemoteConfigSource::new(
+        None,
+        Some(mirror.to_owned()),
+        vec![key.to_owned()],
+        vec![remote::CONFIG_URL.to_owned()],
+        RemoteConfig::built_in(),
+    );
+    let config = source.refresh_with(&get);
+    let keys = source.keys().to_vec();
+    check_resolved(&get, &keys, platform, current, dev, &config)
+}
+
+fn check_resolved(
+    get: &impl Fn(&str, usize) -> Result<Vec<u8>>,
+    keys: &[String],
+    platform: &str,
+    current: &str,
+    dev: bool,
+    config: &RemoteConfig,
+) -> Result<Option<Release>> {
     let current = Version::parse(current).map_err(|_| "Cannot compare this build's version.")?;
-    let config = if mirror.is_empty() {
-        None
-    } else {
-        let config = document(&get, key, mirror)?;
-        if !config["updates"].is_object() {
-            return Err(INVALID);
-        }
-        Some(config)
-    };
     let mut best: Option<Release> = None;
     let mut found = false;
     let mut unavailable = MISSING;
@@ -181,25 +228,22 @@ fn check_with(
     } else {
         &["stable"][..]
     } {
-        let mut urls = Vec::new();
-        if let Some(config) = &config {
-            for item in config["updates"][channel]
-                .as_array()
-                .ok_or(INVALID)?
-                .iter()
-                .take(3)
-            {
-                urls.push(item.as_str().ok_or(INVALID)?.to_owned());
-            }
-        }
-        let name = if *channel == "stable" {
-            "manifest.json"
+        let configured = if *channel == "stable" {
+            &config.stable
         } else {
-            "manifest-dev.json"
+            &config.dev
         };
-        urls.push(format!("{ROOT}/{name}"));
+        let mut urls: Vec<String> = configured.iter().take(3).cloned().collect();
+        let fallback = if *channel == "stable" {
+            format!("{ROOT}/manifest.json")
+        } else {
+            format!("{ROOT}/manifest-dev.json")
+        };
+        if !urls.iter().any(|url| url == &fallback) {
+            urls.push(fallback);
+        }
         for url in urls {
-            let doc = match document(&get, key, &url) {
+            let doc = match document(get, keys, &url) {
                 Err(MISSING) => continue,
                 result => result?,
             };
