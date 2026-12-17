@@ -2275,12 +2275,6 @@ mod tests {
             {
                 let relay = room.media.as_ref().unwrap().relay.as_ref().unwrap();
                 assert_eq!(&relay.queue_id, id);
-                if link == "/details" {
-                    let other = g.sync.as_ref().unwrap().coord.last_state().unwrap();
-                    let playing = other.media.as_ref().unwrap();
-                    assert_eq!(playing.name,"The Pilot");
-                    assert_eq!(playing.ref_.as_ref().unwrap()["ep"],3);
-                }
                 assert!(room.queue.is_empty() && relay.live);
                 assert!(!h.guest_incomplete);
                 let active = g.session.as_ref().unwrap();
@@ -2293,6 +2287,12 @@ mod tests {
                         .iter()
                         .any(|t| t.ty == mpv_session::TrackKind::Audio)
                 );
+                if link == "/details" {
+                    let other = g.sync.as_ref().unwrap().coord.last_state().unwrap();
+                    let playing = other.media.as_ref().unwrap();
+                    assert_eq!(playing.name,"The Pilot");
+                    assert_eq!(playing.ref_.as_ref().unwrap()["ep"],3);
+                }
                 assert!(h.warm_guest.is_none());
                 break;
             }

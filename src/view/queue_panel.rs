@@ -9,8 +9,10 @@
 //! rows was judged costly here; moves go through the same
 //! `queue move` intent); play/remove are always visible instead
 //! of hover-only; further-episodes rows under the continuation
-//! need a seasons/episodes fetch the adjacent job does not do yet.
-//! Queue thumbnails load by hash from the room picture cache.
+//! need a seasons/episodes fetch the adjacent job doesn't do yet;
+//! paste/drop adding is not wired (the field + Open-file flows
+//! are); item thumbnails from `/i/` are placeholders until that
+//! fetch lands (locally added files still send their thumb).
 
 use rune::tok::type_;
 use rune::{Color, El, TextStyle, Tx, col, el, row, text};
