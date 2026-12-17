@@ -81,6 +81,11 @@ being re-told.
    after packaging merges.
 10. **Windows:** mpv-session shared-texture export backend, Windows
     paths/packaging (libmpv bundled). After Linux MVP parity.
+    Done 2026-12-17 (`feat/windows-support`, notes
+    `2026-12-17-windows-support.md`): paths resolver, push_shared
+    export backend, loopback-TCP single-instance IPC, reg.exe
+    scheme registration, package script. Compile-verified for
+    windows-gnu; runtime is an owner gate (first real .exe).
 11. **Android:** only after 1:1 desktop parity, and only once the
     upstream blank-render blocker (#8604) is resolved or pin falls
     back per AGENTS.md.

@@ -129,6 +129,13 @@ replaced by the library-shell and Minimal-player slices.
   repeated infra failure, or queue exhaustion. Commit early/often
   (OOM safety); agents commit on their slice branch, never push.
 - Run (desktop): `cargo run`
+- Windows type-check (Linux host): `scripts/cargo.sh check --target
+  x86_64-pc-windows-gnu -p starsync -p mpv-session -p starsync-core`
+  — needs mingw-w64 binutils on PATH for full builds (`dlltool`),
+  and `aws-lc-sys` (ureq→rustls) needs a mingw gcc even to check.
+  Package: `scripts/package-windows.sh` (MSVC default on Windows
+  hosts per pin README; `--stage-only` assembles from a prebuilt
+  exe + LGPL `libmpv-2.dll` via `MPV_DLL_PATH`).
 - Test: `cargo test` (headless `Runtime` tests — no window needed)
 - Headless proof (debug build): `cargo run -- --snap <png> --tree <json> --realtime`
 - Upstream checkout for reference/examples: `~/sources/rune`
@@ -194,6 +201,12 @@ around workarounds.
   `--scene` seeds apply at init; `setup()` then reloads persisted
   settings/accounts over them (library fake fields survive,
   settings/recents do not).
+- Windows export handles: mpv-engine owns the pool buffers' shared
+  NT handles and Rune closes what it owns — never hand Rune the
+  borrowed handle (double-close). Duplicate once per pool buffer
+  (`BorrowedHandle::try_clone_to_owned`), cache a prototype
+  `SharedTexture`, clone + `on_release(frame.presented())` per
+  frame into `push_shared`. See `export_windows.rs`.
 - Live stream time (mpv 0.42, verified on a local HLS stream
   2026-12-17): positions are stream time = `time-pos +
   demuxer-start-time`; the report `edge` is `duration +
