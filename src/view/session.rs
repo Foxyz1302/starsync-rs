@@ -2804,6 +2804,9 @@ fn more_menu(s: &State) -> Option<El> {
 
 fn room_translation_row(s: &State, key: &'static str) -> Option<El> {
     let label = s.room_captions.label(s.page_request.bili.as_deref())?;
+    if !s.room_captions.enabled() {
+        return Some(menu_row(key, label.to_owned(), None, false, false, false, noop_press));
+    }
     Some(menu_row(key, label.to_owned(), None, false, true, false,
         |s: &mut State, tx: &mut Tx| {
             if s.room_captions.offered() {
