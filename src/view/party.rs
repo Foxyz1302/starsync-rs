@@ -335,12 +335,12 @@ fn strip_tab(s: &State, t: &tok::Theme, dark: bool, tab: ShellTab, compact: bool
 /// The strip Invite button (Dart `_InviteButton`, party_strip.dart:323-347):
 /// own server only; disabled while the server is not up or an invite is
 /// under way. Pressing it shares the server and copies the invite link.
-fn invite_button(t: &tok::Theme, dark: bool, compact: bool, enabled: bool) -> El {
+fn invite_button(t: &tok::Theme, dark: bool, compact: bool, enabled: bool, dimmed: bool) -> El {
     // Dart `_InviteButton`: compact is text-only; otherwise a
     // FilledButton.icon (group_add_outlined 18 + "Invite") — Lucide
     // user-plus is the subset's closest.
-    let fg = if enabled { Color::WHITE } else { Color::WHITE.alpha(0.38) };
-    let fill = if enabled { primary(dark) } else { t.control_track };
+    let fg = if dimmed { Color::WHITE.alpha(0.38) } else { Color::WHITE };
+    let fill = if dimmed { t.control_track } else { primary(dark) };
     let label = if compact {
         text("Invite".to_owned()).font(type_::LABEL).color(fg)
     } else {
@@ -452,6 +452,7 @@ pub(crate) fn party_strip(
         .is_none_or(|side| side.coord.is_alone());
     let social = friend || (online && !alone);
     let can_invite = s.your_server.port.is_some() && !s.your_server.busy;
+    let invite_dimmed = !can_invite && s.your_server.enabled;
     let members: Vec<Member> = s
         .sync
         .as_ref()
@@ -705,7 +706,7 @@ pub(crate) fn party_strip(
                     .child(text("Leave".to_owned()).font(type_::LABEL).color(t.text)),
             );
         } else {
-            strip = strip.child(invite_button(t, dark, compact, can_invite));
+            strip = strip.child(invite_button(t, dark, compact, can_invite, invite_dimmed));
         }
     } else {
         // Dart (party_strip.dart:198-213): sharing chip (alone at home
@@ -744,7 +745,7 @@ pub(crate) fn party_strip(
         strip = strip
             .child(join)
             .child(el().w(8.0).h_full().a11y_hidden())
-            .child(invite_button(t, dark, compact, can_invite));
+            .child(invite_button(t, dark, compact, can_invite, invite_dimmed));
     }
     if trailing > 0.0 {
         strip = strip.child(el().w(trailing).h_full().a11y_hidden());
