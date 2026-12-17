@@ -717,26 +717,43 @@ pub(crate) fn image_width_step(physical_width: f32) -> i64 {
 /// our old code sent 90 — images.dart:46).
 pub(crate) const IMAGE_QUALITY: i64 = 85;
 
-/// Longest-side factor for Rune's square `ImageCache::load_scaled`
-/// (`rune-image/src/decode.rs` `EncodedScaled` caps the *longest*
-/// side, not the width like Flutter's `cacheWidth: step`). A 2:3
-/// poster is 1.5× as tall as it is wide; capping the longest side at
-/// 1.5× the URL width step decodes the fetched poster at its full
-/// step width (Flutter's `cacheWidth: step`) and leaves landscape
-/// art at its fetched step width, never upscaled.
-pub(crate) const IMAGE_DECODE_LONG_SIDE_FACTOR: f32 = 1.5;
+/// Display box (logical points) an image is drawn into with
+/// `SurfaceFit::Fill`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ImageBox {
+    pub width: f32,
+    pub height: f32,
+}
 
-/// Decode fetched image [bytes] for a box [width_pt] wide at device
-/// [scale], capped at the same width step the URL requested
-/// (Flutter `cacheWidth: step`, images.dart:54).
+impl ImageBox {
+    pub(crate) const fn new(width: f32, height: f32) -> Self {
+        Self { width, height }
+    }
+}
+
+/// Library card picture boxes (`cards.dart`: 2:3 poster, 16:9 thumb).
+pub(crate) const POSTER_CARD_BOX: ImageBox = ImageBox::new(150.0, 225.0);
+pub(crate) const THUMB_CARD_BOX: ImageBox = ImageBox::new(260.0, 146.0);
+
+/// Decode fetched image [bytes] for its display [box_] at device
+/// [scale] using `ImageCache::load_resized` (`SurfaceFit::Fill`):
+/// Rune's linear-light area resampler picks exact physical-box
+/// dimensions (bounded by the source, never upscaled) and the
+/// `pixels_fit(Fill)` draw maps texels 1:1 instead of bilinearly
+/// minifying a square step decode. The fetched source stays at the
+/// Flutter-parity URL width step (`images.dart` `cacheWidth: step`).
 pub(crate) fn load_image_scaled(
     cache: &rune::ImageCache,
     bytes: impl Into<Arc<[u8]>>,
-    width_pt: f32,
+    box_: ImageBox,
     scale: f32,
 ) -> Image {
-    let step = image_width_step(width_pt * scale.max(0.01)) as f32;
-    cache.load_scaled(bytes, step * IMAGE_DECODE_LONG_SIDE_FACTOR, 1.0)
+    cache.load_resized(
+        bytes,
+        [box_.width.max(1.0), box_.height.max(1.0)],
+        scale.max(0.01),
+        rune::SurfaceFit::Fill,
+    )
 }
 
 /// First failure retry delay; subsequent retries back off
@@ -845,23 +862,23 @@ pub(crate) fn details_banner_ref(shown: &JellyfinItem, opened: &JellyfinItem) ->
         .or_else(|| shown.image(ImageType::Primary))
 }
 
-/// Queue one image ref at a render box width (points) if unseen,
+/// Queue one image ref at a render [box_] (points) if unseen,
 /// uncached, not in flight and not in failure backoff.
 #[allow(clippy::too_many_arguments)]
 fn consider_ref(
     base_url: &str,
     ref_: Option<ImageRef>,
-    width_pt: f32,
+    box_: ImageBox,
     scale: f32,
     seen: &mut HashSet<String>,
     images: &HashMap<String, Image>,
-    inflight: &HashMap<u64, (String, f32)>,
+    inflight: &HashMap<u64, (String, ImageBox)>,
     failed: &HashMap<String, ImageFailure>,
     now_ms: i64,
-    wanted: &mut Vec<(String, f32)>,
+    wanted: &mut Vec<(String, ImageBox)>,
 ) {
     let Some(ref_) = ref_ else { return };
-    let step = image_width_step(width_pt * scale);
+    let step = image_width_step(box_.width * scale);
     let url = JellyfinClient::image_url_for(base_url, &ref_, Some(step), None, IMAGE_QUALITY);
     if !seen.insert(url.clone()) {
         return;
@@ -872,7 +889,13 @@ fn consider_ref(
     if image_backoff_active(failed, &url, now_ms) {
         return;
     }
-    wanted.push((url, width_pt));
+    wanted.push((url, box_));
+}
+
+/// Series-page header backdrop box height at content width [content_w]
+/// (`view/library.rs` header geometry).
+pub(crate) fn series_backdrop_height(content_w: f32) -> f32 {
+    (content_w * 0.28).clamp(220.0, 380.0)
 }
 
 /// Whether a failed image URL is still out of the queue (bounded
@@ -3100,16 +3123,16 @@ impl State {
         let Some(service) = self.jellyfin_service.clone() else { return false };
         let scale = self.render_scale.max(0.01);
         let now_ms = crate::sync::now_ms();
-        let mut wanted: Vec<(String, f32)> = Vec::new();
+        let mut wanted: Vec<(String, ImageBox)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let consider_url = |url: &str,
-                            width_pt: f32,
+                            box_: ImageBox,
                             seen: &mut HashSet<String>,
                             images: &HashMap<String, Image>,
-                            inflight: &HashMap<u64, (String, f32)>,
+                            inflight: &HashMap<u64, (String, ImageBox)>,
                             failed: &HashMap<String, ImageFailure>,
                             now_ms: i64,
-                            wanted: &mut Vec<(String, f32)>| {
+                            wanted: &mut Vec<(String, ImageBox)>| {
             if !(url.starts_with("http://") || url.starts_with("https://")) {
                 return;
             }
@@ -3122,13 +3145,13 @@ impl State {
             if image_backoff_active(failed, url, now_ms) {
                 return;
             }
-            wanted.push((url.to_owned(), width_pt));
+            wanted.push((url.to_owned(), box_));
         };
         let current = self.link_text.text.trim();
         if !current.is_empty() && current == self.link_preview_url {
             if let Some(thumb) = self.link_preview.as_ref().and_then(|p| p.thumb.as_deref()) {
                 consider_url(
-                    thumb, 160.0, &mut seen, &self.images, &self.image_inflight,
+                    thumb, ImageBox::new(160.0, 90.0), &mut seen, &self.images, &self.image_inflight,
                     &self.image_failed_at, now_ms, &mut wanted,
                 );
             }
@@ -3136,16 +3159,16 @@ impl State {
         for link in &self.settings.recent_links {
             if let Some(thumb) = link.thumb.as_deref() {
                 consider_url(
-                    thumb, 240.0, &mut seen, &self.images, &self.image_inflight,
+                    thumb, ImageBox::new(240.0, 135.0), &mut seen, &self.images, &self.image_inflight,
                     &self.image_failed_at, now_ms, &mut wanted,
                 );
             }
         }
         let mut changed = false;
-        for (url, width_pt) in wanted {
+        for (url, box_) in wanted {
             if let Some(bytes) = self.image_bytes.get(&url).cloned() {
                 if let Some(cache) = &self.image_cache {
-                    let image = load_image_scaled(cache, bytes, width_pt, scale);
+                    let image = load_image_scaled(cache, bytes, box_, scale);
                     self.insert_image(url, image);
                     changed = true;
                 }
@@ -3156,7 +3179,7 @@ impl State {
             }
             self.jf_image_gen += 1;
             let generation = self.jf_image_gen;
-            self.image_inflight.insert(generation, (url.clone(), width_pt));
+            self.image_inflight.insert(generation, (url.clone(), box_));
             service.start_image(generation, &url);
             changed = true;
         }
@@ -3575,7 +3598,7 @@ impl State {
         result: Result<Vec<u8>, crate::jellyfin::client::JellyfinError>,
         scale: f32,
     ) -> bool {
-        let Some((url, width_pt)) = self.image_inflight.remove(&generation) else {
+        let Some((url, box_)) = self.image_inflight.remove(&generation) else {
             return false;
         };
         match result {
@@ -3583,7 +3606,7 @@ impl State {
                 self.clear_image_failure(&url);
                 self.remember_image_bytes(url.clone(), bytes.clone());
                 if let Some(cache) = &self.image_cache {
-                    let image = load_image_scaled(cache, bytes, width_pt, scale);
+                    let image = load_image_scaled(cache, bytes, box_, scale);
                     self.insert_image(url, image);
                     true
                 } else {
@@ -3650,7 +3673,7 @@ impl State {
         let Some(snap) = self.account_snap(&server_id) else { return false };
         let scale = self.render_scale.max(0.01);
         let now_ms = crate::sync::now_ms();
-        let mut wanted: Vec<(String, f32)> = Vec::new();
+        let mut wanted: Vec<(String, ImageBox)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         if let Some(home) = &self.home {
             // Visible-range fetching: only row blocks intersecting the
@@ -3672,7 +3695,7 @@ impl State {
                     let (s, e) = visible_card_range(cont.len(), 260.0, self.scroll_values("row-continue-cards"));
                     for item in cont[s..e].iter() {
                         consider_ref(
-                            &snap.base_url, card_image_ref(item, true), 260.0, scale,
+                            &snap.base_url, card_image_ref(item, true), THUMB_CARD_BOX, scale,
                             &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
                         );
                     }
@@ -3687,12 +3710,12 @@ impl State {
                 let thumb = home.views.iter().find(|v| &v.id == view_id).is_some_and(|v| v.collection_type.as_deref() == Some("homevideos"));
                 let total = row_block_total_h(thumb);
                 if block_intersects(y, total, view_y, view_h) {
-                    let w = if thumb { 260.0 } else { 150.0 };
+                    let card_box = if thumb { THUMB_CARD_BOX } else { POSTER_CARD_BOX };
                     let key = format!("row-latest-{view_id}-cards");
-                    let (s, e) = visible_card_range(cards_list.len(), w, self.scroll_values(&key));
+                    let (s, e) = visible_card_range(cards_list.len(), card_box.width, self.scroll_values(&key));
                     for card in &cards_list[s..e] {
                         consider_ref(
-                            &snap.base_url, card_image_ref(&card.display, thumb), w, scale,
+                            &snap.base_url, card_image_ref(&card.display, thumb), card_box, scale,
                             &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
                         );
                     }
@@ -3701,15 +3724,15 @@ impl State {
             }
         }
         if let Some(d) = &self.details {
-            // Details banner (shown = series ?? item, 400 pt box).
+            // Details banner (shown = series ?? item, 400×180 box).
             let shown = d.series.as_ref().unwrap_or(&d.item);
             consider_ref(
-                &snap.base_url, details_banner_ref(shown, &d.item), 400.0, scale,
+                &snap.base_url, details_banner_ref(shown, &d.item), ImageBox::new(400.0, 180.0), scale,
                 &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
             );
             for e in d.episodes.iter() {
                 consider_ref(
-                    &snap.base_url, details_episode_image_ref(e), 64.0, scale,
+                    &snap.base_url, details_episode_image_ref(e), ImageBox::new(64.0, 36.0), scale,
                     &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
                 );
             }
@@ -3719,7 +3742,8 @@ impl State {
         if let Some(page) = self.browse_page() {
             let thumb = page.folder.collection_type.as_deref() == Some("homevideos");
             let cell = self.scroll_values(&format!("browse:{}", page.folder.id));
-            let min_w = if thumb { 260.0 } else { 150.0 };
+            let card_box = if thumb { THUMB_CARD_BOX } else { POSTER_CARD_BOX };
+            let min_w = card_box.width;
             let cols = if cell[2] > 0.0 {
                 (((cell[2] + CARD_GAP) / (min_w + CARD_GAP)).floor() as i64).max(1) as usize
             } else {
@@ -3730,13 +3754,13 @@ impl State {
             let end = (rows.end * cols).min(page.items.len());
             for item in &page.items[(rows.start * cols).min(end)..end] {
                 consider_ref(
-                    &snap.base_url, card_image_ref(item, thumb), min_w, scale,
+                    &snap.base_url, card_image_ref(item, thumb), card_box, scale,
                     &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
                 );
             }
         }
         // Series page: header backdrop (full page width), logo
-        // 320x72, and the season's episode tiles (176 pt).
+        // 320x72, and the season's episode tiles (176×99).
         if let Some(page) = self.series_page() {
             let width = series_content_width(self, &page.series.id);
             let shown = &page.series;
@@ -3746,7 +3770,7 @@ impl State {
                     .image(ImageType::Backdrop)
                     .or_else(|| shown.image(ImageType::Thumb))
                     .or_else(|| shown.image(ImageType::Primary)),
-                width,
+                ImageBox::new(width, series_backdrop_height(width)),
                 scale,
                 &mut seen,
                 &self.images,
@@ -3758,7 +3782,7 @@ impl State {
             consider_ref(
                 &snap.base_url,
                 shown.image(ImageType::Logo),
-                320.0,
+                ImageBox::new(320.0, 72.0),
                 scale,
                 &mut seen,
                 &self.images,
@@ -3771,7 +3795,7 @@ impl State {
                 consider_ref(
                     &snap.base_url,
                     episode_tile_image_ref(ep),
-                    176.0,
+                    ImageBox::new(176.0, 99.0),
                     scale,
                     &mut seen,
                     &self.images,
@@ -3783,13 +3807,13 @@ impl State {
             }
         }
         // Search results (grouped sections: shows/movies/other are
-        // 150 pt poster cards, episodes 260 pt thumb cards).
+        // 150×225 poster cards, episodes 260×146 thumb cards).
         for item in &self.search_results {
             let thumb = item.kind() == ItemKind::Episode;
             consider_ref(
                 &snap.base_url,
                 card_image_ref(item, thumb),
-                if thumb { 260.0 } else { 150.0 },
+                if thumb { THUMB_CARD_BOX } else { POSTER_CARD_BOX },
                 scale,
                 &mut seen,
                 &self.images,
@@ -3800,9 +3824,9 @@ impl State {
             );
         }
         let mut changed = false;
-        for (url, width_pt) in wanted {
+        for (url, box_) in wanted {
             if let Some(bytes) = self.image_bytes.get(&url).cloned() {
-                let decoded = self.image_cache.as_ref().map(|cache| load_image_scaled(cache, bytes, width_pt, scale));
+                let decoded = self.image_cache.as_ref().map(|cache| load_image_scaled(cache, bytes, box_, scale));
                 if let Some(image) = decoded {
                     self.insert_image(url, image);
                     changed = true;
@@ -3814,7 +3838,7 @@ impl State {
             }
             self.jf_image_gen += 1;
             let generation = self.jf_image_gen;
-            self.image_inflight.insert(generation, (url.clone(), width_pt));
+            self.image_inflight.insert(generation, (url.clone(), box_));
             service.start_image(generation, &url);
             changed = true;
         }
@@ -4803,27 +4827,27 @@ mod image_pipeline_tests {
                 *cell.lock().unwrap() = [0.0, 0.0, 1240.0, 0.0];
             }
             let backdrop_w = series_content_width(&s, "series1");
-            let cases: Vec<(&str, f32, ImageRef, String)> = vec![
-                ("poster card", 150.0, card_image_ref(&series, false).unwrap(), s.card_image_url("srv1", &series, false).unwrap()),
-                ("thumb card", 260.0, card_image_ref(&series, true).unwrap(), s.card_image_url("srv1", &series, true).unwrap()),
-                ("episode tile", 176.0, episode_tile_image_ref(&ep).unwrap(), s.episode_tile_url("srv1", &ep).unwrap()),
-                ("details episode", 64.0, details_episode_image_ref(&ep).unwrap(), s.details_episode_image_url("srv1", &ep).unwrap()),
-                ("series logo", 320.0, series.image(ImageType::Logo).unwrap(), s.series_logo_url("srv1", &series).unwrap()),
-                ("series backdrop", backdrop_w, series.image(ImageType::Backdrop).unwrap(), s.series_backdrop_url("srv1", &series).unwrap()),
+            let cases: Vec<(&str, ImageBox, ImageRef, String)> = vec![
+                ("poster card", POSTER_CARD_BOX, card_image_ref(&series, false).unwrap(), s.card_image_url("srv1", &series, false).unwrap()),
+                ("thumb card", THUMB_CARD_BOX, card_image_ref(&series, true).unwrap(), s.card_image_url("srv1", &series, true).unwrap()),
+                ("episode tile", ImageBox::new(176.0, 99.0), episode_tile_image_ref(&ep).unwrap(), s.episode_tile_url("srv1", &ep).unwrap()),
+                ("details episode", ImageBox::new(64.0, 36.0), details_episode_image_ref(&ep).unwrap(), s.details_episode_image_url("srv1", &ep).unwrap()),
+                ("series logo", ImageBox::new(320.0, 72.0), series.image(ImageType::Logo).unwrap(), s.series_logo_url("srv1", &series).unwrap()),
+                ("series backdrop", ImageBox::new(backdrop_w, series_backdrop_height(backdrop_w)), series.image(ImageType::Backdrop).unwrap(), s.series_backdrop_url("srv1", &series).unwrap()),
             ];
-            for (what, width_pt, ref_, view_url) in cases {
+            for (what, box_, ref_, view_url) in cases {
                 let mut seen = HashSet::new();
                 let mut wanted = Vec::new();
                 consider_ref(
-                    "http://jf.example:8096", Some(ref_), width_pt, scale,
+                    "http://jf.example:8096", Some(ref_), box_, scale,
                     &mut seen, &s.images, &s.image_inflight, &s.image_failed_at, 0, &mut wanted,
                 );
                 assert_eq!(wanted.len(), 1, "{what}@{scale}: queued once");
-                let (url, decode_w) = &wanted[0];
+                let (url, decode_box) = &wanted[0];
                 assert_eq!(url, &view_url, "{what}@{scale}: request URL matches view lookup");
-                assert_eq!(*decode_w, width_pt);
+                assert_eq!(*decode_box, box_, "{what}@{scale}: decode box preserved");
                 assert!(url.contains("quality=85"), "{what}@{scale}: quality 85: {url}");
-                let physical = (width_pt * scale).ceil() as i64;
+                let physical = (box_.width * scale).ceil() as i64;
                 let want = physical.min(*IMAGE_WIDTH_STEPS.last().unwrap());
                 assert!(max_width_of(url) >= want, "{what}@{scale}: maxWidth below physical box");
             }
@@ -4845,11 +4869,12 @@ mod image_pipeline_tests {
             let mut seen = HashSet::new();
             let mut wanted = Vec::new();
             consider_ref(
-                "http://jf.example:8096", Some(banner_ref), 400.0, scale,
+                "http://jf.example:8096", Some(banner_ref), ImageBox::new(400.0, 180.0), scale,
                 &mut seen, &s.images, &s.image_inflight, &s.image_failed_at, 0, &mut wanted,
             );
             assert_eq!(wanted.len(), 1);
             assert_eq!(wanted[0].0, banner_url, "details banner@{scale}: request URL matches view lookup");
+            assert_eq!(wanted[0].1, ImageBox::new(400.0, 180.0));
             let want = ((400.0 * scale).ceil() as i64).min(*IMAGE_WIDTH_STEPS.last().unwrap());
             assert!(max_width_of(&banner_url) >= want, "details banner@{scale}: maxWidth below physical box");
         }
@@ -4878,21 +4903,60 @@ mod image_pipeline_tests {
                 let mut s = State::default();
                 s.render_scale = scale;
                 s.image_cache = Some(new_image_cache());
-                s.image_inflight.insert(1, (url.clone(), box_w));
+                s.image_inflight.insert(1, (url.clone(), ImageBox::new(box_w, box_h)));
                 assert!(s.apply_image_result(1, Ok(bytes), scale), "{label}@{scale}: applied");
                 let img = s.images.get(&url).expect("decoded insert");
                 let [w, h] = img.wait().expect("image decodes");
-                let need_w = box_w * scale;
-                let need_h = box_h * scale;
+                let need_w = (box_w * scale).ceil() as u32;
+                let need_h = (box_h * scale).ceil() as u32;
                 assert!(
-                    w as f32 + 0.01 >= need_w && h as f32 + 0.01 >= need_h,
+                    w >= need_w && h >= need_h,
                     "{label}@{scale}: decoded {w}x{h} < physical box {need_w}x{need_h}"
                 );
-                let target_px = (step as f32 * IMAGE_DECODE_LONG_SIDE_FACTOR).ceil() as u32;
+                // `load_resized(Fill)` covers the physical box without
+                // upscaling, so the `pixels_fit(Fill)` draw lands at
+                // 1:1 texels-per-device-pixel (one axis at the box edge).
+                let cover = (need_w as f32 / w as f32).max(need_h as f32 / h as f32);
                 assert!(
-                    w.max(h) <= target_px.max(src_w.max(src_h)),
-                    "{label}@{scale}: decode {w}x{h} exceeds bounded max-side target {target_px}"
+                    cover <= 1.001,
+                    "{label}@{scale}: decoded {w}x{h} drawn {cover:.3}x into {need_w}x{need_h}, not 1:1"
                 );
+                // Bounded memory: never larger than the fetched source,
+                // and no square step×1.5 oversize beyond the cover box.
+                assert!(
+                    w <= src_w && h <= src_h,
+                    "{label}@{scale}: decode {w}x{h} exceeds source {src_w}x{src_h}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn card_images_decode_to_exact_physical_box_not_oversized_step_texture() {
+        // 1x: poster step 160 source 160×240 -> exact 150×225 box (not
+        // 160×240); thumb step 320 source 320×180 -> exact 260×146 box
+        // (not 320×180). 2x: 300×450 / 520×292, shrinking the decode
+        // below the old `load_scaled(step×1.5)` texture.
+        let cases: [(&str, ImageBox, f32, [u32; 2], [u32; 2]); 2] = [
+            ("poster", POSTER_CARD_BOX, 2.0 / 3.0, [150, 225], [300, 450]),
+            ("thumb", THUMB_CARD_BOX, 16.0 / 9.0, [260, 146], [520, 293]),
+        ];
+        for (label, box_, aspect, want_1x, want_2x) in cases {
+            for (scale, want) in [(1.0f32, want_1x), (2.0f32, want_2x)] {
+                let step = image_width_step(box_.width * scale);
+                let src_w = step as u32;
+                let src_h = ((step as f32 / aspect).round() as u32).max(1);
+                let bytes = solid_png(src_w, src_h);
+                let cache = new_image_cache();
+                let img = load_image_scaled(&cache, bytes, box_, scale);
+                assert_eq!(
+                    img.wait().expect("image decodes"),
+                    want,
+                    "{label}@{scale}: exact physical box decode"
+                );
+                let decoded = want[0] as usize * want[1] as usize;
+                let source = src_w as usize * src_h as usize;
+                assert!(decoded < source, "{label}@{scale}: exact box shrinks the source texture");
             }
         }
     }

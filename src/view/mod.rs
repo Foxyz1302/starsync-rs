@@ -11,6 +11,7 @@ pub(crate) mod details;
 pub(crate) use details::premiere_date as details_premiere_date;
 pub(crate) mod icons;
 pub(crate) mod identification;
+pub(crate) mod image_lab;
 pub(crate) mod interaction;
 pub(crate) mod join;
 pub(crate) mod library;
@@ -147,6 +148,12 @@ pub(crate) fn window_corners(el: El, cx: &Cx<State>) -> El {
 }
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // Debug Image Lab owns the whole window when opened with
+    // `--scene image-lab`; normal navigation never sets it.
+    if s.image_lab.is_some() {
+        let lab = image_lab::image_lab_view(s, cx);
+        return window_corners(lab, cx);
+    }
     // Flutter's InkWell/buttons show the pointing hand by default; the
     // pin's press_cursor gives every on_press element that cursor unless
     // it sets its own (disabled controls stay arrow).

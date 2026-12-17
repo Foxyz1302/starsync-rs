@@ -26,6 +26,59 @@ use crate::state::State;
 pub(crate) const ART_KEEP: usize = 8;
 /// Dart `PictureCache._retryAfter`.
 pub(crate) const ART_RETRY_MS: i64 = 10_000;
+/// Longest physical side the full-window StartCard backdrop decode
+/// may hold (matches the sender's 2560 banner ladder; bounds the
+/// ART_KEEP-entry cache).
+pub(crate) const ART_MAX_BACKDROP_SIDE: f32 = 2560.0;
+/// Largest StartCard cover box (vh*0.26 clamped to 240pt / 1.5 wide)
+/// that a poster/queue thumbnail can draw into; other art uses the
+/// small exact cover box instead of the backdrop budget.
+pub(crate) const ART_COVER_BOX: [f32; 2] = [160.0, 240.0];
+
+/// Decode a room banner bytes for the StartCard backdrop box
+/// [box_pt] at device [scale] using `load_resized(Fill)` at exact
+/// physical box dimensions, capped on scale so larger-than-2560
+/// physical windows stay bounded and never upscaled past the source.
+pub(crate) fn decode_art_backdrop(
+    cache: &rune::ImageCache,
+    bytes: impl Into<std::sync::Arc<[u8]>>,
+    box_pt: (f32, f32),
+    scale: f32,
+) -> rune::Image {
+    let scale = scale.max(1.0);
+    if box_pt.0 > 0.0 && box_pt.1 > 0.0 {
+        let physical_max = (box_pt.0 * scale).max(box_pt.1 * scale);
+        let fit_scale = if physical_max > ART_MAX_BACKDROP_SIDE {
+            scale * (ART_MAX_BACKDROP_SIDE / physical_max)
+        } else {
+            scale
+        };
+        cache.load_resized(
+            bytes,
+            [box_pt.0, box_pt.1],
+            fit_scale.max(0.01),
+            rune::SurfaceFit::Fill,
+        )
+    } else {
+        let cap = (1280.0 * scale).min(ART_MAX_BACKDROP_SIDE);
+        cache.load_scaled(bytes, cap, 1.0)
+    }
+}
+
+/// Decode poster/queue art for the small covers (`ART_COVER_BOX` at
+/// [scale]); bounded to the cover box / source without upscaling.
+pub(crate) fn decode_art_cover(
+    cache: &rune::ImageCache,
+    bytes: impl Into<std::sync::Arc<[u8]>>,
+    scale: f32,
+) -> rune::Image {
+    cache.load_resized(
+        bytes,
+        ART_COVER_BOX,
+        scale.max(1.0),
+        rune::SurfaceFit::Fill,
+    )
+}
 
 /// `/i/default/<token>/<hash>` on the dialled host (the avatar URL
 /// shape with route `i`, avatar_cache.dart:16-18,34-42).
@@ -163,10 +216,20 @@ impl State {
     /// bound oldest-first among non-live hashes.
     fn insert_art(&mut self, hash: String, bytes: Vec<u8>, scale: f32) {
         if let Some(cache) = &self.image_cache {
-            // Art feeds both the small covers and the full-window
-            // StartCard backdrop (banner cap 1280 wide); never decode
-            // it down to cover size.
-            let image = cache.load_scaled(bytes.clone(), 1280.0, scale.max(1.0));
+            // Only the live backdrop (banner, or a poster when no
+            // banner exists) decodes at the full StartCard window box;
+            // posters and queue thumbs stay on the small cover box.
+            let backdrop = self.now_playing().is_some_and(|now| {
+                (!now.banner_hash.is_empty() && now.banner_hash == hash)
+                    || (now.banner_hash.is_empty()
+                        && !now.poster_hash.is_empty()
+                        && now.poster_hash == hash)
+            });
+            let image = if backdrop {
+                decode_art_backdrop(cache, bytes.clone(), self.video_size, scale)
+            } else {
+                decode_art_cover(cache, bytes.clone(), scale)
+            };
             if !self.art_images.contains_key(&hash) {
                 self.art_order.push_back(hash.clone());
             }
@@ -559,8 +622,9 @@ impl State {
 
     /// Jellyfin art URLs for [item] on [server_id] (Dart
     /// `jellyfinArt`'s refs): series poster else item primary;
-    /// backdrop else the item's own Banner. Heights/widths are
-    /// Dart's caps (poster maxHeight 450, banner maxWidth 1280).
+    /// backdrop else the item's own Banner. Fetch caps follow the
+    /// sender ladder (poster maxHeight 960, banner maxWidth 2560;
+    /// quality 85) so `picture()` can encode up to the wire-edge caps.
     pub(crate) fn jellyfin_art_urls(
         &self,
         server_id: &str,
@@ -581,11 +645,11 @@ impl State {
             _ => None,
         };
         let poster_ref = series_poster.or_else(|| item.image(ImageType::Primary));
-        let poster = poster_ref.map(|r| client.image_url(&r, None, Some(450), 85));
+        let poster = poster_ref.map(|r| client.image_url(&r, None, Some(960), 85));
         let banner_ref = item
             .image(ImageType::Backdrop)
             .or_else(|| item.own_image(ImageType::Banner, 0));
-        let banner = banner_ref.map(|r| client.image_url(&r, Some(1280), None, 85));
+        let banner = banner_ref.map(|r| client.image_url(&r, Some(2560), None, 85));
         Some((poster, banner))
     }
 }
@@ -620,6 +684,122 @@ mod tests {
         assert_eq!(art_url("::1", 9000, "t", "h"), "http://[::1]:9000/i/default/t/h");
     }
 
+    fn solid_png(w: u32, h: u32) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([40, 90, 140, 255]));
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut out)
+            .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+            .expect("png encodes");
+        out
+    }
+
+    fn room_state(poster: &str, banner: &str, video_size: (f32, f32)) -> State {
+        use crate::state::SyncSide;
+        use crate::sync::{ConnectParams, Connection, IdentityStore};
+        use starsync_core::{Media, ServerMsg, StateBroadcast, WelcomeMessage};
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        let mut side = SyncSide {
+            link: Box::new(crate::sync::link::FakeLink::new()),
+            conn: Connection::with_seed(
+                ConnectParams {
+                    host: "127.0.0.1".to_owned(),
+                    port: 18083,
+                    secret: "pw".to_owned(),
+                    name: "Rune".to_owned(),
+                },
+                IdentityStore::ephemeral(),
+                3,
+            ),
+            coord: crate::sync::coordinator::Coordinator::new(),
+            waker: waker.clone(),
+            audio: false,
+            opener: Box::new(crate::media::YtDlpResolver::new(waker.clone())),
+            jellyfin: None,
+        };
+        let now = crate::sync::now_ms();
+        side.conn.begin(now);
+        let welcome = ServerMsg::Welcome(WelcomeMessage {
+            token: "tok".to_owned(),
+            member_id: "m1".to_owned(),
+            instance: "boot".to_owned(),
+            ..WelcomeMessage::default()
+        });
+        side.conn
+            .on_event(&crate::sync::link::LinkEvent::Frame(welcome.clone()), now);
+        let mut sink = crate::sync::coordinator::FakePlayer::default();
+        side.coord.on_server_msg(&welcome, now, &mut sink);
+        let st = StateBroadcast {
+            event_id: 1,
+            transport: "held".to_owned(),
+            server_time: starsync_core::format_iso8601_utc_ms(now),
+            media_id: 1,
+            media: Some(Media {
+                name: "Show".to_owned(),
+                art: Some(serde_json::json!({ "poster": poster, "banner": banner })),
+                ..Media::default()
+            }),
+            ..StateBroadcast::default()
+        };
+        side.coord.on_server_msg(&ServerMsg::State(st), now, &mut sink);
+        let mut s = State::default();
+        s.sync = Some(side);
+        s.video_size = video_size;
+        s.image_cache = Some(crate::state::library::new_image_cache());
+        s
+    }
+
+    #[test]
+    fn insert_art_decodes_backdrop_at_window_box_and_covers_small() {
+        let mut s = room_state("posterhash", "bannerhash", (1410.0, 840.0));
+        let banner_bytes = solid_png(2560, 1440);
+        s.insert_art("bannerhash".to_owned(), banner_bytes.clone(), 1.0);
+        let banner = s.art_images.get("bannerhash").expect("banner cached");
+        let [bw, bh] = banner.wait().expect("banner decodes");
+        assert!(
+            bw as f32 >= 1410.0 && bh == 840,
+            "backdrop covers the 1410×840 window box 1:1, not the old 1280 cap: {bw}x{bh}"
+        );
+        assert!(bw.max(bh) <= ART_MAX_BACKDROP_SIDE as u32, "backdrop bounded: {bw}x{bh}");
+        assert!(bw > 1280, "backdrop exceeds old 1280 cap: {bw}x{bh}");
+
+        let poster_bytes = solid_png(1200, 1800);
+        s.insert_art("posterhash".to_owned(), poster_bytes.clone(), 1.0);
+        let poster = s.art_images.get("posterhash").expect("poster cached");
+        let [pw, ph] = poster.wait().expect("poster decodes");
+        assert_eq!((pw, ph), (160, 240), "poster decodes to the 160×240 cover box, not 1280");
+
+        // A queue thumb stays small too (source 640×360 -> cover box ≤ source).
+        s.insert_art("thumbhash".to_owned(), solid_png(640, 360), 1.0);
+        let thumb = s.art_images.get("thumbhash").expect("thumb cached");
+        let [tw, th] = thumb.wait().expect("thumb decodes");
+        assert!(tw.max(th) <= 640, "thumb bounded by source/cover box: {tw}x{th}");
+        assert!(tw.max(th) < 1280, "queue thumb does not take backdrop budget: {tw}x{th}");
+
+        // Large scale still capped at ART_MAX_BACKDROP_SIDE.
+        let mut s2 = room_state("posterhash", "bannerhash", (1410.0, 840.0));
+        s2.insert_art("bannerhash".to_owned(), banner_bytes, 2.0);
+        let big = s2.art_images.get("bannerhash").expect("banner cached");
+        let [w2, h2] = big.wait().expect("banner decodes");
+        assert!(
+            w2.max(h2) <= ART_MAX_BACKDROP_SIDE as u32,
+            "2x backdrop capped to {ART_MAX_BACKDROP_SIDE}: {w2}x{h2}"
+        );
+    }
+
+    #[test]
+    fn art_decode_helpers_bound_memory_without_a_layout_box() {
+        let cache = crate::state::library::new_image_cache();
+        let bytes = solid_png(2560, 1440);
+        // No layout yet: fallback cap 1280 (source is never upscaled past cap).
+        let fallback = decode_art_backdrop(&cache, bytes.clone(), (0.0, 0.0), 1.0);
+        let [w, h] = fallback.wait().expect("fallback decodes");
+        assert!(w.max(h) <= 1280, "fallback backdrop bounded to 1280: {w}x{h}");
+        // Exact cover box at 2x = 320×480.
+        let cover = decode_art_cover(&cache, solid_png(1200, 1800), 2.0);
+        assert_eq!(cover.wait().expect("cover decodes"), [320, 480]);
+    }
+
     #[test]
     fn jellyfin_art_urls_prefer_series_poster_over_episode_still() {
         let s = State::default();
@@ -650,8 +830,10 @@ mod tests {
         assert!(poster.contains("tag=seriesTag"), "series poster tag: {poster}");
         assert!(!poster.contains("/Items/ep1/"), "not the episode still: {poster}");
         assert!(!poster.contains("stillTag"), "not the episode primary tag: {poster}");
+        assert!(poster.contains("maxHeight=960"), "poster fetch cap raised: {poster}");
         let banner = banner.expect("banner url");
         assert!(banner.contains("/Items/ep1/Images/Backdrop/0?"), "backdrop: {banner}");
         assert!(banner.contains("tag=backdropTag"), "backdrop tag: {banner}");
+        assert!(banner.contains("maxWidth=2560"), "banner fetch cap raised: {banner}");
     }
 }

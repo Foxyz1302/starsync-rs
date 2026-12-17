@@ -1060,7 +1060,7 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
 
     let series = &page.series;
     let season_id = page.season_id.clone();
-    let h = (content_w * 0.28).clamp(220.0, 380.0);
+    let h = lib_vis::series_backdrop_height(content_w);
 
     // Header banner: backdrop, left-to-right gradient scrim, inner
     // scrollable content (logo/name, meta, 3-line overview, actions).
