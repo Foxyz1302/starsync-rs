@@ -1590,8 +1590,16 @@ impl Coordinator {
             let just_opened = sink.take_just_opened();
             if holds && just_opened && !live {
                 sink.seek(target);
-                if state.transport == "playing" && local_play_allowed(&state, &self.own_member_id) {
+                // The fresh player may have opened playing; the room's
+                // transport decides both ways (the first diff ran
+                // before this late open existed, so a paused/held room
+                // must pause it here or mpv autoplays out of turn).
+                let should_play =
+                    state.transport == "playing" && local_play_allowed(&state, &self.own_member_id);
+                if should_play {
                     sink.play();
+                } else {
+                    sink.pause();
                 }
             }
             let own = sink.position();
@@ -4473,6 +4481,28 @@ mod tests {
         c.tick(t0() + 2_500, &mut sink);
         assert!(sink.seeks.contains(&12.5), "resynced to the group: {:?}", sink.seeks);
         assert!(sink.is_playing(), "playing group plays the late open");
+        assert!(!sink.just_opened, "flag consumed");
+    }
+
+    #[test]
+    fn late_open_in_a_paused_room_pauses_instead_of_autoplaying() {
+        // Join into a paused/held room: a page or Jellyfin resolve lands
+        // after the coordinator's open (just_opened). The fresh player
+        // opens playing; the tick must pause it so mpv never autoplays
+        // out of turn.
+        let mut c = welcomed();
+        let mut sink = FakePlayer::default();
+        let mut st = state(1, "paused", 30.0, 1);
+        st.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+        sink.position_v = 0.0;
+        sink.playing = true;
+        let pauses_before = sink.pauses;
+        sink.just_opened = true;
+        c.tick(t0() + 2_500, &mut sink);
+        assert!(sink.seeks.contains(&30.0), "landed on the room's moment: {:?}", sink.seeks);
+        assert!(!sink.is_playing(), "paused room must not leave the late open playing");
+        assert!(sink.pauses > pauses_before);
         assert!(!sink.just_opened, "flag consumed");
     }
 

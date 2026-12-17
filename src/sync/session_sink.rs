@@ -161,7 +161,11 @@ impl SessionBackend for RealBackend<'_> {
         // Raw destination: the session fits its render size itself
         // (capped, or screen-size when sharp video is on).
         let target = self.target;
-        let options = SessionOptions { audio: self.audio, live: self.live, start_paused: false };
+        // Room playback opens paused: the coordinator's diff/just-opened
+        // sync owns transport, so a join into a paused or held room can
+        // never start mpv before that sync lands (Dart opens through the
+        // sync-driven player too). Live keeps its own start path.
+        let options = SessionOptions { audio: self.audio, live: self.live, start_paused: !self.live };
         let prepared = self.preload.promote(load, headers, self.live);
         let opened = match prepared {
             Some(mut session) => {
