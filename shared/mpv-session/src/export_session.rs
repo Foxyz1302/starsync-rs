@@ -117,6 +117,12 @@ impl ExportSession {
             // mpv's Lua hook (crate docs).
             .property("ytdl", "no")
             .property("vo", "libmpv")
+            // Rune samples our AR24/XR24 DMA-BUF as sRGB. libmpv has
+            // no window profile here and auto can encode tone-mapped
+            // PQ as gamma 2.2 instead. Match the consumer for both SDR
+            // and HDR sources and leave peak detection to mpv.
+            .property("target-prim", "bt.709")
+            .property("target-trc", "srgb")
             .property("hwdec", "auto-safe")
             .property("keep-open", "always")
             // No display link drives the exported renderer; desync lets
