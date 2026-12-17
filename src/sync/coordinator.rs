@@ -81,6 +81,7 @@ pub enum SourceAction {
 /// `is_playing` mirrors Dart's `playback.playing` (used by the
 /// flush-position rule); the app adapter reads the session, tests a fake.
 pub trait PlayerSink {
+    fn select_link(&mut self, _id: i64, _queue: &str, _origin: Option<&MediaOrigin>) {}
     fn position(&self) -> f64;
     /// Previously downloaded Up next artwork for a restart add.
     fn queue_thumb(&self, _hash: &str) -> String { String::new() }
@@ -998,6 +999,8 @@ impl Coordinator {
                 // plan for a media we serve stops it.
                 // Flutter relay_feeder.dart: wait for an account report from
                 // capable peers. A failed resolve reports an explicit false.
+                let link = claimed_origin.as_ref().filter(|_| !media.live && matches!(plan, ViewerSource::OwnLink { .. }));
+                sink.select_link(state.media_id, media.relay.as_ref().map_or("", |r| r.queue_id.as_str()), link);
                 let guest = match (&plan, &claimed_origin) {
                     (ViewerSource::Jellyfin { ref_, origin: true, .. },
                      Some(MediaOrigin::Jellyfin { ref_: ours, .. }))
@@ -1198,6 +1201,7 @@ impl Coordinator {
                 }
             }
             None => {
+                sink.select_link(state.media_id, "", None);
                 self.jf_current = None;
                 if self.serving_media_id.take().is_some() {
                     self.source_actions.push(SourceAction::Stop);

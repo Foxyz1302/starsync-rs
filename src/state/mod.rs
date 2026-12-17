@@ -1786,6 +1786,7 @@ fn guest_serving_note(incomplete: bool) -> String {
 /// coordinator Start): a file reads locally; a link's tracks read
 /// over HTTP ranges (their headers never leave this machine).
 fn serve_spec(
+    shared: Option<&crate::media::shared::Link>,
     origin: &starsync_core::MediaOrigin,
     name: &str,
     duration: f64,
@@ -1795,7 +1796,7 @@ fn serve_spec(
 ) -> ServeSpec {
     use starsync_core::MediaOrigin;
     use crate::media::{relay_source::TrackSource, pieces::PieceReader};
-    let tracks = match origin {
+    let tracks = shared.and_then(|l| l.tracks(origin)).unwrap_or_else(|| match origin {
         MediaOrigin::File { path } => vec![ServeTrack {
             kind: String::new(),
             source: TrackSource::Bytes(std::sync::Arc::new(LocalFileSource::new(path))),
@@ -1819,7 +1820,7 @@ fn serve_spec(
             .collect(),
         // Pending fills the track after the own-account resolve.
         MediaOrigin::Jellyfin { .. } => Vec::new(),
-    };
+    });
     ServeSpec {
         queue_id: None,
         host: host.to_owned(),
@@ -5546,6 +5547,7 @@ impl State {
     /// Stop the relay source (leave/cancel/session end) and forget
     /// its note.
     pub(crate) fn stop_source(&mut self) {
+        self.preload = Default::default();
         self.warm_guest = None;
         self.guest_feed = None;
         self.guest_incomplete = false;
@@ -5595,7 +5597,7 @@ impl State {
                         self.source_note = Some(guest_serving_note(incomplete));
                         continue;
                     }
-                    let spec = serve_spec(&origin, &name, duration, &host, port, &token);
+                    let spec = serve_spec(self.preload.links.current.as_ref(), &origin, &name, duration, &host, port, &token);
                     if let starsync_core::MediaOrigin::Jellyfin { ref_, link } = origin {
                         if let Some(handle) = &mut self.relay_source { handle.stop(); }
                         self.source_note = Some("preparing Jellyfin for guests".into());

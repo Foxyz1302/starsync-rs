@@ -16,7 +16,7 @@ use std::{sync::mpsc, time::Duration};
 #[derive(Clone, PartialEq)]
 enum Source {
     Load(String),
-    Page(String, PageConfig),
+    Page(String, PageConfig, Option<String>),
     Own(AccountSnap, JellyfinRef),
 }
 
@@ -30,14 +30,18 @@ struct Resolved {
 impl Source {
     fn resolve(self, cancel: &AtomicBool) -> Option<Resolved> {
         match self {
-            Self::Page(url, config) => {
+            Self::Page(url, config, shared) => {
                 let page = config.resolve(&url, cancel)?;
                 if page.0.is_live {
                     return None;
                 }
                 Some(Resolved {
-                    url: page.0.load.clone(),
-                    headers: page.0.headers.clone(),
+                    headers: if shared.is_some() {
+                        vec![]
+                    } else {
+                        page.0.headers.clone()
+                    },
+                    url: shared.unwrap_or_else(|| page.0.load.clone()),
                     page: Some(page),
                     guest: None,
                 })
@@ -95,7 +99,7 @@ fn source_for(
             if crate::sync::session_sink::url_is_on_server(url, &endpoint.host, endpoint.port) {
                 return None;
             }
-            return Some(Source::Page(url.to_owned(), config?));
+            return Some(Source::Page(url.to_owned(), config?, None));
         }
         ((url.starts_with("https://") || url.starts_with("http://"))
             && starsync_core::has_media_extension(url))
@@ -164,6 +168,7 @@ struct Prepared {
 
 #[derive(Default)]
 pub(crate) struct QueuePreload {
+    pub(crate) links: crate::media::shared::Links,
     #[cfg(test)]
     pub(super) promotions: usize,
     requested: Option<Want>,
@@ -279,7 +284,7 @@ impl QueuePreload {
     // Transfer the reader and subtitles only on the original page open.
     // The backend then checks the final load and headers before taking mpv.
     pub(crate) fn take_page(&mut self, url: &str, config: &PageConfig) -> Option<Page> {
-        let Source::Page(original, settings) = &self.requested.as_ref()?.source else {
+        let Source::Page(original, settings, _) = &self.requested.as_ref()?.source else {
             return None;
         };
         if original != url || settings != config {
@@ -328,6 +333,27 @@ impl State {
         let Some(side) = &self.sync else {
             return;
         };
+        // Keep a guest upload alive even if its sender sits out locally.
+        let head = side.coord.last_state().and_then(|s| s.queue.first());
+        let shared = if let Some(head) = head.filter(|h| {
+            side.conn.state().online()
+                && !h.id.is_empty()
+                && !h.key.is_empty()
+                && !h.by.is_empty()
+                && h.how == QueueHow::Through
+                && !h.media.live
+                && h.by == side.coord.own_member_id()
+                && h.media
+                    .relay
+                    .as_ref()
+                    .is_some_and(|r| r.source == h.by && !r.fetch)
+        }) {
+            self.preload
+                .links
+                .warm(&head.id, side.coord.queue_local_origin(&head.key))
+        } else {
+            self.preload.links.warm("", None)
+        };
         if !side.conn.state().online()
             || side.coord.own_presence().is_out()
             || side.coord.playback_unloaded()
@@ -372,6 +398,11 @@ impl State {
                 account,
                 side.opener.page_config(),
             )?;
+            let source = match (source, shared) {
+                (Source::Page(url, config, _), shared) => Source::Page(url, config, shared),
+                (Source::Load(_), Some(load)) => Source::Load(load),
+                (other, _) => other,
+            };
             Some(Want {
                 id: head.id.clone(),
                 source,
@@ -461,7 +492,7 @@ mod tests {
         let page = |head: &QueueItem, local| {
             matches!(
                 source_for(head, &ServerEndpoint::default(), false, local, None, opener.page_config()),
-                Some(Source::Page(original, _)) if original == url
+                Some(Source::Page(original, _, _)) if original == url
             )
         };
         assert!(page(&item, None));

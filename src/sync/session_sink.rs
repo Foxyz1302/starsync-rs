@@ -46,6 +46,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// One playing source behind the sink (the real one wraps the
 /// shell's session slot; tests record opens instead of opening mpv).
 pub trait SessionBackend {
+    fn links(&mut self) -> Option<&mut crate::media::shared::Links> { None }
     fn take_page(&mut self, _url: &str, _config: &PageConfig) -> Option<Page> { None }
     fn position(&self) -> f64;
     fn duration(&self) -> f64;
@@ -119,6 +120,7 @@ pub struct RealBackend<'a> {
 }
 
 impl SessionBackend for RealBackend<'_> {
+    fn links(&mut self) -> Option<&mut crate::media::shared::Links> { Some(&mut self.preload.links) }
     fn take_page(&mut self, url: &str, config: &PageConfig) -> Option<Page> {
         self.preload.take_page(url, config)
     }
@@ -846,8 +848,13 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
 
     fn open_page(&mut self, (media, mut bili): Page) {
         self.page.pending = None;
-        let load = media.load.clone();
-        let headers = media.headers.clone();
+        // Keep page metadata, captions and artwork, but never forward site
+        // headers to the local shared HTTP endpoint.
+        let shared = self.backend.links().and_then(|links| links.load());
+        let (load, headers) = match shared {
+            Some(url) if !media.is_live => (url, vec![]),
+            _ => (media.load.clone(), media.headers.clone()),
+        };
         let resolved_live = media.is_live;
         let mut subtitles = page_subtitles(&media);
         if let Some(player) = bili.as_mut() {
@@ -887,6 +894,10 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
 }
 
 impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
+    fn select_link(&mut self, id: i64, queue: &str, origin: Option<&starsync_core::MediaOrigin>) {
+        if let Some(links) = self.backend.links() { links.select(id, queue, origin); }
+    }
+
     fn queue_thumb(&self, hash: &str) -> String {
         self.queue_art.and_then(|art| art.get(hash))
             .filter(|b| b.len() <= starsync_core::constants::MAX_POSTER_BYTES as usize)
@@ -949,7 +960,8 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         match plan {
             OpenPlan::Direct => {
                 self.backend.set_live(self.live_hint);
-                match self.backend.open(url, &[]) {
+                let shared = self.backend.links().and_then(|links| links.load());
+                match self.backend.open(shared.as_deref().unwrap_or(url), &[]) {
                     Ok(()) => {
                         self.opened = true;
                     }

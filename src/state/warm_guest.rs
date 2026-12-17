@@ -178,6 +178,7 @@ impl State {
             let (pending, channel) = match &key.source {
                 Source::Local(origin) => {
                     let mut spec = serve_spec(
+                        self.preload.links.next.as_ref(),
                         origin,
                         name,
                         head.duration,
