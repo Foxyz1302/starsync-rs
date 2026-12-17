@@ -3352,7 +3352,13 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
     let t = crate::view::theme(dark);
     let (win_w, win_h) = cx.window_size();
     let vw = if s.video_size.0 > 0.0 { s.video_size.0 } else { win_w };
-    let vh = if s.video_size.1 > 0.0 { s.video_size.1 } else { (win_h - 60.0).max(1.0) };
+    let vh = if s.video_size.1 > 0.0 {
+        s.video_size.1
+    } else if s.fullscreen {
+        win_h.max(1.0)
+    } else {
+        (win_h - 60.0).max(1.0)
+    };
     let visible = s.transport_visible;
     let standard = s.standard_controls();
     let ui_scale = s.settings.controls_size.scale();

@@ -6670,9 +6670,28 @@ mod tests {
         assert!(!rt.state.fullscreen, "single press on the picture does nothing");
         press_at(&mut rt, x + w * 0.5 + 4.0, y + h * 0.5);
         assert!(rt.state.fullscreen, "double press toggles fullscreen");
+        // Let the 360 ms body fade-through settle before measuring.
+        frames(&mut rt, 30);
+        // Dart AppShell hides the strip in fullscreen: the player body
+        // fills the window from y=0.
+        assert!(rt.find("party-strip").is_none(), "strip hidden in fullscreen");
+        let ([sx, sy, sw, sh], _) = rt.presented("shell").expect("shell presented");
+        let ([vx, vy, vw, vh], _) = rt.presented("video-area").expect("video area presented");
+        assert_eq!((sx, sy, sw, sh), (0.0, 0.0, 960.0, 600.0), "runtime window");
+        // The 360 ms scale transition leaves a sub-pixel tail after 30
+        // frames; allow 0.5 pt.
+        assert!(
+            vx.abs() < 0.5 && vy.abs() < 0.5 && (vw - sw).abs() < 0.5 && (vh - sh).abs() < 0.5,
+            "video area fills the window: {:?} vs {:?}",
+            (vx, vy, vw, vh),
+            (sx, sy, sw, sh)
+        );
+        // Double press again (fresh timing now the last tap aged out).
         press_at(&mut rt, x + w * 0.5, y + h * 0.5);
         press_at(&mut rt, x + w * 0.5, y + h * 0.5);
         assert!(!rt.state.fullscreen, "another double press leaves fullscreen");
+        frames(&mut rt, 30);
+        assert!(rt.find("party-strip").is_some(), "strip returns after fullscreen");
         // In the bottom bar band a double press is the bars', not the
         // picture's (the seek drag runs instead; no fullscreen).
         press_at(&mut rt, x + w * 0.5, y + h - 10.0);

@@ -57,25 +57,26 @@ algorithm (position extrapolation + drift correction), late-join
 catch-up, invite-link format, and whether protocol compatibility with
 the released Flutter app is required.
 
-## MVP scope (owner, 2026-12-16)
+## Scope — full 1:1 parity (owner, 2026-12-17)
 
-The port is meaningful: everything in the domain contract except the
-extras. In scope: join/invite handling, party strip + presence,
-sync transport (play/pause/seek/BRB/out/continue/nudge), chat panel,
-Up Next + countdown, Skip OP / next episode, standard player
-controls (subtitle/audio tracks, chapters, volume), local files,
-Jellyfin, links via yt-dlp, live streams, settings, basic profile,
-simple toasts, screenshots. Schedule (AnimeFlow + AniList data
-sources) is in scope (owner, 2026-12-17 — it contributes to the
-main experience, not an extra). Player chrome: the Minimal design is
-primary (owner's daily design per reference screenshots); the
-Standard design is deferred. Deferred extras: danmaku (scrolling
-notices/chat over the picture),
-SFX packs, rich people-card popups, the
-signed updater, automatic diagnostics sharing, remote config.
-The hosted Dart server stays as-is for the MVP (client speaks proto
-17 to it; no Rust server rewrite). Embedded "your server" hosting
-is a later decision, not MVP scope.
+**Full 1:1 parity with the Flutter app: all features, no deferred
+extras.** Earlier MVP deferrals are lifted (danmaku, Standard
+player design, signed updater, embedded "your server" hosting,
+remote config, automatic diagnostics sharing, SFX packs, rich
+people-card popups and anything else Flutter ships). The hosted
+Dart server stays wire-compatible (proto 17), but parity includes
+whatever server/hosting surfaces Flutter exposes to users.
+Implementation keeps Rust strengths, optimized, memory-efficient
+and performant (no per-frame commits for paint-only state; zero-copy
+media paths where possible; bounded reads). We also have an
+alternate Rust port (poland4000, below) that is more complete in
+places: pull from it via PRs or cherry-picked best-of-both work,
+always checked against Dart as final arbiter.
+
+Schedule (AnimeFlow + AniList data sources) is in scope.
+
+Session handover notes (`docs/notes/*-handover.md`) are read-only
+consumption for fresh sessions — do not spend time updating them.
 
 ## UI fidelity (owner, 2026-12-16)
 

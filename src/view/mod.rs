@@ -160,7 +160,10 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // minus the chat dock only while chat is actually open. The
     // details dock does not reserve — the mini overlays it.
     let body_w = (win_w - if s.chat_open && s.sync.is_some() { chat::CHAT_PANEL_WIDTH } else { 0.0 }).max(1.0);
-    let body_h = (win_h - 60.0).max(1.0);
+    // Dart AppShell: `if (!_fullscreen) PartyStrip(...)`, and the
+    // strip is the 60 pt band above the body — fullscreen hands the
+    // whole window to the body (session_player fills it).
+    let body_h = (win_h - if s.fullscreen { 0.0 } else { 60.0 }).max(1.0);
     // Fade-through approximation: 360 ms fade + 0.985 scale, keyed by
     // what the body shows (motion.dart:20-54; two-phase dead-time not
     // replicable at this pin).
@@ -217,7 +220,8 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .key("shell")
         .w_full()
         .h_full()
-        .fill(t.bg)
+        // Dart Scaffold: `backgroundColor: _fullscreen ? Colors.black : scheme.surface`.
+        .fill(if s.fullscreen { rune::Color::BLACK } else { t.bg })
         .on_pointer_move_local(|s: &mut State, p, tx: &mut rune::Tx| {
             // Bookkeeping only (AFK stamp, last-move clock): when the
             // transport was already visible nothing on screen changes,
@@ -236,8 +240,10 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
             s.mark_input_clock(tx.clock());
         })
         .on_key_up(session::space_key_up)
-        .on_key_preview(session::playback_preview)
-        .child(party::party_strip(s, &t, dark, compact, insets.leading, insets.trailing));
+        .on_key_preview(session::playback_preview);
+    if !s.fullscreen {
+        root = root.child(party::party_strip(s, &t, dark, compact, insets.leading, insets.trailing));
+    }
     root = root.child(body_row);
     // The pinned person card: anchored under the member's strip
     // avatar wherever the strip is (Dart showPersonCard).
