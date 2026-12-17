@@ -204,29 +204,13 @@ impl IdentityStore {
         Self::load(Self::default_path())
     }
 
-    /// `$XDG_DATA_HOME/starsync/identity.txt`, else
-    /// `~/.local/share/starsync/identity.txt`. Windows (second platform,
-    /// stub until that port): `%APPDATA%\Starsync\identity.txt`. No
-    /// Android paths — Android comes only after desktop 1:1 parity.
+    /// `<data dir>/identity.txt` via the one platform resolver
+    /// (`platform::paths`): Linux `$XDG_DATA_HOME/starsync/…` else
+    /// `~/.local/share/starsync/…`; Windows
+    /// `%APPDATA%\Starsync\identity.txt`. No Android paths —
+    /// Android comes only after desktop 1:1 parity.
     pub fn default_path() -> PathBuf {
-        #[cfg(windows)]
-        {
-            if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-                return PathBuf::from(appdata)
-                    .join("Starsync")
-                    .join("identity.txt");
-            }
-        }
-        let base = std::env::var_os("XDG_DATA_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|h| PathBuf::from(h).join(".local/share"))
-            })
-            .unwrap_or_else(|| PathBuf::from(".local/share"));
-        base.join("starsync").join("identity.txt")
+        crate::platform::paths::identity_path_current()
     }
 
     pub fn client_id(&self) -> &str {

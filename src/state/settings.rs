@@ -512,10 +512,7 @@ impl ConnectSettings {
 
     /// `settings.txt` beside the identity file (same data dir).
     pub fn load_default() -> Self {
-        let path = IdentityStore::default_path()
-            .parent()
-            .map(|dir| dir.join("settings.txt"))
-            .unwrap_or_else(|| PathBuf::from("settings.txt"));
+        let path = crate::platform::paths::data_dir_current().join("settings.txt");
         Self::load(path)
     }
 

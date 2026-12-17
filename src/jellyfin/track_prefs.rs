@@ -221,10 +221,7 @@ impl TrackPrefsStore {
 
     /// `jellyfin-track-prefs.json` beside the identity file.
     pub fn load_default() -> Self {
-        let path = IdentityStore::default_path()
-            .parent()
-            .map(|dir| dir.join("jellyfin-track-prefs.json"))
-            .unwrap_or_else(|| PathBuf::from("jellyfin-track-prefs.json"));
+        let path = crate::platform::paths::data_dir_current().join("jellyfin-track-prefs.json");
         Self::load(path)
     }
 

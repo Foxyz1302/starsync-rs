@@ -105,10 +105,7 @@ impl WatchStore {
 
     /// `watch_history.txt` beside the identity file (same data dir).
     pub fn load_default() -> Self {
-        let path = IdentityStore::default_path()
-            .parent()
-            .map(|dir| dir.join("watch_history.txt"))
-            .unwrap_or_else(|| PathBuf::from("watch_history.txt"));
+        let path = crate::platform::paths::data_dir_current().join("watch_history.txt");
         Self::load(path)
     }
 

@@ -56,17 +56,13 @@ pub fn thumbnail_key(path: &str, size: u64, modified_ms: i64) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The cache directory: `$XDG_CACHE_HOME/starsync/thumbs` (or
-/// `~/.cache/starsync/thumbs`), mirroring Dart's app-cache
-/// `thumbnails/` location under the platform cache root.
+/// The cache directory, via the one platform resolver
+/// (`platform::paths::thumbnails_dir`): Linux
+/// `$XDG_CACHE_HOME/starsync/thumbnails` (or
+/// `~/.cache/starsync/thumbs`), Windows
+/// `%LOCALAPPDATA%\Starsync\cache\thumbnails`.
 pub fn default_cache_dir() -> PathBuf {
-    if let Some(x) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(x).join("starsync").join("thumbnails");
-    }
-    if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(h).join(".cache/starsync/thumbs");
-    }
-    PathBuf::from(".cache/starsync/thumbs")
+    crate::platform::paths::thumbnails_dir_current()
 }
 
 /// One grabbed poster: JPEG bytes (mpv-encoded, at most

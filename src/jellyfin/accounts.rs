@@ -221,10 +221,7 @@ impl AccountsStore {
 
     /// `jellyfin-accounts.json` beside the identity file.
     pub fn load_default() -> Self {
-        let path = IdentityStore::default_path()
-            .parent()
-            .map(|dir| dir.join("jellyfin-accounts.json"))
-            .unwrap_or_else(|| PathBuf::from("jellyfin-accounts.json"));
+        let path = crate::platform::paths::data_dir_current().join("jellyfin-accounts.json");
         Self::load(path)
     }
 

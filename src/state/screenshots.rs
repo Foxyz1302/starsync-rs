@@ -270,43 +270,24 @@ pub(crate) fn unique_path(dir: &str, base: &str, ext: &str, exists: &dyn Fn(&str
     path
 }
 
-/// The Pictures folder from `user-dirs.dirs` text (shot_files.dart:75-91).
-pub(crate) fn xdg_pictures_dir(user_dirs: &str, home: &str) -> Option<String> {
-    for raw in user_dirs.lines() {
-        let line = raw.trim();
-        let Some(v) = line.strip_prefix("XDG_PICTURES_DIR=") else { continue };
-        let mut v = v.trim().to_owned();
-        if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-            v = v[1..v.len() - 1].to_owned();
-        }
-        if let Some(rest) = v.strip_prefix("$HOME") {
-            v = format!("{home}{rest}");
-        } else if let Some(rest) = v.strip_prefix("${HOME}") {
-            v = format!("{home}{rest}");
-        }
-        let v = v.trim_end_matches('/');
-        let home_clean = home.trim_end_matches('/');
-        if !v.starts_with('/') || v == home_clean || v.is_empty() {
-            return None;
-        }
-        return Some(v.to_owned());
-    }
-    None
-}
-
-/// Pictures/Starsync (shot_files.dart:97-116, Linux branch): the
-/// XDG pictures folder, else ~/Pictures. The user-dirs file is a
-/// small regular file read capped.
+/// Pictures/Starsync (shot_files.dart:97-116): the Pictures
+/// folder from the platform resolver (`platform::paths` — Linux
+/// reads `user-dirs.dirs` under the config dir, capped; Windows
+/// is `%USERPROFILE%\Pictures`), plus the app subfolder.
 pub(crate) fn screenshot_folder() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
-    let config = std::env::var("XDG_CONFIG_HOME")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| format!("{home}/.config"));
-    let pictures = read_capped_string(&PathBuf::from(format!("{config}/user-dirs.dirs")), 64 * 1024)
-        .and_then(|text| xdg_pictures_dir(&text, &home))
-        .unwrap_or_else(|| format!("{home}/Pictures"));
-    PathBuf::from(pictures).join(SCREENSHOT_FOLDER_NAME)
+    let os = crate::platform::paths::current();
+    let user_dirs = if os == crate::platform::paths::Os::Linux {
+        let config = crate::platform::paths::config_dir(os, crate::platform::paths::env());
+        read_capped_string(&config.join("user-dirs.dirs"), 64 * 1024)
+    } else {
+        None
+    };
+    let pictures = crate::platform::paths::pictures_dir(
+        os,
+        crate::platform::paths::env(),
+        user_dirs.as_deref(),
+    );
+    pictures.join(SCREENSHOT_FOLDER_NAME)
 }
 
 /// Read a small regular file capped at `cap` bytes (never
@@ -827,6 +808,9 @@ mod tests {
 
     #[test]
     fn xdg_pictures_dir_rules() {
+        // The parser lives in the platform resolver now; its full
+        // matrix is pinned in platform::paths tests.
+        use crate::platform::paths::xdg_pictures_dir;
         let text = "XDG_DOCUMENTS_DIR=\"$HOME/Documents\"\nXDG_PICTURES_DIR=\"$HOME/Pictures\"\n";
         assert_eq!(xdg_pictures_dir(text, "/home/me"), Some("/home/me/Pictures".to_owned()));
         assert_eq!(xdg_pictures_dir("XDG_PICTURES_DIR=/data/pics/", "/home/me"), Some("/data/pics".to_owned()));

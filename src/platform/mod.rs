@@ -13,9 +13,12 @@
 //! `AppHandle::activate(token)`), bounded 2 s forward retry instead
 //! of Dart's 5 s/20 s closing waits, no closing state.
 //!
-//! Unix sockets are the only IPC transport (Linux first); other
-//! platforms keep the lock and exit a second start without
-//! forwarding — the Windows slice owns that transport.
+//! Unix sockets are the IPC transport on Linux; Windows uses a
+//! loopback-TCP variant (ephemeral port in a port file beside the
+//! lock, same one-line protocol) — see the cfg(windows) arms below.
+//! All per-user paths come from [`paths`], the one resolver.
+
+pub mod paths;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -30,21 +33,16 @@ const FORWARD_STEP: Duration = Duration::from_millis(100);
 
 /// The data directory beside the identity/settings files.
 pub fn data_dir() -> PathBuf {
-    crate::sync::IdentityStore::default_path()
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(".local/share/starsync"))
+    paths::data_dir_current()
 }
 
 /// `$XDG_RUNTIME_DIR/starsync.sock` when the variable names an
 /// absolute path (per the XDG spec a relative one is ignored), else
-/// `<data dir>/starsync.sock`.
+/// `<data dir>/starsync.sock`. (Windows never calls this: its IPC
+/// endpoint is the port file, [`paths::port_path`].)
 pub fn socket_path(data_dir: &Path) -> PathBuf {
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        let runtime = PathBuf::from(runtime);
-        if runtime.is_absolute() {
-            return runtime.join("starsync.sock");
-        }
+    if let Some(runtime) = paths::runtime_dir(paths::current(), paths::env()) {
+        return runtime.join("starsync.sock");
     }
     data_dir.join("starsync.sock")
 }
@@ -98,7 +96,7 @@ fn try_acquire_lock(data_dir: &Path) -> Option<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
-        .open(data_dir.join("starsync.lock"))
+        .open(paths::lock_path(data_dir))
         .ok()?;
     match file.try_lock() {
         Ok(()) => Some(file),
