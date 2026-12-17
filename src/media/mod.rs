@@ -8,6 +8,7 @@ pub mod cookies;
 pub mod relay_source;
 pub mod pieces;
 pub mod source;
+pub(crate) mod shared;
 pub mod ytdlp;
 pub mod ytdlp_download;
 

@@ -1780,7 +1780,7 @@ mod tests {
         rt.state.shutdown_own_server();
         friend.shutdown(StdDuration::from_secs(2));
     }
-    fn spawn_origin(payload: Vec<u8>) -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+    fn spawn_origin(payload: Vec<u8>, transferred: Arc<std::sync::atomic::AtomicUsize>) -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -1814,6 +1814,11 @@ mod tests {
                 let head = String::from_utf8_lossy(&raw);
                 // A small Jellyfin fixture for the two-client queue test.
                 let path = head.split_whitespace().nth(1).unwrap_or("").split('?').next().unwrap();
+                if path == "/watch" {
+                    let html = r#"<html><head><title>Example</title></head><body><video src="/next.mkv"></video></body></html>"#;
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
+                    continue;
+                }
                 let payload: &[u8] = if path.ends_with("/PlaybackInfo") {
                     br#"{"MediaSources":[{"Id":"preferred","MediaStreams":[{"Index":2,"Type":"Subtitle","IsExternal":true,"Codec":"srt","Language":"eng","IsForced":true}]}]}"#
                 } else if path.ends_with("/Stream.srt") {
@@ -1849,6 +1854,9 @@ mod tests {
                     ),
                     None => ("200 OK", String::new(), &payload[..]),
                 };
+                if path == "/next.mkv" && body.len() > 1 {
+                    transferred.fetch_add(body.len(), std::sync::atomic::Ordering::Relaxed);
+                }
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: video/x-matroska\r\nAccept-Ranges: bytes\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -1868,7 +1876,7 @@ mod tests {
         wait_home_online(&mut rt);
         let port = rt.state.your_server.port.unwrap();
         let payload: Vec<u8> = (0..6000u32).map(|i| ((i * 7 + 3) % 251) as u8).collect();
-        let (origin_port, origin_stop, origin_join) = spawn_origin(payload.clone());
+        let (origin_port, origin_stop, origin_join) = spawn_origin(payload.clone(), Arc::default());
         let url = format!("http://127.0.0.1:{origin_port}/movie.mkv");
 
         // A guest joins the own server first (not alone: one link track
@@ -2091,17 +2099,23 @@ mod tests {
     #[test]
     #[ignore = "requires ffmpeg, libmpv and native video export"]
     fn local_warm_guest_room() {
-        warm_guest_room(starsync_core::QueueHow::Jellyfin);
+        warm_guest_room(starsync_core::QueueHow::Jellyfin, "/next.mkv");
     }
 
     #[test]
     #[ignore = "requires ffmpeg, libmpv and native video export"]
     fn local_warm_file_and_link_room() {
-        warm_guest_room(starsync_core::QueueHow::File);
-        warm_guest_room(starsync_core::QueueHow::Through);
+        warm_guest_room(starsync_core::QueueHow::File, "/next.mkv");
+        warm_guest_room(starsync_core::QueueHow::Through, "/next.mkv");
     }
 
-    fn warm_guest_room(how: starsync_core::QueueHow) {
+    #[test]
+    #[ignore = "requires yt-dlp, ffmpeg, libmpv and native video export"]
+    fn local_warm_shared_page() {
+        warm_guest_room(starsync_core::QueueHow::Through, "/watch");
+    }
+
+    fn warm_guest_room(how: starsync_core::QueueHow, link: &str) {
         use starsync_core::QueueHow;
         use crate::jellyfin::{AccountsStore, JellyfinAccount, JellyfinService};
         let dir = tempfile::tempdir().unwrap();
@@ -2131,7 +2145,9 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let (origin_port, stop, join) = spawn_origin(std::fs::read(&clip).unwrap());
+        let transferred = Arc::new(std::sync::atomic::AtomicUsize::default());
+        let size = clip.metadata().unwrap().len() as usize;
+        let (origin_port, stop, join) = spawn_origin(std::fs::read(&clip).unwrap(), transferred.clone());
         let base = format!("http://127.0.0.1:{origin_port}");
         let (_dir, mut state, wake) = own_state("Viewer");
         state.no_player = false;
@@ -2191,7 +2207,7 @@ mod tests {
         host.update(|s, _| match how {
             QueueHow::File => s.add_file_to_queue(clip.to_str().unwrap(), false, 0.).unwrap(),
             QueueHow::Through => s.add_link_to_queue_mode(
-                &format!("{base}/next.mkv"), false, 0., starsync_core::LinkRelay::Me,
+                &format!("{base}{link}"), false, 0., starsync_core::LinkRelay::Me,
             ).unwrap(),
             QueueHow::Jellyfin => s.add_jellyfin_to_queue(&item, 0.).unwrap(),
             _ => unreachable!(),
@@ -2204,7 +2220,7 @@ mod tests {
             let h = &host.state;
             let g = &guest.state;
             let room = h.sync.as_ref().unwrap().coord.last_state().unwrap();
-            if swapped.is_none() && g.preload.test_ready() {
+            if swapped.is_none() && g.preload.test_ready() && h.preload.test_ready() {
                 assert!(g.session.is_some());
                 assert_eq!(room.queue[0].how, how);
                 assert!(room.queue[0].media.url.is_none());
@@ -2244,6 +2260,12 @@ mod tests {
             player.poll();
             assert!(Instant::now() < until && player.take_error().is_none());
             std::thread::sleep(StdDuration::from_millis(20));
+        }
+        if how == QueueHow::Through {
+            assert_eq!(host.state.preload.promotions, 1);
+            let bytes = transferred.load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!("player and guest read {bytes} origin bytes for {size} bytes of media");
+            assert_eq!(bytes, size, "one upstream copy, excluding one-byte probes");
         }
         guest.state.shutdown_own_server();
         host.state.shutdown_own_server();

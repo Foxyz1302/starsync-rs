@@ -68,6 +68,7 @@ name = "starsync-rs"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 rune.workspace = true
 rune-notify.workspace = true
 mpv-session = { path = "shared/mpv-session" }
