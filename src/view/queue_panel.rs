@@ -463,8 +463,5 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
     let _ = vw;
     glass_card()
         .role("dialog")
-        .modal(true, |s: &mut State| {
-            s.queue_panel_open = false;
-        })
         .child(card_inner)
 }

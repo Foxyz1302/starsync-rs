@@ -3397,6 +3397,102 @@ mod tests {
     }
 
     #[test]
+    fn shell_drop_opens_links_invites_and_folders() {
+        let mut rt = runtime();
+        let point = Some((240., 230.));
+        rt.drop_text("https://example.org/watch?v=2", point);
+        frames(&mut rt, 3);
+        assert!(rt.find("handoff-open-link").is_some());
+        tap(&mut rt, "handoff-open-link");
+        assert_eq!(rt.state.link_text.text, "https://example.org/watch?v=2");
+        let dir = tempfile::tempdir().unwrap();
+        rt.drop_files(vec![dir.path().into()], point);
+        frames(&mut rt, 3);
+        assert!(rt.find("handoff-add-folder").is_some());
+        tap(&mut rt, "handoff-add-folder");
+        assert_eq!(rt.state.library_source, state::LibrarySource::Files);
+        assert!(
+            rt.state
+                .settings
+                .folders
+                .contains(&dir.path().display().to_string())
+        );
+        rt.drop_text("starsync://example.org:9000/?name=Alice", point);
+        frames(&mut rt, 3);
+        assert!(rt.find("join-offer").is_some());
+        assert!(rt.state.handoff.is_none());
+    }
+
+    #[test]
+    fn shell_drop_queues_native_videos_in_order_but_confirms_text_paths() {
+        use starsync_core::ClientMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("first clip.mkv");
+        let b = dir.path().join("second.mp4");
+        let other = dir.path().join("notes.txt");
+        for path in [&a, &b, &other] {
+            std::fs::write(path, b"media").unwrap();
+        }
+        rt.update(|s, _| s.queue_panel_open = true);
+        frames(&mut rt, 2);
+        let point = Some((80., 210.));
+        rt.drop_files(vec![a.clone(), other, a.clone(), b], point);
+        frames(&mut rt, 3);
+        let adds: Vec<_> = rec
+            .sent()
+            .into_iter()
+            .filter_map(|m| match m {
+                ClientMsg::Queue(q) if q.op == "add" => Some(q.item.unwrap().media.name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(adds, ["first clip.mkv", "second.mp4"]);
+        assert!(rt.state.handoff.is_none());
+        rt.drop_text(url::Url::from_file_path(&a).unwrap().as_str(), point);
+        frames(&mut rt, 3);
+        assert!(rt.find("handoff-card").is_some());
+        assert_eq!(
+            rec.sent()
+                .iter()
+                .filter(|m| matches!(m, ClientMsg::Queue(q) if q.op == "add"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn shell_drop_queues_link_over_the_panel() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.update(|s, _| s.queue_panel_open = true);
+        frames(&mut rt, 2);
+        let link = "https://example.org/watch?v=4";
+        rt.poll = None; // Inspect the submitted URL before the fake probe answers.
+        rt.drop_text(link, Some((700., 150.)));
+        frames(&mut rt, 2);
+        assert!(rt.state.handoff.is_none());
+        assert_eq!(
+            rt.state.queue_add_pending.as_ref().map(|p| p.1.as_str()),
+            Some(link)
+        );
+    }
+
+    #[test]
+    fn shell_drop_ignores_non_media_and_preserves_the_picture_picker() {
+        let mut rt = runtime();
+        let point = Some((300., 220.));
+        rt.drop_text("neither a file nor a link", point);
+        frames(&mut rt, 2);
+        assert!(rt.state.handoff.is_none());
+        rt.update(|s, _| s.open_picture_picker());
+        frames(&mut rt, 2);
+        rt.drop_text("https://example.org/watch", point);
+        frames(&mut rt, 2);
+        assert!(rt.state.handoff.is_none());
+    }
+
+    #[test]
     fn ctrl_v_link_shows_handoff_card_and_other_ways_opens_link_page() {
         let mut rt = online_runtime(&RecordingLink::default());
         ctrl_v(&mut rt);

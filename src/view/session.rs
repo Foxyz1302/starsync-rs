@@ -4019,6 +4019,10 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         // aligned (Dart LeafPopover topRight/bottomRight, spacing 8).
         stack = stack.child(
             el().key("queue-panel-layer")
+                // The modal includes the scrim so drops anywhere reach Up next.
+                .modal(true, |s: &mut State| s.queue_panel_open = false)
+                .on_drop_files(State::drop_media_files)
+                .on_drop_text(State::drop_media_text)
                 .absolute(0.0, 0.0).w_full().h_full()
                 .child(
                     el().key("queue-panel-scrim")

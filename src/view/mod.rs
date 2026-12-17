@@ -245,6 +245,10 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
         .on_key_up(session::space_key_up)
         .on_key_preview(session::playback_preview);
+    // Leave the avatar picker and an existing handoff in control of their drops.
+    if !s.picker_open && s.handoff.is_none() && s.offer.is_none() {
+        root = root.on_drop_files(State::drop_media_files).on_drop_text(State::drop_media_text);
+    }
     if !s.fullscreen {
         root = root.child(party::party_strip(s, &t, dark, compact, insets.leading, insets.trailing));
     }
