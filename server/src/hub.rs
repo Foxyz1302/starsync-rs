@@ -1183,8 +1183,8 @@ impl ServerHub {
 
     /// Keeps `warm` on Up next's first item when it is relayed: a link the
     /// server fetches (its fetch starts now), a link passed on or a file
-    /// (its adder's app feeds it, while someone else is here to read it; not
-    /// the host's own file), a Jellyfin item that someone here cannot play
+    /// (its adder's app feeds it, while someone else is here to read it),
+    /// a Jellyfin item that someone here cannot play
     /// and the server's login does not cover (the first member with an
     /// account feeds it). Called on every change; anything else drops it.
     pub fn sync_warm(&mut self) {
@@ -1303,9 +1303,9 @@ impl ServerHub {
                 let adder = self.engine.by_id(&first.by)?;
                 let adder_id = adder.id.clone();
                 let adder_token = adder.token.clone();
-                let adder_host = adder.host;
-                if !self.others_here(Some(&adder_id)) || (adder_host && first.how == QueueHow::File)
-                {
+                // The desktop relays queued files even when the adder
+                // hosts the room. Keep the current hosted stream intact.
+                if !self.others_here(Some(&adder_id)) {
                     return None;
                 }
                 let notifier = RelayLiveNotifier::new(Arc::clone(&self.events));

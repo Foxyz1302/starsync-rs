@@ -784,52 +784,41 @@ impl State {
             }
             return false;
         }
-        // Our own file up: the library's next episode (Dart marks
-        // the media before its finder runs).
-        let origin = self
-            .sync
-            .as_ref()
-            .and_then(|side| side.coord.own_origin_for_current());
-        match origin {
-            Some(MediaOrigin::File { path }) => {
-                if let Some(side) = &mut self.sync {
-                    side.coord.note_continuation_done(media_id);
-                }
-                if let Some(next) = self.resolve_next_full(&path.clone()) {
-                    let next_path = next.episode.path().to_owned();
-                    if let Ok((mut item, thumb, origin)) = self.build_file_item(&next_path) {
-                        if let Some(gap) = &next.skipped {
-                            let note = format!("skips {}", gap.label());
-                            item.sub = if item.sub.is_empty() {
-                                note
-                            } else {
-                                format!("{}  ·  {}", item.sub, note)
-                            };
-                        }
-                        if let Some(side) = &mut self.sync {
-                            let msgs = side.coord.queue_add_continuation(
-                                media_id,
-                                item,
-                                &thumb,
-                                Some(origin),
-                                now_ms,
-                            );
-                            self.send_msgs(msgs);
-                        }
-                    }
-                }
-                true
-            }
-            Some(MediaOrigin::Link { .. }) | Some(MediaOrigin::Jellyfin { .. }) => {
-                // A link has no continuation here; a Jellyfin origin
-                // without a viewer ref takes the branch above.
-                if let Some(side) = &mut self.sync {
-                    side.coord.note_continuation_done(media_id);
-                }
-                true
-            }
-            None => false,
+        // A hosted file has no relay origin. Use the same acknowledged
+        // local path as watch history and never infer one from a guest name.
+        if !self.settings.auto_advance {
+            return false;
         }
+        let std::task::Poll::Ready(next) = self.poll_file_next(media_id) else {
+            return false;
+        };
+        if let Some(side) = &mut self.sync {
+            side.coord.note_continuation_done(media_id);
+        }
+        if let Some(next) = next {
+            let next_path = next.episode.path().to_owned();
+            if let Ok((mut item, thumb, origin)) = self.build_file_item(&next_path) {
+                if let Some(gap) = &next.skipped {
+                    let note = format!("skips {}", gap.label());
+                    item.sub = if item.sub.is_empty() {
+                        note
+                    } else {
+                        format!("{}  ·  {}", item.sub, note)
+                    };
+                }
+                if let Some(side) = &mut self.sync {
+                    let msgs = side.coord.queue_add_continuation(
+                        media_id,
+                        item,
+                        &thumb,
+                        Some(origin),
+                        now_ms,
+                    );
+                    self.send_msgs(msgs);
+                }
+            }
+        }
+        true
     }
 }
 

@@ -1107,6 +1107,10 @@ impl State {
                 return Some(next);
             }
         }
+        Self::scan_next_episode(path)
+    }
+
+    pub(super) fn scan_next_episode(path: &str) -> Option<starsync_core::LocalNext> {
         let dir = std::path::Path::new(path).parent()?.to_path_buf();
         let scan = crate::files::scanner::scan_folder_sync(&dir.to_string_lossy());
         let parent = dir

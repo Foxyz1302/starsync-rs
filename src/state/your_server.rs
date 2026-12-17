@@ -1434,6 +1434,111 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses ffmpeg and two mpv sessions"]
+    fn local_hosted_episode_plays_its_continuation() {
+        let (dir, mut state, _) = own_state("Owner");
+        let first = dir.path().join("Orion - 01.mkv");
+        let next = dir.path().join("Orion - 02.mkv");
+        assert!(std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=440", "-t", "14", "-c:v", "mpeg4", "-c:a", "aac"])
+            .arg(&first).status().unwrap().success());
+        std::fs::copy(&first, &next).unwrap();
+        state.no_player = false;
+        let mut owner = own_runtime(state);
+        wait_home_online(&mut owner);
+        let port = owner.state.your_server.port.unwrap();
+        let (_viewer_dir, mut state, _) = own_state("Viewer");
+        state.no_player = false;
+        let mut viewer = own_runtime(state);
+        wait_home_online(&mut viewer);
+        viewer.update(|s, _| {
+            s.join_address = rune::TextEdit::new("127.0.0.1");
+            s.join_port = rune::TextEdit::new(port.to_string());
+            s.join_password = rune::TextEdit::new("");
+            s.join_open = true;
+            s.connect_from_join();
+        });
+        pump_until(&mut viewer, 6000, "join owner", |s| s.place == Place::Friend
+            && !s.join_open && s.sync.as_ref().is_some_and(|side| !side.coord.is_alone()));
+        owner.update(|s, _| s.swap_file_path(&first));
+        let deadline = Instant::now() + StdDuration::from_secs(22);
+        let mut promoted = false;
+        loop {
+            owner.frame(1. / 60.);
+            viewer.frame(1. / 60.);
+            let room = viewer.state.sync.as_ref().unwrap().coord.last_state().unwrap();
+            let ready = [&owner, &viewer].iter().all(|r| {
+                r.state.session.as_ref().is_some_and(|p| p.position().is_some())
+            });
+            if !promoted && ready && room.queue.len() == 1 && viewer.state.preload.test_ready() {
+                assert!(room.media.as_ref().unwrap().relay.is_none());
+                assert!(room.queue[0].auto);
+                assert_eq!(room.queue[0].media.name, "Orion - 02.mkv");
+                let id = room.queue[0].id.clone();
+                owner.update(|s, _| s.play_queue_item(&id));
+                promoted = true;
+            } else if promoted && ready && viewer.state.preload.promotions == 1 {
+                assert_eq!(room.media.as_ref().unwrap().name, "Orion - 02.mkv");
+                assert!(room.queue.is_empty());
+                let player = viewer.state.session.as_mut().unwrap();
+                assert!(player.tracks().iter().any(|t| t.ty == mpv_session::TrackKind::Audio));
+                player.seek(6.);
+                player.play();
+                while !player.has_frame() || player.position().unwrap_or_default() < 6.5 {
+                    player.poll();
+                    assert!(Instant::now() < deadline && player.take_error().is_none());
+                    std::thread::sleep(StdDuration::from_millis(15));
+                }
+                break;
+            }
+            assert!(Instant::now() < deadline, "hosted playback stalled, promoted={promoted}");
+            std::thread::sleep(StdDuration::from_millis(15));
+        }
+    }
+
+    #[test]
+    fn hosted_episode_continues_across_a_gap_and_respects_clear() {
+        let (dir, state, _) = own_state("Alice");
+        let mut rt = own_runtime(state);
+        wait_home_online(&mut rt);
+        let mut guest = RawClient::connect(rt.state.your_server.port.unwrap(), "Guest", "");
+        let episode = |n| dir.path().join(format!("Orion - {n:02}.mkv"));
+        for n in [1, 3, 4] {
+            std::fs::write(episode(n), vec![n; 4096]).unwrap();
+        }
+        rt.update(|s, _| s.swap_file_path(&episode(1)));
+        pump_until(&mut rt, 5000, "hosted continuation", |s| {
+            s.sync.as_ref().unwrap().coord.last_state().unwrap().queue.len() == 1
+        });
+        let room = guest.wait_state(StdDuration::from_secs(3), |v| v["queue"][0]["auto"] == true);
+        assert_eq!(room["media"]["name"], "Orion - 01.mkv");
+        assert!(room["media"].get("relay").is_none());
+        let row = &room["queue"][0];
+        assert_eq!(row["media"]["name"], "Orion - 03.mkv");
+        assert!(row["sub"].as_str().unwrap().contains("skips"));
+        assert!(!room.to_string().contains(dir.path().to_str().unwrap()));
+        rt.update(|s, _| s.play_queue_item(row["id"].as_str().unwrap()));
+        pump_until(&mut rt, 5000, "relayed follow-up", |s| {
+            let room = s.sync.as_ref().unwrap().coord.last_state().unwrap();
+            room.media.as_ref().is_some_and(|m| m.name == "Orion - 03.mkv")
+                && room.queue.len() == 1 && room.queue[0].media.name == "Orion - 04.mkv"
+        });
+        rt.update(|s, _| s.clear_queue_continuation());
+        pump_until(&mut rt, 5000, "clear", |s| {
+            s.sync.as_ref().unwrap().coord.last_state().unwrap().queue.is_empty()
+        });
+        rt.update(|s, _| {
+            s.settings.set_auto_advance(false);
+            s.swap_file_path(&episode(1));
+        });
+        pump_until(&mut rt, 5000, "auto off", |s| {
+            let room = s.sync.as_ref().unwrap().coord.last_state().unwrap();
+            room.media.as_ref().is_some_and(|m| m.name == "Orion - 01.mkv") && room.queue.is_empty()
+        });
+    }
+
+    #[test]
     fn own_server_hosted_file_swap_streams_to_a_second_client() {
         let (dir, state, _waker) = own_state("Alice");
         let mut rt = own_runtime(state);
