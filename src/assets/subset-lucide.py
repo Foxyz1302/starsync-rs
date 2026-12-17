@@ -65,6 +65,18 @@ def main() -> None:
     ss = subset.Subsetter(options=subset.Options())
     ss.populate(glyphs=names)
     ss.subset(font)
+    # pyftsubset zeroes every lsb; shaping then places each glyph's
+    # ink at the text box's left edge instead of at its bearing, so
+    # icons render left-of-centre in their boxes (measured on snaps,
+    # 2026-12-17: play ink 4.5pt left of button centre at 26px).
+    # Restore lsb = xMin so advances position ink as designed.
+    hmtx = font["hmtx"]
+    glyf = font["glyf"]
+    for name in font.getGlyphOrder():
+        glyph = glyf[name]
+        if getattr(glyph, "numberOfContours", 0) != 0 and hasattr(glyph, "xMin"):
+            advance, _lsb = hmtx[name]
+            hmtx[name] = (advance, glyph.xMin)
     font.save(out)
     print(f"wrote {out}: {len(font.getGlyphOrder())} glyphs")
 

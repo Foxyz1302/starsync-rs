@@ -358,12 +358,18 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         );
     }
+    // Floating card (Dart library_tab.dart: `Positioned(right: 0,
+    // width: 400)` inside the body box): its right edge sits 8pt
+    // inside the body box at every width, so it can never cover the
+    // chat dock (P0: at 720pt the old `max(8)` left clamp pushed it
+    // 48pt over the chat panel). Below 408pt of body the card's left
+    // edge goes off-box, as Dart's does (clipped by the window).
     if details_showing && body_w < 1000.0 {
         root = root.child(
             el().key("details-float")
                 .w(400.0)
                 .h((win_h - 76.0).max(200.0))
-                .absolute((body_w - 408.0).max(8.0), 68.0)
+                .absolute(body_w - 408.0, 68.0)
                 .child(details::details_panel(s, &t, dark, true)),
         );
     }
@@ -372,7 +378,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
             el().key("file-details-float")
                 .w(400.0)
                 .h((win_h - 76.0).max(200.0))
-                .absolute((body_w - 408.0).max(8.0), 68.0)
+                .absolute(body_w - 408.0, 68.0)
                 .child(details::file_details_panel(s, &t, dark, true)),
         );
     }
