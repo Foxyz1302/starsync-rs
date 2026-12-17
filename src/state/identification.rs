@@ -106,7 +106,32 @@ impl Identification {
         }
     }
 }
+fn library_targets(
+    lib: &starsync_core::library::LocalLibrary,
+) -> impl Iterator<Item = Target> + '_ {
+    lib.shows
+        .iter()
+        .flat_map(|s| {
+            s.seasons
+                .iter()
+                .filter_map(|season| season.episodes.first())
+        })
+        .chain(lib.movies.iter())
+        .filter_map(Target::for_file)
+}
 impl State {
+    /// Either the saved matches or the first scan can arrive first.
+    pub fn queue_library_art(&mut self) {
+        if self.identification.matches.is_empty() {
+            return;
+        }
+        if let Some(lib) = self.files_libs.get(&self.files_place.key()) {
+            for target in library_targets(lib) {
+                self.identification.queue_art(&target.key);
+            }
+        }
+    }
+
     // The shared decoded-image cache evicts old entries. Revisit the disk
     // cache when opening details, including after a failed first request.
     pub fn refresh_file_art(&mut self, key: &str) {
@@ -125,16 +150,7 @@ impl State {
             return;
         };
         let mut seen = HashSet::new();
-        let targets = lib
-            .shows
-            .iter()
-            .flat_map(|s| {
-                s.seasons
-                    .iter()
-                    .filter_map(|season| season.episodes.first())
-            })
-            .chain(lib.movies.iter())
-            .filter_map(Target::for_file)
+        let targets = library_targets(lib)
             .filter(|t| {
                 !self.identification.matches.contains_key(&t.key)
                     && !self.identification.reviewed.contains(&t.key)
@@ -237,6 +253,25 @@ impl State {
 mod tests {
     use super::*;
     use starsync_core::library::{LocalFile, read_local_file};
+    #[test]
+    fn anilist_matches_loaded_after_scan_queue_both_images_once() {
+        let mut s = State::default();
+        crate::scene_files_demo(&mut s);
+        let target = library_targets(s.files_library().unwrap()).next().unwrap();
+        let entry = Entry::parse(&serde_json::json!({
+            "title":{"english":"Demo"},"id":7,"format":"TV",
+            "coverImage":{"large":"https://s4.anilist.co/file/cover.png"},
+            "bannerImage":"https://s4.anilist.co/file/banner.png"
+        }))
+        .unwrap();
+        s.identification
+            .matches
+            .insert(target.key, Match { entry, offset: 0 });
+        s.queue_library_art();
+        s.queue_library_art();
+        assert_eq!(s.identification.wanted.len(), 2);
+    }
+
     #[test]
     fn anilist_never_replaces_a_pin_or_guesses_between_remakes() {
         let file = read_local_file(&LocalFile::new("/demo/Blue - 01.mkv", 1, 0), &[]);

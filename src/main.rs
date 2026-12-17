@@ -178,6 +178,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.audio_flag = audio;
     s.settings = state::ConnectSettings::load_default();
     s.identification.load(s.settings.dir());
+    s.queue_library_art();
     // What's new (Dart `WhatsNew`): a fresh install records the
     // version silently; a different seen version opens the card
     // once on this first start.

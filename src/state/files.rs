@@ -349,12 +349,8 @@ impl State {
         let videos: Vec<starsync_core::library::LocalFile> =
             scans.iter().flat_map(|s| s.videos.iter().cloned()).collect();
         let lib = group_local(&videos, &folders);
-        for file in lib.shows.iter().flat_map(|s| s.seasons.iter().filter_map(|season| season.episodes.first())).chain(lib.movies.iter()) {
-            if let Some(target) = crate::files::anilist::Target::for_file(file) {
-                self.identification.queue_art(&target.key);
-            }
-        }
         self.files_libs.insert(place.key(), lib);
+        self.queue_library_art();
     }
 
     /// The current place's grouped library, if built (see

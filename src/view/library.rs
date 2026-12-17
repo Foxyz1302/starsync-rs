@@ -2589,11 +2589,21 @@ fn files_show_page(
             );
         }
     }
+    let mut header = row().w_full().items_start().gap(18.0);
+    if inner_w > 560.0 {
+        if let Some(cover) = matched.and_then(|m| m.entry.cover.as_deref()).and_then(|url| s.poster(url)) {
+            let h = banner_h - 40.0;
+            header = header.child(
+                el().key("show-cover").size(h * 2.0 / 3.0, h).clip_rounded(8.0)
+                    .pixels_fit(cover.pixels(), SurfaceFit::Fill).a11y_hidden(),
+            );
+        }
+    }
     banner = banner
         .child(el().absolute(0.0, 0.0).w_full().h_full().fill(t.bg.alpha(0.78)).a11y_hidden())
         .child(
             el().absolute(0.0, 0.0).w_full().h_full().padding(20.0)
-                .child(row().w_full().items_start().child(header_texts)),
+                .child(header.child(header_texts)),
         );
     body = body.child(banner);
     if let Some(e) = first {
