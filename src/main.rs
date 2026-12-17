@@ -731,6 +731,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
         s.session = session_slot;
+        s.poll_room_watch(now);
         s.poll_preload(target);
         s.sync_chat_seen();
         // Relay-source side: the env put-up fires once online; the
@@ -2799,6 +2800,7 @@ fn main() {
         // server (Dart app_shutdown: leave + server stop; sockets
         // closed, port freed).
         save_window_memory_on_close(s, tx);
+        s.close_room_watch();
         s.shutdown_own_server();
     });
     if let Some(placement) = startup_placement {

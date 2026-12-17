@@ -1,5 +1,4 @@
-//! The device watch-history store for local files: per-file
-//! played/resume state by watch key (`file:<path>`), judged with
+//! Device watch history for local and room playback, judged with
 //! core's `WatchSession` verdicts. A port of Dart
 //! `apps/desktop/lib/src/watch/watch_history.dart`'s `WatchHistory`
 //! + `WatchKey.file` record rules (the tracker half,
@@ -140,7 +139,14 @@ impl WatchStore {
     /// partial -> resume point unless played before (it stays
     /// played); peek -> no change.
     pub fn record_verdict(&mut self, path: &str, verdict: &WatchVerdict, title: &str, at_ms: i64) {
-        let key = file_key(path);
+        self.record_key(file_key(path), verdict, title, at_ms);
+    }
+
+    pub(crate) fn entry_for_key(&self, key: &str) -> Option<&WatchEntry> {
+        self.entries.get(key)
+    }
+
+    pub(crate) fn record_key(&mut self, key: String, verdict: &WatchVerdict, title: &str, at_ms: i64) {
         let before_played = self.entries.get(&key).is_some_and(|e| e.played);
         let next = match verdict.outcome {
             WatchOutcome::Played | WatchOutcome::KeepPlayed => WatchEntry {
