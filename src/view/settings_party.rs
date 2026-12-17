@@ -851,7 +851,7 @@ fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
     if s.cookies_browser_open {
         let current = COOKIE_BROWSERS.iter().position(|b| *b == s.cookies_browser_pick).unwrap_or(0);
         cookies = cookies.child(
-            col().w_full().gap(8.0)
+            col().key("cookies-browser-editor").w_full().gap(8.0)
                 .child(
                     row().w_full().items_center()
                         .child(text("Browser").font(type_::BODY).color(t.text).grow(1.0))

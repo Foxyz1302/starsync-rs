@@ -7365,6 +7365,16 @@ mod tests {
             crate::media::cookies::managed_path(profile.path()));
         assert_eq!(rt.state.cookies_summary, "1 cookie for example.test");
         tap(&mut rt, "ytdlp-cookies-browser");
+        // The expanded picker may extend below the 720pt viewport,
+        // especially with linked accounts or extra Jellyfin settings.
+        rt.set_wheel_glide(false);
+        for _ in 0..6 {
+            if rt.find("cookies-browser-use").is_some_and(|(_,y)| y < 690.0) {
+                break;
+            }
+            rt.wheel(400.0, 150.0, -180.0);
+            frames(&mut rt, 12);
+        }
         tap(&mut rt, "cookies-browser-pick");
         assert_eq!(rt.state.cookies_browser_pick, "zen");
         rt.state.cookies_profile_text = rune::TextEdit::new(profile.path().to_str().unwrap());
