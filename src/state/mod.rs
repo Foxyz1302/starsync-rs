@@ -163,13 +163,12 @@ pub(crate) enum PlayerMode {
     Full,
 }
 
-/// The shell's tabs (Dart `ShellTab`, party_strip.dart:24-31) minus
-/// Schedule: a deferred extra per the AGENTS MVP scope — the tab is
-/// omitted, not faked.
+/// The shell tabs (party_strip.dart:24-31).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ShellTab {
     #[default]
     Library,
+    Schedule,
     Settings,
 }
 
@@ -177,6 +176,7 @@ impl ShellTab {
     pub(crate) fn label(self) -> &'static str {
         match self {
             ShellTab::Library => "Library",
+            ShellTab::Schedule => "Schedule",
             ShellTab::Settings => "Settings",
         }
     }
@@ -616,7 +616,8 @@ pub(crate) struct State {
     /// Jellyfin-link swap in flight, if any.
     pub(crate) jf_link_pending: Option<JfLinkPending>,
     // -- persistent shell -------------------------------------------
-    /// The selected strip tab (Library/Settings; Schedule omitted).
+    pub(crate) schedule: crate::schedule::Board,
+    /// The selected strip tab.
     pub(crate) tab: ShellTab,
     /// The join popover is open over the body.
     pub(crate) join_open: bool,
@@ -1117,6 +1118,7 @@ impl Default for State {
             jf_link_seq: 0,
             jf_link_pending: None,
             tab: ShellTab::Library,
+            schedule: Default::default(),
             join_open: false,
             toasts: ToastState::new(),
             sfx_player: None,

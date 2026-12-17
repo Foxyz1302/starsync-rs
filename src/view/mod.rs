@@ -2,8 +2,7 @@
 //! and attach handlers that call `state`/`sync` methods.
 //!
 //! The shell (Dart `shell/app_shell.dart`): a persistent 60 px party
-//! strip over a tab body (Library/Settings; Schedule omitted as a
-//! deferred extra). While a session is open the player owns the body
+//! strip over a tab body (Library/Schedule/Settings). While a session is open the player owns the body
 //! (interim layer model — Dart's mini player is the q6 layer slice).
 
 pub(crate) mod chat;
@@ -152,6 +151,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         match s.tab {
             ShellTab::Library => ("library", library::library_view(s, dark, win_w)),
+            ShellTab::Schedule => ("schedule", crate::schedule::view::board(s, dark)),
             ShellTab::Settings => ("settings", settings::settings_view(s, dark, win_w)),
         }
     };

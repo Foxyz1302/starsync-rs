@@ -320,6 +320,7 @@ fn strip_tab(s: &State, t: &tok::Theme, dark: bool, tab: ShellTab, compact: bool
     let prim = primary(dark);
     let key = match tab {
         ShellTab::Library => "tab-library",
+        ShellTab::Schedule => "tab-schedule",
         ShellTab::Settings => "tab-settings",
     };
     el().key(key)
@@ -514,6 +515,7 @@ pub(crate) fn party_strip(
         .child(own_avatar)
         .child(el().w(12.0).h_full().a11y_hidden())
         .child(strip_tab(s, t, dark, ShellTab::Library, compact))
+        .child(strip_tab(s, t, dark, ShellTab::Schedule, compact))
         .child(strip_tab(s, t, dark, ShellTab::Settings, compact))
         .child(el().grow(1.0).h_full().a11y_hidden());
 

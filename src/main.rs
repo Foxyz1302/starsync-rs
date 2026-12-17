@@ -15,6 +15,7 @@
 use std::time::Duration;
 
 mod files;
+mod schedule;
 mod flutter_profile;
 mod jellyfin;
 mod media;
@@ -350,6 +351,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.poll_health(now, tx) {
         changed = true;
     }
+    changed |= s.poll_schedule(now, tx);
     if s.poll_library(now, tx) {
         changed = true;
     }
@@ -588,6 +590,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let events = link.poll_events();
             drain_changed = !events.is_empty();
             for event in &events {
+                if let sync::link::LinkEvent::Frame(starsync_core::ServerMsg::Welcome(welcome)) = event {
+                    if let Some(url) = &welcome.anime_flow {
+                        s.settings.remember_anime_flow(url);
+                    }
+                }
                 let intents = conn.on_event(event, now);
                 apply_intents(conn, &mut **link, intents);
                 let msgs = coord.on_link_event(event, now, &mut sink);
@@ -1873,6 +1880,7 @@ fn main() {
             ("person-popover", scene_person_popover),
             ("chat-activity", scene_chat_activity),
             ("library-browse", scene_library_browse),
+            ("schedule-demo", schedule::demo),
         ],
         ..AppSpec::new("Starsync RS", (1280.0, 720.0), State::default, view::view)
     })
@@ -2565,9 +2573,22 @@ mod tests {
         for key in ["party-strip", "strip-profile", "tab-library", "tab-settings", "strip-join", "strip-invite"] {
             assert!(rt.find(key).is_some(), "{key} mounted alone");
         }
-        assert!(rt.find("tab-schedule").is_none(), "Schedule tab omitted (deferred extra)");
+        assert!(rt.find("tab-schedule").is_some());
         assert!(rt.find("leave").is_none(), "no Leave while alone");
         assert!(rt.find("body-library").is_some(), "library body mounted");
+    }
+
+    #[test]
+    fn schedule_tab_navigates_local_days() {
+        let mut rt = runtime();
+        tap(&mut rt, "tab-schedule");
+        assert!(rt.find("schedule-screen").is_some());
+        rt.update(|s, _| schedule::demo(s));
+        let today = format!("schedule-day-{}", chrono::Local::now().date_naive());
+        tap(&mut rt, "schedule-next");
+        assert!(rt.find(&today).is_none());
+        tap(&mut rt, "schedule-today");
+        assert!(rt.find(&today).is_some());
     }
 
     #[test]
