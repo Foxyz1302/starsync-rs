@@ -851,7 +851,8 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
                     self.backend.set_live(self.live_hint || resolved_live);
                     match self.backend.open(&load, &headers) {
                         Ok(()) => {
-                            self.backend.attach_subtitles(subtitles, None);
+                            let preferred = bili.as_ref().and_then(|p| p.preferred());
+                            self.backend.attach_subtitles(subtitles, preferred);
                             self.page.bili = bili;
                             self.opened = true;
                             self.just_opened = true;

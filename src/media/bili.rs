@@ -1,10 +1,12 @@
 //! Private playback resources, owned only by the viewer's current page.
+mod cache;
 mod reader;
 mod translate;
 use mpv_session::{ExternalSubtitle, Session};
 use serde_json::Value;
 use std::{
     io::Write,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -48,7 +50,7 @@ fn file(text: &str) -> Result<NamedTempFile> {
 
 struct Job {
     progress: Arc<AtomicUsize>,
-    result: mpsc::Receiver<Result<NamedTempFile>>,
+    result: mpsc::Receiver<Result<(NamedTempFile, bool)>>,
 }
 #[derive(Default)]
 pub(crate) struct Playback {
@@ -58,6 +60,10 @@ pub(crate) struct Playback {
     chinese: Option<Arc<str>>,
     job: Option<Job>,
     english: bool,
+    cache_path: Option<PathBuf>,
+    model: String,
+    translated: Option<tempfile::TempPath>,
+    complete: bool,
     attaching: bool,
     error: Option<&'static str>,
     last_label: Option<String>,
@@ -73,12 +79,18 @@ impl std::fmt::Debug for Playback {
 impl Playback {
     // On the resolver worker. Neither files nor caption text enter room state.
     pub fn prepare(dump: &Value, media: &mut starsync_core::ResolvedMedia) -> Box<Self> {
+        use crate::platform::paths;
+        let dir = paths::cache_dir(paths::current(), paths::env()).join("bili-translations");
+        Self::prepare_in(dump, media, &dir)
+    }
+
+    fn prepare_in(dump: &Value, media: &mut starsync_core::ResolvedMedia, dir: &Path) -> Box<Self> {
         if dump["_type"] == "playlist" {
             if let Some(first) = dump["entries"]
                 .as_array()
                 .and_then(|v| v.iter().find(|e| e.is_object()))
             {
-                return Self::prepare(first, media);
+                return Self::prepare_in(first, media, dir);
             }
         }
         let mut this = Box::<Self>::default();
@@ -127,7 +139,38 @@ impl Playback {
                 media.subtitles.retain(|t| &t.lang != code);
             }
         }
+        if let Some(source) = this.chinese.as_deref() {
+            this.model = translate::model();
+            let path = cache::path(dir, source, &this.model);
+            if !this.tracks.iter().any(|t| t.language == "eng")
+                && !media
+                    .subtitles
+                    .iter()
+                    .any(|s| language(&s.lang) == Some("eng"))
+            {
+                if let Some(f) = cache::load(&path, source).and_then(|s| file(&s).ok()) {
+                    this.tracks.push(Self::english_track(f.path()));
+                    this.files.push(f);
+                }
+            }
+            this.cache_path = Some(path);
+        }
         this
+    }
+
+    fn english_track(path: &Path) -> ExternalSubtitle {
+        ExternalSubtitle {
+            index: ENGLISH,
+            url: path.to_string_lossy().into_owned(),
+            title: "Translated from Chinese".into(),
+            language: "eng".into(),
+        }
+    }
+    pub fn preferred(&self) -> Option<i64> {
+        self.tracks
+            .iter()
+            .any(|t| t.index == ENGLISH)
+            .then_some(ENGLISH)
     }
 
     pub fn item(&self) -> Option<String> {
@@ -147,6 +190,12 @@ impl Playback {
     pub fn busy(&self) -> bool {
         self.job.is_some() || self.attaching
     }
+    pub fn picking_translation(&self, session: &Session, id: Option<i64>) -> bool {
+        session
+            .external_subtitle_ids()
+            .iter()
+            .any(|&(sid, index)| Some(sid) == id && index == ENGLISH)
+    }
     pub fn cancel(&mut self) {
         self.job = None;
         self.error = None;
@@ -158,14 +207,25 @@ impl Playback {
         let Some(text) = self.chinese.clone() else {
             return;
         };
-        let (tx, result) = mpsc::channel();
+        let (tx, result) = mpsc::sync_channel(1);
+        let model = self.model.clone();
+        let path = self.cache_path.clone();
         let progress = Arc::new(AtomicUsize::new(0));
         let weak = Arc::downgrade(&progress);
         self.error = None;
         if std::thread::Builder::new()
             .name("bili-translate".into())
             .spawn(move || {
-                let _ = tx.send(translate::translate(&text, &weak).and_then(|s| file(&s)));
+                let result = translate::translate(&text, &model, &weak, |s| {
+                    tx.send(Ok((file(s)?, false))).map_err(|_| "Cancelled")
+                })
+                .and_then(|s| {
+                    if let Some(path) = path {
+                        let _ = cache::save(&path, &s);
+                    }
+                    Ok((file(&s)?, true))
+                });
+                let _ = tx.send(result);
             })
             .is_ok()
         {
@@ -174,42 +234,56 @@ impl Playback {
             self.error = Some("Cannot start translation")
         }
     }
+    fn publish(&mut self, session: &mut Session, file: NamedTempFile, done: bool) -> Result<bool> {
+        if let Some(path) = &self.translated {
+            file.persist(path).map_err(|_| "Cannot update subtitles")?;
+            if !session.reload_local_subtitle(ENGLISH) {
+                return Err("Cannot refresh English");
+            }
+            self.english = done;
+        } else {
+            session.append_subtitle(Self::english_track(file.path()));
+            self.translated = Some(file.into_temp_path());
+            self.attaching = true;
+        }
+        self.complete = done;
+        Ok(done)
+    }
     pub fn poll(&mut self, session: &mut Session) -> bool {
         if self.chinese.is_none() {
             return false;
         }
         if !session.subtitles_pending() {
-            self.english = session.external_subtitle_ids().iter().any(|&(_, index)| {
-                index == ENGLISH
-                    || self
-                        .tracks
+            let ids = session.external_subtitle_ids();
+            let attached = ids.iter().any(|&(_, index)| index == ENGLISH);
+            self.english = (attached && self.complete)
+                || ids.iter().any(|&(_, index)| {
+                    self.tracks
                         .iter()
                         .any(|t| t.index == index && language(&t.language) == Some("eng"))
-            });
+                });
             if self.attaching {
                 self.attaching = false;
-                if !self.english {
-                    self.error = Some("Cannot load English")
+                if !attached {
+                    self.job = None;
+                    self.translated = None;
+                    self.error = Some("Cannot load English");
                 }
             }
-        }
-        if let Some(job) = &self.job {
-            match job.result.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => {}
-                result => {
-                    self.job = None;
-                    match result.unwrap_or(Err("Translation stopped")) {
-                        Ok(f) => {
-                            session.append_subtitle(ExternalSubtitle {
-                                index: ENGLISH,
-                                url: f.path().to_string_lossy().into_owned(),
-                                title: "Translated from Chinese".into(),
-                                language: "eng".into(),
-                            });
-                            self.files.push(f);
-                            self.attaching = true;
+            if let Some(job) = &self.job {
+                let update = match job.result.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => Some(Err("Translation stopped")),
+                    Ok(result) => Some(result),
+                };
+                if let Some(update) = update {
+                    match update.and_then(|(file, done)| self.publish(session, file, done)) {
+                        Ok(true) => self.job = None,
+                        Ok(false) => {}
+                        Err(e) => {
+                            self.job = None;
+                            self.error = Some(e);
                         }
-                        Err(error) => self.error = Some(error),
                     }
                 }
             }

@@ -20,6 +20,7 @@ pub(super) struct Subtitles {
     results: Option<mpsc::Receiver<(i64, i64)>>,
     ids: Vec<(i64, i64)>,
     started: usize,
+    reloaded: Option<i64>,
     lifetime: std::sync::Arc<()>,
 }
 
@@ -41,6 +42,34 @@ impl Session {
     pub fn append_subtitle(&mut self, track: ExternalSubtitle) {
         self.1.preferred = Some(track.index);
         self.1.tracks.push(track);
+    }
+
+    /// Refresh an already attached local SRT after an atomic replacement.
+    pub fn reload_local_subtitle(&mut self, index: i64) -> bool {
+        let Some(&(id, _)) = self.1.ids.iter().find(|(_, i)| *i == index) else {
+            return false;
+        };
+        let engine = match &self.0 {
+            super::Backend::Exported(s) => &s.engine,
+            super::Backend::Sw(s) => &s.engine,
+        };
+        if engine.command("sub-reload", &[&id.to_string()]).is_err() {
+            return false;
+        }
+        self.1.reloaded = Some(index);
+        self.set_subtitle_track(Some(id));
+        true
+    }
+
+    // mpv discards the sub-add title and language on sub-reload.
+    pub(super) fn restore_reloaded_metadata(&self, tracks: &mut [meta::Track]) {
+        let Some(index) = self.1.reloaded else { return };
+        let Some(&(id, _)) = self.1.ids.iter().find(|(_, i)| *i == index) else { return };
+        let Some(source) = self.1.tracks.iter().find(|s| s.index == index) else { return };
+        if let Some(track) = tracks.iter_mut().find(|t| t.ty == TrackKind::Sub && t.id == id) {
+            track.title.clone_from(&source.title);
+            track.lang.clone_from(&source.language);
+        }
     }
 
     pub fn subtitles_pending(&self) -> bool {
