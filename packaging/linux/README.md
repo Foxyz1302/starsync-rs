@@ -19,12 +19,12 @@ binary plus `share/` assets. Per-user install:
 tar xzf starsync-<version>-linux-x64.tar.gz
 cd starsync-<version>-linux-x64
 mkdir -p ~/.local/bin
-cp starsync ~/.local/bin/                      # or anywhere on PATH
+cp starsync-rs ~/.local/bin/                      # or anywhere on PATH
 cp -r share/applications ~/.local/share/
 cp -r share/icons ~/.local/share/
-xdg-mime default starsync.desktop x-scheme-handler/starsync
+xdg-mime default starsync-rs.desktop x-scheme-handler/starsync
 update-desktop-database ~/.local/share/applications 2>/dev/null || true
-starsync
+starsync-rs
 ```
 
 For a system-wide install, use `/usr/local/bin` +
@@ -41,13 +41,13 @@ single-instance: a second start forwards its link and exits).
 Check the registration any time:
 
 ```sh
-xdg-mime query default x-scheme-handler/starsync   # -> starsync.desktop
+xdg-mime query default x-scheme-handler/starsync   # -> starsync-rs.desktop
 ```
 
 ## Uninstall
 
 Remove the binary from your PATH, `~/.local/share/applications/
-starsync.desktop` and `~/.local/share/icons/hicolor/*/apps/
+starsync-rs.desktop` and `~/.local/share/icons/hicolor/*/apps/
 starsync.png`, then point the scheme elsewhere or drop it:
 
 ```sh
@@ -60,8 +60,8 @@ that folder too for a clean removal.
 
 ## Notes
 
-- No bundled server and no auto-updater in this package (both are
-  deferred extras; rooms use the hosted server).
+- Rooms use the hosted server. For signed executable updates see
+  [the publishing guide](../../docs/notes/2026-12-17-signed-updates.md).
 - Headless/snap tooling can opt out of single-instance with
   `STARSYNC_NO_SINGLE_INSTANCE=1`.
 - Windows packaging is a later slice (scheme registration there is

@@ -1,15 +1,16 @@
 Starsync (Windows) — packaging notes
 ====================================
 
-This folder carries `starsync.exe` and its one runtime DLL,
+This folder carries `starsync-rs.exe` and its one runtime DLL,
 `libmpv-2.dll` (the player engine; the app plays your own media
-files locally, nothing is streamed by a server). There is no
-server binary and no updater in this package: rooms run on the
-hosted server (or a friend's), per the app's design.
+files locally, nothing is streamed by a server). Rooms use the hosted server or a friend's server.
+Settings → Updates can install a signed executable in a writable
+folder when a release is available. Restart after installation.
+Use the full package to update supporting files.
 
 Requirements: Windows 10/11 x64. No WebView, no .NET, no VC++
 redistributable — the exe is statically linked apart from system
-DLLs and libmpv. Keep `libmpv-2.dll` next to `starsync.exe`
+DLLs and libmpv. Keep `libmpv-2.dll` next to `starsync-rs.exe`
 (Windows finds it in the exe's folder).
 
 `starsync://` invite links: the first run of the release build

@@ -1,9 +1,11 @@
 Starsync (Linux) — packaging notes
 ==================================
 
-This tarball carries the `starsync` binary, its desktop entry and
-icons. It does NOT carry a server binary or an updater: rooms run on
-the hosted server (or a friend's), per the app's design.
+This tarball carries the `starsync-rs` binary, its desktop entry and
+icons. Rooms use the hosted server or a friend's server.
+Settings → Updates can install a signed executable in a writable
+folder when a release is available. Restart after installation.
+Use the full package to update supporting files.
 
 Runtime dependency: system libmpv (the binary links `libmpv.so.2`).
 Install it from your distro before first run, e.g.

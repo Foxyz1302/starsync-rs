@@ -811,6 +811,7 @@ pub(crate) struct State {
     pub(crate) hwdec_custom_text: TextEdit,
     /// The config-address field's draft (committed when valid).
     pub(crate) config_address_text: TextEdit,
+    pub(crate) updater: crate::update::Updater,
     // -- profile (Party → You) -----------------------------------------
     /// The profile name field's draft (committed trimmed on edit,
     /// pushed when it settles — Dart's 600 ms).
@@ -1207,6 +1208,7 @@ impl Default for State {
             env_color: None,
             hwdec_custom_text: TextEdit::new(""),
             config_address_text: TextEdit::new(""),
+            updater: Default::default(),
             party_name: TextEdit::new(""),
             party_hex: TextEdit::new(""),
             party_color_custom_open: false,
@@ -5366,6 +5368,7 @@ impl State {
     /// address (or empty); invalid text stays in the field with the
     /// error line (Dart `ConfigAddressSetting`).
     pub(crate) fn on_config_address_edited(&mut self) {
+        self.updater.reset();
         let value = self.config_address_text.text.clone();
         if config_address_valid(&value) {
             self.settings.set_config_address(&value);
@@ -5618,21 +5621,10 @@ impl State {
 
 }
 
-/// Dart `_ConfigAddressSettingState._valid`: empty, or an http(s)
-/// URL with a host.
+/// The signed updater accepts an optional HTTPS configuration address.
 pub(crate) fn config_address_valid(value: &str) -> bool {
     let value = value.trim();
-    if value.is_empty() {
-        return true;
-    }
-    let Some((scheme, rest)) = value.split_once("://") else {
-        return false;
-    };
-    if scheme != "https" && scheme != "http" {
-        return false;
-    }
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !host.is_empty()
+    value.is_empty() || crate::update::valid_address(value)
 }
 
 /// FNV-1a stamp of the stored avatar base64 (change detection for
@@ -5839,7 +5831,7 @@ mod tests {
         assert!(!host_port_valid(""));
         assert!(config_address_valid(""));
         assert!(config_address_valid("https://cfg.example.com/x.json"));
-        assert!(config_address_valid("http://localhost:9000"));
+        assert!(!config_address_valid("http://localhost:9000"));
         assert!(!config_address_valid("cfg.example.com"));
         assert!(!config_address_valid("ftp://x.example"));
         assert!(!config_address_valid("https://"));

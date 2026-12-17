@@ -21,6 +21,7 @@ mod media;
 mod platform;
 mod state;
 mod sync;
+mod update;
 mod view;
 
 use mpv_session::{Session, SessionOptions};
@@ -323,6 +324,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.animated();
     }
     let mut changed = fold_animating;
+    changed |= s.updater.poll();
     let mut status_dirty = false;
     // Shell surfaces: toast expiry + clipboard settlements run
     // whether or not a sync session is up.
@@ -5278,6 +5280,10 @@ mod tests {
         tap(&mut rt, "settings-updates");
         frames(&mut rt, 2);
         assert!(rt.find("updates-check-now").is_some(), "Updates page mounts");
+        rt.state.config_address_text = rune::TextEdit::new("http://example.invalid/config");
+        tap(&mut rt, "updates-check-now");
+        assert!(rt.state.updater.message.contains("HTTPS"));
+        assert!(!rt.state.updater.busy());
         assert_eq!(rt.state.settings.recents.len(), 1, "recents data untouched");
     }
 
@@ -5787,7 +5793,7 @@ mod tests {
             assert!(!text.contains(secret), "diagnostics must not contain {secret}:\n{text}");
         }
         assert!(text.contains("plain line stays"));
-        assert!(text.contains("Starsync 0.1.0-rune"), "version header:\n{text}");
+        assert!(text.contains(&format!("Starsync {}", crate::sync::APP_VERSION)), "version header:\n{text}");
         assert!(text.contains("--- recent log ---"));
     }
 

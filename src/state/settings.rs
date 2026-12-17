@@ -1672,7 +1672,7 @@ mod tests {
         assert!(!s.notify_people);
         assert_eq!(s.sound_volume, 1.0);
         assert_eq!(s.sound_preset, "cosmic");
-        assert_eq!(s.update_channel, "dev", "0.1.0-rune is a test build");
+        assert_eq!(s.update_channel, default_update_channel(APP_VERSION));
         assert_eq!(s.profile_color, "#673ab7");
         assert_eq!(s.host_port, "8080");
         let timing = s.space_timing();
