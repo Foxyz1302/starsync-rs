@@ -15,7 +15,9 @@ use crate::state::{SettingsSection, State};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
 use crate::view::interaction::PressFeedback;
-use crate::view::party::{avatar_el, color_from_wire, member_color, name_color};
+use crate::view::party::{
+    avatar_el_with_progress, color_from_wire, loading_progress, member_color, name_color,
+};
 use crate::view::profile_edit::{
     self as edit, AvatarSpec, NameClose,
 };
@@ -62,6 +64,7 @@ struct MemberCardInfo {
     host: bool,
     relaying: bool,
     loading: bool,
+    loading_progress: Option<f32>,
     presence_word: String,
     dot_color: Color,
     passing: Option<(String, String)>,
@@ -158,6 +161,7 @@ fn card_info(s: &State, facts: &SessionFacts, member: &Member) -> MemberCardInfo
         && has_media
         && !member.presence_parsed().is_out()
         && (member.loading || hold_video.iter().any(|id| id == &member.id));
+    let progress = loading_progress(member, loading, facts.state, facts.server_now);
     let (presence_word, dot_color) = presence_words(member, loading, facts.now_ms);
     let delivery_detail = facts
         .delivery
@@ -199,6 +203,7 @@ fn card_info(s: &State, facts: &SessionFacts, member: &Member) -> MemberCardInfo
         host: member.host,
         relaying,
         loading,
+        loading_progress: progress,
         presence_word,
         dot_color,
         passing,
@@ -222,6 +227,7 @@ fn self_offline_info(s: &State) -> MemberCardInfo {
         host: false,
         relaying: false,
         loading: false,
+        loading_progress: None,
         presence_word: "Just you".to_owned(),
         dot_color: argb(0xFF757575),
         passing: None,
@@ -248,6 +254,7 @@ fn fallback_info(h: &crate::state::HoverCard) -> MemberCardInfo {
         host: false,
         relaying: false,
         loading: false,
+        loading_progress: None,
         presence_word: "Not in the server".to_owned(),
         dot_color: argb(0xFF757575),
         passing: None,
@@ -465,7 +472,7 @@ fn card_view(
     } else if let Some(image) = info.image.as_ref() {
         let name = info.name.clone();
         let img = image.clone();
-        let avatar = avatar_el(
+        let avatar = avatar_el_with_progress(
             "person-picture-avatar".to_owned(),
             &info.name,
             info.color,
@@ -479,6 +486,7 @@ fn card_view(
             info.host,
             info.relaying,
             info.loading,
+            info.loading_progress,
         )
         .focusable(false)
         .a11y_hidden();
@@ -494,7 +502,7 @@ fn card_view(
             .on_press(move |s: &mut State, _tx: &mut Tx| s.open_picture_view(name.clone(), img.clone()))
             .child(avatar)
     } else {
-        avatar_el(
+        avatar_el_with_progress(
             "person-picture-avatar".to_owned(),
             &info.name,
             info.color,
@@ -508,6 +516,7 @@ fn card_view(
             info.host,
             info.relaying,
             info.loading,
+            info.loading_progress,
         )
     };
 

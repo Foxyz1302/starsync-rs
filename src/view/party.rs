@@ -126,6 +126,106 @@ pub(crate) fn avatar_hover_overlay(av: El, size: f32, circle: bool) -> El {
     )
 }
 
+/// Loading progress for an avatar's edge ring (Dart `loadProgressOf`):
+/// while [member] loads, its buffer against what the group needs now
+/// (`buffer_need_at`, 0..1); `None` when not loading or nothing is
+/// needed (the arc spins instead).
+pub(crate) fn loading_progress(
+    member: &Member,
+    loading: bool,
+    state: Option<&starsync_core::StateBroadcast>,
+    server_now_ms: i64,
+) -> Option<f32> {
+    if !loading {
+        return None;
+    }
+    let state = state?;
+    let need = starsync_core::sync_rules::buffer_need_at(state, server_now_ms);
+    if need <= 0.0 {
+        return None;
+    }
+    Some((member.buffered / need).clamp(0.0, 1.0) as f32)
+}
+
+/// Centre-line length of a [bw]-wide border ring inside a `size`
+/// square with corner [radius] (matches Rune's `ring_arc`: straight
+/// edges plus quarter-circle corners).
+fn ring_perimeter(size: f32, radius: f32, bw: f32) -> f32 {
+    let r = radius.min(size * 0.5);
+    let rc = (r - bw * 0.5).max(0.0);
+    let straight = (size - bw - 2.0 * rc).max(0.0);
+    straight * 4.0 + std::f32::consts::TAU * rc
+}
+
+/// The loading/reconnecting ring on an avatar's edge (Dart
+/// `AvatarEdge`): a white run from the top of the outline as long as
+/// the buffer share when known, else a short white arc going round
+/// (22% of the perimeter, 1.6 s/rev), or an amber arc reconnecting
+/// (28%, 1.4 s/rev), each over a 4 pt black-45% underlay. Drawn as
+/// two coincident dashed border rings (underlay + colour) inside a
+/// horizontally mirrored container: the dash-phase loop marches
+/// anticlockwise and the mirror turns it clockwise while the
+/// top-centre start stays put.
+fn avatar_edge_ring(
+    size: f32,
+    radius: f32,
+    gone: bool,
+    loading: bool,
+    progress: Option<f32>,
+) -> Option<El> {
+    const STROKE: f32 = 2.5;
+    const HALO: f32 = 4.0;
+    let (fraction, color, period) = if gone {
+        (0.28_f32, argb(0xFFFFC107), Some(1.4_f64))
+    } else if loading {
+        match progress.filter(|p| *p > 0.0) {
+            Some(p) => (p.clamp(0.0, 1.0), Color::WHITE, None),
+            None => (0.22_f32, Color::WHITE, Some(1.6_f64)),
+        }
+    } else {
+        return None;
+    };
+    let perimeter = ring_perimeter(size, radius, STROKE);
+    let dash = (fraction * perimeter).clamp(0.0, perimeter);
+    let gap = (perimeter - dash).max(0.0);
+    // Dart starts at the top middle; Rune's dash pattern starts where
+    // the top edge leaves its top-left corner (x = radius).
+    let top_mid = (size * 0.5 - radius.min(size * 0.5)).max(0.0);
+    let phase = (dash - top_mid).rem_euclid(perimeter.max(1e-3));
+    // The halo is inset 0.75 pt further so both rings share one centre line.
+    let inset = (HALO - STROKE) * 0.5;
+    let ring_size = size + inset * 2.0;
+    let dash_phase = |mut e: El| {
+        e = e.border_dash(dash, gap).border_dash_phase(phase);
+        if let Some(period) = period {
+            e = e.looping(rune::LoopSpec::dash_phase(period));
+        }
+        e
+    };
+    let underlay = dash_phase(
+        el().key("avatar-loading-underlay")
+            .absolute(0.0, 0.0)
+            .size(ring_size, ring_size)
+            .radius(radius + inset)
+            .border(HALO, Color::BLACK.alpha(0.45)),
+    );
+    let line = dash_phase(
+        el().key("avatar-loading")
+            .absolute(inset, inset)
+            .size(size, size)
+            .radius(radius)
+            .border(STROKE, color),
+    );
+    Some(
+        el().absolute(-inset, -inset)
+            .size(ring_size, ring_size)
+            .scale_xy(-1.0, 1.0)
+            .a11y_hidden()
+            .child(underlay)
+            .child(line),
+    )
+}
+
 /// One person's avatar (Dart `StatusAvatar`, avatar.dart:285-392):
 /// their picture filling the shape when fetched, else the initial
 /// on their colour; AFK/Out darken the picture (0.62 black); the
@@ -133,10 +233,9 @@ pub(crate) fn avatar_hover_overlay(av: El, size: f32, circle: bool) -> El {
 /// video on a tower badge bottom-left, an error a red "!" top-right;
 /// BRB/AFK/Out wear the dark state tile a third over the
 /// bottom-right corner (cup / "Zz" / eye-off icons, or words per
-/// Settings → Party → Badges). Loading/reconnecting draw as a
-/// spinning loader over the picture — Dart runs an arc along the
-/// shape's edge (`AvatarEdge` canvas); the spin is the brief's
-/// stand-in (icon leaf only, `LoopSpec::rotation`).
+/// Settings → Party → Badges). Loading/reconnecting draw an edge
+/// ring along the shape (`AvatarEdge`); [avatar_el] is the unknown
+/// loading-progress form kept for callers without a session state.
 /// The tower glyph is `server` (lucide's radio-tower is not in the
 /// bundled subset font and no regen tooling lives in this repo).
 #[allow(clippy::too_many_arguments)]
@@ -154,6 +253,32 @@ pub(crate) fn avatar_el(
     host: bool,
     relaying: bool,
     loading: bool,
+) -> El {
+    avatar_el_with_progress(
+        key, name, color, image, presence, gone, error, words, circle, size, host, relaying,
+        loading, None,
+    )
+}
+
+/// [`avatar_el`] with the loading buffer share (`loadProgressOf`) for
+/// the edge run: `Some(share)` draws a white run from the top as long
+/// as the buffered share, `None` (or zero) spins the short arc.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn avatar_el_with_progress(
+    key: String,
+    name: &str,
+    color: Color,
+    image: Option<&rune::Image>,
+    presence: Presence,
+    gone: bool,
+    error: bool,
+    words: bool,
+    circle: bool,
+    size: f32,
+    host: bool,
+    relaying: bool,
+    loading: bool,
+    progress: Option<f32>,
 ) -> El {
     let radius = if circle { size / 2.0 } else { size * 0.22 };
     let mut av = el().key(key)
@@ -191,6 +316,9 @@ pub(crate) fn avatar_el(
                 .a11y_hidden(),
         );
     }
+    if let Some(ring) = avatar_edge_ring(size, radius, gone, loading, progress) {
+        av = av.child(ring);
+    }
     let mark = (size * 0.42).clamp(10.0, 24.0);
     if host {
         // Dart hangs it 4/6 px outside the corner; Rune clips the
@@ -213,20 +341,6 @@ pub(crate) fn avatar_el(
                 .center()
                 .a11y_hidden()
                 .child(icon_text(glyphs::SERVER, mark * 0.8, argb(0xFF40C4FF))),
-        );
-    }
-    if loading || gone {
-        let spin_color = if gone {
-            argb(0xFFFFC107)
-        } else {
-            Color::WHITE.alpha(0.9)
-        };
-        av = av.child(
-            el().absolute(0.0, 0.0).size(size, size).center().a11y_hidden().child(
-                icon_text(glyphs::LOADER, size * 0.42, spin_color)
-                    .key("avatar-loading")
-                    .looping(rune::LoopSpec::rotation(1.0)),
-            ),
         );
     }
     if let Some(p) = if gone { None } else { Some(presence) }.filter(|p| *p != Presence::In) {
@@ -511,12 +625,17 @@ pub(crate) fn party_strip(
         }
     };
     // Activity facts for the avatar marks (Dart `activityOf` +
-    // `memberAvatarInfo`): the relay's source, and who is loading
-    // (their flag, or the hold's video list) while media plays.
-    let (relay_source, hold_video, has_media) = s
+    // `memberAvatarInfo`): the relay's source, who is loading
+    // (their flag, or the hold's video list) while media plays, and
+    // the buffer share towards what the group needs.
+    let now_ms = crate::sync::now_ms();
+    let state = s.sync.as_ref().and_then(|side| side.coord.last_state());
+    let server_now = s
         .sync
         .as_ref()
-        .and_then(|side| side.coord.last_state())
+        .map(|side| side.coord.server_now_ms(now_ms))
+        .unwrap_or(now_ms);
+    let (relay_source, hold_video, has_media) = state
         .map(|state| {
             (
                 state.media.as_ref().and_then(|m| m.relay.as_ref()).map(|r| r.source.clone()).unwrap_or_default(),
@@ -531,6 +650,8 @@ pub(crate) fn party_strip(
             && !m.presence_parsed().is_out()
             && (m.loading || hold_video.iter().any(|id| id == &m.id))
     };
+    let own_loading = own_member.is_some_and(|m| is_loading(m));
+    let own_progress = own_member.and_then(|m| loading_progress(m, own_loading, state, server_now));
     let mut strip = row()
         .key("party-strip")
         .w_full()
@@ -544,7 +665,7 @@ pub(crate) fn party_strip(
     if leading > 0.0 {
         strip = strip.child(el().w(leading).h_full().a11y_hidden());
     }
-    let own_avatar = avatar_el(
+    let own_avatar = avatar_el_with_progress(
         "strip-profile".to_owned(),
         &own_name,
         own_color,
@@ -557,7 +678,8 @@ pub(crate) fn party_strip(
         48.0,
         own_member.is_some_and(|m| m.host),
         own_member.is_some_and(|m| !relay_source.is_empty() && relay_source == m.id),
-        own_member.is_some_and(|m| is_loading(m)),
+        own_loading,
+        own_progress,
     )
     .label("Your profile".to_owned())
     .help("Your profile")
@@ -586,7 +708,9 @@ pub(crate) fn party_strip(
             let id = member.id.clone();
             let image = member.avatar_hash.as_deref().and_then(|h| s.member_avatar(h));
             let anchor = format!("member-{}", member.id);
-            let avatar = avatar_el(
+            let loading = is_loading(member);
+            let progress = loading_progress(member, loading, state, server_now);
+            let avatar = avatar_el_with_progress(
                 format!("member-{}", member.id),
                 &member.name,
                 member_color(member),
@@ -599,7 +723,8 @@ pub(crate) fn party_strip(
                 48.0,
                 member.host,
                 !relay_source.is_empty() && relay_source == member.id,
-                is_loading(member),
+                loading,
+                progress,
             )
             .on_press(move |s: &mut State| s.select_member(&id));
             let mut av = avatar_hover_overlay(avatar, 48.0, s.settings.avatar_circle);
@@ -916,6 +1041,7 @@ fn member_tile(
     server_now_ms: i64,
     relay_source: &str,
     is_loading: bool,
+    loading_progress: Option<f32>,
 ) -> El {
     use starsync_core::delivery::BufferHealth;
     let id = member.id.clone();
@@ -923,7 +1049,7 @@ fn member_tile(
         && !member.id.is_empty();
     let image = member.avatar_hash.as_deref().and_then(|h| s.member_avatar(h));
     let anchor = format!("member-tile-avatar-{}", member.id);
-    let avatar = avatar_el(
+    let avatar = avatar_el_with_progress(
         format!("member-tile-avatar-{}", member.id),
         &member.name,
         member_color(member),
@@ -937,6 +1063,7 @@ fn member_tile(
         member.host,
         !relay_source.is_empty() && relay_source == member.id,
         is_loading,
+        loading_progress,
     )
     .on_press(move |s: &mut State| s.select_member_in_members(&id));
     let avatar = avatar_hover_overlay(avatar, 40.0, s.settings.avatar_circle);
@@ -1401,10 +1528,13 @@ pub(crate) fn members_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                     && has_media
                     && !member.presence_parsed().is_out()
                     && (member.loading || hold_video.iter().any(|id| id == &member.id));
+                let progress = loading_progress(member, is_loading, state, server_now);
                 let md = delivery
                     .as_ref()
                     .map(|d| starsync_core::delivery::member_delivery_of(member, st, d, server_now));
-                card = card.child(member_tile(s, t, dark, member, md.as_ref(), server_now, &relay_source, is_loading));
+                card = card.child(member_tile(
+                    s, t, dark, member, md.as_ref(), server_now, &relay_source, is_loading, progress,
+                ));
             }
         }
     }

@@ -9925,6 +9925,105 @@ mod tests {
         assert!(rt.state.chat_draft.text.is_empty(), "draft cleared after send");
     }
 
+    /// Snapshot-bordered element lookup: the painted `Border` command for
+    /// the element with `key` (remapped snapshot index -> `elements()`).
+    fn border_of(
+        rt: &mut Runtime<State>,
+        key: &str,
+    ) -> Option<(rune::RoundedBox, [f32; 4], rune::Color, Option<[f32; 2]>)> {
+        let snap = rt.frame_snapshot(0.0).snapshot;
+        let elems = rt.elements();
+        let idx = elems.iter().position(|e| e.key.as_deref() == Some(key))?;
+        snap.commands.iter().find_map(|cmd| match cmd {
+            rune::PaintCommand::Border { element_index, shape, widths, color, dash, .. }
+                if *element_index == Some(idx) =>
+            {
+                Some((*shape, *widths, *color, *dash))
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn avatar_edges_draw_loading_arc_progress_run_and_gone_arc() {
+        use starsync_core::ServerMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let ann_rect = rt.elements().iter().find(|e| e.key.as_deref() == Some("member-m3"))
+            .expect("Ann avatar").rect;
+        // Loading with no known buffer yet: a 22% white arc on the edge,
+        // no LOADER glyph text.
+        let (shape, widths, color, dash) = border_of(&mut rt, "avatar-loading").expect("loading ring");
+        assert_eq!(shape.rect, ann_rect, "ring sits on the avatar box");
+        assert_eq!(shape.radii, [48.0 * 0.22; 4], "rounded-square outline");
+        assert!(widths.iter().all(|w| (*w - 2.5).abs() < 0.01), "2.5 pt stroke: {widths:?}");
+        assert!((color.a - 1.0).abs() < 0.01 && color.r > 0.99 && color.g > 0.99 && color.b > 0.99, "white arc");
+        let [d, g] = dash.expect("dashed arc");
+        assert!((d / (d + g) - 0.22).abs() < 0.005, "22% arc: {d} / {}", d + g);
+        let (u_shape, u_widths, u_color, u_dash) =
+            border_of(&mut rt, "avatar-loading-underlay").expect("ring underlay");
+        assert!((u_shape.rect[0] - (ann_rect[0] - 0.75)).abs() < 0.01);
+        assert!((u_shape.rect[2] - (ann_rect[2] + 1.5)).abs() < 0.01);
+        assert!((u_shape.radii[0] - (48.0 * 0.22 + 0.75)).abs() < 0.01);
+        assert!(u_widths.iter().all(|w| (*w - 4.0).abs() < 0.01), "4 pt halo: {u_widths:?}");
+        assert!((u_color.a - 0.45).abs() < 0.02 && u_color.r < 0.01, "black 45% underlay");
+        assert_eq!(u_dash, dash, "underlay shares the arc geometry");
+        let phase_of = |rt: &Runtime<State>, key: &str| {
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} mounted")).loop_phase
+        };
+        assert!(rt.elements().iter().find(|e| e.key.as_deref() == Some("avatar-loading")).unwrap().text.is_none(),
+            "no loader glyph under the ring key");
+        let p0 = phase_of(&rt, "avatar-loading").expect("loading arc turns");
+        assert!(phase_of(&rt, "avatar-loading-underlay").is_some(), "halo turns with the arc");
+        rt.frame(0.4);
+        let p1 = phase_of(&rt, "avatar-loading").expect("still turning");
+        assert!((p1 - p0).abs() > 1e-4, "arc phase advances: {p0} -> {p1}");
+        // Known buffer (2 s of the 4 s need at 10 s of 100 s): a 50%
+        // white run from the top, still at rest.
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().unwrap_or_default();
+        st.event_id += 1;
+        let ann = st.members.iter_mut().find(|m| m.id == "m3").unwrap();
+        ann.buffered = 2.0;
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(st)));
+        frames(&mut rt, 4);
+        let (_, _, _, dash) = border_of(&mut rt, "avatar-loading").expect("progress run");
+        let [d, g] = dash.expect("progress dash");
+        assert!((d / (d + g) - 0.5).abs() < 0.005, "50% buffered run: {d} / {}", d + g);
+        // Circle setting: the same run follows the circle outline.
+        rt.update(|s, _tx| s.settings.avatar_circle = true);
+        frames(&mut rt, 60);
+        let (shape, _, _, _) = border_of(&mut rt, "avatar-loading").expect("circle ring");
+        assert!((shape.radii[0] - 24.0).abs() < 0.1, "circle outline: {:?}", shape.radii);
+        // Reconnecting: Bob gone, Ann no longer loading -> amber 28% arc.
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().unwrap_or_default();
+        st.event_id += 1;
+        for m in &mut st.members {
+            if m.id == "m3" {
+                m.loading = false;
+            }
+            if m.id == "m2" {
+                m.gone_since = Some("2026-01-01T11:59:00.000Z".to_owned());
+            }
+        }
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(st)));
+        frames(&mut rt, 4);
+        let bob_rect = rt.elements().iter().find(|e| e.key.as_deref() == Some("member-m2"))
+            .expect("Bob avatar").rect;
+        let (shape, _, color, dash) = border_of(&mut rt, "avatar-loading").expect("gone ring");
+        assert_eq!(shape.rect, bob_rect, "gone ring on Bob's avatar");
+        assert!((shape.radii[0] - 24.0).abs() < 0.1, "circle outline: {:?}", shape.radii);
+        assert!((color.r - 1.0).abs() < 0.01 && (color.g - 0.533).abs() < 0.02 && color.b < 0.01, "amber arc: {color:?}");
+        let [d, g] = dash.expect("gone dash");
+        assert!((d / (d + g) - 0.28).abs() < 0.005, "28% arc: {d} / {}", d + g);
+        let q0 = phase_of(&rt, "avatar-loading").expect("gone arc turns");
+        rt.frame(0.4);
+        let q1 = phase_of(&rt, "avatar-loading").expect("still turning");
+        assert!((q1 - q0).abs() > 1e-4, "gone arc advances: {q0} -> {q1}");
+        let rings = rt.elements().iter().filter(|e| e.key.as_deref() == Some("avatar-loading")).count();
+        assert_eq!(rings, 1, "only Bob's gone avatar has a ring");
+    }
+
     #[test]
     fn person_popover_opens_on_chip_and_actions_send() {
         use starsync_core::{ClientMsg, Presence};
