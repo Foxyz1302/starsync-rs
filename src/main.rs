@@ -419,6 +419,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.poll_volume_flash(now, tx) {
         changed = true;
     }
+    if s.poll_quick_chat_idle(now, tx) {
+        changed = true;
+    }
     if s.poll_mini_snap(now, tx) {
         changed = true;
     }
@@ -799,27 +802,11 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         s.clear_library_search();
         return true;
     }
-    if tx.text_focused() {
-        return false;
-    }
-    // S / Shift+S screenshots (only with a player up; no picture
-    // answers with Dart's ActionFailed words inside).
-    if matches!(&key.key, rune::Key::Text(text) if text.eq_ignore_ascii_case("s"))
-        && !key.mods.ctrl
-        && !key.mods.alt
-        && !key.mods.cmd
-        && s.player_showing()
-    {
-        if key.mods.shift {
-            s.shot_whole_frame(tx);
-        } else {
-            let now = tx.clock();
-            s.open_shot_area(now);
-        }
-        return true;
-    }
     // Anywhere keys (GUIDE "Keyboard shortcuts"): Ctrl+, opens the
-    // last-shown Settings page; Ctrl+Shift+B marks a problem.
+    // last-shown Settings page; Ctrl+Shift+B marks a problem. Both
+    // stay live while a text field is focused (Dart CallbackShortcuts
+    // and AppKeys check before textInputFocused; preview lets them
+    // through the field's gate too).
     if key.mods.ctrl && matches!(&key.key, rune::Key::Text(text) if text == ",") {
         // Settings (the last-shown page); from the full player it
         // shrinks to the mini first (Dart `_selectTab`).
@@ -832,6 +819,9 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     {
         s.mark_problem("", tx.clock());
         return true;
+    }
+    if tx.text_focused() {
+        return false;
     }
     // Ctrl+V outside a text field (app_shell.dart `_onKey`): invite
     // → join offer, link/file → handoff card; with the Up next
@@ -871,6 +861,7 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         tx.focus("library-search", false);
         return true;
     }
+    let full = s.player_mode() == state::PlayerMode::Full;
     if matches!(key.key, rune::Key::Escape) {
         // Dart's chain (session_player.dart): menus/panel, chat,
         // fullscreen, shrink the player — then (mini) ask to leave.
@@ -886,8 +877,15 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.close_join_popover();
             return true;
         }
-        if s.any_overlay_open() {
-            s.close_player_overlays();
+        // Player menus and the Up next panel are Dart popup routes:
+        // Esc closes them before any player key. The settings panel is
+        // not a route; its Esc is a full-player key (debounced).
+        if s.player_menus_open() {
+            s.close_player_menus();
+            return true;
+        }
+        if s.player_panel_open && !full {
+            s.player_panel_open = false;
             return true;
         }
         if s.name_prompt_open {
@@ -914,34 +912,36 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.close_quick_chat();
             return true;
         }
-        if s.chat_open {
-            s.close_chat();
-            return true;
-        }
+        // The chat panel's field Esc is claimed in preview; an
+        // unfocused chat in the full player closes through the
+        // debounced player chain below. The mini takes only its leave
+        // step (Dart `_globalKey` mini returns before `_playerKey`).
         // Library browser back (browser.dart `_onKey`): Esc goes back
         // a page when nothing above claimed it.
         if s.tab == state::ShellTab::Library
             && s.library_source == state::LibrarySource::Jellyfin
-            && s.player_mode() != state::PlayerMode::Full
+            && !full
             && s.browse_back()
         {
             return true;
         }
-        if s.fullscreen {
+        if s.fullscreen && !full {
             s.exit_fullscreen();
             return true;
         }
-        return match s.player_mode() {
-            state::PlayerMode::Full => {
-                s.collapse_player();
-                true
-            }
-            state::PlayerMode::Mini => {
-                s.mini_escape();
-                true
-            }
-            state::PlayerMode::None => false,
-        };
+        if full {
+            // The full player's Esc (panel, chat, fullscreen, shrink)
+            // is handled with the debounced player keys below.
+        } else {
+            return match s.player_mode() {
+                state::PlayerMode::Full => unreachable!(),
+                state::PlayerMode::Mini => {
+                    s.mini_escape();
+                    true
+                }
+                state::PlayerMode::None => false,
+            };
+        }
     }
     // Library browser back keys (browser.dart:180-184): Backspace,
     // Alt+Left, browser Back. Text fields returned above already.
@@ -950,7 +950,7 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     {
         if s.tab == state::ShellTab::Library
             && s.library_source == state::LibrarySource::Jellyfin
-            && s.player_mode() != state::PlayerMode::Full
+            && !full
             && s.browse_back()
         {
             return true;
@@ -961,77 +961,146 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
     // Dart's player keys belong to the full player (the mini takes
     // only Esc); Space (anywhere in a server) and Tab stay live.
-    let full = s.player_mode() == state::PlayerMode::Full;
+    // With a player menu/popover open the player keys (and Enter) are
+    // off: the menu's own focus handles arrows and Enter.
+    if full && s.player_menus_open() {
+        return false;
+    }
     match &key.key {
         rune::Key::Text(text) if text == " " => {
             s.space_down(tx.clock());
             tx.wake_after(Duration::from_millis(16));
+            return true;
+        }
+        rune::Key::Tab => {
+            s.toggle_chat();
+            return true;
+        }
+        _ => {}
+    }
+    if !full {
+        return false;
+    }
+    // Enter: the quick-chat box (Dart reads it before the 350 ms key
+    // debounce; not while sitting out).
+    if matches!(key.key, rune::Key::Enter) {
+        let now = tx.clock();
+        s.open_quick_chat(now);
+        return if s.quick_chat_open {
+            tx.focus("quick-chat-input", false);
+            true
+        } else {
+            false
+        };
+    }
+    let now = tx.clock();
+    // Dart `_lastKeyAt` 350 ms gate (session_player.dart:392-394):
+    // all `_playerKey` actions after Enter share it.
+    if s.last_player_key_at.is_some_and(|last| now - last < 0.35) {
+        return false;
+    }
+    match &key.key {
+        rune::Key::Text(text)
+            if text.eq_ignore_ascii_case("s")
+                && !key.mods.ctrl
+                && !key.mods.alt
+                && !key.mods.cmd =>
+        {
+            s.last_player_key_at = Some(now);
+            if key.mods.shift {
+                s.shot_whole_frame(tx);
+            } else {
+                s.open_shot_area(now);
+            }
             true
         }
-        rune::Key::Right if key.mods.shift && full => {
+        rune::Key::Right if key.mods.shift => {
+            s.last_player_key_at = Some(now);
             s.skip_forward_90(tx.scale());
             true
         }
-        rune::Key::Left if full => {
+        rune::Key::Left => {
+            s.last_player_key_at = Some(now);
             s.keyboard_seek(-10.0, tx.scale());
             true
         }
-        rune::Key::Right if full => {
+        rune::Key::Right => {
+            s.last_player_key_at = Some(now);
             s.keyboard_seek(10.0, tx.scale());
             true
         }
         // PgUp/PgDn: chapter stepping as mpv steps them (Dart
-        // `stepChapter`, session_coordinator.dart:1485+).
-        rune::Key::PageUp if full => {
+        // `stepChapter`, session_coordinator.dart:1485+); Dart stamps
+        // `_lastKeyAt` before the result, even with no chapter.
+        rune::Key::PageUp => {
+            s.last_player_key_at = Some(now);
             s.step_chapter(1, tx.scale());
             true
         }
-        rune::Key::PageDown if full => {
+        rune::Key::PageDown => {
+            s.last_player_key_at = Some(now);
             s.step_chapter(-1, tx.scale());
             true
         }
-        rune::Key::Tab => {
-            s.toggle_chat();
+        // Ctrl+R: reload the video.
+        rune::Key::Text(text) if key.mods.ctrl && text.eq_ignore_ascii_case("r") => {
+            s.last_player_key_at = Some(now);
+            s.reload_current();
             true
         }
-        // Enter: the quick-chat box (Dart reads it before the
-        // 350 ms key debounce; not while sitting out).
-        rune::Key::Enter if full => {
-            s.open_quick_chat();
-            if s.quick_chat_open {
-                tx.focus("quick-chat-input", false);
+        // > / Shift+N: next (Up next, else next episode); < /
+        // Shift+P: previous episode. Unhandled when neither (Dart:
+        // no timestamp on an unhandled press).
+        rune::Key::Text(text)
+            if *text == ">" || (key.mods.shift && text.eq_ignore_ascii_case("n")) =>
+        {
+            if s.play_next() {
+                s.last_player_key_at = Some(now);
                 true
             } else {
                 false
             }
         }
-        // Ctrl+R: reload the video.
-        rune::Key::Text(text) if key.mods.ctrl && full && text.eq_ignore_ascii_case("r") => {
-            s.reload_current();
-            true
+        rune::Key::Text(text)
+            if *text == "<" || (key.mods.shift && text.eq_ignore_ascii_case("p")) =>
+        {
+            if s.play_previous() {
+                s.last_player_key_at = Some(now);
+                true
+            } else {
+                false
+            }
         }
-        // > / Shift+N: next (Up next, else next episode); < /
-        // Shift+P: previous episode. Unhandled when neither (Dart).
-        rune::Key::Text(text) if full && (*text == ">" || (key.mods.shift && text.eq_ignore_ascii_case("n"))) => {
-            s.play_next()
-        }
-        rune::Key::Text(text) if full && (*text == "<" || (key.mods.shift && text.eq_ignore_ascii_case("p"))) => {
-            s.play_previous()
-        }
-        rune::Key::Up if full => {
+        // ↑/↓: Dart steps volume without stamping `_lastKeyAt` (they
+        // are still subject to the gate above after another key).
+        rune::Key::Up => {
             let next = (s.volume + 5.0).clamp(0.0, 150.0);
             s.set_volume_to(next);
-            s.flash_volume(tx.clock());
+            s.flash_volume(now);
             true
         }
-        rune::Key::Down if full => {
+        rune::Key::Down => {
             let next = (s.volume - 5.0).clamp(0.0, 150.0);
             s.set_volume_to(next);
-            s.flash_volume(tx.clock());
+            s.flash_volume(now);
             true
         }
-        // Ctrl+1…6 / Ctrl+0: shader presets (Dart player keys).
-        rune::Key::Text(text) if key.mods.ctrl && !key.mods.shift && !key.mods.alt && full => {
+        rune::Key::Text(text) if text.eq_ignore_ascii_case("m") && !key.mods.ctrl => {
+            s.last_player_key_at = Some(now);
+            toggle_mute(s);
+            s.flash_volume(now);
+            true
+        }
+        // Dart matches the F key with no modifier exclusion (Ctrl+F
+        // also toggles fullscreen while the full player owns the keys).
+        rune::Key::Text(text) if text.eq_ignore_ascii_case("f") => {
+            s.last_player_key_at = Some(now);
+            s.toggle_fullscreen();
+            true
+        }
+        // Ctrl+1…6 / Ctrl+0: shader presets (Dart player keys; only
+        // Ctrl is checked there, Shift/Alt are not excluded).
+        rune::Key::Text(text) if key.mods.ctrl => {
             let preset = match text.as_str() {
                 "0" => Some(starsync_core::ShaderPreset::Off),
                 "1" => Some(starsync_core::ShaderPreset::A),
@@ -1044,27 +1113,28 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             };
             match preset {
                 Some(preset) => {
-                    s.set_shader_preset_live(preset, tx.clock());
+                    s.last_player_key_at = Some(now);
+                    s.set_shader_preset_live(preset, now);
                     true
                 }
                 None => false,
             }
         }
-        rune::Key::Text(text)
-            if text.chars().count() == 1 && !key.mods.cmd && !key.mods.ctrl && !key.mods.alt && full =>
-        {
-            match text.chars().next().unwrap().to_ascii_lowercase() {
-                'm' => {
-                    toggle_mute(s);
-                    s.flash_volume(tx.clock());
-                    true
-                }
-                'f' => {
-                    s.toggle_fullscreen();
-                    true
-                }
-                _ => false,
+        // Esc in the full player (Dart `_playerKey`: radial (not
+        // ported) → panel → chat → fullscreen → shrink to mini),
+        // stamped and debounced like the rest.
+        rune::Key::Escape => {
+            s.last_player_key_at = Some(now);
+            if s.player_panel_open {
+                s.player_panel_open = false;
+            } else if s.chat_open {
+                s.close_chat();
+            } else if s.fullscreen {
+                s.exit_fullscreen();
+            } else {
+                s.collapse_player();
             }
+            true
         }
         _ => false,
     }
@@ -2087,6 +2157,16 @@ mod tests {
         assert!(rt.find("more-reload").is_some());
         assert!(rt.find("more-leave").is_some());
         assert!(rt.find("more-change-video").is_some());
+        assert!(rt.find("more-mark-problem").is_some(), "Mark a problem row in the ⋯ menu");
+        assert_eq!(
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some("more-change-video")).and_then(|e| e.label),
+            Some("Change video".to_owned()),
+            "Dart label has no ellipsis"
+        );
+        assert_eq!(
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some("more-leave")).and_then(|e| e.label),
+            Some("Leave server".to_owned()),
+        );
         // Esc closes the menu (overlay precedence over fullscreen).
         rt.key(rune::KeyEvent::from(rune::Key::Escape));
         rt.frame(0.0);
@@ -2921,6 +3001,7 @@ mod tests {
         rt.key(rune::KeyEvent::from(rune::Key::PageUp));
         rt.frame(0.0);
         assert_eq!(rt.state.position, 120.0, "PgUp goes to the next chapter");
+        rt.frame(0.36); // Dart 350 ms player-key debounce
         rt.key(rune::KeyEvent::from(rune::Key::PageDown));
         rt.frame(0.0);
         assert_eq!(rt.state.position, 0.0, "PgDn goes to the previous chapter");
@@ -7688,24 +7769,29 @@ mod tests {
         rt.key(rune::KeyEvent::from(rune::Key::Left));
         rt.frame(0.0);
         assert_eq!(rt.state.position, 40.0, "← seeks back 10s (Dart nudge(-10))");
+        rt.frame(0.36);
         rt.key(rune::KeyEvent::from(rune::Key::Right));
         rt.frame(0.0);
         assert_eq!(rt.state.position, 50.0, "→ seeks forward 10s (Dart nudge(10))");
         // Shift+→: Skip 1:30 (+90 s), clamped to the known duration.
+        rt.frame(0.36);
         let mut shift_right = rune::KeyEvent::from(rune::Key::Right);
         shift_right.mods.shift = true;
         rt.key(shift_right);
         rt.frame(0.0);
         assert_eq!(rt.state.position, 100.0, "Shift+→ skips 1:30, clamped to duration");
         // Shift+← has no Dart binding: it is the plain -10 s nudge.
+        rt.frame(0.36);
         let mut shift_left = rune::KeyEvent::from(rune::Key::Left);
         shift_left.mods.shift = true;
         rt.key(shift_left);
         rt.frame(0.0);
         assert_eq!(rt.state.position, 90.0, "Shift+← is just the -10s nudge");
+        rt.frame(0.36);
         rt.key(rune::KeyEvent::from(rune::Key::Text("m".to_owned())));
         rt.frame(0.0);
         assert!(rt.state.muted, "M mutes");
+        rt.frame(0.36);
         rt.key(rune::KeyEvent::from(rune::Key::Text("c".to_owned())));
         rt.frame(0.0);
         assert!(!rt.state.chat_open, "C no longer toggles chat");
@@ -7754,7 +7840,9 @@ mod tests {
         assert!(rt.state.shot.is_none(), "Esc cancels the selection");
         assert!(rt.take_copy_request().is_none(), "cancel copies nothing");
 
-        // Again: drag a selection and let go — pick, save, copy.
+        // Again (past Dart's 350 ms player-key debounce): drag a
+        // selection and let go — pick, save, copy.
+        rt.frame(0.4);
         rt.key(rune::KeyEvent::from(rune::Key::Text("s".to_owned())));
         rt.frame(0.0);
         let ([x, y, w, h], _) = rt.presented("shot-area").expect("overlay presented");
@@ -7793,6 +7881,7 @@ mod tests {
         assert!(name.ends_with(".png"), "saved as PNG: {name}");
         let _ = std::fs::remove_dir_all(&dir);
         // Enter picks the whole frame; a failed copy still saves.
+        rt.frame(0.4);
         rt.state.shot_fake = Some((solid(200), None));
         rt.key(rune::KeyEvent::from(rune::Key::Text("s".to_owned())));
         rt.frame(0.0);
@@ -8610,8 +8699,11 @@ mod tests {
         use starsync_core::ClientMsg;
         let rec = RecordingLink::default();
         let mut rt = online_runtime(&rec);
-        tap(&mut rt, "controls-more");
-        tap(&mut rt, "more-change-video");
+        // The ⋯ Change video row now opens the Library tab (Dart); the
+        // inline swap bar remains reachable through its state for the
+        // file-swap path.
+        rt.update(|s, _| s.swap_open = true);
+        frames(&mut rt, 2);
         assert!(rt.find("swap-url").is_some());
         assert!(rt.find("open-file").is_some(), "the sanctioned Open file button in the swap row");
         tap(&mut rt, "open-file");
@@ -8697,8 +8789,8 @@ mod tests {
                 }],
             },
         ));
-        tap(&mut rt, "controls-more");
-        tap(&mut rt, "more-change-video");
+        rt.update(|s, _| s.swap_open = true);
+        frames(&mut rt, 2);
         assert!(rt.find("swap-url").is_some());
         rt.state.swap_url_text = rune::TextEdit::new("https://example.org/new-ep.mkv");
         tap(&mut rt, "swap-open");
@@ -9186,5 +9278,390 @@ mod tests {
         rt.pointer_move(cx, cy);
         rt.frame(0.0);
         assert_eq!(rt.cursor(), rune::Cursor::Pointer, "toolbar button keeps the hand");
+    }
+
+    #[test]
+    fn more_menu_rows_order_change_video_and_mark_problem() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        tap(&mut rt, "controls-more");
+        for key in [
+            "more-change-video",
+            "more-copy-link",
+            "more-screenshot",
+            "more-reload",
+            "more-skip-forward",
+            "more-mark-problem",
+            "more-leave",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} mounted in Dart order set");
+        }
+        // Dart order is the y order top to bottom.
+        let row_y = |key: &str| rt.presented(key).unwrap_or_else(|| panic!("{key} presented")).0[1];
+        let order = [
+            "more-change-video",
+            "more-copy-link",
+            "more-screenshot",
+            "more-reload",
+            "more-skip-forward",
+            "more-mark-problem",
+            "more-leave",
+        ];
+        let ys: Vec<f32> = order.iter().map(|k| row_y(k)).collect();
+        assert!(ys.windows(2).all(|w| w[0] < w[1]), "Dart order top-to-bottom: {ys:?}");
+        // Labels / hints (a11y text is the exact Dart label).
+        let el = |rt: &Runtime<State>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} element"))
+        };
+        assert_eq!(el(&rt, "more-change-video").label.as_deref(), Some("Change video"));
+        assert_eq!(el(&rt, "more-mark-problem").label.as_deref(), Some("Mark a problem"));
+        assert_eq!(el(&rt, "more-leave").label.as_deref(), Some("Leave server"));
+        // Mark a problem row marks (note dialog deferred): ring line + toast.
+        tap(&mut rt, "more-mark-problem");
+        assert!(rt.state.diag_ring.text().contains("*** PROBLEM MARKED ***"));
+        assert_eq!(rt.state.toasts.current().map(|t| t.text.as_str()), Some("Problem marked"));
+        assert!(!rt.state.more_menu_open);
+
+        // Change video opens the Library tab (mini player), not the swap bar.
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        tap(&mut rt, "controls-more");
+        tap(&mut rt, "more-change-video");
+        assert_eq!(rt.state.tab, state::ShellTab::Library);
+        assert_eq!(rt.state.library_source, state::LibrarySource::Jellyfin);
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Mini, "shrinks to mini");
+        assert!(rt.find("swap-url").is_none(), "no inline swap bar");
+        assert!(!rt.state.more_menu_open);
+    }
+
+    #[test]
+    fn full_player_key_debounce_matches_dart() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        let v0 = rt.state.volume;
+        rt.state.position = 50.0;
+        rt.key(rune::KeyEvent::from(rune::Key::Left));
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 40.0);
+        // Within 350 ms the next player key is dropped (Dart _lastKeyAt).
+        rt.key(rune::KeyEvent::from(rune::Key::Right));
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 40.0, "→ debounced inside 350 ms");
+        rt.key(rune::KeyEvent::from(rune::Key::Up));
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, v0, "↑ also gated by the shared 350 ms gate");
+        rt.frame(0.36);
+        // ↑ / ↓ step volume without stamping _lastKeyAt themselves.
+        rt.key(rune::KeyEvent::from(rune::Key::Up));
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, (v0 + 5.0).min(150.0), "first ↑ after 350 ms");
+        rt.key(rune::KeyEvent::from(rune::Key::Up));
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, (v0 + 10.0).min(150.0), "↑ is not debounced against itself");
+        rt.frame(0.36);
+        // PgUp stamps even with no chapters (Dart stamps before stepChapter).
+        rt.key(rune::KeyEvent::from(rune::Key::PageUp));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent::from(rune::Key::Left));
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 40.0, "PgUp stamped the debounce even unhandled");
+        // Enter is read before the debounce and does not stamp.
+        rt.key(rune::KeyEvent::from(rune::Key::Enter));
+        rt.frame(0.0);
+        assert!(rt.state.quick_chat_open, "Enter opens quick chat despite debounce");
+    }
+
+    #[test]
+    fn screenshot_keys_work_only_in_the_full_player() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        let solid = |v: u8| state::screenshots::FrameData {
+            width: 160,
+            height: 90,
+            rgba: (0..160 * 90).flat_map(|_| [v, 0, 0, 255]).collect(),
+        };
+        let dir = std::env::temp_dir().join(format!("starsync-shot-key-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        rt.update(|s, _| {
+            s.shot_fake = Some((solid(200), Some(solid(90))));
+            s.shot_folder_override = Some(dir.clone());
+            s.collapse_player();
+        });
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Mini);
+        rt.key(rune::KeyEvent::from(rune::Key::Text("s".to_owned())));
+        rt.frame(0.0);
+        assert!(rt.state.shot.is_none(), "S ignored in the mini player (Dart full only)");
+        let mut shift_s = rune::KeyEvent::from(rune::Key::Text("S".to_owned()));
+        shift_s.mods.shift = true;
+        rt.key(shift_s.clone());
+        rt.frame(0.0);
+        assert!(rt.state.shot.is_none(), "Shift+S ignored in the mini player");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing saved from mini");
+        // Full player: S opens the area selection; Shift+S saves the whole frame.
+        rt.update(|s, _| s.expand_player());
+        frames(&mut rt, 2);
+        rt.key(rune::KeyEvent::from(rune::Key::Text("s".to_owned())));
+        rt.frame(0.0);
+        assert!(rt.state.shot.is_some(), "S opens the area selection in full");
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(0.0);
+        assert!(rt.state.shot.is_none());
+        frames(&mut rt, 22); // > 350 ms debounce
+        rt.key(shift_s);
+        rt.frame(0.0);
+        assert!(rt.state.shot.is_none(), "Shift+S saves at once (no overlay)");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "whole frame saved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctrl_comma_and_mark_problem_stay_live_in_a_text_field() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        tap(&mut rt, "chat-toggle");
+        frames(&mut rt, 4);
+        tap(&mut rt, "chat-input");
+        frames(&mut rt, 2);
+        let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+        assert_eq!(focused.as_deref(), Some("chat-input"), "chat field has focus");
+        let mut comma = rune::KeyEvent::from(rune::Key::Text(",".to_owned()));
+        comma.mods.ctrl = true;
+        rt.key(comma);
+        rt.frame(0.0);
+        assert_eq!(rt.state.tab, state::ShellTab::Settings, "Ctrl+, opens Settings with a field focused");
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Mini, "full shrinks to mini");
+
+        // Ctrl+Shift+B marks a problem while typing (Dart AppKeys check before text gate).
+        let mut rt = online_runtime(&RecordingLink::default());
+        tap(&mut rt, "chat-toggle");
+        frames(&mut rt, 4);
+        tap(&mut rt, "chat-input");
+        frames(&mut rt, 2);
+        assert_eq!(
+            rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key).as_deref(),
+            Some("chat-input")
+        );
+        let mut mark = rune::KeyEvent::from(rune::Key::Text("B".to_owned()));
+        mark.mods.ctrl = true;
+        mark.mods.shift = true;
+        rt.key(mark);
+        rt.frame(0.0);
+        assert!(rt.state.diag_ring.text().contains("*** PROBLEM MARKED ***"));
+        assert!(rt.state.chat_open, "typing context kept");
+    }
+
+    #[test]
+    fn more_menu_keyboard_navigation_and_player_keys_off() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.state.position = 50.0;
+        let v = rt.state.volume;
+        tap(&mut rt, "controls-more");
+        frames(&mut rt, 2);
+        assert_eq!(
+            rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key).as_deref(),
+            Some("more-change-video"),
+            "Dart autofocuses the first enabled row"
+        );
+        // Space/Tab are quiet behind the popup route (Dart DoNothing
+        // shortcuts + AppKeys blocked by the modal route).
+        rt.key(rune::KeyEvent::from(rune::Key::Text(" ".to_owned())));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent::from(rune::Key::Tab));
+        rt.frame(0.0);
+        assert!(rt.state.more_menu_open, "Space/Tab do not dismiss or activate the menu");
+        assert!(!rt.state.space.down(), "Space is not the gesture behind the menu");
+        assert!(!rt.state.chat_open, "Tab does not toggle chat behind the menu");
+        assert_eq!(
+            rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key).as_deref(),
+            Some("more-change-video"),
+            "Tab does not move focus inside the menu (Dart DoNothing)"
+        );
+        rt.key(rune::KeyEvent::from(rune::Key::Right));
+        rt.frame(0.0);
+        assert_eq!(rt.state.position, 50.0, "arrows do not seek while a menu is open");
+        rt.key(rune::KeyEvent::from(rune::Key::Up));
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, v, "arrows do not step volume while a menu is open");
+        // Down moves focus to the next enabled row; Up returns; Enter picks.
+        rt.key(rune::KeyEvent::from(rune::Key::Down));
+        rt.frame(0.0);
+        let second = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+        assert_eq!(second.as_deref(), Some("more-copy-link"), "Down moves menu focus");
+        rt.key(rune::KeyEvent::from(rune::Key::Up));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key).as_deref(),
+            Some("more-change-video")
+        );
+        rt.key(rune::KeyEvent::from(rune::Key::Enter));
+        rt.frame(0.0);
+        assert!(!rt.state.quick_chat_open, "Enter picks the row, not quick chat");
+        assert_eq!(rt.state.tab, state::ShellTab::Library);
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Mini);
+
+        // Track menu opens focused on the checked row (Off with no tracks).
+        let mut rt = online_runtime(&RecordingLink::default());
+        tap(&mut rt, "control-subtitles");
+        frames(&mut rt, 2);
+        assert_eq!(
+            rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key).as_deref(),
+            Some("track-off")
+        );
+        rt.key(rune::KeyEvent::from(rune::Key::Enter));
+        rt.frame(0.0);
+        assert!(rt.state.track_menu.is_none(), "Enter picks Off and closes");
+    }
+
+    #[test]
+    fn video_right_click_does_nothing_and_title_menu_copies() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        let ([vx, vy, vw, vh], _) = rt.presented("video-area").expect("video area");
+        rt.secondary_down(vx + vw * 0.5, vy + vh * 0.4);
+        rt.secondary_up(vx + vw * 0.5, vy + vh * 0.4);
+        frames(&mut rt, 2);
+        assert!(!rt.state.more_menu_open, "plain right-click on the video shows nothing (Dart)");
+        assert!(rt.find("controls-more-menu").is_none());
+
+        right_click(&mut rt, "now-playing-title");
+        assert!(rt.find("now-playing-menu").is_some(), "now-playing right-click menu");
+        assert!(rt.find("now-menu-copy-title").is_some());
+        assert!(rt.find("now-menu-copy-link").is_some());
+        assert!(rt.find("now-menu-open").is_some());
+        let now = rt.state.now_playing().expect("now playing");
+        let expected = match &now.episode {
+            Some(ep) if !ep.is_empty() => format!("{} · {ep}", now.title),
+            _ => now.title.clone(),
+        };
+        tap(&mut rt, "now-menu-copy-title");
+        let write = rt.take_copy_request().expect("copy title queued");
+        assert_eq!(write.content().text(), expected);
+        assert!(rt.state.context_menu.is_none());
+    }
+
+    #[test]
+    fn standard_seek_hover_tip_and_live_drag_seek() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.update(|s, _| {
+            s.settings.controls_skin = starsync_core::settings_schema::ControlsSkin::Standard;
+        });
+        frames(&mut rt, 15);
+        let ([x, y, w, h], _) = rt.presented("seek-bar").expect("standard seek bar");
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        rt.frame(0.0);
+        assert!(rt.state.timeline_hover.is_some());
+        assert!(rt.find("seek-hover-tip").is_some(), "Standard hover tip mounted");
+        assert!(rt.find("seek-hover-time").is_some(), "time row always shown");
+        rt.pointer_move(x + w * 0.5, y - 80.0);
+        rt.frame(0.0);
+        assert!(rt.state.timeline_hover.is_none(), "Standard hover clears on exit");
+        assert!(rt.find("seek-hover-tip").is_none());
+
+        // Standard drag: down does not seek, move seeks the local player
+        // at once (Dart ChapterSeekBar onPointerMove), release seeks too.
+        rt.state.position = 10.0;
+        rt.pointer_down(x + w * 0.25, y + h * 0.5);
+        rt.frame(0.0);
+        assert!(rt.state.scrub_pos.is_some());
+        assert_eq!(rt.state.position, 10.0, "Standard down only starts the drag");
+        rt.pointer_move(x + w * 0.6, y + h * 0.5);
+        rt.frame(0.0);
+        assert!((rt.state.position - 60.0).abs() < 5.0, "local player followed the drag: {}", rt.state.position);
+        rt.pointer_up(x + w * 0.6, y + h * 0.5);
+        rt.frame(0.0);
+        assert!(rt.state.scrub_pos.is_none());
+        assert!((rt.state.position - 60.0).abs() < 5.0);
+
+        // Minimal drag sends on down as well (Dart MinimalTimeline._send).
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.state.position = 10.0;
+        let ([x, y, w, h], _) = rt.presented("seek-bar").expect("minimal seek bar");
+        rt.pointer_down(x + w * 0.4, y + h * 0.5);
+        rt.frame(0.0);
+        assert!((rt.state.position - 40.0).abs() < 5.0, "Minimal seeks on down: {}", rt.state.position);
+        rt.pointer_up(x + w * 0.4, y + h * 0.5);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn quick_chat_closes_after_8s_idle_and_typing_extends_timer() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.key(rune::KeyEvent::from(rune::Key::Enter));
+        rt.frame(0.0);
+        assert!(rt.state.quick_chat_open);
+        for _ in 0..79 {
+            rt.frame(0.1);
+        }
+        assert!(rt.state.quick_chat_open, "still open at 7.9 s");
+        // Typing re-arms the 8 s idle timer.
+        rt.update(|s, _| s.chat_draft = rune::TextEdit::new("hi".to_owned()));
+        rt.frame(0.1);
+        assert!(rt.state.quick_chat_open, "typing at 8.0 s keeps it open");
+        for _ in 0..79 {
+            rt.frame(0.1);
+        }
+        assert!(rt.state.quick_chat_open, "8 s from the last edit: still open at 7.9 s");
+        rt.frame(0.2);
+        assert!(!rt.state.quick_chat_open, "idle close at 8 s");
+        assert_eq!(rt.state.chat_draft.text, "hi", "draft stays after idle close");
+    }
+
+    #[test]
+    fn wheel_over_video_steps_volume_with_player_panel_open() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.state.volume = 80.0;
+        rt.update(|s, _| s.player_panel_open = true);
+        rt.frame(0.0);
+        let ([vx, vy, _vw, _vh], _) = rt.presented("video-area").expect("video area");
+        // Left side of the picture, clear of the docked panel.
+        rt.wheel_event(rune::WheelEvent::new(0.0, 100.0).at(vx + 60.0, vy + 140.0));
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, 85.0, "panel open still steps over bare video (Dart)");
+    }
+
+    #[test]
+    fn full_esc_closes_panel_and_clicking_picture_keeps_it_open() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        tap(&mut rt, "control-settings");
+        frames(&mut rt, 3);
+        assert!(rt.state.player_panel_open, "panel open");
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(0.0);
+        assert!(!rt.state.player_panel_open, "full-player Esc closes the panel");
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Full, "still full after closing panel");
+
+        // Dart: the panel is not modal (outside clicks leave it open).
+        tap(&mut rt, "control-settings");
+        frames(&mut rt, 3);
+        let ([vx, vy, vw, vh], _) = rt.presented("video-area").expect("video area");
+        rt.pointer_down(vx + vw * 0.3, vy + vh * 0.4);
+        rt.pointer_up(vx + vw * 0.3, vy + vh * 0.4);
+        frames(&mut rt, 2);
+        assert!(rt.state.player_panel_open, "click on the picture does not close the panel");
+        frames(&mut rt, 22);
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(0.0);
+        assert!(!rt.state.player_panel_open);
+    }
+
+    #[test]
+    fn live_band_drag_seeks_on_down_and_move_like_dart() {
+        let rec = RecordingLink::default();
+        let mut rt = live_runtime(&rec, 150.0, 42172.0);
+        frames(&mut rt, 3);
+        let ([x, y, w, h], _) = rt.presented("live-seek-bar").expect("live seek bar");
+        rt.pointer_down(x + w * 0.2, y + h * 0.5);
+        rt.frame(0.0);
+        let first = rt.state.live_scrub.expect("Minimal live drag keeps the preview from down");
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        rt.frame(0.0);
+        let second = rt.state.live_scrub.expect("preview follows the drag");
+        assert!((second - first).abs() > 1.0, "preview moved: {first} -> {second}");
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+        rt.frame(0.0);
+        assert!(rt.state.live_scrub.is_none(), "release clears the preview");
     }
 }

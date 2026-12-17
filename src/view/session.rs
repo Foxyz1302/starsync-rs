@@ -90,6 +90,15 @@ pub(crate) fn playback_preview(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bo
         tx.focus("strip-chat", false);
         return true;
     }
+    // Ctrl+, (Dart CallbackShortcuts) and Ctrl+Shift+B (Dart AppKeys
+    // before its text check) stay live while a field has focus.
+    let ctrl_comma = key.mods.ctrl && matches!(&key.key, Key::Text(text) if text == ",");
+    let mark_key = key.mods.ctrl
+        && key.mods.shift
+        && matches!(&key.key, Key::Text(text) if text.eq_ignore_ascii_case("b"));
+    if ctrl_comma || mark_key {
+        return crate::on_key(s, key, tx);
+    }
     if tx.text_focused() {
         return false;
     }
@@ -101,6 +110,7 @@ pub(crate) fn playback_preview(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bo
         return true;
     }
     s.player_mode() == crate::state::PlayerMode::Full
+        && !s.player_menus_open()
         && matches!(
             key.key,
             Key::Up | Key::Down | Key::Left | Key::Right | Key::PageUp | Key::PageDown | Key::Enter
@@ -628,7 +638,7 @@ fn top_bar(s: &State, dark: bool, _vw: f32) -> El {
         // shows wide (16:9) at the same height.
         let cover_h = if standard { 60.0 } else { 48.0 };
         let cover_w = cover_h * if now.thumbnail { 16.0 / 9.0 } else { 2.0 / 3.0 };
-        left = left
+        let mut content = row().items_center()
             .child(cover_el(s, cover_w, cover_h, 4.0, "now-playing-cover"))
             .child(el().w(12.0));
         let mut texts = col().min_w(0.0).gap(1.0);
@@ -650,7 +660,11 @@ fn top_bar(s: &State, dark: bool, _vw: f32) -> El {
                     .min_w(0.0),
             );
         }
-        left = left.child(texts);
+        content = content.child(texts)
+            .on_secondary_press(|s: &mut State, p, _tx: &mut Tx| {
+                s.open_now_playing_menu_at(p.x, p.y);
+            });
+        left = left.child(el().key("now-playing-area").min_w(0.0).child(content));
     }
     let mut bar = row()
         .key(if standard { "standard-top" } else { "minimal-top" })
@@ -1130,11 +1144,11 @@ fn timeline_canvas(s: &State, expanded: bool, accent: Color, model: BarModel) ->
         Vec::new()
     };
     let chapter_fracs = model.chapter_fracs;
-    let hover_fraction = if expanded && s.scrub_pos.is_none() {
-        s.timeline_hover
-    } else {
-        None
-    };
+    // Dart MinimalTimeline keeps the hover cursor/tip while dragging;
+    // only the chapter-dot enlargement waits for not-dragging
+    // (`_hoveredChapter` returns null while `_dragging`).
+    let hover_fraction = if expanded { s.timeline_hover } else { None };
+    let dragging = s.scrub_pos.is_some() || s.live_scrub.is_some();
     let visibility = if expanded { 1.0_f32 } else { 0.0_f32 };
     canvas_with(move |size, _scale| {
         let (w, h) = (size[0], size[1]);
@@ -1183,19 +1197,23 @@ fn timeline_canvas(s: &State, expanded: bool, accent: Color, model: BarModel) ->
             );
         }
         // The dot within reach (radius*2.5) of the hover point.
-        let hovered_chapter: Option<usize> = hover_fraction.and_then(|hf| {
-            let mut best: Option<(usize, f32)> = None;
-            for (i, &f) in chapter_fracs.iter().enumerate() {
-                let d = ((hf - f) * w).abs();
-                if d > 8.75 {
-                    continue;
+        let hovered_chapter: Option<usize> = if dragging {
+            None
+        } else {
+            hover_fraction.and_then(|hf| {
+                let mut best: Option<(usize, f32)> = None;
+                for (i, &f) in chapter_fracs.iter().enumerate() {
+                    let d = ((hf - f) * w).abs();
+                    if d > 8.75 {
+                        continue;
+                    }
+                    if best.is_none_or(|(_, bd)| d < bd) {
+                        best = Some((i, d));
+                    }
                 }
-                if best.is_none_or(|(_, bd)| d < bd) {
-                    best = Some((i, d));
-                }
-            }
-            best.map(|(i, _)| i)
-        });
+                best.map(|(i, _)| i)
+            })
+        };
         if visibility > 0.0 {
             let r = 3.5 * visibility;
             for (i, &f) in chapter_fracs.iter().enumerate() {
@@ -1361,11 +1379,12 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                 tx.instant();
             }
         })
-        // Dart timeline.dart:355-357: onExit clears the hover (unless
-        // dragging) — without this the tip sticks after the pointer
-        // leaves the band (hover state only updated on moves inside).
+        // Dart timeline.dart:355-357 / seek_bar.dart:99-101: onExit
+        // clears the hover (Minimal unless dragging; Standard always).
         .on_hover_change(|s: &mut State, inside: bool, _tx: &mut Tx| {
-            if !inside && s.scrub_pos.is_none() && s.live_scrub.is_none() {
+            if !inside
+                && (s.standard_controls() || (s.scrub_pos.is_none() && s.live_scrub.is_none()))
+            {
                 s.timeline_hover = None;
             }
         })
@@ -1374,29 +1393,59 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             if w <= 0.0 {
                 return;
             }
+            let standard = s.standard_controls();
+            let scale = tx.scale();
             if s.is_live() {
-                // The live band: scrubbing previews the offset in
-                // the window; releasing seeks the group there (at
-                // or past the end goes live). No chapter dots and
-                // no time-display toggle: Dart's live timeline has
-                // neither. Without a window the band seeks nowhere.
+                // The live band: a seek moves the local player at
+                // once and the group debounced (Dart `seekLive` via
+                // MinimalTimeline / ChapterSeekBar): Minimal sends on
+                // down, both send on every move and on release; the
+                // drag preview stays on the bar while dragging.
+                // Without a window the band seeks nowhere.
                 let Some(bar) = s.live_bar() else {
                     return;
                 };
                 let to_offset = |x: f32| f64::from((x / w).clamp(0.0, 1.0)) * bar.length;
+                let send = |s: &mut State, offset: f64| {
+                    if s.scrub_last_seek.is_some_and(|last| (last - offset).abs() < 1e-9) {
+                        return;
+                    }
+                    s.scrub_last_seek = Some(offset);
+                    s.seek_live_to(bar.stream_time(offset), scale);
+                    // `seek_live_to` clears the scrub preview
+                    // (release path); keep it while dragging.
+                    s.live_scrub = Some(offset);
+                };
                 match drag.phase {
-                    Phase::Down | Phase::Move => {
-                        s.live_scrub = Some(to_offset(drag.x));
-                        if matches!(drag.phase, Phase::Move) {
-                            tx.instant();
+                    Phase::Down => {
+                        let offset = to_offset(drag.x);
+                        s.scrub_last_seek = None;
+                        s.live_scrub = Some(offset);
+                        if !standard {
+                            send(s, offset);
                         }
+                    }
+                    Phase::Move => {
+                        let offset = to_offset(drag.x);
+                        s.live_scrub = Some(offset);
+                        s.timeline_hover = Some((drag.x / w).clamp(0.0, 1.0));
+                        send(s, offset);
+                        tx.instant();
                     }
                     Phase::Up => {
                         if drag.cancelled() {
                             s.live_scrub = None;
                         } else {
-                            s.seek_live_to(bar.stream_time(to_offset(drag.x)), tx.scale());
+                            let offset = to_offset(drag.x);
+                            let same = s
+                                .scrub_last_seek
+                                .is_some_and(|last| (last - offset).abs() < 1e-9);
+                            if !same {
+                                s.seek_live_to(bar.stream_time(offset), scale);
+                            }
+                            s.live_scrub = None;
                         }
+                        s.scrub_last_seek = None;
                     }
                 }
                 return;
@@ -1406,14 +1455,14 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             // A press on a hovered chapter dot jumps to that chapter;
             // on the right-hand time it switches elapsed/remaining
             // (Dart's two press targets, timeline.dart:360-380).
-            if !s.standard_controls() && matches!(drag.phase, Phase::Down) && duration > 0.0 {
+            if !standard && matches!(drag.phase, Phase::Down) && duration > 0.0 {
                 let chapters = s.marked_chapters();
                 let mut jumped = false;
                 for c in &chapters {
                     let cx = w * (c.start / duration) as f32;
                     let d = (cx - drag.x).hypot(drag.y);
                     if d <= 8.75 {
-                        s.user_seek_to(c.start, tx.scale());
+                        s.user_seek_to(c.start, scale);
                         jumped = true;
                         break;
                     }
@@ -1432,12 +1481,30 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                     return;
                 }
             }
+            let send = |s: &mut State, target: f64| {
+                if s.scrub_last_seek.is_some_and(|last| (last - target).abs() < 1e-9) {
+                    return;
+                }
+                s.scrub_last_seek = Some(target);
+                s.user_seek_to(target, scale);
+            };
             match drag.phase {
-                Phase::Down | Phase::Move => {
-                    s.scrub_pos = Some(to_time(drag.x));
-                    if matches!(drag.phase, Phase::Move) {
-                        tx.instant();
+                Phase::Down => {
+                    s.scrub_last_seek = None;
+                    let target = to_time(drag.x);
+                    s.scrub_pos = Some(target);
+                    // Dart Standard ChapterSeekBar seeks on move/up;
+                    // MinimalTimeline sends on down too.
+                    if !standard {
+                        send(s, target);
                     }
+                }
+                Phase::Move => {
+                    let target = to_time(drag.x);
+                    s.scrub_pos = Some(target);
+                    s.timeline_hover = Some((drag.x / w).clamp(0.0, 1.0));
+                    send(s, target);
+                    tx.instant();
                 }
                 Phase::Up => {
                     let target = if drag.cancelled() {
@@ -1452,8 +1519,9 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                     }
                     s.scrub_pos = None;
                     if let Some(target) = target {
-                        s.user_seek_to(target, tx.scale());
+                        send(s, target);
                     }
+                    s.scrub_last_seek = None;
                 }
             }
         })
@@ -1545,30 +1613,68 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                     ),
             );
         }
-        // Hover tip: chapter title + time under the cursor (on
-        // live: how far behind live that moment is).
+        // Hover tip (Dart MinimalTimeline `_HoverTip` / Standard
+        // ChapterSeekBar `_HoverTip`): the chapter title row when
+        // non-empty + the time row. Standard always shows the time
+        // (behind-live text on live), clamped 60 px from the edges,
+        // max 320; Minimal keeps its own glass style / 360 cap and
+        // shows the title in place of the time when empty.
         if let Some(hf) = s.timeline_hover {
-            if s.scrub_pos.is_none() && s.live_scrub.is_none() {
-                let w = s.seek_width.max(1.0);
-                let at = f64::from(hf) * duration;
-                let (chapter_title, tip_text) = if live {
-                    (
-                        String::new(),
-                        starsync_core::live_time_text((duration - at).max(0.0)),
-                    )
+            let w = s.seek_width.max(1.0);
+            let at = f64::from(hf) * duration;
+            let chapter_title = if live {
+                String::new()
+            } else {
+                s.marked_chapters()
+                    .into_iter()
+                    .rev()
+                    .find(|c| c.start <= at)
+                    .map(|c| c.title)
+                    .unwrap_or_default()
+            };
+            let time_text = if live {
+                starsync_core::live_time_text((duration - at).max(0.0))
+            } else {
+                fmt_time(at)
+            };
+            if standard {
+                let has_title = !chapter_title.is_empty();
+                let title_est = chapter_title.chars().count() as f32 * 6.8;
+                let time_est = time_text.chars().count() as f32 * 5.8;
+                let tip_w = (title_est.max(time_est) + 16.0).clamp(64.0, 320.0);
+                let cx = w * hf;
+                let center = cx.clamp(60.0_f32.min(w / 2.0), (w - 60.0).max(w / 2.0));
+                let left = (center - tip_w / 2.0).max(0.0);
+                let mut tip = col().key("seek-hover-tip")
+                    .w(tip_w)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(6.0)
+                    .fill(Color::BLACK.alpha(0.8))
+                    .a11y_hidden();
+                if has_title {
+                    tip = tip.child(
+                        text(chapter_title)
+                            .key("seek-hover-chapter")
+                            .truncate()
+                            .font(TextStyle::new(12.0, 600.0))
+                            .color(WHITE),
+                    );
+                }
+                tip = tip.child(
+                    text(time_text)
+                        .key("seek-hover-time")
+                        .truncate()
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(Color::WHITE.alpha(0.7)),
+                );
+                let tip_h = if has_title { 35.0 } else { 21.0 };
+                band = band.child(el().absolute(left, 2.0 - tip_h).child(tip));
+            } else {
+                let tip_text = if chapter_title.is_empty() {
+                    time_text.clone()
                 } else {
-                    let chapter = s
-                        .marked_chapters()
-                        .into_iter()
-                        .rev()
-                        .find(|c| c.start <= at);
-                    let chapter_title = chapter.map(|c| c.title).unwrap_or_default();
-                    let tip_text = if chapter_title.is_empty() {
-                        fmt_time(at)
-                    } else {
-                        chapter_title.clone()
-                    };
-                    (chapter_title, tip_text)
+                    chapter_title.clone()
                 };
                 let tip_w = (tip_text.chars().count() as f32 * 7.5 + 20.0).min(360.0);
                 let cx = w * hf;
@@ -1590,7 +1696,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                             .color(WHITE),
                     );
                     tip = tip.child(
-                        text(fmt_time(at))
+                        text(time_text)
                             .key("minimal-hover-time")
                             .truncate()
                             .font(TextStyle::new(13.0, 400.0))
@@ -2327,13 +2433,16 @@ fn start_card(s: &State) -> Option<El> {
 }
 
 /// One glass menu row (Dart `AppMenuItem`): check slot, label,
-/// right-aligned hint.
+/// right-aligned hint. [autofocus] picks the row the modal opens on
+/// (Dart `_AppMenuPanel._start`: the checked row, else the first
+/// enabled one); [press_on_return] makes Enter activate it (pin opt-in).
 fn menu_row<F>(
     key: impl Into<String>,
     label: String,
     hint: Option<String>,
     checked: bool,
     enabled: bool,
+    autofocus: bool,
     press: F,
 ) -> El
 where
@@ -2344,6 +2453,7 @@ where
         .role("button")
         .label(label.clone())
         .focusable(enabled)
+        .press_on_return()
         .w_full()
         .h(36.0)
         .px(8.0)
@@ -2354,12 +2464,23 @@ where
         } else {
             rune::Cursor::Default
         });
+    if autofocus && enabled {
+        row_el = row_el.autofocus();
+    }
     if enabled {
         row_el = row_el
             .hover_fill(ix::MENU_HOVER)
             .press_fill(ix::MENU_FOCUS);
     }
     row_el
+        // Dart `appShortcuts` maps Tab and Space to DoNothing: a focused
+        // menu row is picked with Enter, never Space, and Tab never
+        // traverses. Consume both on the row so the pin's focused-button
+        // Space activation / Tab traversal stay off inside the menu.
+        .on_key(|_s: &mut State, ev: &KeyEvent, _tx: &mut Tx| {
+            matches!(ev.key, Key::Tab)
+                || matches!(&ev.key, Key::Text(text) if text == " ")
+        })
         .on_press(press)
         .child(
             el().w(18.0)
@@ -2395,7 +2516,8 @@ fn menu_card(key: &'static str, rows: Vec<El>) -> El {
         )
         .transition_motion(ease_tween(0.32), rune::Curve::tween(0.12, rune::Easing::EASE_IN))
         .role("dialog")
-        .modal(true, |s: &mut State| s.close_player_overlays());
+        .directional_focus()
+        .modal(true, |s: &mut State| s.close_player_menus());
     if rows.len() > 12 {
         // Long track/chapter lists scroll inside the menu instead of
         // running off the window (Dart _AppMenuPanel SingleChildScrollView).
@@ -2416,7 +2538,6 @@ fn more_menu(s: &State) -> Option<El> {
     if !s.more_menu_open {
         return None;
     }
-    let local = s.local_play.is_some();
     let live = s
         .sync
         .as_ref()
@@ -2425,21 +2546,26 @@ fn more_menu(s: &State) -> Option<El> {
         .is_some_and(|m| m.live);
     let has_duration = s.effective_duration() > 0.0;
     let has_chapters = !s.chapters.is_empty();
-    let has_link = s.current_link().is_some();
+    // Dart `hasLink`: server state exists and currentLink() != null.
+    let has_link = s.sync.as_ref().and_then(|side| side.coord.last_state()).is_some()
+        && s.current_link().is_some();
     let mut rows: Vec<El> = Vec::new();
-    if !local {
-        rows.push(menu_row(
-            "more-change-video",
-            "Change video…".to_owned(),
-            None,
-            false,
-            true,
-            |s: &mut State, _tx: &mut Tx| {
-                s.more_menu_open = false;
-                s.swap_open = !s.swap_open;
-            },
-        ));
-    }
+    // Dart `menuActions` order (controls_layout.dart:56-72,181-193):
+    // Change video first, always (opens the Library tab; the full
+    // player shrinks to the mini, _changeVideo app_shell.dart:570).
+    rows.push(menu_row(
+        "more-change-video",
+        "Change video".to_owned(),
+        None,
+        false,
+        true,
+        true,
+        |s: &mut State, _tx: &mut Tx| {
+            s.more_menu_open = false;
+            s.library_source = crate::state::LibrarySource::Jellyfin;
+            s.select_tab(crate::state::ShellTab::Library);
+        },
+    ));
     if has_link {
         rows.push(menu_row(
             "more-copy-link",
@@ -2447,6 +2573,7 @@ fn more_menu(s: &State) -> Option<El> {
             None,
             false,
             true,
+            false,
             |s: &mut State, tx: &mut Tx| {
                 s.more_menu_open = false;
                 s.copy_link_now(tx);
@@ -2459,6 +2586,7 @@ fn more_menu(s: &State) -> Option<El> {
         Some("S".to_owned()),
         false,
         true,
+        false,
         |s: &mut State, tx: &mut Tx| {
             s.more_menu_open = false;
             let now = tx.clock();
@@ -2471,6 +2599,7 @@ fn more_menu(s: &State) -> Option<El> {
         Some("Ctrl+R".to_owned()),
         false,
         true,
+        false,
         |s: &mut State, _tx: &mut Tx| {
             s.more_menu_open = false;
             s.reload_current();
@@ -2483,6 +2612,7 @@ fn more_menu(s: &State) -> Option<El> {
             Some("Shift+Right".to_owned()),
             false,
             true,
+            false,
             |s: &mut State, tx: &mut Tx| {
                 s.more_menu_open = false;
                 let scale = tx.scale();
@@ -2497,6 +2627,7 @@ fn more_menu(s: &State) -> Option<El> {
             Some("PgDn / PgUp".to_owned()),
             false,
             true,
+            false,
             |s: &mut State, _tx: &mut Tx| {
                 s.more_menu_open = false;
                 s.chapters_menu_open = true;
@@ -2515,6 +2646,7 @@ fn more_menu(s: &State) -> Option<El> {
                 None,
                 false,
                 true,
+                false,
                 |s: &mut State, _tx: &mut Tx| {
                     s.more_menu_open = false;
                     s.track_menu = Some(mpv_session::TrackKind::Sub);
@@ -2528,6 +2660,7 @@ fn more_menu(s: &State) -> Option<El> {
                 None,
                 false,
                 true,
+                false,
                 |s: &mut State, _tx: &mut Tx| {
                     s.more_menu_open = false;
                     s.track_menu = Some(mpv_session::TrackKind::Audio);
@@ -2541,6 +2674,7 @@ fn more_menu(s: &State) -> Option<El> {
                 Some("Tab".to_owned()),
                 false,
                 true,
+                false,
                 |s: &mut State, _tx: &mut Tx| {
                     s.more_menu_open = false;
                     s.toggle_chat();
@@ -2548,13 +2682,29 @@ fn more_menu(s: &State) -> Option<El> {
             ));
         }
     }
-    // "Mark a problem" is omitted (diagnostics slice; flagged).
+    // Dart `ControlAction.markProblem` sits between the hidden-button
+    // rows and Leave server. The note dialog is not ported yet; the
+    // mark has no note, like the panel button.
+    rows.push(menu_row(
+        "more-mark-problem",
+        "Mark a problem".to_owned(),
+        Some("Ctrl+Shift+B".to_owned()),
+        false,
+        true,
+        false,
+        |s: &mut State, tx: &mut Tx| {
+            s.more_menu_open = false;
+            let now = tx.clock();
+            s.mark_problem("", now);
+        },
+    ));
     rows.push(menu_row(
         "more-leave",
-        if local { "Back to library".to_owned() } else { "Leave server".to_owned() },
+        "Leave server".to_owned(),
         None,
         false,
         true,
+        false,
         |s: &mut State, _tx: &mut Tx| {
             s.more_menu_open = false;
             if s.local_play.is_some() {
@@ -2582,6 +2732,7 @@ fn track_menu(s: &State, kind: mpv_session::TrackKind) -> Option<El> {
                     None,
                     off_selected,
                     true,
+                    off_selected,
                     |s: &mut State, _tx: &mut Tx| {
                         s.track_menu = None;
                         s.pick_track(mpv_session::TrackKind::Sub, None);
@@ -2597,20 +2748,24 @@ fn track_menu(s: &State, kind: mpv_session::TrackKind) -> Option<El> {
                     None,
                     false,
                     false,
+                    false,
                     noop_press,
                 ));
             }
         }
     }
-    for track in tracks {
+    for (pos, track) in tracks.iter().enumerate() {
         let id = track.id;
         let label = track_label(track);
+        let autofocus =
+            selected == Some(id) || (selected.is_none() && pos == 0 && kind == mpv_session::TrackKind::Audio);
         rows.push(menu_row(
             format!("track-{}-{id}", kind.wire()),
             label,
             None,
             selected == Some(id),
             true,
+            autofocus,
             move |s: &mut State, _tx: &mut Tx| {
                 s.track_menu = None;
                 s.pick_track(kind, Some(id));
@@ -2634,19 +2789,21 @@ fn chapters_menu(s: &State) -> Option<El> {
     let marked = s.marked_chapters();
     let current = starsync_core::chapter_index_at(&marked, s.display_position());
     let mut rows: Vec<El> = Vec::new();
-    for chapter in &marked {
+    for (pos, chapter) in marked.iter().enumerate() {
         let label = if chapter.title.is_empty() {
             format!("Chapter {}", chapter.index + 1)
         } else {
             chapter.title.clone()
         };
         let start = chapter.start;
+        let autofocus = current == Some(chapter.index) || (current.is_none() && pos == 0);
         rows.push(menu_row(
             format!("chapter-{}", chapter.index),
             label,
             Some(fmt_time(start)),
             current == Some(chapter.index),
             true,
+            autofocus,
             move |s: &mut State, tx: &mut Tx| {
                 s.chapters_menu_open = false;
                 let scale = tx.scale();
@@ -2724,6 +2881,7 @@ fn track_pick_rows(s: &State, kind: mpv_session::TrackKind, key_prefix: &'static
             None,
             !tracks.iter().any(|t| t.selected),
             true,
+            false,
             |s: &mut State, _tx: &mut Tx| {
                 s.pick_track(mpv_session::TrackKind::Sub, None);
             },
@@ -2734,6 +2892,7 @@ fn track_pick_rows(s: &State, kind: mpv_session::TrackKind, key_prefix: &'static
             "panel-audio-none",
             "None".to_owned(),
             None,
+            false,
             false,
             false,
             noop_press,
@@ -2747,6 +2906,7 @@ fn track_pick_rows(s: &State, kind: mpv_session::TrackKind, key_prefix: &'static
             None,
             track.selected,
             true,
+            false,
             move |s: &mut State, _tx: &mut Tx| {
                 s.pick_track(kind, Some(id));
             },
@@ -3221,9 +3381,6 @@ fn player_panel(s: &State, dark: bool) -> El {
         .fill(Color::srgba(0x18181CF5))
         .border(0.5, border_color())
         .role("dialog")
-        .modal(true, |s: &mut State| {
-            s.player_panel_open = false;
-        })
         .child(
             row().w_full().h(28.0).items_center().gap(10.0)
                 .child(icon_text(glyphs::SETTINGS, 18.0, WHITE.alpha(0.7)))
@@ -3496,24 +3653,23 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         .on_hover_change(|s: &mut State, inside: bool, tx: &mut Tx| {
             if inside {
                 s.video_pointer_enter(tx.clock());
-            } else {
+            } else if !s.any_overlay_open() {
+                // A hold (open menu/panel, Dart ControlsFrame.hold)
+                // blocks the exit-hide: opening a menu under the
+                // pointer reports a frame leave here, but Dart's held
+                // frame stays up (and wakes on release).
                 s.video_pointer_exit();
             }
         })
-        // Right button on the video: the ⋯ menu (GUIDE; Dart's
-        // video menu holds BRB/skip/Out — ours is the same menu).
         // Primary: the double-click-to-fullscreen detector (single
-        // presses do nothing, as in Dart). Wheel: volume steps.
-        .pointer_buttons([PointerButton::Primary, PointerButton::Secondary])
+        // presses do nothing, as in Dart). Dart's right button on the
+        // video is the hold-and-release radial (player_radial.dart),
+        // absent here; a plain right-click shows nothing in Dart and
+        // does nothing here. Wheel: volume steps.
+        .pointer_buttons([PointerButton::Primary])
         .on_press(|s: &mut State, tx: &mut Tx| {
-            match tx.button() {
-                PointerButton::Secondary => {
-                    if s.in_session() {
-                        s.more_menu_open = true;
-                    }
-                }
-                PointerButton::Primary => s.video_primary_press(tx),
-                _ => {}
+            if tx.button() == PointerButton::Primary {
+                s.video_primary_press(tx);
             }
         })
         .on_wheel(|s: &mut State, ev: rune::WheelEvent, tx: &mut Tx| s.video_wheel(&ev, tx.clock()))
@@ -3768,16 +3924,15 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
     }
     if s.player_panel_open {
         // Dart: right edge, between the top bar and the bottom
-        // controls (the gear stays reachable to close it).
+        // controls (the gear stays reachable to close it). Not a
+        // full-screen layer: the picture beside it stays over the
+        // volume wheel (Dart puts the panel over `VolumeWheel`, so a
+        // wheel on the bare picture still steps volume).
         let panel_h = (vh - 80.0 - bottom_h - 12.0).max(120.0);
         stack = stack.child(
-            el().key("player-panel-layer")
-                .absolute(0.0, 0.0).w_full().h_full()
-                .child(
-                    player_panel(s, dark)
-                        .h(panel_h)
-                        .absolute((vw - 312.0 - 12.0).max(0.0), 80.0),
-                ),
+            player_panel(s, dark)
+                .h(panel_h)
+                .absolute((vw - 312.0 - 12.0).max(0.0), 80.0),
         );
     }
 

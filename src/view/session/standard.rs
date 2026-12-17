@@ -116,42 +116,52 @@ pub(super) fn seek(s: &State, accent: Color, model: BarModel) -> El {
     let pos = s.scrub_pos.unwrap_or(model.position);
     let cached =
         starsync_core::cached_spans(&model.cached, model.position, model.buffered_end, duration);
-    let scale = s.settings.controls_size.scale();
-    let active = s.timeline_hover.is_some() || s.scrub_pos.is_some() || s.live_scrub.is_some();
+    let dragging = s.scrub_pos.is_some() || s.live_scrub.is_some();
     let hover = s.timeline_hover;
+    let active = hover.is_some() || dragging;
+    // Dart ChapterSeekBar (standard/seek_bar.dart): the track grows
+    // 3 -> 5 while active, hover lights the prefix up to the pointer
+    // (not while dragging), chapter marks are 8 px diamonds, and the
+    // 12 px played thumb only draws while active. Sizes are logical
+    // (not controls-size scaled), matching Dart.
     canvas_with(move |size, _| {
         let (w, y) = (size[0], size[1] * 0.5);
         let x = |at: f64| w * (at / duration).clamp(0., 1.) as f32;
-        let h = if active { 6. } else { 4. } * scale;
-        let mut shape =
-            Shape::new().line([0., y], [w, y], h, rune::LineCap::Round, WHITE.alpha(0.28));
+        let h = if active { 5. } else { 3. };
+        let white24 = WHITE.alpha(0.24);
+        let mut shape = Shape::new().line([0., y], [w, y], h, rune::LineCap::Butt, white24);
         for &(a, b) in &cached {
             shape = shape.line(
                 [x(a), y],
                 [x(b), y],
                 h,
                 rune::LineCap::Butt,
-                WHITE.alpha(0.53),
+                white24,
             );
         }
-        let played = x(pos);
-        shape = shape.line([0., y], [played, y], h, rune::LineCap::Round, accent);
-        for &c in &model.chapter_fracs {
-            if c > 0. && c < 1. {
-                shape = shape.line(
-                    [w * c, y - h],
-                    [w * c, y + h],
-                    2.,
-                    rune::LineCap::Butt,
-                    Color::BLACK.alpha(0.85),
-                );
+        if let Some(f) = hover {
+            if !dragging {
+                let hx = w * f.clamp(0., 1.);
+                shape = shape.line([0., y], [hx, y], h, rune::LineCap::Butt, white24);
             }
         }
-        if let Some(f) = hover {
-            shape = shape.fill(circle_points(w * f, y, 4. * scale), WHITE.alpha(0.7));
+        let played = x(pos);
+        shape = shape.line([0., y], [played, y], h, rune::LineCap::Butt, accent);
+        for &c in &model.chapter_fracs {
+            if c > 0. && c < 1. {
+                let cx = w * c;
+                let diamond = |r: f32| {
+                    vec![[cx, y - r], [cx + r, y], [cx, y + r], [cx - r, y]]
+                };
+                shape = shape
+                    .fill(diamond(4.6), Color::BLACK.alpha(0.54))
+                    .fill(diamond(3.95), WHITE);
+            }
         }
-        let radius = if active { 7. } else { 5. };
-        shape.fill(circle_points(played, y, radius * scale), accent)
+        if active {
+            shape = shape.fill(circle_points(played, y, 6.), accent);
+        }
+        shape
     })
     .w_full()
     .h_full()
