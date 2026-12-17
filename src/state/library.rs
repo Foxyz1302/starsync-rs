@@ -836,11 +836,29 @@ pub(crate) fn image_backoff_active(failed: &HashMap<String, ImageFailure>, url: 
 // then the tracked ranges take over.
 
 pub(crate) const CARD_GAP: f32 = 12.0;
-pub(crate) const ROW_HEADLINE_H: f32 = 22.0;
+/// Horizontal gutter of every Library body (left and right) and of
+/// the floating bar's side margin.
+pub(crate) const LIBRARY_PAD_X: f32 = 20.0;
+pub(crate) const LIBRARY_PAD_BOTTOM: f32 = 32.0;
+/// Floating library bar geometry: `[BAR_TOP_MARGIN]` above, the glass
+/// bar's height (two rows for Jellyfin, the source segment alone for
+/// Link/Files), `[BAR_CONTENT_GAP]` before the first content row at
+/// rest. The content scroll areas get the matching top inset so the
+/// first row is never hidden and scrolls beneath the glass.
+pub(crate) const BAR_TOP_MARGIN: f32 = 12.0;
+pub(crate) const BAR_HEIGHT_JELLYFIN: f32 = 104.0;
+pub(crate) const BAR_HEIGHT_SIMPLE: f32 = 60.0;
+pub(crate) const BAR_CONTENT_GAP: f32 = 12.0;
+pub(crate) const JELLYFIN_TOP_INSET: f32 = BAR_TOP_MARGIN + BAR_HEIGHT_JELLYFIN + BAR_CONTENT_GAP;
+pub(crate) const SIMPLE_TOP_INSET: f32 = BAR_TOP_MARGIN + BAR_HEIGHT_SIMPLE + BAR_CONTENT_GAP;
+/// Title row above a home section. Fixed height so the rendered rows
+/// and the virtualization math share one exact block height.
+pub(crate) const ROW_HEADLINE_H: f32 = 26.0;
 pub(crate) const ROW_BLOCK_GAP: f32 = 4.0;
 pub(crate) const ROW_SPACER_H: f32 = 16.0;
 /// Title+subtitle block under a card picture (pt5 + 13pt + gap1 +
-/// 12pt lines, rounded up).
+/// 12pt lines, rounded up). Cards take this full height so grid and
+/// row geometry match `card_block_h` exactly.
 pub(crate) const CARD_TEXT_H: f32 = 40.0;
 /// Vertical overscan past the viewport edges (one poster block).
 pub(crate) const V_OVERSCAN: f32 = 360.0;
@@ -853,6 +871,12 @@ pub(crate) fn card_block_h(thumb: bool) -> f32 {
 /// internal gaps included).
 pub(crate) fn row_block_total_h(thumb: bool) -> f32 {
     ROW_HEADLINE_H + ROW_BLOCK_GAP + card_block_h(thumb) + ROW_BLOCK_GAP + ROW_SPACER_H
+}
+
+/// Distance between consecutive home row block tops (the rows
+/// column's own gap after a block's trailing spacer).
+pub(crate) fn row_block_stride_h(thumb: bool) -> f32 {
+    row_block_total_h(thumb) + ROW_BLOCK_GAP
 }
 
 /// Whether the row block at [block_y] intersects the page viewport
@@ -1063,6 +1087,22 @@ impl State {
         self.jellyfin_accounts.as_ref().and_then(|store| {
             lock_store(store).default_account().map(|a| a.server_id.clone())
         })
+    }
+
+    /// Whether the Jellyfin body shows the expired/offline status
+    /// banner at the top of its flow (under the floating bar), which
+    /// pushes the home rows down by their own top inset.
+    pub(crate) fn library_status_banner_shown(&self) -> bool {
+        let account_id = self.library_account_id();
+        let has_account = account_id.is_some() || self.library_fake.is_some();
+        if !has_account {
+            return false;
+        }
+        let expired = match (&self.jellyfin_accounts, &account_id) {
+            (Some(store), Some(id)) => lock_store(store).account(id).is_some_and(|a| a.expired),
+            _ => false,
+        };
+        expired || self.library_offline_error.is_some()
     }
 
     /// A worker snapshot of account [server_id] (token rides along;
@@ -1865,7 +1905,8 @@ impl State {
         let cols = (((cell[2] + CARD_GAP) / (min_w + CARD_GAP)).floor() as i64).max(1) as usize;
         let rows = page.items.len().div_ceil(cols.max(1));
         let pitch = card_block_h(thumb) + CARD_GAP;
-        let content_h = rows as f32 * pitch;
+        let content_h = rows as f32 * card_block_h(thumb)
+            + rows.saturating_sub(1) as f32 * CARD_GAP;
         let bottom = cell[1] + cell[3];
         if bottom >= content_h - 2.0 * pitch {
             self.load_browse_page();
@@ -3009,7 +3050,7 @@ impl State {
             // (+one card), like Dart's lazily built MediaRow children.
             let page = self.scroll_values("");
             let (view_y, view_h) = (page[1], page[3]);
-            let mut y = 0.0f32;
+            let mut y = if self.library_status_banner_shown() { 0.0 } else { JELLYFIN_TOP_INSET };
             let cont = self.continue_items();
             if !cont.is_empty() {
                 let total = row_block_total_h(true);
@@ -3022,7 +3063,7 @@ impl State {
                         );
                     }
                 }
-                y += total;
+                y += row_block_stride_h(true);
             }
             for (view_id, _, items) in home.latest.iter() {
                 let cards_list = latest_cards(items, self.settings.hide_re_releases);
@@ -3042,7 +3083,7 @@ impl State {
                         );
                     }
                 }
-                y += total;
+                y += row_block_stride_h(thumb);
             }
         }
         if let Some(d) = &self.details {
@@ -3316,7 +3357,11 @@ fn resolve_series_season(requested: Option<&str>, seasons: &[JellyfinItem], next
 /// tracked series viewport width once laid out, else 1000 pt.
 pub(crate) fn series_content_width(s: &State, series_id: &str) -> f32 {
     let cell = s.scroll_values(&format!("series:{series_id}"));
-    if cell[2] > 0.0 { cell[2] } else { 1000.0 }
+    if cell[2] > 0.0 {
+        (cell[2] - 2.0 * LIBRARY_PAD_X).max(1.0)
+    } else {
+        1000.0
+    }
 }
 
 /// Dart's season choice (details_panel.dart:213-217): the target's
@@ -3422,20 +3467,64 @@ pub(crate) fn demo_fake_library() -> LibraryFake {
     movie.run_time_ticks = Some(ticks(105));
     movie.overview = Some("Two strangers share the last train home.".to_owned());
 
+    let continue_episode = |id: &str, series_id: &str, title: &str, season: i64, ep_num: i64, mins: i64, pos_mins: i64| {
+        let mut it = item(id, title, "Episode");
+        it.series_id = Some(series_id.to_owned());
+        it.series_name = Some(title.to_owned());
+        it.season_id = Some(format!("{series_id}-s{season}"));
+        it.parent_index_number = Some(season);
+        it.index_number = Some(ep_num);
+        it.run_time_ticks = Some(ticks(mins));
+        it.user_data = JfUserData { playback_position_ticks: ticks(pos_mins), ..JfUserData::default() };
+        it
+    };
+    let continue_videos = vec![
+        ep.clone(),
+        continue_episode("cont1", "show-cont1", "Makina-san's a Love Bot?!", 1, 8, 24, 13),
+        continue_episode("cont2", "show-cont2", "Monogatari", 2, 9, 24, 0),
+        continue_episode("cont3", "show-cont3", "Sword Art Online", 4, 18, 23, 0),
+        continue_episode("cont4", "show-cont4", "Nia Liston: The Radiant Princess", 1, 11, 24, 0),
+    ];
+
+    let home_video = |id: &str, name: &str, year: i64, mins: i64| {
+        let mut it = item(id, name, "Movie");
+        it.production_year = Some(year);
+        it.run_time_ticks = Some(ticks(mins));
+        it
+    };
+    let home_videos = vec![
+        home_video("hv1", "After Humanity Vanished: Big Fat Fish", 2026, 116),
+        home_video("hv2", "Weekend at the Lake", 2025, 48),
+        home_video("hv3", "Snow Day", 2024, 61),
+        home_video("hv4", "City Lights", 2025, 35),
+        home_video("hv5", "Garden Tour", 2024, 22),
+    ];
+    let movies = vec![
+        movie,
+        home_video("movie2", "The Quiet Ferry", 2024, 101),
+        home_video("movie3", "Paper Lanterns", 2022, 94),
+        home_video("movie4", "Northern Line", 2025, 112),
+        home_video("movie5", "Small Hours", 2023, 88),
+        home_video("movie6", "Last Stop", 2021, 120),
+    ];
+
     let mut view = item("view1", "Shows", "CollectionFolder");
     view.collection_type = Some("tvshows".to_owned());
     let mut movies_view = item("view2", "Movies", "CollectionFolder");
     movies_view.collection_type = Some("movies".to_owned());
+    let mut home_view = item("view0", "Home Videos and Photos", "CollectionFolder");
+    home_view.collection_type = Some("homevideos".to_owned());
 
     LibraryFake {
         home: HomeData {
-            views: vec![view, movies_view],
-            resume: vec![ep.clone()],
+            views: vec![home_view, movies_view, view],
+            resume: continue_videos,
             next_up: vec![],
             recently_played: vec![ep.clone()],
             latest: vec![
+                ("view0".to_owned(), "Home Videos and Photos".to_owned(), home_videos),
+                ("view2".to_owned(), "Movies".to_owned(), movies),
                 ("view1".to_owned(), "Shows".to_owned(), vec![ep.clone(), series.clone()]),
-                ("view2".to_owned(), "Movies".to_owned(), vec![movie]),
             ],
         },
         details: DetailsData { item: series.clone(), series: None, seasons: vec![season], next: Some(ep.clone()) },
