@@ -109,9 +109,12 @@ pub fn refresh_due(stamp_ms: Option<i64>, now_ms: i64) -> bool {
     }
 }
 
-/// Read the `last-check` stamp (ISO-8601 ms), if any.
+/// Read the `last-check` stamp (ISO-8601 ms), if any. Bounded:
+/// only the first 64 bytes are read (a stamp is ~30).
 pub fn read_stamp(dir: &Path) -> Option<i64> {
-    let text = std::fs::read_to_string(dir.join("last-check")).ok()?;
+    use std::io::Read as _;
+    let mut text = String::new();
+    std::fs::File::open(dir.join("last-check")).ok()?.take(64).read_to_string(&mut text).ok()?;
     starsync_core::parse_iso8601_utc_ms(text.trim())
 }
 
