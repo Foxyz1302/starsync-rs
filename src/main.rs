@@ -15,6 +15,7 @@
 use std::time::Duration;
 
 mod files;
+mod flutter_profile;
 mod jellyfin;
 mod media;
 mod platform;
@@ -1744,6 +1745,13 @@ fn scene_offer(s: &mut State) {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--import-flutter-profile")) {
+        if let Err(error) = flutter_profile::run(std::env::args_os().skip(2)) {
+            eprintln!("Profile import failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Single instance first (Dart `InstanceLock.claim` at the top of
     // its main): a second start hands its invite (or a bare focus
     // request) to the running app over the socket and ends here,
