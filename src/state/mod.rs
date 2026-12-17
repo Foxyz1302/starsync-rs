@@ -108,6 +108,27 @@ pub(crate) use library::{DetailsState, LibraryFake, LibrarySource};
 pub(crate) use health::{FakeHealth, HealthProber, RecentHealth, health_key};
 pub(crate) use settings::ConnectSettings;
 
+/// Where a join offer came from (Dart `OfferSource`,
+/// join_offers.dart).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OfferSource {
+    /// A clicked `starsync://` link (argv or forwarded handoff).
+    Link,
+    /// An invite found on the clipboard at startup/focus.
+    Clipboard,
+}
+
+/// FNV-1a hash of clipboard text (Dart `_lastClip` is a hashCode;
+/// session-local dedup only, never persisted).
+fn clip_text_hash(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// The mini player's size and margin (Dart `AppShell.miniSize`
 /// 384×216, `_miniMargin` 16, app_shell.dart:102-103).
 pub(crate) const MINI_W: f32 = 384.0;
@@ -324,6 +345,27 @@ pub(crate) struct State {
     pub(crate) home_name: TextEdit,
     /// A cold-start invite link awaiting the user's Join/Not now.
     pub(crate) offer: Option<InviteLink>,
+    /// Where the current offer came from (Dart `OfferSource`):
+    /// a clicked/forwarded link, or the clipboard. Drives whether
+    /// dismissing remembers the fingerprint.
+    pub(crate) offer_source: Option<OfferSource>,
+    /// Hash of the clipboard text last looked at (Dart `_lastClip`):
+    /// the same text is not parsed twice in a row, and text this
+    /// app copied itself is never offered back.
+    pub(crate) clip_last_hash: Option<u64>,
+    /// A clipboard offer check was requested (startup/focus) and
+    /// not yet started by `poll` (which owns the `Tx`).
+    pub(crate) clip_check_queued: bool,
+    /// A `Tx::read_clipboard` request is in flight.
+    pub(crate) clip_read_inflight: bool,
+    /// Clipboard offer checks enabled (setup disables them under
+    /// headless tooling, whose host never answers clipboard reads —
+    /// a pending read blocks tooling completion; verified by A/B
+    /// against main, which has no startup read).
+    pub(crate) clip_checks_enabled: bool,
+    /// The single-instance guard claimed in `main()` (lock + handoff
+    /// listener); `None` in tests and when opted out.
+    pub(crate) instance_guard: Option<crate::platform::InstanceGuard>,
     /// Outbound frames queued by handlers, flushed by `poll`.
     pub(crate) pending_out: Vec<ClientMsg>,
     /// A clip opened with no sync side (the spike's local-file mode)
@@ -738,6 +780,12 @@ impl Default for State {
             home_password: TextEdit::new(""),
             home_name: TextEdit::new(""),
             offer: None,
+            offer_source: None,
+            clip_last_hash: None,
+            clip_check_queued: false,
+            clip_read_inflight: false,
+            clip_checks_enabled: true,
+            instance_guard: None,
             pending_out: Vec::new(),
             local_clip_mode: false,
             space: SpaceGesture::new(),
@@ -1283,6 +1331,48 @@ impl State {
         }
     }
 
+    /// Drain single-instance handoffs (a second start's invite or
+    /// bare focus request): raise the window and offer the link
+    /// (Dart `InstanceLock.handoffs` → `focus` + `fromArgs`). Keeps
+    /// a 250 ms wake while listening so the next line lands promptly
+    /// even from an idle shell.
+    pub(crate) fn poll_instance(&mut self, tx: &mut Tx) -> bool {
+        let Some(guard) = &mut self.instance_guard else {
+            return false;
+        };
+        if !guard.listening() {
+            return false;
+        }
+        tx.wake_after(std::time::Duration::from_millis(250));
+        let lines = guard.poll_lines();
+        let mut changed = false;
+        for line in lines {
+            tx.focus_window("main");
+            let line = line.trim();
+            if line.is_empty() {
+                self.diag("single-instance: focus handoff (no invite)");
+                eprintln!("starsync: single-instance handoff (focus only)");
+                changed = true;
+                continue;
+            }
+            match InviteLink::parse(line) {
+                Some(link) => {
+                    eprintln!("starsync: forwarded invite offer for {}", link.address());
+                    self.diag(&format!(
+                        "single-instance: forwarded invite {}",
+                        link.address()
+                    ));
+                    self.try_offer(link, OfferSource::Link);
+                    changed = true;
+                }
+                None => {
+                    self.diag("single-instance: unparseable handoff dropped");
+                }
+            }
+        }
+        changed
+    }
+
     /// Settle finished clipboard work (leaf-pasteboard worker jobs).
     pub(crate) fn poll_pasteboard(&mut self, tx: &mut Tx) -> bool {
         let mut board = std::mem::replace(&mut self.pasteboard, Pasteboard::default());
@@ -1524,7 +1614,98 @@ impl State {
     /// A cold-start invite link arrived: show the offer card (the
     /// fields are only prefilled on Join).
     pub(crate) fn offer_invite(&mut self, link: InviteLink) {
+        self.try_offer(link, OfferSource::Link);
+    }
+
+    /// Whether [link] points at our own would-be server: this port
+    /// has no embedded hosting yet, so the Dart `YourServer.isOwn`
+    /// loopback arm maps to loopback at the stored host port
+    /// (settings.host_port — where `Invite` would share). A
+    /// loopback link at any other port is someone else's local
+    /// server and is offered normally.
+    fn is_own_link(&self, link: &InviteLink) -> bool {
+        let local = matches!(link.host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1");
+        local && self.settings.host_port.trim().parse::<u16>().ok() == Some(link.port)
+    }
+
+    /// Offer [link] unless Dart's `JoinOffers._offer` suppresses it:
+    /// our own server, the server we are currently in
+    /// (`navigation.place == friend && address == host:port`), or
+    /// the link already on offer. Returns whether it was offered.
+    pub(crate) fn try_offer(&mut self, link: InviteLink, source: OfferSource) -> bool {
+        if self.is_own_link(&link) {
+            return false;
+        }
+        let current = self
+            .sync
+            .as_ref()
+            .and_then(|side| side.conn.params())
+            .map(|p| (p.host.to_ascii_lowercase(), p.port));
+        if current.is_some_and(|(host, port)| host == link.host.to_ascii_lowercase() && port == link.port) {
+            return false;
+        }
+        if self.offer.as_ref().is_some_and(|shown| *shown == link) {
+            return false;
+        }
         self.offer = Some(link);
+        self.offer_source = Some(source);
+        true
+    }
+
+    /// The clipboard's text at startup/focus (Dart
+    /// `JoinOffers.fromClipboard`): marked seen by hash first (the
+    /// same text is never parsed twice), then offered unless its
+    /// fingerprint was already asked about. Nothing here logs what
+    /// the clipboard holds.
+    pub(crate) fn offer_from_clipboard_text(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let hash = clip_text_hash(text);
+        if self.clip_last_hash == Some(hash) {
+            return false;
+        }
+        self.clip_last_hash = Some(hash);
+        let Some(link) = starsync_core::invite_in(text) else {
+            return false;
+        };
+        if self.settings.seen_invite(&starsync_core::invite_fingerprint(&link)) {
+            return false;
+        }
+        self.try_offer(link, OfferSource::Clipboard)
+    }
+
+    /// This app put [text] on the clipboard (Copy invite): never
+    /// offered back to it (Dart `JoinOffers.copied`).
+    pub(crate) fn note_clipboard_copied(&mut self, text: &str) {
+        self.clip_last_hash = Some(clip_text_hash(text));
+    }
+
+    /// Queue a clipboard invite check (startup / focus gain). The
+    /// read itself starts in `poll_clipboard_offer_check`, which
+    /// owns a `Tx` (Dart reads on `WindowActivity.focused` and once
+    /// after `runApp`).
+    pub(crate) fn request_clipboard_offer_check(&mut self) {
+        if self.clip_checks_enabled && !self.clip_read_inflight {
+            self.clip_check_queued = true;
+        }
+    }
+
+    /// Start a queued clipboard check via `Tx::read_clipboard`
+    /// (pin API: callback delivers `ClipboardContent` off the event
+    /// thread; empty clipboard answers empty). One in flight max.
+    pub(crate) fn poll_clipboard_offer_check(&mut self, tx: &mut Tx) -> bool {
+        if !self.clip_check_queued || self.clip_read_inflight {
+            return false;
+        }
+        self.clip_check_queued = false;
+        self.clip_read_inflight = true;
+        tx.read_clipboard(|s: &mut State, content, _tx| {
+            s.clip_read_inflight = false;
+            let text = content.text().to_owned();
+            s.offer_from_clipboard_text(&text);
+        });
+        true
     }
 
     /// Join from the offer card: prefill the join fields from the
@@ -1535,6 +1716,11 @@ impl State {
         let Some(link) = self.offer.take() else {
             return;
         };
+        self.offer_source = None;
+        // Joining remembers the fingerprint for either source
+        // (Dart `accept`): the same invite is not offered again.
+        self.settings
+            .remember_invite(&starsync_core::invite_fingerprint(&link));
         let host = if link.host.contains(':') {
             format!("[{}]", link.host)
         } else {
@@ -1558,7 +1744,16 @@ impl State {
     }
 
     pub(crate) fn dismiss_offer(&mut self) {
+        // Not now: a clipboard invite is not offered again; a
+        // clicked-link offer stays offerable (Dart `dismiss`).
+        if self.offer_source == Some(OfferSource::Clipboard) {
+            if let Some(link) = &self.offer {
+                let fingerprint = starsync_core::invite_fingerprint(link);
+                self.settings.remember_invite(&fingerprint);
+            }
+        }
         self.offer = None;
+        self.offer_source = None;
     }
 
     // -- join popover --------------------------------------------------
@@ -1762,6 +1957,8 @@ impl State {
         };
         let uri = link.to_uri();
         self.last_invite_uri = Some(uri.clone());
+        // Our own copy is never offered back (Dart `copied`).
+        self.note_clipboard_copied(&uri);
         self.pasteboard.copy_text(
             tx,
             uri,
@@ -3806,6 +4003,11 @@ impl State {
             starsync_core::WindowActivity::Unfocused
         };
         self.window_activity_at(activity, (secs * 1000.0) as i64);
+        if focused {
+            // Coming to the front looks for an invite on the
+            // clipboard (Dart `watchActivity` on focused).
+            self.request_clipboard_offer_check();
+        }
     }
 
     /// One AFK tick (Dart `_tickAfk`): the session's standing,

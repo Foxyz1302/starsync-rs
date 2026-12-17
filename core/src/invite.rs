@@ -267,6 +267,129 @@ fn encode_query_component(input: &str) -> String {
     output
 }
 
+/// Only the start of a long text is searched (a clipboard can hold a
+/// book) — Dart `inviteIn`'s `_searchLimit` (4096 UTF-16 code units;
+/// chars here).
+pub const INVITE_SEARCH_LIMIT: usize = 4096;
+
+/// The invite in [text] (Dart `inviteIn`, invite.dart:140-150): a
+/// `starsync://` link anywhere in the first [`INVITE_SEARCH_LIMIT`]
+/// characters (up to whitespace or `"<>'` `` ` ``), else the address
+/// of a plain 1.3.x invite ("Join me on Starsync: 192.168.1.20:8080",
+/// what 1.3.x copied). A bare address alone is not an invite. When
+/// the first link-shaped token does not parse, the result is `None`
+/// (Dart does not keep searching).
+pub fn invite_in(text: &str) -> Option<InviteLink> {
+    let t: String = text.chars().take(INVITE_SEARCH_LIMIT).collect();
+    if let Some(at) = find_scheme(&t) {
+        let token: String = t[at..]
+            .chars()
+            .take_while(|c| !(c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`')))
+            .collect();
+        return InviteLink::parse(&token);
+    }
+    let marker = "Join me on Starsync:";
+    let at = t.find(marker)? + marker.len();
+    let rest = t[at..].trim_start();
+    let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let (host, port_raw) = address_in(&rest[..token_end])?;
+    let port: u16 = port_raw.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(InviteLink {
+        host,
+        port,
+        name: None,
+        password: None,
+    })
+}
+
+/// Case-insensitive byte index of the first `starsync://`.
+fn find_scheme(text: &str) -> Option<usize> {
+    let needle = b"starsync://";
+    let bytes = text.as_bytes();
+    if bytes.len() < needle.len() {
+        return None;
+    }
+    (0..=bytes.len() - needle.len())
+        .find(|at| bytes[*at..at + needle.len()].eq_ignore_ascii_case(needle))
+}
+
+/// The `host:port` in a pasted invite (or a bare address) — Dart
+/// `addressIn` (invite.dart:154-159): the first
+/// `(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):(\d{1,5})\b`, host without
+/// brackets. Hand-scanned (leftmost-longest, like the regex).
+pub fn address_in(text: &str) -> Option<(String, String)> {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    'outer: while start < bytes.len() {
+        let mut i = start;
+        let host: String = if bytes[i] == b'[' {
+            let begin = i + 1;
+            let mut j = begin;
+            while j < bytes.len() && (bytes[j].is_ascii_hexdigit() || bytes[j] == b':') {
+                j += 1;
+            }
+            if j == begin || j >= bytes.len() || bytes[j] != b']' {
+                start += 1;
+                continue 'outer;
+            }
+            let host = text[begin..j].to_owned();
+            i = j + 1;
+            host
+        } else {
+            let begin = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'-'))
+            {
+                i += 1;
+            }
+            if i == begin {
+                start += 1;
+                continue 'outer;
+            }
+            text[begin..i].to_owned()
+        };
+        if i >= bytes.len() || bytes[i] != b':' {
+            start += 1;
+            continue 'outer;
+        }
+        i += 1;
+        let port_begin = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() && i - port_begin < 5 {
+            i += 1;
+        }
+        let digits = i - port_begin;
+        if digits == 0 {
+            start += 1;
+            continue 'outer;
+        }
+        // `\b` after the digits: a following word byte (letter,
+        // digit, underscore) means this port run is longer than
+        // five digits or glued to a word — no match here.
+        if i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+        {
+            start += 1;
+            continue 'outer;
+        }
+        return Some((host, text[port_begin..i].to_owned()));
+    }
+    None
+}
+
+/// A fingerprint of [link] (password included) for "already asked":
+/// the link itself is never stored. Dart `inviteFingerprint`
+/// (join_offers.dart:58-59): the first 24 hex chars of the SHA-256
+/// of `starsync-invite:<uri>`.
+pub fn invite_fingerprint(link: &InviteLink) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(format!("starsync-invite:{}", link.to_uri()).as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    hex[..24].to_owned()
+}
+
 /// A link's name as shown in the prompt: no control characters, trimmed,
 /// at most 64 characters; nothing left means no name.
 fn clean_name(raw: &str) -> Option<String> {
@@ -415,6 +538,85 @@ mod tests {
             InviteLink::parse("starsync://h:1/?pw=").unwrap().password,
             None
         );
+    }
+
+    #[test]
+    fn invite_in_finds_links_embedded_in_text() {
+        let text = "hey, join us: starsync://example.org:9000/?name=Bob%27s&pw=x (tonight!)";
+        let found = invite_in(text).expect("link found");
+        assert_eq!(found.host, "example.org");
+        assert_eq!(found.name.as_deref(), Some("Bob's"));
+        assert_eq!(found.password.as_deref(), Some("x"));
+        // Scheme case does not matter; trailing copy stops at quotes.
+        let quoted = invite_in("\"STARSYNC://H.EXAMPLE:1\"");
+        assert_eq!(quoted.map(|l| l.host), Some("h.example".to_owned()));
+    }
+
+    #[test]
+    fn invite_in_plain_13x_and_bare_address_rules() {
+        let plain = invite_in("Join me on Starsync: 192.168.1.20:8080");
+        assert_eq!(plain, Some(link("192.168.1.20", 8080)));
+        let v6 = invite_in("Join me on Starsync: [fe80::1]:9000").expect("v6 plain invite");
+        assert_eq!(v6.host, "fe80::1");
+        assert_eq!(v6.port, 9000);
+        // A bare address is not an invite; a bad plain port neither.
+        assert_eq!(invite_in("192.168.1.20:8080"), None);
+        assert_eq!(invite_in("Join me on Starsync: h.example:0"), None);
+        assert_eq!(invite_in("Join me on Starsync: h.example:99999"), None);
+        assert_eq!(invite_in("nothing to see here"), None);
+        assert_eq!(invite_in(""), None);
+    }
+
+    #[test]
+    fn invite_in_search_limit_and_first_token_wins() {
+        // Link starting past the 4096-char window is not seen.
+        let far = format!("{}starsync://h.example:1", "x".repeat(4100));
+        assert_eq!(invite_in(&far), None);
+        // Link inside the window after padding is found.
+        let near = format!("{} starsync://h.example:1", "x".repeat(4000));
+        assert_eq!(invite_in(&near).map(|l| l.port), Some(1));
+        // Dart parity: an unparseable first link token ends the
+        // search instead of falling through to a later good link.
+        assert_eq!(invite_in("starsync:// then starsync://h.example:1"), None);
+    }
+
+    #[test]
+    fn address_in_scans_like_the_regex() {
+        assert_eq!(
+            address_in("at 192.168.1.20:8080 fast"),
+            Some(("192.168.1.20".to_owned(), "8080".to_owned()))
+        );
+        assert_eq!(
+            address_in("[fe80::1]:9000"),
+            Some(("fe80::1".to_owned(), "9000".to_owned()))
+        );
+        assert_eq!(address_in("no colon 8080"), None);
+        assert_eq!(address_in("h:123456"), None, "six digits is not a port");
+        assert_eq!(address_in("h:8080x"), None, "word boundary required");
+        // Leftmost match past a non-match.
+        assert_eq!(
+            address_in("bad:xx then good.example:9000"),
+            Some(("good.example".to_owned(), "9000".to_owned()))
+        );
+    }
+
+    #[test]
+    fn fingerprint_matches_dart_sha256_prefix() {
+        // Dart inviteFingerprint: sha256("starsync-invite:<uri>")[..24]
+        let with_pw = InviteLink {
+            host: "203.0.113.7".to_string(),
+            port: 9000,
+            name: Some("Bob's server".to_string()),
+            password: Some("hunter2".to_string()),
+        };
+        assert_eq!(invite_fingerprint(&with_pw), "ce9299f0ac2ecd2e738828d9");
+        assert_eq!(
+            invite_fingerprint(&link("example.org", 9000)),
+            "36dc2c80e2d688d87acc1ef3"
+        );
+        // The password changes the fingerprint (it is included).
+        let no_pw = InviteLink { password: None, ..with_pw.clone() };
+        assert_ne!(invite_fingerprint(&with_pw), invite_fingerprint(&no_pw));
     }
 
     #[test]

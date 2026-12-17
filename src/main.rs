@@ -17,6 +17,7 @@ use std::time::Duration;
 mod files;
 mod jellyfin;
 mod media;
+mod platform;
 mod state;
 mod sync;
 mod view;
@@ -141,6 +142,9 @@ fn apply_intents(conn: &Connection, link: &mut dyn Link, intents: Vec<ConnIntent
 /// auto-join a server when the env says so, or show the invite offer
 /// when argv carried a `starsync://` link.
 fn setup(s: &mut State, waker: Waker) {
+    // The guard claimed pre-run in `main()` (lock held since before
+    // the window existed) moves into the state here.
+    s.instance_guard = platform::take_stashed();
     let plan = startup_plan(
         rune::extra_args(),
         std::env::var("STARSYNC_SERVER").ok().as_deref(),
@@ -257,6 +261,12 @@ fn setup(s: &mut State, waker: Waker) {
         eprintln!("starsync: invite offer for {}", offer.address());
         s.offer_invite(offer);
     }
+    // One clipboard invite check after the first frame (Dart reads
+    // it once after runApp, and again on every focus gain) —
+    // except under headless tooling, whose host never answers
+    // clipboard reads and would hang the run (A/B vs main).
+    s.clip_checks_enabled = !headless;
+    s.request_clipboard_offer_check();
 }
 
 /// Per-frame: take new frames, resize the render target to the video area,
@@ -270,6 +280,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if s.poll_pasteboard(tx) {
+        changed = true;
+    }
+    if s.poll_instance(tx) {
+        changed = true;
+    }
+    if s.poll_clipboard_offer_check(tx) {
         changed = true;
     }
     if s.poll_health(now, tx) {
@@ -1277,6 +1293,16 @@ fn scene_offer(s: &mut State) {
 }
 
 fn main() {
+    // Single instance first (Dart `InstanceLock.claim` at the top of
+    // its main): a second start hands its invite (or a bare focus
+    // request) to the running app over the socket and ends here,
+    // before any window exists. `STARSYNC_NO_SINGLE_INSTANCE=1`
+    // opts out (headless tooling).
+    let forward_line = platform::forward_line_from_args(std::env::args().skip(1));
+    match platform::claim_default(&forward_line) {
+        platform::Claim::HandedOff => return,
+        platform::Claim::Primary(guard) => platform::stash(guard),
+    }
     // Flutter's default window is 1280×720 (audit D2); the 60 px
     // own-frame titlebar is the party strip band, with Rune drawing
     // the caption buttons over it (runebooru app.rs pattern).
@@ -1985,6 +2011,128 @@ mod tests {
         assert_eq!(rt.state.home_password.text, "hunter2");
         assert_eq!(rec.connects().len(), 1, "join dials");
         assert!(rt.state.offer.is_none(), "offer consumed");
+        // Joining remembered the fingerprint (either source, Dart accept).
+        assert!(rt.state.settings.seen_invites.len() == 1, "accept remembers the invite");
+    }
+
+    #[test]
+    fn clipboard_offer_suppression_matrix() {
+        let link_text = "join: starsync://example.org:9000/?name=Bob";
+        // Embedded in text: offered once, with clipboard source.
+        let mut s = State::default();
+        assert!(s.offer_from_clipboard_text(link_text));
+        assert_eq!(s.offer_source, Some(state::OfferSource::Clipboard));
+        // Same text again: hash-deduped, no re-parse (offer stands).
+        assert!(!s.offer_from_clipboard_text(link_text));
+        // Dismiss remembers the fingerprint...
+        s.dismiss_offer();
+        assert_eq!(s.settings.seen_invites.len(), 1);
+        // ...so the same link in different text is not offered again.
+        assert!(!s.offer_from_clipboard_text("other words starsync://example.org:9000/?name=Bob tail"));
+        assert!(s.offer.is_none());
+
+        // Plain 1.3.x invite text offers too.
+        let mut s = State::default();
+        assert!(s.offer_from_clipboard_text("Join me on Starsync: 192.168.1.20:8080"));
+        assert_eq!(s.offer.as_ref().map(|l| l.address()), Some("192.168.1.20:8080".to_owned()));
+
+        // Self-copied text is never offered back.
+        let mut s = State::default();
+        let uri = "starsync://example.org:9000/?name=Bob";
+        s.note_clipboard_copied(uri);
+        assert!(!s.offer_from_clipboard_text(uri));
+        assert!(s.offer.is_none());
+
+        // Our own would-be server (loopback at the stored host
+        // port, ephemeral default 8080) is suppressed; another
+        // loopback port is not.
+        let mut s = State::default();
+        assert!(!s.offer_from_clipboard_text("starsync://127.0.0.1:8080"));
+        assert!(!s.offer_from_clipboard_text("starsync://localhost:8080"));
+        assert!(s.offer_from_clipboard_text("starsync://127.0.0.1:9000"));
+
+        // A clicked-link offer dismissed does NOT remember: the
+        // same link may still arrive via the clipboard later.
+        let mut s = State::default();
+        let link = InviteLink::parse("starsync://example.org:9000").unwrap();
+        assert!(s.try_offer(link.clone(), state::OfferSource::Link));
+        s.dismiss_offer();
+        assert!(s.settings.seen_invites.is_empty());
+        assert!(s.offer_from_clipboard_text("copy: starsync://example.org:9000"));
+    }
+
+    #[test]
+    fn clipboard_offer_suppressed_for_current_server() {
+        let rec = RecordingLink::default();
+        let mut s = State::default();
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        s.begin_connect_with(
+            ConnectParams {
+                host: "example.org".to_owned(),
+                port: 9000,
+                secret: String::new(),
+                name: "Rune".to_owned(),
+            },
+            Box::new(rec),
+            waker,
+        );
+        // The server we are in: suppressed (case-insensitive host).
+        assert!(!s.offer_from_clipboard_text("starsync://EXAMPLE.org:9000"));
+        assert!(s.offer.is_none());
+        // A different server on the same host is offered.
+        assert!(s.offer_from_clipboard_text("starsync://example.org:9001"));
+    }
+
+    #[test]
+    fn clipboard_checks_disabled_never_read() {
+        // Headless tooling disables the checks in setup (its host
+        // never answers reads, which hung --snap runs vs main).
+        let mut rt = runtime();
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        rt.state.clip_checks_enabled = false;
+        rt.state.on_focus_clock(true, 1.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.take_clipboard_read_requests().is_empty());
+        assert!(rt.state.offer.is_none());
+    }
+
+    #[test]
+    fn clipboard_offer_check_runs_on_focus_through_runtime() {
+        let mut rt = runtime();
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        // Focus gain queues the check; poll starts the read.
+        rt.state.on_focus_clock(true, 1.0);
+        rt.frame(1.0 / 60.0);
+        let reqs = rt.take_clipboard_read_requests();
+        assert_eq!(reqs.len(), 1, "one clipboard read queued");
+        assert_eq!(reqs[0].kind, rune::ClipboardReadKind::Content);
+        assert!(rt.complete_clipboard_read(
+            reqs[0].id,
+            rune::ClipboardContent::new("hi starsync://example.org:9000/?name=Bob"),
+        ));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.offer.as_ref().is_some_and(|l| l.host == "example.org"),
+            "clipboard invite offered: {:?}",
+            rt.state.offer
+        );
+        assert_eq!(rt.state.offer_source, Some(state::OfferSource::Clipboard));
+        assert!(!rt.state.clip_read_inflight);
+        // A second focus with the same clipboard text does not
+        // re-offer (hash dedup)...
+        rt.state.on_focus_clock(true, 2.0);
+        rt.frame(1.0 / 60.0);
+        let reqs = rt.take_clipboard_read_requests();
+        assert_eq!(reqs.len(), 1, "focus re-reads the clipboard");
+        assert!(rt.complete_clipboard_read(
+            reqs[0].id,
+            rune::ClipboardContent::new("hi starsync://example.org:9000/?name=Bob"),
+        ));
+        rt.frame(1.0 / 60.0);
+        // ...and the offer is still the same single card.
+        assert!(rt.find("join-offer").is_some());
     }
 
     #[test]
