@@ -140,6 +140,39 @@ and hit:
   full height and top-pins the slider) and has **no thumb**
   (knobless grow-fill copied from runebooru; Flutter has an r5
   thumb). Both fixes queued in 9b.
+
+## Addendum #2 (owner windowed run, post-9b)
+
+- **Keys eaten by focused UI**: Space sometimes activates the
+  clicked/focused control instead of playback; Tab/arrows
+  similarly unreliable. Flutter hit the same class; playback keys
+  must win over focused controls everywhere except text fields.
+- **Missing video gestures**: double-click toggles fullscreen in
+  Flutter; audit all Dart video-area gestures (click, double-click,
+  wheel, right-click) against ours and implement any missing.
+- **Seek hover stuck**: hover tip remains after cursor leaves the
+  seek bar (and still shows the long relay URL text).
+- **Perceived low FPS**: everything except chat open/close feels
+  capped/steppy (fades, smooth scroll). Hypotheses to verify:
+  redraw-on-demand + 250ms poll wake quantizing UI animation,
+  vs debug-build overhead. Must be measured (frame times), not
+  assumed. Goal is perfectly smooth like the rewrite brief.
+- **Centering victim #3**: Minimal time label ("1:01 / 1:01")
+  vertically off-centre vs the play button in the capsule.
+- **Chat/mini-player layout**: chat panel (closed) still
+  displaces the mini-player in Library; Flutter positions the
+  mini-player freely when chat is closed and only avoids it
+  when chat is actually open.
+- **Jellyfin library not full-featured** (side-by-side vs Flutter
+  screenshot): missing library filter chips (views), Show-all
+  browse pages, full Continue merge, details-panel completeness
+  (episode thumbs/genres/rating/season handling), and the
+  Chat/**Activity** panel (structured activity feed with icons +
+  timestamps beside chat).
+- **Strip chat button is text, not icon**: Flutter strip uses an
+  icon-only chat button; ours renders the word "Chat". Lucide
+  subset exists (shell slice) — check glyph coverage and match
+  Flutter strip buttons icon-for-icon.
 - **Hover controls never disappear**: Minimal auto-hide (3s) not
   firing windowed (pointer-move stamps from poll/root handler
   suspect — possibly continuous synthetic moves or stale clock).
