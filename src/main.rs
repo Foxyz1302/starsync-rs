@@ -568,6 +568,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 glsl_shaders: state::glsl_shaders_value(&s.settings),
             };
             let mut sink = SessionSink::new(backend, &mut **opener, jellyfin.as_mut());
+            sink.page = std::mem::take(&mut s.page_request);
             // The dialled endpoint feeds the viewer plan (/m/, /j/,
             // /r/ URLs) and the sink's own-server page exclusion; the
             // token half arrives with each welcome in the coordinator.
@@ -587,6 +588,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let tick_msgs = coord.tick(now, &mut sink);
             out_msgs.extend(tick_msgs);
             let opened = sink.take_opened();
+            s.page_request = std::mem::take(&mut sink.page);
             drop(sink);
             if opened || session_slot.is_none() {
                 s.pending_track_pick = None;
