@@ -742,6 +742,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.handle_friend_closed(tx) {
         changed = true;
     }
+    if s.maybe_return_home_after_join() {
+        changed = true;
+    }
     // Connection-state changes land in the diagnostics ring.
     {
         let label = s

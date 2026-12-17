@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use rune::{Tx, Waker};
 
-use crate::state::{Place, State, refresh_status, wall_secs};
+use crate::state::{Place, State, refresh_status};
 use crate::sync::link::Link;
 use crate::sync::link::WsLink;
 use crate::sync::ConnectParams;
@@ -607,6 +607,34 @@ impl State {
         true
     }
 
+    /// Closing the join card after a refused join (or a join cancelled by
+    /// closing it) brings the client back to its own server instead of
+    /// leaving it offline (Dart Navigation.join failure -> goHome).
+    pub(crate) fn maybe_return_home_after_join(&mut self) -> bool {
+        if self.place != Place::None
+            || self.join_open
+            || self.offer.is_some()
+            || self.local_clip_mode
+            || self.your_server.pending_home
+            || !self.your_server.enabled
+            || self.your_server.start_error.is_some()
+            || (self.your_server.runner.is_none() && self.your_server.port.is_none())
+        {
+            return false;
+        }
+        let offline = match self.sync.as_ref().map(|side| side.conn.state()) {
+            None => true,
+            Some(crate::sync::ConnState::Refused { .. })
+            | Some(crate::sync::ConnState::Closed) => true,
+            _ => false,
+        };
+        if !offline {
+            return false;
+        }
+        self.go_home();
+        true
+    }
+
     /// The host stopped sharing their server while we were in it (close
     /// code 4016): back home and say why (Dart `Navigation` effect).
     pub(crate) fn handle_friend_closed(&mut self, tx: &mut Tx) -> bool {
@@ -738,7 +766,6 @@ impl State {
         public: Option<String>,
         looking: bool,
         generation: u64,
-        now: f64,
         tx: &mut Tx,
     ) {
         if generation != self.your_server.share_generation {
@@ -772,7 +799,6 @@ impl State {
         if pending.copy {
             self.copy_own_invite_at(&host, tx);
         }
-        let _ = now;
     }
 
     /// Drains own-server notices and advances the share/lookup clocks.
@@ -934,10 +960,10 @@ impl State {
                 .map(|p| p.generation)
                 .unwrap_or(0);
             if let Some(result) = self.your_server.lookup_result.take() {
-                self.complete_invite(result, false, generation, now, tx);
+                self.complete_invite(result, false, generation, tx);
                 changed = true;
             } else if now >= deadline {
-                self.complete_invite(None, true, generation, now, tx);
+                self.complete_invite(None, true, generation, tx);
                 changed = true;
             }
         } else if self.your_server.shared.is_some() {
@@ -985,14 +1011,24 @@ impl State {
         changed
     }
 
-    /// App close: stop the own server (sockets closed, port freed).
+    /// App close: sends a bye to whichever server the client is in, then
+    /// stops the own server (sockets closed, port freed).
     pub(crate) fn shutdown_own_server(&mut self) {
+        if let Some(mut side) = self.sync.take() {
+            self.stop_source();
+            for msg in side.coord.leave() {
+                side.link.send(&msg);
+            }
+            for intent in side.conn.cancel() {
+                crate::state::apply_conn_intent(&mut side, intent);
+            }
+            self.identity = Some(side.conn.identity().clone());
+        }
         if let Some(runner) = self.your_server.runner.take() {
             runner.shutdown(Duration::from_millis(600));
         }
         self.your_server.port = None;
         self.your_server.clear_sharing();
-        let _ = wall_secs();
     }
 }
 
@@ -1662,6 +1698,15 @@ mod tests {
             }
         };
 
+        // The join popover stays open while home is online (its health poll
+        // must not close it just because the own server welcomed us).
+        tap(&mut rt, "strip-join");
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.join_open, "join popover stays open on home server");
+        assert!(rt.find("join-popover").is_some());
+
         // Join the friend from home (the own server stays up).
         rt.update(|s, _tx| {
             s.join_address = rune::TextEdit::new("127.0.0.1");
@@ -1680,6 +1725,16 @@ mod tests {
                 })
         });
         assert_eq!(rt.state.your_server.port, Some(home_port), "own server stayed up");
+        // Leaving home for the friend sent our bye to the own server.
+        let deadline = Instant::now() + StdDuration::from_secs(3);
+        loop {
+            let health = crate::sync::probe_health_full("127.0.0.1", home_port).unwrap();
+            if health.viewers == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "own server saw us leave (viewers {})", health.viewers);
+            std::thread::sleep(StdDuration::from_millis(20));
+        }
         assert!(rt.find("strip-leave").is_some(), "Leave shown in a friend's server");
         assert!(rt.find("strip-invite").is_none(), "Invite hidden in a friend's server");
         assert!(rt.find("host-crown").is_none(), "guest is not the host");
@@ -1887,6 +1942,138 @@ mod tests {
         rt.state.shutdown_own_server();
         origin_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = origin_join.join();
+    }
+
+    #[test]
+    fn cancelling_a_join_in_flight_returns_to_your_own_server() {
+        let (_dir, state, _waker) = own_state("Bob");
+        let mut rt = own_runtime(state);
+        wait_home_online(&mut rt);
+        // A black-hole server: accepts TCP but never answers /health.
+        let stall = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stall_port = stall.local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let stall_join = std::thread::spawn(move || {
+            stall.set_nonblocking(true).unwrap();
+            let mut held: Vec<TcpStream> = Vec::new();
+            while !stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                match stall.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(StdDuration::from_millis(50)));
+                        held.push(stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(StdDuration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        rt.update(|s, _tx| {
+            s.join_address = rune::TextEdit::new("127.0.0.1");
+            s.join_port = rune::TextEdit::new(stall_port.to_string());
+            s.join_password = rune::TextEdit::new("");
+            s.join_open = true;
+            s.connect_from_join();
+        });
+        pump_until(&mut rt, 3000, "join connecting", |s| {
+            s.place == Place::None
+                && s.sync
+                    .as_ref()
+                    .is_some_and(|side| matches!(side.conn.state(), crate::sync::ConnState::Connecting))
+        });
+        assert!(rt.find("join-cancel").is_some(), "Cancel while connecting");
+        tap(&mut rt, "join-cancel");
+        pump_until(&mut rt, 5000, "home again", |s| {
+            s.place == Place::Home
+                && s.sync.as_ref().is_some_and(|side| {
+                    side.conn.state().online()
+                        && side.coord.last_state().is_some_and(|st| {
+                            !side.coord.own_member_id().is_empty()
+                                && st
+                                    .members
+                                    .iter()
+                                    .any(|m| m.id == side.coord.own_member_id() && m.host)
+                        })
+                })
+        });
+        assert!(rt.find("strip-invite").is_some());
+        rt.state.shutdown_own_server();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = stall_join.join();
+    }
+
+    #[test]
+    fn invite_uses_the_public_address_when_the_lookup_answers_quickly() {
+        let (_dir, state, _waker) = own_state("Alice");
+        let share_port: u16 = free_port();
+        let mut state = state;
+        state.settings.host_port = share_port.to_string();
+        state.settings.host_secret = "pw".to_owned();
+        state.your_server.public_fake = Some(Some("203.0.113.7".to_owned()));
+        let mut rt = own_runtime(state);
+        wait_home_online(&mut rt);
+        tap(&mut rt, "strip-invite");
+        pump_until(&mut rt, 5000, "share at public address", |s| {
+            s.your_server.shared.is_some() && !s.your_server.busy
+        });
+        let shared = rt.state.your_server.shared.clone().unwrap();
+        assert_eq!(shared.host, "203.0.113.7");
+        assert_eq!(shared.port, share_port);
+        assert!(shared.password);
+        let reach = rt.state.your_server.reach.clone().unwrap();
+        assert_eq!(reach.public.as_deref(), Some("203.0.113.7"));
+        assert!(!reach.looking);
+        assert!(reach.forwarding(), "public address is the router's (not a local interface)");
+        assert_eq!(
+            rt.state.last_invite_uri.clone().unwrap(),
+            format!("starsync://203.0.113.7:{share_port}/?name=Alice%27s+server&pw=pw")
+        );
+        rt.state.shutdown_own_server();
+    }
+
+    #[test]
+    fn closing_a_refused_join_card_returns_to_your_own_server() {
+        let (_dir, state, _waker) = own_state("Bob");
+        let mut rt = own_runtime(state);
+        wait_home_online(&mut rt);
+        let closed_port = free_port();
+        tap(&mut rt, "strip-join");
+        rt.update(|s, _tx| {
+            s.join_address = rune::TextEdit::new("127.0.0.1");
+            s.join_port = rune::TextEdit::new(closed_port.to_string());
+            s.join_password = rune::TextEdit::new("");
+            s.connect_from_join();
+        });
+        pump_until(&mut rt, 5000, "join refused in card", |s| {
+            s.place == Place::None
+                && s.join_open
+                && matches!(
+                    s.sync.as_ref().map(|side| side.conn.state().clone()),
+                    Some(crate::sync::ConnState::Refused { .. })
+                )
+        });
+        assert!(rt.find("join-error").is_some(), "refusal shown in the join card");
+        assert!(rt.find("join-retry").is_some());
+        // Closing the card returns home rather than staying offline.
+        tap(&mut rt, "join-scrim");
+        assert!(!rt.state.join_open);
+        pump_until(&mut rt, 5000, "home after closing refused join", |s| {
+            s.place == Place::Home
+                && s.sync.as_ref().is_some_and(|side| {
+                    side.conn.state().online()
+                        && side.coord.last_state().is_some_and(|st| {
+                            !side.coord.own_member_id().is_empty()
+                                && st
+                                    .members
+                                    .iter()
+                                    .any(|m| m.id == side.coord.own_member_id() && m.host)
+                        })
+                })
+        });
+        assert!(rt.find("host-crown").is_some());
+        rt.state.shutdown_own_server();
     }
 
 }

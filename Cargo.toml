@@ -17,9 +17,10 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "b4a41bc5a871c236a9a4e
 # crates.io namesake is a different project). Linux: freedesktop
 # notifications over D-Bus; Windows: toasts.
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "b4a41bc5a871c236a9a4e9dc1599eabf8ad8cafe" }
-# Server stack (server/ + vendored server-core/): tokio/axum/reqwest stay out
-# of the client binary's dependency graph. Versions follow rustysync's
-# workspace manifest (MIT), minus deps its server/core did not use.
+# Server stack (server/ + vendored server-core/): linked into the root
+# client for the embedded own server (P0 Track A2 — in-process runner
+# on its own thread/runtime). Versions follow rustysync's workspace
+# manifest (MIT), minus deps its server/core did not use.
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"

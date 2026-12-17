@@ -2102,6 +2102,19 @@ impl State {
         if let Some(key) = next_host_key {
             side.conn.set_host_key(&key);
         }
+        // The first hello must already carry this install's caps (they
+        // only mattered from the second dial before): resolve comes from
+        // yt-dlp being present, Jellyfin from a usable linked account.
+        let can_resolve = crate::media::ytdlp::locate_binary().is_some();
+        side.conn.set_resolve_capability(can_resolve);
+        side.coord.set_can_resolve_pages(can_resolve);
+        if let Some(store) = &self.jellyfin_accounts {
+            let usable = store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .has_usable_account();
+            side.conn.set_jellyfin_capability(usable);
+        }
         side.coord.set_auto_advance(self.settings.auto_advance);
         if let Some(params) = side.conn.params() {
             self.diag(&format!("connecting to {}:{} as {}", params.host, params.port, params.name));
