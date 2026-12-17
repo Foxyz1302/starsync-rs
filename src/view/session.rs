@@ -525,6 +525,7 @@ fn top_bar(s: &State, dark: bool, vw: f32) -> El {
         texts = texts.child(
             text(now.title.clone())
                 .key("now-playing-title")
+                .truncate()
                 .font(TextStyle::new(16.0, 700.0))
                 .color(WHITE)
                 .min_w(0.0),
@@ -533,6 +534,7 @@ fn top_bar(s: &State, dark: bool, vw: f32) -> El {
             texts = texts.child(
                 text(ep.clone())
                     .key("now-playing-episode")
+                    .truncate()
                     .font(TextStyle::new(13.0, 400.0))
                     .color(dim())
                     .min_w(0.0),
@@ -1195,6 +1197,14 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                 tx.instant();
             }
         })
+        // Dart timeline.dart:355-357: onExit clears the hover (unless
+        // dragging) — without this the tip sticks after the pointer
+        // leaves the band (hover state only updated on moves inside).
+        .on_hover_change(|s: &mut State, inside: bool, _tx: &mut Tx| {
+            if !inside && s.scrub_pos.is_none() && s.live_scrub.is_none() {
+                s.timeline_hover = None;
+            }
+        })
         .on_drag(|s: &mut State, drag: &mut Drag, tx: &mut Tx| {
             let w = drag.w;
             if w <= 0.0 {
@@ -1271,6 +1281,11 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                     } else {
                         Some(to_time(drag.x))
                     };
+                    // Dart timeline.dart:394-395: releasing outside
+                    // the band clears the hover tip.
+                    if drag.x < 0.0 || drag.x > w {
+                        s.timeline_hover = None;
+                    }
                     s.scrub_pos = None;
                     if let Some(target) = target {
                         s.user_seek_to(target, tx.scale());
@@ -1676,6 +1691,7 @@ fn start_card(s: &State) -> Option<El> {
             .child(el().h(6.0))
             .child(
                 text(ep.clone())
+                    .truncate()
                     .font(TextStyle::new(title_size * 0.42, 400.0))
                     .color(dim())
                     .min_w(0.0),

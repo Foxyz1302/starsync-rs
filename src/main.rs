@@ -4145,6 +4145,61 @@ mod tests {
         assert_eq!(rt.state.volume, 75.0, "accumulated 50pt reaches the notch: one step");
     }
 
+    /// Dart timeline.dart:351-357: the hover tip follows the pointer
+    /// over the band and clears on exit (it stuck because our hover
+    /// only updated on moves inside the band).
+    #[test]
+    fn seek_hover_tip_clears_when_pointer_leaves() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.state.duration = 1200.0;
+        rt.state.position = 100.0;
+        let ([x, y, w, h], _) = rt.presented("seek-bar").expect("seek bar presented");
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        rt.frame(0.0);
+        assert!(rt.state.timeline_hover.is_some(), "hover over the band");
+        assert!(rt.find("minimal-hover-tip").is_some(), "tip up over the band");
+        // Leave the band upward, over the picture.
+        rt.pointer_move(x + w * 0.5, y - 60.0);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.timeline_hover, None, "hover cleared on exit");
+        assert!(rt.find("minimal-hover-tip").is_none(), "tip gone after exit");
+    }
+
+    /// Long URL-shaped strings (relay error, chapter title, toast
+    /// label) stay inside their Dart bounds instead of overflowing
+    /// the window at the bottom edge: tip ≤360 (timeline.dart:414),
+    /// status pill ≤560 text (player_status.dart:198), toast label
+    /// elides inside its pill (toasts.dart:299).
+    #[test]
+    fn long_url_texts_stay_bounded() {
+        let long_url = "http://192.168.1.50:8080/r/default/abcdef0123456789token/%E5%90%8D%E5%89%8D%E3%81%AF%E3%83%86%E3%82%B9%E3%83%88%E3%81%A7%E3%81%99/segment-000123-deadbeefcafe.ts".to_owned();
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.state.duration = 1200.0;
+        rt.state.position = 100.0;
+        rt.state.chapters = vec![mpv_session::Chapter {
+            title: long_url.clone(),
+            time: 90.0,
+        }];
+        rt.state.timeline_hover = Some(0.5);
+        rt.state.error = Some(long_url.clone());
+        rt.update(|s, _tx| s.toasts.show_text(long_url.clone(), 0.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let (tip, _) = rt.presented("minimal-hover-tip").expect("hover tip presented");
+        assert!(tip[2] <= 360.0, "tip capped at Dart's 360: w={}", tip[2]);
+        assert!(tip[0] >= 0.0 && tip[0] + tip[2] <= 960.0, "tip inside the window: {tip:?}");
+        let (pill, _) = rt.presented("player-status-pill").expect("status pill presented");
+        assert!(pill[0] >= 0.0 && pill[0] + pill[2] <= 960.0, "status pill inside the window: {pill:?}");
+        assert!(pill[2] <= 600.0, "status pill near Dart's 560 cap + padding: w={}", pill[2]);
+        let seq = rt.state.toasts.seq();
+        let (toast, _) = rt
+            .presented(&format!("toast-{seq}"))
+            .expect("toast presented");
+        assert!(toast[0] >= 0.0 && toast[0] + toast[2] <= 960.0, "toast inside the window: {toast:?}");
+        assert!(toast[2] <= 370.0, "toast pill bounded by its 360 row: w={}", toast[2]);
+    }
+
     #[test]
     fn seek_bar_drag_previews_then_commits_on_release() {
         let rec = RecordingLink::default();

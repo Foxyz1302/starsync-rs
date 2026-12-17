@@ -167,7 +167,15 @@ pub fn toast_pill(
                 .a11y_hidden(),
         );
     }
-    pill = pill.child(text(label.to_owned()).font(type_::LABEL).color(theme.text));
+    // Dart toasts elide (toasts.dart:299,313): a long label (a media
+    // title or URL) truncates inside the pill, never past rel_w.
+    pill = pill.child(
+        text(label.to_owned())
+            .truncate()
+            .max_w((rel_w - 28.0).max(1.0))
+            .font(type_::LABEL)
+            .color(theme.text),
+    );
     row()
         .key(format!("toast-{seq}"))
         .absolute(rel_x, rel_y)

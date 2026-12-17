@@ -77,6 +77,8 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
             .child(
                 text(title)
                     .key("mini-title")
+                    .truncate()
+                    .min_w(0.0)
                     .font(TextStyle::new(13.0, 600.0))
                     .color(Color::WHITE)
                     .grow(1.0),
