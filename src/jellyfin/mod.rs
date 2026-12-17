@@ -8,6 +8,7 @@
 pub mod accounts;
 pub mod client;
 pub mod progress;
+pub mod subtitles;
 pub mod track_prefs;
 
 pub use accounts::{AccountsStore, JellyfinAccount, env_accounts};

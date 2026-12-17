@@ -107,7 +107,7 @@ fn rune_format(dxgi_format: u32) -> Result<Format, String> {
 /// One playing source. `poll` moves the newest exported frame into
 /// the `NativeSurface`; transport calls go straight to mpv.
 pub(crate) struct ExportSession {
-    engine: Arc<Engine>,
+    pub(super) engine: Arc<Engine>,
     surface: NativeSurface,
     /// Prototype shared textures per pool buffer (no `on_release`
     /// attached; clones get one per frame).
