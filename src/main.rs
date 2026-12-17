@@ -6771,6 +6771,16 @@ mod tests {
         }
         assert!(rt.state.volume_flash_at.is_none(), "readout expires after its 1s hold");
         assert!(rt.find("volume-readout").is_none(), "readout unmounted");
+        // Dart VolumeWheel wraps the controls too: wheel over the
+        // timeline and over the volume bar steps the volume.
+        let (sx, sy) = rt.find("seek-bar").expect("seek bar mounted");
+        rt.wheel_event(rune::WheelEvent::new(0.0, 100.0).at(sx, sy));
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, 90.0, "wheel over the timeline steps volume up");
+        let (wx, wy) = rt.find("volume-bar").expect("volume bar mounted");
+        rt.wheel_event(rune::WheelEvent::new(0.0, -100.0).at(wx, wy));
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, 85.0, "wheel over the volume bar steps volume down");
     }
 
     /// Dart timeline.dart:351-357: the hover tip follows the pointer
