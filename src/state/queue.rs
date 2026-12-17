@@ -104,7 +104,11 @@ fn link_media_ref(name: &str) -> Value {
 
 /// `media.ref` for a library file (Dart's `fileRef`): the grouped
 /// library's reading of [episode] under [show_title].
-fn file_media_ref(episode: &starsync_core::LocalEpisode, show_title: &str) -> Value {
+fn file_media_ref(
+    episode: &starsync_core::LocalEpisode,
+    show_title: &str,
+    identification: &super::identification::Identification,
+) -> Value {
     use starsync_core::LocalKind;
     let mut map = JsonMap::new();
     let kind = match episode.kind {
@@ -120,8 +124,19 @@ fn file_media_ref(episode: &starsync_core::LocalEpisode, show_title: &str) -> Va
     if let Some(season) = episode.season {
         map.insert("season".into(), Value::from(season));
     }
+    if let Some(target) = identification.episode_target(episode) {
+        map.insert("anilistId".into(), Value::from(target.id));
+        if let Some(n) = target.number {
+            map.insert("anilistEp".into(), Value::from(n));
+        }
+        if let Some(id) = target.tvdb {
+            map.insert("tvdbId".into(), Value::from(id));
+        }
+    }
     if kind == "episode" {
-        match (episode.season, episode.episode) {
+        let number = episode.episode.and_then(|n| n.checked_add(identification.offset_of(episode)))
+            .filter(|n| *n > 0);
+        match (episode.season, number) {
             (Some(_), Some(ep)) => {
                 map.insert("ep".into(), Value::from(ep));
             }
@@ -181,10 +196,17 @@ impl State {
         }
     }
 
+    /// Immediate swaps only attach a public identity for matched library files.
+    pub(super) fn matched_file_ref(&self, path: &str) -> Option<Value> {
+        let ep = self.files_libs.values().find_map(|lib| lib.by_path(path))?;
+        let matched = self.identification.effective_match(ep)?;
+        Some(file_media_ref(ep, &matched.entry.title, &self.identification))
+    }
+
     /// Build a file queue item (Dart `_build` FileMedia,
     /// queue_controller.dart:196-230): library ref when known, the
     /// thumb's duration, thumb bytes when cached.
-    fn build_file_item(&self, path: &str) -> Result<(QueueItem, String, MediaOrigin), String> {
+    pub(super) fn build_file_item(&self, path: &str) -> Result<(QueueItem, String, MediaOrigin), String> {
         let meta = std::fs::metadata(path)
             .map_err(|_| "file not found — check the path".to_owned())?;
         if !meta.is_file() {
@@ -225,7 +247,7 @@ impl State {
                         show_title.clone()
                     },
                     extra_line,
-                    Some(file_media_ref(ep, show_title)),
+                    Some(file_media_ref(ep, show_title, &self.identification)),
                 )
             }
             None => {

@@ -2188,7 +2188,7 @@ impl Coordinator {
         name: &str,
         size: i64,
     ) -> Vec<starsync_core::ClientMsg> {
-        self.swap_file_q(path, name, size, None)
+        self.swap_file_q(path, name, size, None, None)
     }
 
     /// Put a file up on this app's own server (Dart `swapFile`'s
@@ -2196,7 +2196,12 @@ impl Coordinator {
     /// the hosted file (`set_local_file`); the swap names it by the
     /// server's name and size with no relay, so every viewer (this app
     /// included) reads `/m/...` from the server.
-    pub fn swap_file_hosted(&mut self, name: &str, size: i64) -> Vec<starsync_core::ClientMsg> {
+    pub fn swap_file_hosted(
+        &mut self,
+        name: &str,
+        size: i64,
+        ref_: Option<serde_json::Value>,
+    ) -> Vec<starsync_core::ClientMsg> {
         use starsync_core::ClientMsg;
         self.supersede_serving();
         self.pending_origin = None;
@@ -2204,6 +2209,7 @@ impl Coordinator {
             media: starsync_core::Media {
                 name: name.to_owned(),
                 size,
+                ref_,
                 duration: 0.0,
                 url: None,
                 jellyfin: None,
@@ -2216,12 +2222,13 @@ impl Coordinator {
         })]
     }
 
-    fn swap_file_q(
+    pub(crate) fn swap_file_q(
         &mut self,
         path: &str,
         name: &str,
         size: i64,
         queue_id: Option<&str>,
+        ref_: Option<serde_json::Value>,
     ) -> Vec<starsync_core::ClientMsg> {
         use starsync_core::ClientMsg;
         debug_assert_eq!(file_swap_decision(), starsync_core::SwapDecision::Relay);
@@ -2233,6 +2240,7 @@ impl Coordinator {
             media: starsync_core::Media {
                 name: name.to_owned(),
                 size,
+                ref_,
                 duration: 0.0,
                 url: None,
                 relay: Some(starsync_core::MediaRelay::default()),
@@ -2901,7 +2909,7 @@ impl Coordinator {
                 }
                 out.extend(match &origin {
                     MediaOrigin::File { path } => {
-                        self.swap_file_q(path, &name, item.media.size, Some(&item.id))
+                        self.swap_file_q(path, &name, item.media.size, Some(&item.id), item.media.ref_.clone())
                     }
                     MediaOrigin::Link { url, tracks } => {
                         self.swap_link_relayed_q(url, &name, item.media.size, tracks, Some(&item.id))
@@ -5141,6 +5149,7 @@ mod tests {
         );
         let mut item = qitem("q4", QueueHow::File, "m1");
         item.key = "keyfile12345".to_owned();
+        item.media.ref_ = Some(json!({"kind":"episode","anilistId":114308,"anilistEp":2}));
         item.media.name = "Ep 07.mkv".to_owned();
         item.media.size = 123;
         let out = c.on_server_msg(
@@ -5150,6 +5159,8 @@ mod tests {
         );
         let json = serde_json::to_value(&out[0]).unwrap();
         assert_eq!(json["queueId"], "q4");
+        assert_eq!(json["media"]["ref"]["anilistId"], 114308);
+        assert_eq!(json["media"]["ref"]["anilistEp"], 2);
         assert_eq!(json["media"]["name"], "Ep 07.mkv");
         assert_eq!(json["media"]["size"], 123);
         assert_eq!(json["media"]["relay"], json!({}));

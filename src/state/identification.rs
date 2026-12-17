@@ -1,3 +1,4 @@
+mod episodes;
 use super::{LibrarySource, State};
 use crate::files::anilist::{self, Corrections, Entry, Match, Matches, Target};
 use starsync_core::library::{LocalEpisode, LocalKind, LocalShow, match_key, normalize_series};
@@ -8,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+type RankedReply = Result<anilist::Ranked, &'static str>;
 type Reply = Result<Vec<Entry>, &'static str>;
 
 /// What a pin covers (Dart `PinScope`): the whole show or one folder.
@@ -57,6 +59,7 @@ pub(crate) struct EpisodeNumbersState {
 
 #[derive(Default)]
 pub(crate) struct Identification {
+    episodes: episodes::Episodes,
     file: Option<PathBuf>,
     pub matches: Matches,
     pub show_pins: BTreeMap<String, Entry>,
@@ -69,7 +72,7 @@ pub(crate) struct Identification {
     pub results: Vec<Entry>,
     pub message: String,
     pub pending: VecDeque<Target>,
-    active: Option<(Target, Receiver<Reply>)>,
+    active: Option<(Target, Receiver<RankedReply>)>,
     next: Option<Instant>,
     pub wrong_show: Option<WrongShowState>,
     pub episode_numbers: Option<EpisodeNumbersState>,
@@ -113,6 +116,7 @@ impl Identification {
         if let Some(dir) = dir {
             let file = dir.join("file-anilist.json");
             let store = anilist::load_corrections(&file);
+            self.episodes.entries = store.entries;
             self.matches = store.matches;
             self.show_pins = store.show_pins;
             self.folder_pins = store.folder_pins;
@@ -127,13 +131,22 @@ impl Identification {
 
     fn persist(&mut self) -> bool {
         let Some(file) = &self.file else { return true };
-        let data = Corrections {
+        let mut data = Corrections {
+            entries: self.episodes.entries.clone(),
             matches: self.matches.clone(),
             show_pins: self.show_pins.clone(),
             folder_pins: self.folder_pins.clone(),
             offsets: self.offsets.clone(),
         };
+        // Downloaded detail rows are disposable. Never let them crowd out
+        // user corrections in the size-limited matcher store.
         if anilist::save_corrections(file, &data).is_err() {
+            if !data.entries.is_empty() {
+                data.entries.clear();
+                if anilist::save_corrections(file, &data).is_ok() {
+                    return true;
+                }
+            }
             self.message = "Could not save AniList matches".into();
             return false;
         }
@@ -603,10 +616,14 @@ impl Identification {
     }
 
     fn apply(&mut self, target: Target, reply: Reply) {
+        let ranked = reply.map(|entries| anilist::rank(&target, entries));
+        self.apply_ranked(target, ranked);
+    }
+
+    fn apply_ranked(&mut self, target: Target, reply: RankedReply) {
         match reply {
-            Ok(entries) => {
+            Ok((entries, best)) => {
                 self.reviewed.insert(target.key.clone());
-                let (entries, best) = anilist::rank(&target, entries);
                 if let Some(index) = best.filter(|_| !self.matches.contains_key(&target.key)) {
                     self.change(
                         &target.key,
@@ -800,7 +817,7 @@ impl State {
             }
             return changed;
         };
-        let mut changed = self.identification.poll_dialog_search();
+        let mut changed = self.poll_episodes(tx, wake.clone());
         let i = &mut self.identification;
         if let Some((_, rx)) = &i.active {
             let reply = match rx.try_recv() {
@@ -810,7 +827,7 @@ impl State {
             };
             if let Some(reply) = reply {
                 let (target, _) = i.active.take().unwrap();
-                i.apply(target, reply);
+                i.apply_ranked(target, reply);
                 changed = true;
             }
         }
@@ -825,15 +842,20 @@ impl State {
                 .unwrap_or_default();
             if wait.is_zero() {
                 let target = i.pending.pop_front().unwrap();
-                let title = if i.editing == target.key {
-                    i.query.text.trim().to_owned()
-                } else {
-                    target.query()
-                };
+                let manual = (i.editing == target.key).then(|| i.query.text.trim().to_owned());
                 let (send, rx) = mpsc::channel();
                 let w = wake.clone();
+                let lookup = target.clone();
                 std::thread::spawn(move || {
-                    let _ = send.send(anilist::search(anilist::ENDPOINT, &title));
+                    let result = if let Some(title) = manual {
+                        anilist::search(anilist::ENDPOINT, &title)
+                            .map(|entries| anilist::rank(&lookup, entries))
+                    } else {
+                        anilist::search_season(anilist::ENDPOINT, &lookup, || {
+                            std::thread::sleep(Duration::from_millis(2200))
+                        })
+                    };
+                    let _ = send.send(result);
                     w();
                 });
                 i.active = Some((target, rx));

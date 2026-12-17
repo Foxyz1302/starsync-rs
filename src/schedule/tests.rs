@@ -3480,3 +3480,9 @@ fn schedule_action_play_resolves_fresh_jellyfin_episode() {
     assert!(seen.iter().any(|r| r.path == "/api/app/v1/series/8"));
     assert!(seen.iter().any(|r| r.path == "/Shows/jf7/Episodes"));
 }
+
+/// Share the loopback HTTP fixture with the local Files matcher.
+pub(crate) fn fixture(handler: impl Fn(&str, &str) -> Value + Send + Sync + 'static) -> (String, impl Drop) {
+    let server = FakeServer::start(move |req| reply_json(200, handler(&req.path, &req.body)));
+    (server.url.clone(), server)
+}

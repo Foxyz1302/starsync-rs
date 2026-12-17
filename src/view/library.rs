@@ -3742,9 +3742,7 @@ fn files_show_page(
             // Dart: offset per season, "12. Name" when AniList knows
             // the episode title, else "Episode 12".
             let number = n.saturating_add(s.identification.offset_of(e));
-            let title = match super::identification::matched(s, e)
-                .and_then(|m| m.entry.titles.get(&number).cloned())
-            {
+            let title = match s.identification.episode_title(e) {
                 Some(name) => format!("{number}. {name}"),
                 None => format!("Episode {number}"),
             };

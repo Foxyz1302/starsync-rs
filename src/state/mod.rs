@@ -5658,8 +5658,13 @@ impl State {
             Ok(meta) if meta.is_file() => {
                 if self.place == Place::Home {
                     self.request_hosted_swap(&path_text);
-                } else if let Some(side) = &mut self.sync {
-                    let msgs = side.coord.swap_file(&path_text, &name, meta.len() as i64);
+                } else {
+                    let ref_ = self.matched_file_ref(&path_text);
+                    let Some(side) = &mut self.sync else {
+                        self.swap_open = false;
+                        return;
+                    };
+                    let msgs = side.coord.swap_file_q(&path_text, &name, meta.len() as i64, None, ref_);
                     self.send_msgs(msgs);
                     // Send-side art: the cached thumbnail bytes
                     // (Dart's `given` art for a file swap).

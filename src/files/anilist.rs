@@ -1,5 +1,5 @@
 //! Device-owned AniList identities for Files. The query contains only a
-//! title. Paths, release groups, playback history and offsets stay local.
+//! title or a public media ID. Paths, release groups, playback history and offsets stay local.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use starsync_core::library::{
@@ -9,10 +9,17 @@ use starsync_core::library::{
 use std::{collections::BTreeMap, io::Read, path::Path, time::Duration};
 
 pub const ENDPOINT: &str = "https://graphql.anilist.co";
-const SEARCH: &str = r#"query($q:String!){Page(perPage:12){media(type:ANIME,search:$q,isAdult:false){
+macro_rules! query {
+    ($var:literal, $arg:literal) => {
+        concat!("query(", $var, "){Page(perPage:12){media(type:ANIME,", $arg, r#",isAdult:false){
+ relations{edges{relationType node{id type format isAdult}}}
  id format episodes seasonYear title{romaji english native} synonyms
  coverImage{large} bannerImage streamingEpisodes{title}
-}}}"#;
+}}}"#)
+    };
+}
+const SEARCH: &str = query!("$q:String!", "search:$q");
+const BY_ID: &str = query!("$id:Int!", "id:$id");
 
 #[derive(Clone, Debug)]
 pub struct Target {
@@ -106,6 +113,10 @@ pub struct Entry {
     pub format: String,
     pub year: Option<i32>,
     pub episodes: Option<u32>,
+    #[serde(default)]
+    pub sequel: Option<u64>,
+    #[serde(default)]
+    pub relations_loaded: bool,
     pub cover: Option<String>,
     pub banner: Option<String>,
     pub titles: BTreeMap<i32, String>,
@@ -162,8 +173,19 @@ impl Entry {
             })
             .take(1000)
             .collect();
+        let edges = m["relations"]["edges"].as_array();
+        let mut sequels = edges.into_iter().flatten().filter_map(|edge| {
+            let node = &edge["node"];
+            (edge["relationType"] == "SEQUEL" && node["type"] == "ANIME"
+                && node["isAdult"] == false
+                && matches!(node["format"].as_str(), Some("TV" | "TV_SHORT" | "ONA")))
+                .then(|| node["id"].as_u64()).flatten().filter(|n| *n > 0 && *n != id)
+        });
+        let sequel = sequels.next().filter(|_| sequels.next().is_none());
         Some(Self {
             id,
+            sequel,
+            relations_loaded: edges.is_some(),
             title,
             romaji,
             format,
@@ -207,7 +229,13 @@ impl Entry {
 }
 /// Use the port's title and season hints for ordering. Only a unique
 /// exact alias with compatible type and year is safe to apply unattended.
-pub fn rank(target: &Target, mut entries: Vec<Entry>) -> (Vec<Entry>, Option<usize>) {
+pub type Ranked = (Vec<Entry>, Option<usize>);
+
+pub fn rank(target: &Target, entries: Vec<Entry>) -> Ranked {
+    ranked(target, entries).0
+}
+
+fn ranked(target: &Target, mut entries: Vec<Entry>) -> (Ranked, bool) {
     let names = target.names();
     let mut ranked = entries
         .drain(..)
@@ -249,7 +277,8 @@ pub fn rank(target: &Target, mut entries: Vec<Entry>) -> (Vec<Entry>, Option<usi
         .next()
         .map(|(i, _)| i)
         .filter(|_| exact.next().is_none());
-    (ranked.into_iter().map(|(_, _, e)| e).collect(), best)
+    let any_exact = ranked.first().is_some_and(|row| row.0);
+    ((ranked.into_iter().map(|(_, _, e)| e).collect(), best), any_exact)
 }
 
 fn agent() -> ureq::Agent {
@@ -261,7 +290,58 @@ fn agent() -> ureq::Agent {
         .new_agent()
 }
 pub fn search(endpoint: &str, query: &str) -> Result<Vec<Entry>, &'static str> {
-    let payload = json!({"query":SEARCH,"variables":{"q":query}}).to_string();
+    request(endpoint, json!({"query":SEARCH,"variables":{"q":query}}))
+}
+
+/// Only auto-searches may fall back to walking a uniquely matched base series.
+/// Keep ambiguous results for manual review, including remakes.
+pub fn search_season(
+    endpoint: &str,
+    target: &Target,
+    pause: impl Fn(),
+) -> Result<Ranked, &'static str> {
+    let (initial, exact) = ranked(target, search(endpoint, &target.query())?);
+    let Some(season) = target.season.filter(|s| (2..=30).contains(s)) else {
+        return Ok(initial);
+    };
+    if exact || target.name.is_some() || target.movie {
+        return Ok(initial);
+    }
+    pause();
+    let hits = search(endpoint, &target.title)?;
+    let (direct, exact) = ranked(target, hits.clone());
+    if exact { return Ok(direct); }
+    let mut base = target.clone();
+    base.season = None;
+    base.year = None;
+    let (mut series, best) = rank(&base, hits);
+    let Some(index) = best else { return Ok(initial) };
+    let mut entry = series.remove(index);
+    let mut visited = vec![entry.id];
+    for step in 2..=season {
+        let Some(id) = entry.sequel.filter(|id| !visited.contains(id)) else {
+            return Ok(initial);
+        };
+        visited.push(id);
+        pause();
+        entry = by_id(endpoint, id)?;
+        if season_marker(&entry.names).is_some_and(|n| n != step) {
+            return Ok(initial);
+        }
+    }
+    if target.year.is_some() && target.year != entry.year {
+        return Ok(initial);
+    }
+    Ok((vec![entry], Some(0)))
+}
+
+pub fn by_id(endpoint: &str, id: u64) -> Result<Entry, &'static str> {
+    request(endpoint, json!({"query":BY_ID,"variables":{"id":id}}))?
+        .into_iter().find(|entry| entry.id == id).ok_or("Missing AniList entry")
+}
+
+fn request(endpoint: &str, payload: Value) -> Result<Vec<Entry>, &'static str> {
+    let payload = payload.to_string();
     let mut response = agent()
         .post(endpoint)
         .header("Content-Type", "application/json")
@@ -293,6 +373,8 @@ pub type Matches = BTreeMap<String, Match>;
 /// `offset:` keys).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Corrections {
+    #[serde(default)]
+    pub entries: BTreeMap<u64, Entry>,
     #[serde(default)]
     pub matches: Matches,
     #[serde(default)]

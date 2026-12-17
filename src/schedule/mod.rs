@@ -2,14 +2,14 @@
 //! drops its receivers, so an old account's late reply cannot land.
 
 mod anilist;
-mod animeflow;
+pub(crate) mod animeflow;
 mod data;
 mod drag;
 mod jellyfin_match;
 mod prefs;
 mod store;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub mod view;
 
 use crate::state::{PlayerMode, SettingsSection, ShellTab, State};
@@ -500,6 +500,17 @@ impl State {
         let store = self.jellyfin_accounts.as_ref()?;
         let store = store.lock().unwrap_or_else(|e| e.into_inner());
         store.default_account().map(|a| a.server_id.clone())
+    }
+
+    pub(crate) fn file_flow(&self) -> Option<(u64, FlowClient)> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let env = self.schedule_env();
+        if !env.configured() { return None; }
+        let client = env.flow_client();
+        if !client.has_home_account() && env.flow_token().is_none() { return None; }
+        let mut hash = DefaultHasher::new();
+        (env.key(), env.accounts_sig(), env.explicit).hash(&mut hash);
+        Some((hash.finish(), client))
     }
 
     fn schedule_env(&self) -> SchedEnv {

@@ -675,8 +675,9 @@ impl State {
             *changed = true;
             return;
         };
+        let ref_ = self.matched_file_ref(&pending.path);
         if let Some(side) = &mut self.sync {
-            let msgs = side.coord.swap_file_hosted(&file.name, file.size);
+            let msgs = side.coord.swap_file_hosted(&file.name, file.size, ref_);
             self.send_msgs(msgs);
             self.note_pending_art(crate::state::art::ArtKind::FilePath(pending.path));
             *changed = true;
