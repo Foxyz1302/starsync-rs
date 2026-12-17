@@ -470,6 +470,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.fullscreen_applied = s.fullscreen;
         changed = true;
     }
+    let mut sampled_marks = false;
     let mut player_error_diag: Option<String> = None;
     let mut shader_log_diag: Option<String> = None;
     let scale = tx.scale();
@@ -542,6 +543,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             // Chapters/tracks resample with the meter (menus, marks,
             // dots, badges); a change rebuilds the chrome.
+            sampled_marks = true;
             let chapters = session.chapters();
             if chapters != s.chapters {
                 s.chapters = chapters;
@@ -566,6 +568,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             tx.wake_after(Duration::from_millis(16));
         }
+    }
+    if sampled_marks {
+        // Capture against the player we sampled, before a swap in the
+        // sync drain can replace its opening or stop its reporter.
+        s.sample_watch_timeline();
     }
     if let Some(line) = player_error_diag {
         s.diag(&line);

@@ -151,10 +151,14 @@ impl Reporter {
     /// The player's duration (used when Jellyfin gave no runtime)
     /// and where the ending starts (progress.dart:97-100).
     pub fn timeline(&mut self, duration: f64, ending_start: Option<f64>) {
+        self.update_duration(duration);
+        self.ending_start = ending_start;
+    }
+
+    pub(crate) fn update_duration(&mut self, duration: f64) {
         if self.source.run_time_ticks.unwrap_or(0) <= 0 && duration > 0.0 {
             self.runtime = duration;
         }
-        self.ending_start = ending_start;
     }
 
     /// Feed the watch rule one heartbeat (the coordinator's

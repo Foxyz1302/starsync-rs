@@ -16,6 +16,7 @@ pub(super) struct RoomWatch {
 struct Opening {
     id: i64,
     key: String,
+    ending_start: Option<f64>,
     title: String,
     watch: WatchSession,
     runtime: f64,
@@ -88,9 +89,35 @@ impl State {
         if w.watch.time_in <= 0.0 {
             return;
         }
-        let verdict = w.watch.verdict(w.runtime, None);
+        let verdict = w.watch.verdict(w.runtime, w.ending_start);
         self.watch_store
             .record_key(w.key.clone(), &verdict, &w.title, now);
+    }
+
+    /// Use the same Outro / ED precedence as Skip ED. Keep the result
+    /// with this opening so a replacement cannot lend it different marks.
+    pub(crate) fn sample_watch_timeline(&mut self) {
+        let Some(room) = self.sync.as_ref().and_then(|side| side.coord.last_state()) else {
+            return;
+        };
+        let Some(media) = room.media.as_ref().filter(|m| !m.live) else {
+            return;
+        };
+        let id = room.media_id;
+        let jellyfin = media.jellyfin.is_some();
+        let segments = if jellyfin && self.jf_adjacent_for == Some(id) {
+            self.segments.as_slice()
+        } else {
+            &[]
+        };
+        let ending = starsync_core::ending_range(segments, &self.marked_chapters()).map(|r| r.start);
+        if jellyfin {
+            if let Some(playback) = self.sync.as_mut().and_then(|side| side.jellyfin.as_mut()) {
+                playback.watch_timeline(self.duration, ending);
+            }
+        } else if let Some(w) = self.room_watch.current.as_mut().filter(|w| w.id == id) {
+            w.ending_start = ending;
+        }
     }
 
     pub(crate) fn close_room_watch(&mut self) {
@@ -168,6 +195,7 @@ impl State {
                     watch,
                     next_scan: None,
                     counting: false,
+                    ending_start: None,
                     sampled: 0,
                 }
             });
