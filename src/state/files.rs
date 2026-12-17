@@ -424,6 +424,54 @@ impl State {
             .map(|entry| entry.duration_ms)
     }
 
+    fn touch_thumb(&mut self, path: &str) {
+        self.thumb_order.retain(|p| p != path);
+        self.thumb_order.push_back(path.to_owned());
+    }
+
+    /// Keep lightweight duration and version data after releasing both
+    /// image representations. The visible working set may exceed the
+    /// budget temporarily. Evict it only after tiles leave the viewport.
+    fn trim_thumbs(&mut self) {
+        const MAX_RESIDENT: usize = 160;
+        const MAX_BYTES: usize = 96 << 20;
+        let cost = |path: &String| {
+            let [w, h] = self.thumbs.get(path).and_then(|t| t.image.as_ref())
+                .and_then(|image| image.size()).unwrap_or([480, 270]);
+            self.thumb_bytes.get(path).map_or(0, Vec::len)
+                + w as usize * h as usize * 4
+        };
+        let mut bytes: usize = self.thumb_order.iter().map(cost).sum();
+        if self.thumb_order.len() <= MAX_RESIDENT && bytes <= MAX_BYTES {
+            return;
+        }
+        let pending = self.pending_art.as_ref().map(|a| &a.kind);
+        let mut remaining = self.thumb_order.len();
+        let mut victims = Vec::new();
+        for p in &self.thumb_order {
+            if remaining <= MAX_RESIDENT && bytes <= MAX_BYTES {
+                break;
+            }
+            if self.thumb_visible.contains(p)
+                || self.now_playing_file.as_ref() == Some(p)
+                || self.file_details_path.as_ref() == Some(p)
+                || matches!(pending, Some(super::art::ArtKind::FilePath(path)) if path == p)
+            {
+                continue;
+            }
+            bytes = bytes.saturating_sub(cost(p));
+            remaining -= 1;
+            victims.push(p.clone());
+        }
+        for path in victims {
+            self.thumb_bytes.remove(&path);
+            if let Some(t) = self.thumbs.get_mut(&path) {
+                t.image = None;
+            }
+        }
+        self.thumb_order.retain(|p| self.thumb_bytes.contains_key(p));
+    }
+
     /// Viewport observer callback (tile became visible): start the
     /// 120 ms on-screen timer. The first report marks observer mode
     /// and drops any provisional entries.
@@ -433,6 +481,9 @@ impl State {
             self.thumb_visible.clear();
             self.thumb_visible_at.clear();
             self.thumb_visible_pos.clear();
+        }
+        if self.thumb_bytes.contains_key(path) {
+            self.touch_thumb(path);
         }
         self.thumb_visible.insert(path.to_owned());
         self.thumb_visible_at.entry(path.to_owned()).or_insert(now);
@@ -445,6 +496,7 @@ impl State {
         self.thumb_visible.remove(path);
         self.thumb_visible_at.remove(path);
         self.thumb_visible_pos.remove(path);
+        self.trim_thumbs();
         if self.thumbs_inflight.contains(path) {
             if let Some(svc) = &self.thumb_service {
                 svc.cancel(path);
@@ -472,9 +524,12 @@ impl State {
             || self.library_source != LibrarySource::Files
             || self.player_mode() == crate::state::PlayerMode::Full
         {
-            self.thumb_visible.clear();
-            self.thumb_visible_at.clear();
-            self.thumb_visible_pos.clear();
+            if !self.thumb_visible.is_empty() {
+                self.thumb_visible.clear();
+                self.thumb_visible_at.clear();
+                self.thumb_visible_pos.clear();
+                self.trim_thumbs();
+            }
             if let Some(svc) = &self.thumb_service {
                 for path in &self.thumbs_inflight {
                     svc.cancel(path);
@@ -525,10 +580,10 @@ impl State {
                 continue;
             }
             let key = crate::files::thumbnails::thumbnail_key(&path, size, modified_ms);
-            // A landed poster OR a remembered failure for this exact
-            // path+size+mtime is final for the session (Dart's
-            // `ThumbCache._done`); no repeated cache/disk requests.
-            if self.thumbs.get(&path).is_some_and(|t| t.key == key) {
+            // Reload an evicted poster only on a real visibility report.
+            if self.thumbs.get(&path).is_some_and(|t| {
+                t.key == key && (t.failed || !observer_mode || self.thumb_bytes.contains_key(&path))
+            }) {
                 continue;
             }
             if observer_mode {
@@ -551,10 +606,13 @@ impl State {
         let Some(svc) = &self.thumb_service else { return };
         let generation = svc.generation();
         for (path, size, modified_ms, key) in wanted {
-            self.thumbs.remove(&path);
-            self.thumb_bytes.remove(&path);
+            if self.thumbs.get(&path).is_some_and(|t| t.key != key) {
+                self.thumbs.remove(&path);
+            }
+            if self.thumb_bytes.remove(&path).is_some() {
+                self.thumb_order.retain(|p| p != &path);
+            }
             self.thumbs_inflight.insert(path.clone());
-            let _ = key;
             svc.request(&path, size, modified_ms, generation);
         }
     }
@@ -584,6 +642,7 @@ impl State {
                     });
                     // Raw jpeg bytes kept for the file-art send path
                     // (state/art.rs FilePath), same lifecycle as `thumbs`.
+                    self.touch_thumb(&path);
                     self.thumb_bytes.insert(path.clone(), result.bytes);
                     self.thumbs.insert(
                         path,
@@ -598,6 +657,7 @@ impl State {
                 }
                 None => {
                     self.thumb_bytes.remove(&path);
+                    self.thumb_order.retain(|p| p != &path);
                     self.thumbs.insert(
                         path,
                         ThumbEntry {
@@ -610,6 +670,7 @@ impl State {
                 }
             }
         }
+        self.trim_thumbs();
         changed
     }
 
@@ -1349,6 +1410,46 @@ mod tests {
         assert_eq!(reopened.thumb_service.as_ref().unwrap().request_count(), 1);
         assert_eq!(reopened.thumb_duration_ms(path), Some(90_000));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evicted_thumbnail_keeps_duration_and_reloads_only_when_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "/lib/Film (2023).mkv";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut s = files_state(
+            dir.path().to_owned(),
+            scan_of(&[path]),
+            Box::new(CountingGrabber { calls: calls.clone(), frame: true }),
+        );
+        let wait = |s: &mut State| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while s.thumb_image(path).is_none() {
+                s.poll_files(1.0);
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        wait(&mut s);
+        s.thumb_shown("visible", 0.0, 0.0);
+        s.note_pending_art(super::super::art::ArtKind::FilePath("pending".into()));
+        for p in ["visible", "pending"].into_iter().map(String::from).chain((0..200).map(|i| i.to_string())) {
+            s.touch_thumb(&p);
+            s.thumb_bytes.insert(p, vec![1]);
+        }
+        s.trim_thumbs();
+        assert_eq!(s.thumb_bytes.len(), 160);
+        assert!(s.thumb_bytes.contains_key("visible") && s.thumb_bytes.contains_key("pending"));
+        assert!(!s.thumb_bytes.contains_key(path));
+        assert!(s.thumb_image(path).is_none());
+        assert_eq!(s.thumb_duration_ms(path), Some(90_000));
+        s.poll_files(1.0);
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 1);
+        s.thumb_shown(path, 0.0, 0.0);
+        s.ui_clock = 1.0;
+        wait(&mut s);
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 2);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -244,18 +244,20 @@ impl ThumbService {
         let requests = Arc::new(AtomicUsize::new(0));
         let job_rx = Arc::new(Mutex::new(job_rx));
         let count = grabbers.len().max(1);
+        let maintenance = Arc::new(Mutex::new(CacheMaintenance::default()));
         let mut handles = Vec::new();
         for (index, grabber) in grabbers.into_iter().enumerate() {
             let cache_dir = cache_dir.clone();
             let rx = Arc::clone(&job_rx);
             let result_tx = result_tx.clone();
             let worker_gen = Arc::clone(&generation);
+            let maintenance = Arc::clone(&maintenance);
             let cancelled = Arc::clone(&cancelled_paths);
             let waker = waker.clone();
             if let Ok(handle) = std::thread::Builder::new()
                 .name(format!("starsync-thumb-{index}"))
                 .spawn(move || {
-                    worker_loop(cache_dir, grabber, rx, result_tx, worker_gen, cancelled, waker);
+                    worker_loop(cache_dir, grabber, rx, result_tx, worker_gen, cancelled, waker, maintenance);
                 })
             {
                 handles.push(handle);
@@ -331,6 +333,7 @@ fn worker_loop(
     generation: Arc<AtomicU64>,
     cancelled_paths: Arc<Mutex<HashSet<String>>>,
     waker: rune::Waker,
+    maintenance: Arc<Mutex<CacheMaintenance>>,
 ) {
     loop {
         let job = {
@@ -342,7 +345,7 @@ fn worker_loop(
             }
         };
         let Some(job) = job else { continue };
-        let outcome = process_job(&cache_dir, &mut *grabber, &job, &generation, &cancelled_paths);
+        let outcome = process_job(&cache_dir, &mut *grabber, &job, &generation, &cancelled_paths, &maintenance);
         if result_tx.send(outcome).is_err() {
             return;
         }
@@ -356,6 +359,7 @@ fn process_job(
     job: &Job,
     generation: &AtomicU64,
     cancelled_paths: &Arc<Mutex<HashSet<String>>>,
+    maintenance: &Mutex<CacheMaintenance>,
 ) -> ThumbOutcome {
     let cancelled_path = || {
         cancelled_paths
@@ -415,16 +419,17 @@ fn process_job(
         // Remember broken files, not cancellations.
         let _ = std::fs::create_dir_all(cache_dir);
         write_bounded(&meta, b"{}");
+        maintenance.lock().unwrap_or_else(|e| e.into_inner()).record(cache_dir, 0);
         return none(None);
     };
-    let bytes = frame.jpeg.clone();
+    let bytes = frame.jpeg;
     if std::fs::create_dir_all(cache_dir).is_ok() {
         write_bounded(&jpg, &bytes);
         write_bounded(
             &meta,
             format!("{{\"ms\":{}}}", frame.duration_ms).as_bytes(),
         );
-        evict_cache(cache_dir, CACHE_MAX_ENTRIES, CACHE_MAX_BYTES);
+        maintenance.lock().unwrap_or_else(|e| e.into_inner()).record(cache_dir, bytes.len() as u64);
     }
     none(Some(ThumbResult {
         key: key.clone(),
@@ -461,29 +466,74 @@ fn write_bounded(path: &Path, bytes: &[u8]) {
     }
 }
 
-/// Evicts oldest `.jpg`/`.json` pairs (by jpg mtime) until both
-/// bounds hold (ours — see module docs). Best-effort: listing or
-/// stat failures just skip eviction.
+/// A sweep leaves room for the next batch. Both grabbers share the
+/// budget, including writes of negative cache entries.
+#[derive(Default)]
+struct CacheMaintenance {
+    entries_left: usize,
+    bytes_left: u64,
+}
+
+impl CacheMaintenance {
+    fn record(&mut self, dir: &Path, bytes: u64) {
+        const BATCH: usize = 32;
+        const RESERVE: u64 = 16 << 20;
+        if self.entries_left == 0 || bytes > self.bytes_left {
+            if sweep(dir, CACHE_MAX_ENTRIES - BATCH, CACHE_MAX_BYTES - RESERVE) {
+                self.entries_left = BATCH;
+                self.bytes_left = RESERVE;
+            }
+        } else {
+            self.entries_left -= 1;
+            self.bytes_left -= bytes;
+        }
+    }
+}
+
 pub fn evict_cache(dir: &Path, max_entries: usize, max_bytes: u64) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    sweep(dir, max_entries, max_bytes);
+}
+
+/// Remove oldest pairs first. Standalone failure markers have their
+/// own entry limit so a directory of broken media cannot purge posters.
+fn sweep(dir: &Path, max_entries: usize, max_bytes: u64) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    let mut markers = Vec::new();
     let mut jpgs: Vec<(PathBuf, u64, i64)> = Vec::new();
     for entry in rd.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("jpg") {
+        let ext = path.extension().and_then(|e| e.to_str());
+        let marker = ext == Some("json") && path.file_stem().and_then(|k| k.to_str())
+            .is_some_and(|k| k.len() == 40 && k.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !marker && ext != Some("jpg") {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
+        // Only the two-byte "{}" record represents a failed grab.
+        if marker && (meta.len() != 2 || path.with_extension("jpg").exists()) {
+            continue;
+        }
         let mtime_ms = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        jpgs.push((path, meta.len(), mtime_ms));
+        if marker {
+            markers.push((mtime_ms, path));
+        } else {
+            jpgs.push((path, meta.len(), mtime_ms));
+        }
+    }
+    if markers.len() > max_entries {
+        markers.sort_unstable();
+        for (_, path) in &markers[..markers.len() - max_entries] {
+            let _ = std::fs::remove_file(path);
+        }
     }
     let total: u64 = jpgs.iter().map(|(_, len, _)| *len).sum();
     if jpgs.len() <= max_entries && total <= max_bytes {
-        return;
+        return true;
     }
     jpgs.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
     let mut remaining = jpgs.len() as u64;
@@ -497,6 +547,7 @@ pub fn evict_cache(dir: &Path, max_entries: usize, max_bytes: u64) {
         remaining -= 1;
         bytes -= len;
     }
+    true
 }
 
 #[cfg(test)]
@@ -628,6 +679,27 @@ mod tests {
         assert!(out2.result.is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1, "remembered: no re-grab");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maintenance_batches_writes_and_limits_failure_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut budget = CacheMaintenance::default();
+        let marker = |i| dir.path().join(format!("{i:040x}.json"));
+        for i in 0..CACHE_MAX_ENTRIES {
+            std::fs::write(marker(i), b"{}").unwrap();
+        }
+        let unrelated = dir.path().join("settings.json");
+        std::fs::write(&unrelated, b"{}").unwrap();
+        budget.record(dir.path(), 0);
+        assert!(unrelated.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), CACHE_MAX_ENTRIES - 32 + 1);
+        for _ in 0..20 {
+            budget.record(dir.path(), 1024);
+        }
+        assert_eq!(budget.entries_left, 12);
+        budget.record(dir.path(), 16 << 20);
+        assert_eq!(budget.entries_left, 32);
     }
 
     #[test]

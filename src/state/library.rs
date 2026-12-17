@@ -909,6 +909,14 @@ pub(crate) fn row_block_stride_h(thumb: bool) -> f32 {
     row_block_total_h(thumb) + ROW_BLOCK_GAP
 }
 
+/// Limit the initial mount too, before the first viewport report.
+pub(crate) fn grid_rows(count: usize, pitch: f32, offset: f32, height: f32) -> std::ops::Range<usize> {
+    let height = if height > 0.0 { height } else { 900.0 };
+    let start = ((offset - V_OVERSCAN) / pitch).floor() as usize;
+    let end = ((offset + height + V_OVERSCAN) / pitch).ceil() as usize;
+    start.min(count)..end.min(count)
+}
+
 /// Whether the row block at [block_y] intersects the page viewport
 /// `[view_y, view_y+view_h]` plus overscan. Unknown viewport
 /// (`view_h <= 0`) → visible.
@@ -1862,8 +1870,10 @@ impl State {
             return;
         }
         let start = page.items.len() as i64;
-        let folder = page.folder.clone();
-        let config = page.clone();
+        let query = browse_query(page, start);
+        let fake_result = self.library_fake.as_ref().map(|fake| {
+            fake_browse_page(&fake.browse, page, start, LIBRARY_PAGE_SIZE)
+        });
         self.jf_browse_gen += 1;
         let generation = self.jf_browse_gen;
         if let Some(page) = self.browse_page_mut() {
@@ -1871,8 +1881,7 @@ impl State {
             page.error = None;
             page.generation = generation;
         }
-        if let Some(fake) = &self.library_fake {
-            let result = fake_browse_page(&fake.browse, &config, start, LIBRARY_PAGE_SIZE);
+        if let Some(result) = fake_result {
             self.apply_browse_page(generation, Ok(result));
             return;
         }
@@ -1881,9 +1890,8 @@ impl State {
             .clone()
             .or_else(|| self.library_account_id())
             .unwrap_or_default();
-        let _ = folder;
         if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(&server_id)) {
-            service.start_browse_library(generation, snap, browse_query(&config, start));
+            service.start_browse_library(generation, snap, query);
         } else if let Some(page) = self.browse_page_mut() {
             page.loading = false;
         }
@@ -3647,14 +3655,13 @@ impl State {
                 4
             };
             let pitch = card_block_h(thumb) + CARD_GAP;
-            for (i, item) in page.items.iter().enumerate() {
-                let row_y = (i / cols.max(1)) as f32 * pitch;
-                if block_intersects(row_y, pitch, cell[1], cell[3]) {
-                    consider_ref(
-                        &snap.base_url, card_image_ref(item, thumb), min_w, scale,
-                        &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
-                    );
-                }
+            let rows = grid_rows(page.items.len().div_ceil(cols), pitch, cell[1], cell[3]);
+            let end = (rows.end * cols).min(page.items.len());
+            for item in &page.items[(rows.start * cols).min(end)..end] {
+                consider_ref(
+                    &snap.base_url, card_image_ref(item, thumb), min_w, scale,
+                    &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
+                );
             }
         }
         // Series page: header backdrop (full page width), logo
