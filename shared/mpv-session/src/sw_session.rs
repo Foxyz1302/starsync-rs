@@ -193,7 +193,9 @@ impl SwSession {
                     .property("cache-pause-initial", "yes")
             };
         } else {
-            builder = builder.property("cache", "no");
+            // A paused local source must cross the room’s four-second
+            // readiness threshold before either client can start.
+            builder = builder.property("cache", "no").property("demuxer-readahead-secs", "8");
         }
         let engine = Arc::new(
             builder

@@ -994,9 +994,8 @@ impl State {
     }
 
     /// Feed one poll sample to the local watch (connected playback
-    /// keeps its own Jellyfin reporter; files-in-a-room ride the
-    /// group position and are not watch-tracked here yet — see the
-    /// slice report). Checkpoints once when the end is reached.
+    /// uses the room watch or the Jellyfin reporter). Checkpoints
+    /// once when the end is reached.
     pub(crate) fn local_watch_sample(&mut self, position: f64, duration: f64, playing: bool) {
         let mut reached_end = false;
         if let Some(lp) = &mut self.local_play {

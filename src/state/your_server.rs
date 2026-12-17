@@ -536,6 +536,7 @@ impl State {
     /// by leave and by joining a friend from home). Returns whether a
     /// side was present.
     pub(crate) fn teardown_current_session(&mut self) -> bool {
+        self.close_room_watch();
         self.room_captions = Default::default();
         self.page_request = Default::default();
         // Session-log upload: what waits goes now (best effort).
@@ -679,6 +680,7 @@ impl State {
         if let Some(side) = &mut self.sync {
             let msgs = side.coord.swap_file_hosted(&file.name, file.size, ref_);
             self.send_msgs(msgs);
+            self.expect_hosted_watch(pending.path.clone(), file.name.clone(), file.size);
             self.note_pending_art(crate::state::art::ArtKind::FilePath(pending.path));
             *changed = true;
         }
@@ -2116,6 +2118,12 @@ mod tests {
         warm_guest_room(starsync_core::QueueHow::Through, "/watch");
     }
 
+    #[test]
+    #[ignore = "uses ffmpeg, two mpv sessions and real-time playback"]
+    fn local_room_watch_persists_owner_and_guest_progress() {
+        warm_guest_room(starsync_core::QueueHow::File, "/history");
+    }
+
     fn warm_guest_room(how: starsync_core::QueueHow, link: &str) {
         use starsync_core::QueueHow;
         use crate::jellyfin::{AccountsStore, JellyfinAccount, JellyfinService};
@@ -2254,13 +2262,61 @@ mod tests {
             assert!(Instant::now() < until, "timed out, swapped = {swapped:?}");
             std::thread::sleep(StdDuration::from_millis(15));
         }
-        let player = guest.state.session.as_mut().unwrap();
-        player.seek(6.);
-        player.play();
-        while !player.has_frame() || player.position().unwrap_or_default() < 6.5 {
-            player.poll();
-            assert!(Instant::now() < until && player.take_error().is_none());
-            std::thread::sleep(StdDuration::from_millis(20));
+        if link == "/history" {
+            let history = dir.path().join("owner.txt");
+            let viewer = dir.path().join("viewer.txt");
+            host.state.watch_store = crate::files::WatchStore::load(history.clone());
+            guest.state.watch_store = crate::files::WatchStore::load(viewer.clone());
+            if !host.state.sync.as_ref().unwrap().coord.last_state().unwrap().wants_play() {
+                host.update(|s, _| s.toggle_play_group());
+            }
+            let start = Instant::now();
+            while start.elapsed() < StdDuration::from_secs(6) {
+                host.frame(1. / 60.);
+                guest.frame(1. / 60.);
+                std::thread::sleep(StdDuration::from_millis(16));
+            }
+            host.update(|s, _| s.toggle_play_group());
+            while !history.exists() || !viewer.exists() {
+                host.frame(1. / 60.);
+                guest.frame(1. / 60.);
+                assert!(start.elapsed() < StdDuration::from_secs(10), "no checkpoints: host {} guest {}", host.state.position,guest.state.position);
+                std::thread::sleep(StdDuration::from_millis(16));
+            }
+            let saved = crate::files::WatchStore::load(history.clone());
+            let entry = saved.entry_for_path(clip.to_str().unwrap()).unwrap();
+            assert!(!entry.played && entry.resume_at > 3.5, "{entry:?}");
+            let saved = crate::files::WatchStore::load(viewer.clone());
+            let entries = saved.entries_newest_first();
+            assert_eq!(entries.len(), 1);
+            assert!(entries[0].0.starts_with("media:movie.mkv|"));
+            assert!(entries[0].1.resume_at > 3.5);
+            eprintln!("reloaded host and guest positions {} {}", entry.resume_at, entries[0].1.resume_at);
+            guest.update(|s, _| {
+                let msgs = s.sync.as_mut().unwrap().coord.set_out(None);
+                s.send_msgs(msgs);
+            });
+            host.update(|s, _| s.toggle_play_group());
+            let deadline = Instant::now() + StdDuration::from_secs(16);
+            while !host.state.watch_store.is_played(clip.to_str().unwrap()) {
+                host.frame(1. / 60.);
+                guest.frame(1. / 60.);
+                assert!(Instant::now() < deadline, "owner stopped at {}", host.state.position);
+                std::thread::sleep(StdDuration::from_millis(16));
+            }
+            assert!(crate::files::WatchStore::load(history).is_played(clip.to_str().unwrap()));
+            let after = crate::files::WatchStore::load(viewer).entries_newest_first();
+            assert!(!after[0].1.played);
+            assert!((after[0].1.resume_at - entries[0].1.resume_at).abs() < 0.5);
+        } else {
+            let player = guest.state.session.as_mut().unwrap();
+            player.seek(6.);
+            player.play();
+            while !player.has_frame() || player.position().unwrap_or_default() < 6.5 {
+                player.poll();
+                assert!(Instant::now() < until && player.take_error().is_none());
+                std::thread::sleep(StdDuration::from_millis(20));
+            }
         }
         if how == QueueHow::Through {
             assert_eq!(host.state.preload.promotions, 1);

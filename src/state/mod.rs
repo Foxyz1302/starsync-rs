@@ -132,6 +132,7 @@ pub(crate) mod health;
 pub(crate) mod player;
 pub(crate) mod preload;
 mod warm_guest;
+mod room_watch;
 pub(crate) mod queue;
 pub(crate) mod library;
 pub(crate) mod menu;
@@ -1014,6 +1015,7 @@ pub(crate) struct State {
     pub(crate) files_card_index: std::collections::HashMap<String, files::VisibleCard>,
     pub(crate) files_metadata: std::collections::HashMap<String, (u64, i64)>,
     /// Device watch history for local files (persisted after setup).
+    room_watch: room_watch::RoomWatch,
     pub(crate) watch_store: crate::files::WatchStore,
     /// The thumbnail worker (created in `setup`; tests inject fakes).
     pub(crate) thumb_service: Option<crate::files::ThumbService>,
@@ -1537,6 +1539,7 @@ impl Default for State {
             files_grouping: None,
             files_card_index: Default::default(),
             files_metadata: Default::default(),
+            room_watch: Default::default(),
             watch_store: crate::files::WatchStore::ephemeral(),
             thumb_service: None,
             thumbs: std::collections::HashMap::new(),
