@@ -1,5 +1,6 @@
-//! Flutter schedule_model.dart and anilist.dart. Persist only public
-//! AniList rows. Account-specific matches are rebuilt in memory.
+//! Flutter schedule_model.dart / anilist.dart / animeflow.dart subset.
+//! Persist only public AniList rows. Account-specific matches are rebuilt
+//! in memory.
 use crate::jellyfin::{AccountSnap, client::JellyfinClient};
 use chrono::{DateTime, Days, Local, NaiveDate, TimeZone, Timelike, Utc};
 use serde_json::{Value, json};
@@ -14,24 +15,52 @@ use std::{
 pub type Result<T> = std::result::Result<T, &'static str>;
 pub const ANILIST: &str = "https://graphql.anilist.co";
 const QUERY: &str = r#"query($from:Int,$to:Int,$page:Int){Page(page:$page,perPage:50){pageInfo{hasNextPage}
-airingSchedules(airingAt_greater:$from,airingAt_lesser:$to,sort:TIME){airingAt episode
-media{id title{romaji english} coverImage{large} isAdult popularity format}}}}"#;
+ airingSchedules(airingAt_greater:$from,airingAt_lesser:$to,sort:TIME){airingAt episode
+ media{id title{romaji english} coverImage{large color} isAdult popularity format}}}}"#;
 const ERROR: &str = "Could not load AniList. Try refreshing.";
 const FLOW_ERROR: &str = "AnimeFlow unavailable. Showing AniList airings.";
 const LIMIT: u64 = 8 << 20;
+
+/// Dart `ScheduleStatus`. `None` on an entry means the source was not
+/// available (no AnimeFlow, no Jellyfin lookup): the card falls back to
+/// upcoming/aired by air time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusKind {
+    Available,
+    Downloading,
+    Upcoming,
+    Missing,
+    Failed,
+    Unmonitored,
+    NotTracked,
+    InLibrary,
+    NotOnJellyfin,
+    Aired,
+}
 
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub id: i64,
     pub episode: i64,
     pub title: String,
+    pub romaji: String,
     pub time: DateTime<Local>,
     pub cover: Option<String>,
+    pub color: Option<String>,
     pub popularity: u64,
     pub tracked: bool,
+    /// Display summary kept for provider tests and old callers.
     pub status: Option<String>,
+    pub kind: Option<StatusKind>,
+    pub progress: Option<f64>,
+    pub reason: Option<String>,
+    pub last_searched: Option<DateTime<Local>>,
     pub play: Option<JellyfinRef>,
     pub watched: bool,
+    pub watch_progress: f64,
+    pub jellyfin_series_id: Option<String>,
+    pub series_id: Option<i64>,
+    pub season: Option<i64>,
     pub request: Option<[i64; 3]>,
 }
 
@@ -44,10 +73,12 @@ impl Entry {
         let title = ["english", "romaji"]
             .iter()
             .find_map(|key| media["title"][*key].as_str().filter(|s| !s.is_empty()))?;
+        let romaji = media["title"]["romaji"].as_str().unwrap_or("").to_owned();
         Some(Self {
             id: media["id"].as_i64()?,
             episode: row["episode"].as_i64()?,
             title: title.into(),
+            romaji,
             time: Local.timestamp_opt(row["airingAt"].as_i64()?, 0).single()?,
             cover: media["coverImage"]["large"]
                 .as_str()
@@ -56,13 +87,48 @@ impl Entry {
                         || u.starts_with("https://s.anilist.co/")
                 })
                 .map(str::to_owned),
+            color: media["coverImage"]["color"]
+                .as_str()
+                .filter(|c| {
+                    c.len() == 7
+                        && c.starts_with('#')
+                        && c[1..].bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .map(str::to_owned),
             popularity: media["popularity"].as_u64().unwrap_or(0),
             tracked: false,
             status: None,
+            kind: None,
+            progress: None,
+            reason: None,
+            last_searched: None,
             play: None,
             watched: false,
+            watch_progress: 0.0,
+            jellyfin_series_id: None,
+            series_id: None,
+            season: None,
             request: None,
         })
+    }
+
+    pub fn on_jellyfin(&self) -> bool {
+        self.jellyfin_series_id.is_some()
+            || matches!(
+                self.kind,
+                Some(StatusKind::Available | StatusKind::InLibrary | StatusKind::NotOnJellyfin)
+            )
+            || self.play.is_some()
+    }
+
+    /// Dart `_key`: tracked episodes by AniList id + episode, untracked
+    /// series by AniList id.
+    pub fn request_key(&self) -> String {
+        if self.tracked {
+            format!("{}#{}", self.id, self.episode)
+        } else {
+            format!("series:{}", self.id)
+        }
     }
 }
 
@@ -81,10 +147,14 @@ fn midnight(day: NaiveDate) -> Result<DateTime<Local>> {
         .ok_or(ERROR)
 }
 
-fn json_body(mut response: ureq::http::Response<ureq::Body>) -> Option<Value> {
+fn json_body(response: ureq::http::Response<ureq::Body>) -> Option<Value> {
     if !response.status().is_success() {
         return None;
     }
+    json_body_any(response)
+}
+
+fn json_body_any(mut response: ureq::http::Response<ureq::Body>) -> Option<Value> {
     let mut data = vec![];
     response
         .body_mut()
@@ -131,10 +201,151 @@ fn fetch(agent: &ureq::Agent, endpoint: &str, from: i64, to: i64) -> Result<Vec<
     Err(ERROR)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Me {
+    pub user_id: String,
+    pub name: String,
+    pub scopes: Vec<String>,
+}
+
+impl Me {
+    pub fn parse(v: &Value) -> Option<Self> {
+        if !v.is_object() || v.as_object().is_some_and(|o| o.is_empty()) {
+            return None;
+        }
+        let scopes = v["scopes"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self {
+            user_id: v["user_id"].as_str().unwrap_or("").to_owned(),
+            name: v["name"].as_str().unwrap_or("").to_owned(),
+            scopes,
+        })
+    }
+
+    pub fn can(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|s| s == scope)
+    }
+
+    pub fn can_request(&self) -> bool {
+        self.can("request")
+    }
+
+    pub fn can_manage(&self) -> bool {
+        self.can("manage")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub id: i64,
+    pub kind: String,
+    pub status: String,
+    pub title: String,
+    pub series_id: Option<i64>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub reason: Option<String>,
+    pub user_name: Option<String>,
+}
+
+impl Request {
+    pub fn parse(v: &Value) -> Option<Self> {
+        let id = v["id"].as_i64()?;
+        let kind = v["kind"]
+            .as_str()
+            .filter(|s| matches!(*s, "series" | "season" | "episode"))
+            .unwrap_or("series")
+            .to_owned();
+        let status = v["status"]
+            .as_str()
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "pending" | "approved" | "searching" | "done" | "rejected" | "failed"
+                )
+            })
+            .unwrap_or("pending")
+            .to_owned();
+        Some(Self {
+            id,
+            kind,
+            status,
+            title: v["title"].as_str().unwrap_or("").to_owned(),
+            series_id: v["series_id"].as_i64(),
+            season: v["season"].as_i64(),
+            episode: v["episode"].as_i64(),
+            reason: v["reason"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            user_name: v["user_name"].as_str().map(str::to_owned),
+        })
+    }
+
+    pub fn active(&self) -> bool {
+        matches!(self.status.as_str(), "pending" | "approved" | "searching")
+    }
+
+    /// Dart `requestWhat`.
+    pub fn what(&self) -> String {
+        match self.kind.as_str() {
+            "season" => format!(
+                "{} · season {}",
+                self.title,
+                self.season.map_or("?".to_owned(), |n| n.to_string())
+            ),
+            "episode" => format!(
+                "{} · S{}E{}",
+                self.title,
+                self.season.map_or("?".to_owned(), |n| n.to_string()),
+                self.episode.map_or("?".to_owned(), |n| n.to_string())
+            ),
+            _ => self.title.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    pub anidb_id: i64,
+    pub title: String,
+    pub anilist_id: Option<i64>,
+    pub series_id: Option<i64>,
+}
+
+impl SearchHit {
+    pub fn parse(v: &Value) -> Option<Self> {
+        Some(Self {
+            anidb_id: v["anidb_id"].as_i64()?,
+            title: v["title"].as_str().unwrap_or("").to_owned(),
+            anilist_id: v["anilist_id"].as_i64(),
+            series_id: v["series_id"].as_i64(),
+        })
+    }
+}
+
+pub struct Overlay {
+    pub me: Option<Me>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Snapshot {
     pub entries: Vec<Entry>,
-    pub notice: Option<&'static str>,
+    pub notice: Option<String>,
+    /// AnimeFlow answered for this account.
     pub flow: bool,
+    /// AnimeFlow address + linked account were configured.
+    pub configured: bool,
+    pub me: Option<Me>,
+    /// AniList fetch failed and these rows are the saved fallback, fetched then.
+    pub stale_since: Option<DateTime<Local>>,
 }
 
 pub fn load(
@@ -157,7 +368,8 @@ pub fn load(
         .as_ref()
         .and_then(|v| v["saved"].as_i64())
         .is_some_and(|s| (0..3600).contains(&now.saturating_sub(s)));
-    let mut notice = None;
+    let mut notice: Option<String> = None;
+    let mut stale_since = None;
     let rows = if !force && fresh {
         saved.unwrap()["rows"].take()
     } else {
@@ -175,8 +387,12 @@ pub fn load(
                 data["rows"].take()
             }
             Err(e) => {
-                notice = Some("Refresh failed. Showing saved airings.");
-                saved.ok_or(e)?["rows"].take()
+                notice = Some("Refresh failed. Showing saved airings.".into());
+                let mut saved = saved.ok_or(e)?;
+                stale_since = saved["saved"]
+                    .as_i64()
+                    .and_then(|s| Local.timestamp_opt(s, 0).single());
+                saved["rows"].take()
             }
         }
     };
@@ -193,16 +409,23 @@ pub fn load(
         .collect();
     entries.sort_by_key(|e| e.time);
     let mut connected = false;
+    let mut me = None;
     if let Some(flow) = flow {
         match flow.overlay(&agent, from, to, &mut entries) {
-            Ok(()) => connected = true,
-            Err(e) => notice = Some(e),
+            Ok(overlay) => {
+                connected = true;
+                me = overlay.me;
+            }
+            Err(e) => notice = Some(e.to_owned()),
         }
     }
     Ok(Snapshot {
         entries,
         notice,
         flow: connected,
+        configured: flow.is_some(),
+        me,
+        stale_since,
     })
 }
 
@@ -241,7 +464,7 @@ impl Flow {
         from: i64,
         to: i64,
         entries: &mut [Entry],
-    ) -> Result<()> {
+    ) -> Result<Overlay> {
         let stamp = |n| {
             DateTime::<Utc>::from_timestamp(n, 0)
                 .unwrap()
@@ -256,8 +479,8 @@ impl Flow {
                 .ok()
                 .and_then(json_body)
         };
-        let data =
-            get(&format!("/schedule?from={}&to={}", stamp(from), stamp(to))).ok_or(FLOW_ERROR)?;
+        let data = get(&format!("/schedule?from={}&to={}", stamp(from), stamp(to)))
+            .ok_or(FLOW_ERROR)?;
         let rows = data["items"].as_array().ok_or(FLOW_ERROR)?;
         let library = get("/library").unwrap_or_default();
         let lookup = match_rows(
@@ -265,15 +488,11 @@ impl Flow {
             rows,
             library["items"].as_array().map_or(&[], Vec::as_slice),
         );
-        if entries.iter().any(|e| e.request.is_some()) {
-            let me = get("/me").unwrap_or_default();
-            if !me["scopes"]
-                .as_array()
-                .is_some_and(|scopes| scopes.iter().any(|s| s == "request"))
-            {
-                for e in entries.iter_mut() {
-                    e.request = None;
-                }
+        let me_json = get("/me").unwrap_or_default();
+        let me = Me::parse(&me_json);
+        if !me.as_ref().is_some_and(Me::can_request) {
+            for e in entries.iter_mut() {
+                e.request = None;
             }
         }
         let a = &self.account;
@@ -317,7 +536,17 @@ impl Flow {
                 });
                 if let Some(item) = item {
                     entry.watched = item.user_data.played;
+                    entry.watch_progress = if entry.watched {
+                        0.0
+                    } else {
+                        watch_progress(item)
+                    };
                     entry.play = Some(JellyfinRef::from_item(item, &a.server_id));
+                    entry.jellyfin_series_id = Some(series.clone());
+                    entry.season = Some(season);
+                    if !entry.tracked {
+                        entry.kind = Some(StatusKind::InLibrary);
+                    }
                     entry.status = Some(
                         if entry.watched {
                             "Watched"
@@ -326,26 +555,164 @@ impl Flow {
                         }
                         .into(),
                     );
-                } else {
+                } else if !entry.tracked {
+                    entry.kind = Some(StatusKind::NotOnJellyfin);
                     entry.status = Some("Not on Jellyfin yet".into());
                 }
             }
         }
-        Ok(())
+        Ok(Overlay { me })
+    }
+
+    fn post(&self, path: &str, body: &str) -> Result<()> {
+        let response = agent()
+            .post(format!("{}{path}", self.base))
+            .header("X-Emby-Token", self.account.token.as_str())
+            .header("Content-Type", "application/json")
+            .send(body)
+            .ok();
+        let Some(response) = response else {
+            return Err("AnimeFlow is unreachable");
+        };
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let data = json_body_any(response).unwrap_or_default();
+        Err(friendly(&data, status.as_u16()))
+    }
+
+    fn get_checked(&self, agent: &ureq::Agent, path: &str) -> Result<Value> {
+        let response = agent
+            .get(format!("{}{path}", self.base))
+            .header("X-Emby-Token", self.account.token.as_str())
+            .call();
+        let Ok(response) = response else {
+            return Err("AnimeFlow is unreachable");
+        };
+        let status = response.status().as_u16();
+        if response.status().is_client_error() || response.status().is_server_error() {
+            let data = json_body_any(response).unwrap_or_default();
+            return Err(friendly(&data, status));
+        }
+        let Some(data) = json_body_any(response) else {
+            return Err("AnimeFlow: bad response");
+        };
+        if data["code"].is_string() || data["detail"].is_string() {
+            return Err(friendly(&data, status));
+        }
+        Ok(data)
     }
 
     pub fn request(&self, [series, season, episode]: [i64; 3]) -> Result<()> {
         let body = json!({"series_id":series,"season":season,"episode":episode});
-        agent()
-            .post(format!("{}/requests", self.base))
-            .header("X-Emby-Token", self.account.token.as_str())
-            .header("Content-Type", "application/json")
-            .send(body.to_string().as_str())
-            .ok()
-            .filter(|r| r.status().is_success())
-            .map(|_| ())
-            .ok_or("Could not request this episode")
+        self.post("/requests", body.to_string().as_str())
     }
+
+    pub fn request_series(&self, anidb_id: i64) -> Result<()> {
+        let body = json!({"anidb_id": anidb_id});
+        self.post("/requests", body.to_string().as_str())
+    }
+
+    pub fn requests(&self, all: bool) -> Result<Vec<Request>> {
+        let path = if all { "/requests?scope=all" } else { "/requests" };
+        let data = self.get_checked(&agent(), path)?;
+        let items = items_of(&data).ok_or("AnimeFlow: bad response")?;
+        Ok(items.iter().filter_map(Request::parse).collect())
+    }
+
+    pub fn decide(&self, id: i64, approve: bool) -> Result<()> {
+        let path = format!(
+            "/requests/{id}/{}",
+            if approve { "approve" } else { "reject" }
+        );
+        self.post(&path, "{}")
+    }
+
+    pub fn search(&self, query: &str) -> Result<Vec<SearchHit>> {
+        let encoded: String =
+            url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+        let data = self.get_checked(&agent(), &format!("/search?q={encoded}"))?;
+        let items = items_of(&data).ok_or("AnimeFlow: bad response")?;
+        Ok(items.iter().filter_map(SearchHit::parse).collect())
+    }
+
+    /// Dart `findOnAniDb`: search English then romaji by title; a hit
+    /// with the same AniList id wins, else every distinct hit found.
+    pub fn find_series(
+        &self,
+        title: &str,
+        romaji: &str,
+        anilist_id: i64,
+    ) -> Result<(Option<SearchHit>, Vec<SearchHit>)> {
+        let mut hits: Vec<SearchHit> = Vec::new();
+        let mut queries = vec![title.to_owned()];
+        if !romaji.is_empty() && romaji != title {
+            queries.push(romaji.to_owned());
+        }
+        for query in queries {
+            let found = self.search(&query)?;
+            if let Some(hit) = found
+                .iter()
+                .find(|h| h.anilist_id == Some(anilist_id))
+                .cloned()
+            {
+                return Ok((Some(hit), found));
+            }
+            for hit in found {
+                if hits.iter().all(|h| h.anidb_id != hit.anidb_id) {
+                    hits.push(hit);
+                }
+            }
+        }
+        Ok((None, hits))
+    }
+}
+
+fn items_of(v: &Value) -> Option<&Vec<Value>> {
+    if let Some(a) = v.as_array() {
+        Some(a)
+    } else {
+        v["items"].as_array()
+    }
+}
+
+fn friendly(data: &Value, status: u16) -> &'static str {
+    match data["code"].as_str().unwrap_or("") {
+        "already_requested" => "Already requested",
+        "already_tracked" => "AnimeFlow already tracks this series",
+        "already_available" => "Already on Jellyfin",
+        "missing_scope" => "The owner has not allowed you to do that on AnimeFlow",
+        "revoked" => "Your AnimeFlow access was revoked",
+        "missing_token" => "Link the Jellyfin server to use AnimeFlow",
+        "bad_token" => "AnimeFlow: sign in to Jellyfin again",
+        "own_account" => "You cannot change your own account",
+        "search_unavailable" => "AniDB search is unavailable right now",
+        "series_not_found" => "AnimeFlow does not know this series",
+        "episode_not_found" => "AnimeFlow does not know this episode",
+        "request_not_found" => "That request is gone",
+        "not_found" => "AnimeFlow: not found",
+        "invalid_state" => "That cannot be done in its current state",
+        "rate_limited" => "AnimeFlow is busy, try again shortly",
+        "network" => "AnimeFlow is unreachable",
+        "jellyfin_unreachable" => "AnimeFlow cannot reach Jellyfin right now",
+        _ => match status {
+            401 => "AnimeFlow: sign in to Jellyfin again",
+            403 => "The owner has not allowed you to do that on AnimeFlow",
+            409 => "Already requested",
+            429 => "AnimeFlow is busy, try again shortly",
+            _ => "AnimeFlow request failed",
+        },
+    }
+}
+
+fn watch_progress(item: &starsync_core::JellyfinItem) -> f64 {
+    let run = item.run_time_ticks.unwrap_or(0);
+    let pos = item.user_data.playback_position_ticks;
+    if run <= 0 || pos <= 0 {
+        return 0.0;
+    }
+    (pos as f64 / run as f64).clamp(0.0, 1.0)
 }
 
 fn air_day(t: DateTime<Local>, date: &str) -> bool {
@@ -359,23 +726,27 @@ fn air_day(t: DateTime<Local>, date: &str) -> bool {
 type Lookup = HashMap<String, Vec<(usize, i64, i64)>>;
 pub(super) fn match_rows(entries: &mut [Entry], rows: &[Value], library: &[Value]) -> Lookup {
     let mut lookup = Lookup::new();
-    let mut runs = HashMap::new();
+    let mut lib: HashMap<i64, (String, i64, i64)> = HashMap::new();
     for series in library {
         let Some(jf) = series["jellyfin_series_id"].as_str() else {
             continue;
         };
+        if jf.is_empty() {
+            continue;
+        }
         for r in series["anilist_map"].as_array().into_iter().flatten() {
             if let (Some(id), Some(season)) = (r["anilist_id"].as_i64(), r["season"].as_i64()) {
-                runs.entry(id)
-                    .or_insert((jf, season, r["offset"].as_i64().unwrap_or(0)));
+                lib.entry(id)
+                    .or_insert((jf.to_owned(), season, r["offset"].as_i64().unwrap_or(0)));
             }
         }
         for (season, id) in series["anilist_ids"].as_object().into_iter().flatten() {
             if let (Ok(season), Some(id)) = (season.parse::<i64>(), id.as_i64()) {
-                runs.entry(id).or_insert((jf, season, 0));
+                lib.entry(id).or_insert((jf.to_owned(), season, 0));
             }
         }
     }
+    let now = Local::now();
     for (index, e) in entries.iter_mut().enumerate() {
         let candidates: Vec<_> = rows
             .iter()
@@ -398,10 +769,33 @@ pub(super) fn match_rows(entries: &mut [Entry], rows: &[Value], library: &[Value
                     .find(|r| r["air_date"].as_str().is_some_and(|d| air_day(e.time, d)))
             })
         };
-        let run = runs.get(&e.id).copied();
-        e.tracked = !candidates.is_empty() || run.is_some();
-        let target = if let Some(r) = row {
+        let lib_match = lib.get(&e.id).cloned();
+        e.tracked = !candidates.is_empty();
+        let mut target = None;
+        if let Some(r) = row {
             let status = r["status"].as_str().unwrap_or("");
+            e.kind = match status {
+                "missing" => Some(StatusKind::Missing),
+                "failed" => Some(StatusKind::Failed),
+                "downloading" => Some(StatusKind::Downloading),
+                "unmonitored" => Some(StatusKind::Unmonitored),
+                "available" => Some(StatusKind::Available),
+                _ => None,
+            };
+            e.progress = if status == "downloading" {
+                r["progress"].as_f64().map(|p| p.clamp(0.0, 1.0))
+            } else {
+                None
+            };
+            e.reason = if matches!(status, "failed" | "missing") {
+                r["reason"].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+            } else {
+                None
+            };
+            e.last_searched = r["last_searched_at"]
+                .as_str()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.with_timezone(&Local));
             e.status = match status {
                 "missing" => Some("Waiting for release".into()),
                 "failed" => Some("Failed".into()),
@@ -412,33 +806,60 @@ pub(super) fn match_rows(entries: &mut [Entry], rows: &[Value], library: &[Value
                 "available" => Some("Available".into()),
                 _ => None,
             };
-            let (Some(season), Some(episode)) = (r["season"].as_i64(), r["episode"].as_i64())
-            else {
-                continue;
-            };
-            if status == "unmonitored" {
-                e.request = r["series_id"].as_i64().map(|id| [id, season, episode]);
+            e.series_id = r["series_id"].as_i64();
+            e.season = r["season"].as_i64();
+            if let (Some(season), Some(episode)) = (r["season"].as_i64(), r["episode"].as_i64()) {
+                if status == "unmonitored" {
+                    e.request = r["series_id"].as_i64().map(|id| [id, season, episode]);
+                }
+                if status == "available" {
+                    let jf = r["jellyfin_series_id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| lib_match.as_ref().map(|x| x.0.clone()));
+                    e.jellyfin_series_id = jf.clone();
+                    if let Some(jf) = jf.filter(|id| valid_jf_id(id)) {
+                        target = Some((jf, season, episode));
+                    }
+                }
             }
-            if status != "available" {
-                continue;
+        } else if e.tracked {
+            e.kind = Some(if e.time > now {
+                StatusKind::Upcoming
+            } else {
+                StatusKind::Missing
+            });
+            if let Some((jf, season, offset)) = &lib_match {
+                e.jellyfin_series_id = Some(jf.clone());
+                e.season = Some(*season);
+                if e.time <= now {
+                    target = Some((jf.clone(), *season, e.episode.saturating_add(*offset)));
+                }
             }
-            r["jellyfin_series_id"]
-                .as_str()
-                .or_else(|| run.map(|x| x.0))
-                .map(|id| (id, season, episode))
-        } else if e.time <= Local::now() {
-            run.map(|(id, season, offset)| (id, season, e.episode.saturating_add(offset)))
+        } else if let Some((jf, season, offset)) = &lib_match {
+            e.jellyfin_series_id = Some(jf.clone());
+            e.season = Some(*season);
+            e.kind = Some(if e.time > now {
+                StatusKind::Upcoming
+            } else {
+                StatusKind::InLibrary
+            });
+            if e.time <= now {
+                target = Some((jf.clone(), *season, e.episode.saturating_add(*offset)));
+            }
         } else {
-            None
-        };
-        if let Some((id, season, number)) = target.filter(|(id, _, _)| {
-            !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        }) {
+            e.kind = Some(StatusKind::NotTracked);
+        }
+        if let Some((id, season, number)) = target.filter(|(id, _, _)| valid_jf_id(id)) {
             lookup
-                .entry(id.to_owned())
+                .entry(id)
                 .or_default()
                 .push((index, season, number));
         }
     }
     lookup
+}
+
+fn valid_jf_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
