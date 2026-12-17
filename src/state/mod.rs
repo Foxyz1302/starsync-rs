@@ -671,6 +671,8 @@ pub(crate) struct State {
     /// Last episode-card tap (double-click-to-put-up window, Dart
     /// MediaCard `_lastTap`): (item id, clock secs).
     pub(crate) card_last_tap: Option<(String, f64)>,
+    /// Hovered home row key (shows the Dart MediaRow page arrows).
+    pub(crate) hovered_row: Option<String>,
     /// Where the next anchored menu opens (window points, captured by
     /// button/row `on_any_press` down observers).
     pub(crate) menu_anchor: (f32, f32),
@@ -1133,6 +1135,7 @@ impl Default for State {
             jf_playable_gen: 0,
             jf_playable_server: None,
             card_last_tap: None,
+            hovered_row: None,
             menu_anchor: (200.0, 120.0),
             context_menu: None,
             library_offline_error: None,

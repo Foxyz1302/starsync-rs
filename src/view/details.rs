@@ -347,7 +347,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
             for season in &d.seasons {
                 let selected = d.season_id.as_deref() == Some(season.id.as_str());
                 let sid = season.id.clone();
-                chips = chips.child(
+                chips = chips.child(crate::view::library::with_row_drag_public(
                     el().key(format!("details-season-{}", season.id))
                         .role("button")
                         .label(season.name.clone())
@@ -360,9 +360,11 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                         .cursor(rune::Cursor::Pointer)
                         .on_press(move |s: &mut State| s.select_season(&sid))
                         .child(text(season.name.clone()).font(type_::LABEL).color(if selected { prim } else { t.text_secondary })),
-                );
+                    "details-seasons",
+                ));
             }
-            section = section.child(chips.scroll_x());
+            let chips = crate::view::library::drag_scroll_row_public(chips, "details-seasons");
+            section = section.child(chips);
         }
         if d.episodes.is_empty() && !d.loading {
             section = section.child(text("No episodes").font(type_::BODY).color(t.text_secondary));

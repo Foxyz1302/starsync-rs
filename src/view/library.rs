@@ -8,7 +8,7 @@
 //! (`cards.dart:12-27`), details panel 400 (see details.rs).
 
 use rune::tok::{self, type_};
-use rune::{Color, El, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row, text, text_input};
+use rune::{Color, Drag, El, Phase, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row, text, text_input};
 use starsync_core::JellyfinItem;
 
 use crate::state::{LibrarySource, State};
@@ -23,6 +23,104 @@ fn scroll_writer(s: &State, key: &str) -> impl Fn(rune::ScrollPos) + 'static {
         *cell.lock().unwrap_or_else(|e| e.into_inner()) =
             [pos.offset[0], pos.offset[1], pos.viewport[0], pos.viewport[1]];
     }
+}
+
+/// A horizontal row that also scrolls on left-mouse drag (Dart HScroll
+/// dragDevices: all pointer kinds, motion.dart:132-135): Rune's scroll_x
+/// pans on touch/trackpad and Shift+wheel but not a mouse drag, so the
+/// content row drags the viewport by the pointer delta.
+pub(crate) fn drag_scroll_row_public(row_el: El, key: &str) -> El {
+    drag_scroll_row(row_el, key)
+}
+
+/// Attach the row's horizontal drag to [el] (a card/chip that also
+/// has its own press): Rune's pointer goes to the pressed card, so
+/// the drag handler must live on it; a click without travel still
+/// runs the card's press.
+pub(crate) fn with_row_drag_public(el: El, key: &str) -> El {
+    with_row_drag(el, key)
+}
+
+fn with_row_drag(el: El, key: &str) -> El {
+    let drag_key = key.to_owned();
+    el.on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| match drag.phase {
+        Phase::Down => {
+            drag.data = s.scroll_values(&drag_key)[0];
+        }
+        Phase::Move => {
+            let target = (drag.data - drag.dx).max(0.0);
+            tx.scroll_to_x(&drag_key, target);
+        }
+        Phase::Up => {}
+    })
+}
+
+fn drag_scroll_row(row_el: El, _key: &str) -> El {
+    row_el.scroll_x()
+}
+
+/// Wrap a horizontal row viewport with hover-tracked page arrows
+/// (Dart MediaRow: Previous/Next appear only while hovered and when
+/// the row overflows; click pages by viewport + gap, 280 ms ease).
+#[allow(clippy::too_many_arguments)]
+fn paged_horizontal_row(
+    s: &State,
+    t: &tok::Theme,
+    key: String,
+    scroll: El,
+    card_h: f32,
+    entries_len: usize,
+    min_card_w: f32,
+    viewport_w: f32,
+) -> El {
+    let hovered = s.hovered_row.as_deref() == Some(key.as_str());
+    let cols = (((viewport_w + crate::state::library::CARD_GAP)
+        / (min_card_w + crate::state::library::CARD_GAP))
+        .floor() as i64)
+        .max(1) as usize;
+    let overflow = entries_len > cols;
+    let hover_key = key.clone();
+    let mut stack = el()
+        .key(format!("{key}-wrap"))
+        .w_full()
+        .h(card_h)
+        .on_hover_change(move |s: &mut State, inside: bool, _tx: &mut Tx| {
+            if inside {
+                s.hovered_row = Some(hover_key.clone());
+            } else if s.hovered_row.as_deref() == Some(hover_key.as_str()) {
+                s.hovered_row = None;
+            }
+        })
+        .child(scroll);
+    if hovered && overflow {
+        let make_arrow = |left: bool| -> El {
+            let key_owned = key.clone();
+            let page = viewport_w + crate::state::library::CARD_GAP;
+            el().key(format!("{key}-{}", if left { "prev" } else { "next" }))
+                .role("button")
+                .label(if left { "Previous" } else { "Next" }.to_owned())
+                .focusable(true)
+                .absolute(if left { 0.0 } else { (viewport_w - 40.0).max(0.0) }, ((card_h - crate::state::library::CARD_TEXT_H - 40.0) / 2.0).max(0.0))
+                .size(40.0, 40.0)
+                .radius(20.0)
+                .fill(t.card.alpha(0.92))
+                .border(1.0, t.card_border)
+                .cursor(rune::Cursor::Pointer)
+                .center()
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    let current = s.scroll_values(&key_owned)[0];
+                    let target = if left {
+                        (current - page).max(0.0)
+                    } else {
+                        current + page
+                    };
+                    tx.scroll_to(&key_owned, target, 0.0);
+                })
+                .child(icon_text(if left { glyphs::CHEVRON_LEFT } else { glyphs::CHEVRON_RIGHT }, 20.0, t.text))
+        };
+        stack = stack.child(make_arrow(true)).child(make_arrow(false));
+    }
+    stack
 }
 
 fn headline(t: &tok::Theme, label: &str, key: &str) -> El {
@@ -287,7 +385,7 @@ fn library_header_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
         let selected = open_id.as_deref() == Some(view.id.as_str());
         let folder = view.clone();
         chips = chips.child(
-            el().key(format!("library-{}", view.id))
+            with_row_drag(el().key(format!("library-{}", view.id))
                 .role("button")
                 .label(view.name.clone())
                 .focusable(true)
@@ -311,7 +409,8 @@ fn library_header_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .child(icon_text(glyph, 16.0, if selected { prim } else { t.text_secondary }))
                         .child(text(view.name.clone()).font(type_::LABEL).color(if selected { prim } else { t.text })),
                 ),
-        );
+            "library-header-chips",
+        ));
     }
     chips
 }
@@ -629,14 +728,23 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
                 cards = cards.child(el().w(start as f32 * 272.0 - lib_vis::CARD_GAP).h(1.0).a11y_hidden());
             }
             for item in &continue_items[start..end] {
-                cards = cards.child(card_el(s, t, dark, item, item, None, true, &server_id));
+                cards = cards.child(with_row_drag(
+                    card_el(s, t, dark, item, item, None, true, &server_id),
+                    "row-continue-cards",
+                ));
             }
             if end < continue_items.len() {
                 cards = cards.child(el().w((continue_items.len() - end) as f32 * 272.0 - lib_vis::CARD_GAP).h(1.0).a11y_hidden());
             }
+            let scroll = drag_scroll_row(cards.w_full().min_w(0.0), "row-continue-cards");
+            let row_el = paged_horizontal_row(
+                s, t, "row-continue-cards".to_owned(), scroll,
+                lib_vis::card_block_h(true), continue_items.len(), 260.0,
+                (win_w - 40.0 - if s.details.is_some() && win_w >= 1000.0 { 400.0 } else { 0.0 }).max(180.0),
+            );
             rows = rows
                 .child(headline(t, "Continue", "row-continue-title"))
-                .child(cards.w_full().min_w(0.0).scroll_x())
+                .child(row_el)
                 .child(el().h(16.0).a11y_hidden());
         } else {
             rows = rows.child(el().h(total).a11y_hidden());
@@ -662,7 +770,10 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
                 cards = cards.child(el().w(start as f32 * pitch - lib_vis::CARD_GAP).h(1.0).a11y_hidden());
             }
             for card in &cards_list[start..end] {
-                cards = cards.child(card_el(s, t, dark, &card.item, &card.display, Some(card.subtitle.clone()), thumb, &server_id));
+                cards = cards.child(with_row_drag(
+                    card_el(s, t, dark, &card.item, &card.display, Some(card.subtitle.clone()), thumb, &server_id),
+                    &row_key,
+                ));
             }
             if end < cards_list.len() {
                 cards = cards.child(el().w((cards_list.len() - end) as f32 * pitch - lib_vis::CARD_GAP).h(1.0).a11y_hidden());
@@ -711,9 +822,15 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
                         .child(icon_text(glyphs::CHECK, 13.0, if hide { primary(dark) } else { t.text_secondary }))
                         .child(text("Hide re-releases").font(TextStyle::new(11.0, 400.0)).color(if hide { primary(dark) } else { t.text_secondary }))),
             );
+            let scroll = drag_scroll_row(cards.w_full().min_w(0.0), &row_key);
+            let row_el = paged_horizontal_row(
+                s, t, row_key.clone(), scroll,
+                lib_vis::card_block_h(thumb), cards_list.len(), card_w,
+                (win_w - 40.0 - if s.details.is_some() && win_w >= 1000.0 { 400.0 } else { 0.0 }).max(180.0),
+            );
             rows = rows
                 .child(head)
-                .child(cards.w_full().min_w(0.0).scroll_x())
+                .child(row_el)
                 .child(el().h(16.0).a11y_hidden());
         } else {
             rows = rows.child(el().h(total).a11y_hidden());
@@ -2551,7 +2668,7 @@ fn files_chips(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .on_press(|s: &mut State, tx: &mut Tx| files_browse_press(s, tx))
                 .child(text("Browse…").font(type_::LABEL).color(t.text)),
         );
-    chips.min_w(0.0).scroll_x()
+    drag_scroll_row(chips.min_w(0.0), "files-chips")
 }
 
 fn files_empty(t: &tok::Theme, glyph: &str, title: &str, detail: &str, action: Option<El>) -> El {

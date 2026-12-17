@@ -256,7 +256,10 @@ fn setup(s: &mut State, waker: Waker) {
         waker.clone(),
     ));
     s.seed_jellyfin_env(&jellyfin_service);
-    s.restore_browse_location();
+    // Restore the saved route stack only when no snap scene seeded one.
+    if s.browse_stack.len() == 1 && matches!(s.browse_stack[0], state::library::BrowseRoute::Home) {
+        s.restore_browse_location();
+    }
     if let Some(source) = plan.clip.clone() {
         let target = (1280, 720);
         eprintln!(
@@ -1077,6 +1080,26 @@ fn scene_series_page(s: &mut State) {
     s.push_series("demo-server", series, None);
 }
 
+/// Demo seed for `--scene context-menu-demo`: an anchored Jellyfin
+/// card menu over the demo library (Dart showAppMenu, P1-1).
+fn scene_context_menu(s: &mut State) {
+    scene_library_demo(s);
+    let ep = s
+        .library_fake
+        .as_ref()
+        .and_then(|f| f.episodes.first().cloned())
+        .unwrap_or_default();
+    s.open_jellyfin_menu_at(180.0, 150.0, "demo-server", ep);
+}
+
+/// Demo seed for `--scene files-menu-demo`: a Files row menu over the
+/// synthetic files demo.
+fn scene_files_menu(s: &mut State) {
+    scene_files_demo(s);
+    let path = "/demo/anime/A Film (2023).mkv".to_owned();
+    s.open_files_menu_at(220.0, 240.0, Some(path), None, None);
+}
+
 /// Seed a welcomed two-member room for snap scenes (members card,
 /// out card): a relayed media up, Bob watching behind on the
 /// buffer, self in.
@@ -1808,6 +1831,8 @@ fn main() {
             ("episode-page", scene_episode_page),
             ("episode-target", scene_episode_page),
             ("series-page", scene_series_page),
+            ("context-menu-demo", scene_context_menu),
+            ("files-menu-demo", scene_files_menu),
             ("link-demo", scene_link_demo),
             ("welcome-demo", scene_welcome_demo),
             ("members-card", scene_members_card),
@@ -4931,6 +4956,48 @@ mod tests {
         assert_eq!(page.season_id.as_deref(), Some("season1"));
         assert_eq!(page.episodes.len(), 2, "restored series page loaded its episodes");
         let _ = encode_browse_stack(&s2.browse_stack);
+    }
+
+    #[test]
+    fn horizontal_row_mouse_drag_and_hover_arrows_scroll() {
+        let mut fake = fake_library();
+        let mut many: Vec<starsync_core::JellyfinItem> = Vec::new();
+        for i in 0..12 {
+            let mut m = jf_item(&format!("m{i}"), &format!("Film {i}"), "Movie");
+            m.run_time_ticks = Some(90 * 60 * 10_000_000);
+            many.push(m);
+        }
+        fake.home.latest = vec![("view1".to_owned(), "Shows".to_owned(), many)];
+        let mut rt = library_runtime(fake);
+        let (row_x, row_y) = rt.find("row-latest-view1-cards").expect("row mounted");
+        let before = rt.scroll_offset_f64("row-latest-view1-cards").map(|(x, _)| x).unwrap_or(0.0);
+        // Left-mouse drag left across the row moves the horizontal
+        // viewport (Dart HScroll dragDevices all pointer kinds).
+        rt.pointer_down(row_x + 200.0, row_y + 20.0);
+        for step in 1..=6 {
+            rt.pointer_move(row_x + 200.0 - step as f32 * 30.0, row_y + 20.0);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(row_x + 20.0, row_y + 20.0);
+        frames(&mut rt, 3);
+        let after = rt.scroll_offset_f64("row-latest-view1-cards").map(|(x, _)| x).unwrap_or(0.0);
+        assert!(after > before + 10.0, "mouse drag scrolled the row: {before} -> {after}");
+        // Hover shows the page arrows; Next pages further, Previous back.
+        let (rx, ry) = rt.find("row-latest-view1-cards").unwrap();
+        rt.pointer_move(rx + 50.0, ry + 30.0);
+        frames(&mut rt, 3);
+        assert!(rt.find("row-latest-view1-cards-next").is_some(), "hover arrows shown");
+        let before_next = rt.scroll_offset_f64("row-latest-view1-cards").map(|(x, _)| x).unwrap_or(0.0);
+        tap(&mut rt, "row-latest-view1-cards-next");
+        frames(&mut rt, 8);
+        let after_next = rt.scroll_offset_f64("row-latest-view1-cards").map(|(x, _)| x).unwrap_or(0.0);
+        assert!(after_next > before_next, "Next arrow paged the row: {before_next} -> {after_next}");
+        rt.pointer_move(rx + 50.0, ry + 30.0);
+        frames(&mut rt, 3);
+        tap(&mut rt, "row-latest-view1-cards-prev");
+        frames(&mut rt, 8);
+        let after_prev = rt.scroll_offset_f64("row-latest-view1-cards").map(|(x, _)| x).unwrap_or(0.0);
+        assert!(after_prev < after_next, "Previous arrow paged back: {after_next} -> {after_prev}");
     }
 
     #[test]
