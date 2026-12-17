@@ -31,7 +31,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -180,6 +180,9 @@ pub struct ThumbOutcome {
     pub path: String,
     /// The request generation (stale outcomes are dropped).
     pub generation: u64,
+    /// Cache key (SHA1 hex) the job was filed under (lets the caller
+    /// remember failures against the same path+size+mtime version).
+    pub key: String,
     /// `Some` = poster made/read from cache; `None` = no poster
     /// (failure remembered, or cancelled — see `generation`).
     pub result: Option<ThumbResult>,
@@ -208,25 +211,31 @@ pub struct ThumbService {
     result_rx: mpsc::Receiver<ThumbOutcome>,
     /// Current request generation; bumping cancels queued work.
     generation: Arc<AtomicU64>,
+    /// Jobs accepted by `request` (diagnostics/tests for request loops).
+    requests: Arc<AtomicUsize>,
 }
 
 impl ThumbService {
-    pub fn new(cache_dir: PathBuf, grabber: Box<dyn ThumbGrabber>, _waker: rune::Waker) -> Self {
-        // Landing wakeups ride the shell poll (results drain every
-        // frame); the waker is accepted for symmetry with the other
-        // app services and is not needed for correctness here.
+    pub fn new(cache_dir: PathBuf, grabber: Box<dyn ThumbGrabber>, waker: rune::Waker) -> Self {
         let (job_tx, job_rx) = mpsc::channel::<Job>();
         let (result_tx, result_rx) = mpsc::channel::<ThumbOutcome>();
         let generation = Arc::new(AtomicU64::new(0));
         let worker_gen = Arc::clone(&generation);
+        let requests = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
-            worker_loop(cache_dir, grabber, job_rx, result_tx, worker_gen);
+            worker_loop(cache_dir, grabber, job_rx, result_tx, worker_gen, waker);
         });
         Self {
             job_tx,
             result_rx,
             generation,
+            requests,
         }
+    }
+
+    /// Number of poster jobs queued through this service.
+    pub fn request_count(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
     }
 
     /// The current request generation (bump to cancel queued work —
@@ -243,6 +252,7 @@ impl ThumbService {
     /// Queue one poster (dedup is the caller's job: it tracks
     /// in-flight paths, like Dart's `_inFlight`).
     pub fn request(&self, path: &str, size: u64, modified_ms: i64, generation: u64) {
+        self.requests.fetch_add(1, Ordering::SeqCst);
         let _ = self.job_tx.send(Job {
             path: path.to_owned(),
             size,
@@ -267,12 +277,14 @@ fn worker_loop(
     job_rx: mpsc::Receiver<Job>,
     result_tx: mpsc::Sender<ThumbOutcome>,
     generation: Arc<AtomicU64>,
+    waker: rune::Waker,
 ) {
     while let Ok(job) = job_rx.recv() {
         let outcome = process_job(&cache_dir, &mut *grabber, &job, &generation);
         if result_tx.send(outcome).is_err() {
             return;
         }
+        waker();
     }
 }
 
@@ -283,12 +295,13 @@ fn process_job(
     generation: &AtomicU64,
 ) -> ThumbOutcome {
     let cancelled = || generation.load(Ordering::SeqCst) != job.generation;
+    let key = thumbnail_key(&job.path, job.size, job.modified_ms);
     let none = |result| ThumbOutcome {
         path: job.path.clone(),
         generation: job.generation,
+        key: key.clone(),
         result,
     };
-    let key = thumbnail_key(&job.path, job.size, job.modified_ms);
     let base = cache_dir.join(&key);
     let jpg = base.with_extension("jpg");
     let meta = base.with_extension("json");
@@ -302,7 +315,7 @@ fn process_job(
                     if let Some(bytes) = crate::files::store::read_bounded_bytes(&jpg, MAX_JPEG_BYTES) {
                         if !bytes.is_empty() {
                             return none(Some(ThumbResult {
-                                key,
+                                key: key.clone(),
                                 jpg_path: jpg,
                                 duration_ms: ms,
                                 bytes,
@@ -341,7 +354,7 @@ fn process_job(
         evict_cache(cache_dir, CACHE_MAX_ENTRIES, CACHE_MAX_BYTES);
     }
     none(Some(ThumbResult {
-        key,
+        key: key.clone(),
         jpg_path: jpg,
         duration_ms: frame.duration_ms,
         bytes,

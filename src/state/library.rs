@@ -681,9 +681,68 @@ pub(crate) fn image_width_step(physical_width: f32) -> i64 {
 /// our old code sent 90 — images.dart:46).
 pub(crate) const IMAGE_QUALITY: i64 = 85;
 
-/// How long a failed image URL stays out of the queue before we try
-/// again (audit §3.3 fix 4; the art cache's 10 s pattern).
+/// First failure retry delay; subsequent retries back off
+/// exponentially (10 s, 40 s, 160 s) and stop after
+/// [`IMAGE_MAX_ATTEMPTS`] failed fetches. Explicit Refresh clears the
+/// negative cache.
 pub(crate) const IMAGE_RETRY_MS: i64 = 10_000;
+/// Failed fetch attempts before a URL stops being retried.
+pub(crate) const IMAGE_MAX_ATTEMPTS: u32 = 4;
+/// Decoded poster cache cap (matches Dart's ImageCache order of
+/// magnitude; the old 128 slots were shared with local thumbnails and
+/// thrashed on normal libraries).
+const IMAGE_CACHE_CAP: usize = 512;
+/// Raw downloaded poster bytes cache: re-decode locally when the
+/// decoded entry was evicted instead of fetching the URL again.
+pub(crate) const IMAGE_BYTES_CAP: usize = 512;
+pub(crate) const IMAGE_BYTES_MAX: usize = 32 << 20;
+
+/// One failed image fetch's retry bookkeeping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ImageFailure {
+    pub attempts: u32,
+    pub retry_at_ms: i64,
+}
+
+pub(crate) fn image_retry_delay_ms(attempts: u32) -> i64 {
+    let factor = 4i64.saturating_pow(attempts.saturating_sub(1).min(8));
+    IMAGE_RETRY_MS.saturating_mul(factor)
+}
+
+fn image_status_is_permanent(status: Option<u16>) -> bool {
+    matches!(status, Some(s) if (400..500).contains(&s) && s != 408 && s != 429)
+}
+
+/// Record one failed fetch: permanent 4xx stop at once (except
+/// timeout/rate-limit), other errors back off exponentially and stop
+/// after [`IMAGE_MAX_ATTEMPTS`].
+pub(crate) fn record_image_failure(
+    failed: &mut HashMap<String, ImageFailure>,
+    url: String,
+    now_ms: i64,
+    status: Option<u16>,
+) {
+    let attempts = failed
+        .get(&url)
+        .map(|f| f.attempts)
+        .unwrap_or(0)
+        .saturating_add(1)
+        .min(IMAGE_MAX_ATTEMPTS);
+    let attempts = if image_status_is_permanent(status) {
+        IMAGE_MAX_ATTEMPTS
+    } else {
+        attempts
+    };
+    let retry_at_ms = if attempts >= IMAGE_MAX_ATTEMPTS {
+        i64::MAX
+    } else {
+        now_ms.saturating_add(image_retry_delay_ms(attempts))
+    };
+    failed.insert(url, ImageFailure {
+        attempts,
+        retry_at_ms,
+    });
+}
 
 /// Dart `cardImage` (cards.dart:32-42): posters use the primary
 /// (episode -> series primary via `item.image`), thumbs prefer the
@@ -739,7 +798,7 @@ fn consider_ref(
     seen: &mut HashSet<String>,
     images: &HashMap<String, Image>,
     inflight: &HashMap<u64, (String, f32)>,
-    failed: &HashMap<String, i64>,
+    failed: &HashMap<String, ImageFailure>,
     now_ms: i64,
     wanted: &mut Vec<(String, f32)>,
 ) {
@@ -758,9 +817,12 @@ fn consider_ref(
     wanted.push((url, width_pt));
 }
 
-/// Whether a failed image URL is still inside its retry backoff.
-pub(crate) fn image_backoff_active(failed: &HashMap<String, i64>, url: &str, now_ms: i64) -> bool {
-    failed.get(url).is_some_and(|at| now_ms.saturating_sub(*at) < IMAGE_RETRY_MS)
+/// Whether a failed image URL is still out of the queue (bounded
+/// backoff active or attempts exhausted).
+pub(crate) fn image_backoff_active(failed: &HashMap<String, ImageFailure>, url: &str, now_ms: i64) -> bool {
+    failed
+        .get(url)
+        .is_some_and(|f| f.attempts >= IMAGE_MAX_ATTEMPTS || now_ms < f.retry_at_ms)
 }
 
 // -- library virtualization ranges ---------------------------------------
@@ -1065,6 +1127,10 @@ impl State {
         if let (Some(service), Some(id)) = (&self.jellyfin_service, &server_id) {
             service.invalidate_cache(id);
         }
+        // Explicit refresh retries failed images (the negative cache
+        // is session state, not a permanent ban); cached posters and
+        // raw bytes stay so successful images are not refetched.
+        self.image_failed_at.clear();
         self.jf_home_gen += 1;
         self.home = None;
         self.home_server = None;
@@ -2679,24 +2745,7 @@ impl State {
             }
             let scale = tx.scale();
             for (generation, result) in service.poll_images() {
-                let Some((url, width_pt)) = self.image_inflight.remove(&generation) else { continue };
-                match result {
-                    Ok(bytes) => {
-                        self.image_failed_at.remove(&url);
-                        if let Some(cache) = &self.image_cache {
-                            let image = cache.load_scaled(bytes, width_pt, scale);
-                            self.insert_image(url, image);
-                            changed = true;
-                        }
-                    }
-                    Err(_) => {
-                        let now_ms = crate::sync::now_ms();
-                        if self.image_failed_at.len() >= 512 {
-                            self.image_failed_at.retain(|_, at| now_ms.saturating_sub(*at) < IMAGE_RETRY_MS);
-                        }
-                        self.image_failed_at.insert(url, now_ms);
-                    }
-                }
+                changed |= self.apply_image_result(generation, result, scale);
             }
         }
         if browsing || self.details.is_some() {
@@ -2852,18 +2901,75 @@ impl State {
         }
     }
 
-    /// Bounded poster cache insert (cap 128 entries, FIFO evict).
+    /// Bounded poster cache insert (cap [`IMAGE_CACHE_CAP`], FIFO
+    /// evict).
     pub(crate) fn insert_image(&mut self, url: String, image: Image) {
-        const CAP: usize = 128;
+        let cap: usize = IMAGE_CACHE_CAP;
         if !self.images.contains_key(&url) {
             self.image_order.push_back(url.clone());
-            while self.image_order.len() > CAP {
+            while self.image_order.len() > cap {
                 if let Some(old) = self.image_order.pop_front() {
                     self.images.remove(&old);
                 }
             }
         }
         self.images.insert(url, image);
+    }
+
+    /// Record a landed image result: cache raw bytes (so a later
+    /// decode eviction is local), decode into `images`, or record a
+    /// bounded-backoff failure.
+    pub(crate) fn apply_image_result(
+        &mut self,
+        generation: u64,
+        result: Result<Vec<u8>, crate::jellyfin::client::JellyfinError>,
+        scale: f32,
+    ) -> bool {
+        let Some((url, width_pt)) = self.image_inflight.remove(&generation) else {
+            return false;
+        };
+        match result {
+            Ok(bytes) => {
+                self.clear_image_failure(&url);
+                self.remember_image_bytes(url.clone(), bytes.clone());
+                if let Some(cache) = &self.image_cache {
+                    let image = cache.load_scaled(bytes, width_pt, scale);
+                    self.insert_image(url, image);
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(error) => {
+                let now_ms = crate::sync::now_ms();
+                self.record_image_failed(url, now_ms, error.status);
+                false
+            }
+        }
+    }
+
+    fn remember_image_bytes(&mut self, url: String, bytes: Vec<u8>) {
+        if !self.image_bytes.contains_key(&url) {
+            self.image_bytes_order.push_back(url.clone());
+        }
+        self.image_bytes.insert(url, bytes);
+        let mut total: usize = self.image_bytes.values().map(Vec::len).sum();
+        while self.image_bytes.len() > IMAGE_BYTES_CAP || total > IMAGE_BYTES_MAX {
+            let Some(old) = self.image_bytes_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.image_bytes.remove(&old) {
+                total = total.saturating_sub(removed.len());
+            }
+        }
+    }
+
+    pub(crate) fn record_image_failed(&mut self, url: String, now_ms: i64, status: Option<u16>) {
+        record_image_failure(&mut self.image_failed_at, url, now_ms, status);
+    }
+
+    pub(crate) fn clear_image_failure(&mut self, url: &str) {
+        self.image_failed_at.remove(url);
     }
 
     /// The decoded poster for [url], if landed and usable.
@@ -3032,6 +3138,14 @@ impl State {
         }
         let mut changed = false;
         for (url, width_pt) in wanted {
+            if let Some(bytes) = self.image_bytes.get(&url).cloned() {
+                let decoded = self.image_cache.as_ref().map(|cache| cache.load_scaled(bytes, width_pt, scale));
+                if let Some(image) = decoded {
+                    self.insert_image(url, image);
+                    changed = true;
+                }
+                continue;
+            }
             if self.image_inflight.len() >= 12 {
                 break;
             }
@@ -3713,10 +3827,373 @@ mod image_pipeline_tests {
     fn failed_image_backoff_skips_until_ttl_then_retries() {
         let mut failed = HashMap::new();
         let t0 = 1_000_000i64;
-        failed.insert("http://img/a".to_owned(), t0);
+        record_image_failure(&mut failed, "http://img/a".to_owned(), t0, Some(500));
         assert!(image_backoff_active(&failed, "http://img/a", t0));
         assert!(image_backoff_active(&failed, "http://img/a", t0 + IMAGE_RETRY_MS - 1));
         assert!(!image_backoff_active(&failed, "http://img/a", t0 + IMAGE_RETRY_MS));
         assert!(!image_backoff_active(&failed, "http://img/other", t0));
+    }
+
+    #[test]
+    fn failed_image_retries_are_bounded_with_exponential_backoff() {
+        let mut failed = HashMap::new();
+        let url = "http://img/flaky".to_owned();
+        let t0 = 1_000_000i64;
+        // Attempt 1 fails at t0: due after 10 s.
+        record_image_failure(&mut failed, url.clone(), t0, Some(503));
+        assert_eq!(failed[&url].attempts, 1);
+        assert!(image_backoff_active(&failed, &url, t0 + IMAGE_RETRY_MS - 1));
+        assert!(!image_backoff_active(&failed, &url, t0 + IMAGE_RETRY_MS));
+        // Attempt 2 fails at t1: backoff x4 (40 s).
+        let t1 = t0 + IMAGE_RETRY_MS;
+        record_image_failure(&mut failed, url.clone(), t1, None);
+        assert_eq!(failed[&url].attempts, 2);
+        assert!(image_backoff_active(&failed, &url, t1 + 40_000 - 1));
+        assert!(!image_backoff_active(&failed, &url, t1 + 40_000));
+        // Attempt 3 fails at t2: backoff x4 again (160 s).
+        let t2 = t1 + 40_000;
+        record_image_failure(&mut failed, url.clone(), t2, Some(503));
+        assert_eq!(failed[&url].attempts, 3);
+        assert!(image_backoff_active(&failed, &url, t2 + 160_000 - 1));
+        assert!(!image_backoff_active(&failed, &url, t2 + 160_000));
+        // Attempt 4 fails: exhausted, never retried even an hour later.
+        let t3 = t2 + 160_000;
+        record_image_failure(&mut failed, url.clone(), t3, Some(503));
+        assert_eq!(failed[&url].attempts, IMAGE_MAX_ATTEMPTS);
+        assert!(image_backoff_active(&failed, &url, t3));
+        assert!(image_backoff_active(&failed, &url, t3 + 3_600_000));
+        // Permanent 4xx stops after the very first failure.
+        let mut permanent = HashMap::new();
+        let gone = "http://img/gone".to_owned();
+        record_image_failure(&mut permanent, gone.clone(), t0, Some(404));
+        assert_eq!(permanent[&gone].attempts, IMAGE_MAX_ATTEMPTS);
+        assert!(image_backoff_active(&permanent, &gone, t0 + 10 * 24 * 3600 * 1000));
+        // 408/429 are transient, not permanent.
+        let mut transient = HashMap::new();
+        record_image_failure(&mut transient, gone.clone(), t0, Some(429));
+        assert_eq!(transient[&gone].attempts, 1);
+        assert!(!image_backoff_active(&transient, &gone, t0 + IMAGE_RETRY_MS));
+    }
+
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct ImageStub {
+        addr: std::net::SocketAddr,
+        image_hits: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ImageStub {
+        fn start(image_status: u16) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let image_hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let hits = Arc::clone(&image_hits);
+            let stop_thread = Arc::clone(&stop);
+            // Tiny valid JPEG so decode works if the engine reaches it.
+            let rgb = image::RgbImage::from_pixel(8, 8, image::Rgb([200, 10, 10]));
+            let mut jpeg: Vec<u8> = Vec::new();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                std::io::Cursor::new(&mut jpeg),
+                85,
+            );
+            encoder
+                .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+                .unwrap();
+            let join = std::thread::spawn(move || {
+                while !stop_thread.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            let _ = reader.read_line(&mut line);
+                            loop {
+                                let mut h = String::new();
+                                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                                    break;
+                                }
+                            }
+                            let target = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                            let path = target.split('?').next().unwrap_or("");
+                            let (status, content_type, body): (u16, &str, Vec<u8>) =
+                                if path.contains("/Images/") {
+                                    hits.fetch_add(1, Ordering::SeqCst);
+                                    if image_status == 200 {
+                                        (200, "image/jpeg", jpeg.clone())
+                                    } else {
+                                        (image_status, "text/plain", b"nope".to_vec())
+                                    }
+                                } else if path.ends_with("/Items/m1") {
+                                    (200, "application/json", b"{\"Id\":\"m1\",\"Name\":\"m1\",\"Type\":\"Movie\"}".to_vec())
+                                } else {
+                                    (200, "application/json", b"{\"Items\":[],\"TotalRecordCount\":0,\"StartIndex\":0}".to_vec())
+                                };
+                            let reason = if status == 200 { "OK" } else { "Error" };
+                            let head = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&body);
+                            let _ = stream.flush();
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                image_hits,
+                stop,
+                join: Some(join),
+            }
+        }
+
+        fn stop(mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn test_item(id: &str, tag: &str) -> JellyfinItem {
+        let mut item = JellyfinItem::default();
+        item.id = id.to_owned();
+        item.name = id.to_owned();
+        item.item_type = "Movie".to_owned();
+        item.image_tags.insert("Primary".to_owned(), tag.to_owned());
+        item
+    }
+
+    fn test_home(items: Vec<JellyfinItem>) -> HomeData {
+        HomeData {
+            views: vec![],
+            resume: vec![],
+            next_up: vec![],
+            recently_played: vec![],
+            latest: vec![("lib1".to_owned(), "Movies".to_owned(), items)],
+        }
+    }
+
+    fn test_state(base_url: &str, home: HomeData) -> (State, crate::jellyfin::JellyfinService) {
+        let mut s = State::default();
+        let mut store = crate::jellyfin::AccountsStore::ephemeral();
+        store.upsert(crate::jellyfin::JellyfinAccount {
+            server_id: "srv1".to_owned(),
+            server_name: "S".to_owned(),
+            server_version: String::new(),
+            urls: vec![base_url.to_owned()],
+            user_id: "u".to_owned(),
+            user_name: "me".to_owned(),
+            user_image_tag: None,
+            token: "T".to_owned(),
+            expired: false,
+        });
+        s.jellyfin_accounts = Some(Arc::new(std::sync::Mutex::new(store)));
+        let service = crate::jellyfin::JellyfinService::new(Arc::new(|| {}));
+        s.jellyfin_service = Some(service.clone());
+        s.home = Some(home);
+        s.home_server = Some("srv1".to_owned());
+        s.render_scale = 1.0;
+        (s, service)
+    }
+
+    fn pump_images(s: &mut State, service: &crate::jellyfin::JellyfinService) {
+        for (generation, result) in service.poll_images() {
+            s.apply_image_result(generation, result, 1.0);
+        }
+    }
+
+    fn wait_image_landed(s: &mut State, service: &crate::jellyfin::JellyfinService, url: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            pump_images(s, service);
+            if s.images.contains_key(url) && s.image_inflight.is_empty() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "image landed: {url}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn wait_failure_recorded(s: &mut State, service: &crate::jellyfin::JellyfinService, url: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            pump_images(s, service);
+            if s.image_failed_at.contains_key(url) && s.image_inflight.is_empty() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "failure recorded: {url}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn landed_images_survive_navigation_tabs_refresh_and_decode_eviction() {
+        let stub = ImageStub::start(200);
+        let item = test_item("m1", "tag1");
+        let home = test_home(vec![item.clone()]);
+        let base = format!("http://{}", stub.addr);
+        let (mut s, service) = test_state(&base, home.clone());
+        let poster_url = s.card_image_url("srv1", &item, false).unwrap();
+        assert!(poster_url.contains("maxWidth=160"), "{poster_url}");
+        assert!(s.request_posters());
+        wait_image_landed(&mut s, &service, &poster_url);
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 1, "poster fetched once");
+        assert!(s.image_bytes.contains_key(&poster_url));
+
+        // Open details for the same item: one banner URL (new width
+        // step) is requested once; closing/reopening it refetches nothing.
+        s.details = Some(DetailsState {
+            server_id: "srv1".to_owned(),
+            item: item.clone(),
+            series: None,
+            seasons: vec![],
+            episodes: vec![],
+            next: None,
+            target_id: None,
+            season_id: None,
+            loading: false,
+            error: None,
+            last_tap: None,
+        });
+        let banner_url = s.details_banner_url().unwrap();
+        assert!(banner_url.contains("maxWidth=480"), "{banner_url}");
+        assert!(s.request_posters());
+        wait_image_landed(&mut s, &service, &banner_url);
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 2, "banner fetched once");
+
+        s.details = None;
+        assert!(!s.request_posters(), "home poster cached");
+        s.details = Some(DetailsState {
+            server_id: "srv1".to_owned(),
+            item: item.clone(),
+            series: None,
+            seasons: vec![],
+            episodes: vec![],
+            next: None,
+            target_id: None,
+            season_id: None,
+            loading: false,
+            error: None,
+            last_tap: None,
+        });
+        assert!(!s.request_posters(), "reopened details banner cached");
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 2);
+
+        // Tab switches and library-source switches keep the cache.
+        s.select_tab(crate::state::ShellTab::Schedule);
+        assert!(!s.request_posters());
+        s.select_tab(crate::state::ShellTab::Library);
+        s.library_source = LibrarySource::Files;
+        assert!(!s.request_posters());
+        s.library_source = LibrarySource::Link;
+        assert!(!s.request_posters());
+        s.library_source = LibrarySource::Jellyfin;
+        assert!(!s.request_posters());
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 2, "tab/source switches refetched nothing");
+
+        // Refresh drops the browse memo/reloads details but keeps
+        // landed images: neither poster nor banner is fetched again.
+        s.refresh_library();
+        s.home = Some(home);
+        s.home_server = Some("srv1".to_owned());
+        let _ = s.request_posters();
+        assert_eq!(
+            stub.image_hits.load(Ordering::SeqCst),
+            2,
+            "refresh did not refetch successful images"
+        );
+
+        // Simulate the decoded cache evicting the poster while raw
+        // bytes remain: request_posters re-decodes locally, no HTTP.
+        s.images.remove(&poster_url);
+        assert!(s.request_posters(), "evicted decode rebuilt from cached bytes");
+        assert!(s.images.contains_key(&poster_url));
+        std::thread::sleep(Duration::from_millis(20));
+        pump_images(&mut s, &service);
+        assert_eq!(
+            stub.image_hits.load(Ordering::SeqCst),
+            2,
+            "decode eviction did not refetch over HTTP"
+        );
+
+        drop(s);
+        drop(service);
+        stub.stop();
+    }
+
+    #[test]
+    fn failed_image_is_not_retried_every_poll_or_forever() {
+        let stub = ImageStub::start(404);
+        let item = test_item("missing", "tag1");
+        let home = test_home(vec![item]);
+        let base = format!("http://{}", stub.addr);
+        let (mut s, service) = test_state(&base, home);
+        let url = s.card_image_url("srv1", &test_item("missing", "tag1"), false).unwrap();
+        assert!(s.request_posters());
+        wait_failure_recorded(&mut s, &service, &url);
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 1, "one attempt");
+        // A permanent 404 is not re-enqueued on repeated polls.
+        for _ in 0..20 {
+            assert!(!s.request_posters(), "permanent failure stays suppressed");
+            pump_images(&mut s, &service);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 1, "no repeated wave");
+        assert!(s.image_inflight.is_empty());
+        // Explicit refresh clears the negative cache: one more bounded
+        // try, then suppressed again.
+        let item = test_item("missing", "tag1");
+        let home = test_home(vec![item]);
+        s.refresh_library();
+        s.home = Some(home);
+        s.home_server = Some("srv1".to_owned());
+        assert!(s.request_posters(), "refresh retried the failed URL once");
+        wait_failure_recorded(&mut s, &service, &url);
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 2);
+        for _ in 0..5 {
+            assert!(!s.request_posters());
+        }
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 2);
+        drop(s);
+        drop(service);
+        stub.stop();
+    }
+
+    #[test]
+    fn transient_image_failure_respects_backoff_between_attempts() {
+        let stub = ImageStub::start(503);
+        let item = test_item("flaky", "tag1");
+        let home = test_home(vec![item.clone()]);
+        let base = format!("http://{}", stub.addr);
+        let (mut s, service) = test_state(&base, home);
+        let url = s.card_image_url("srv1", &item, false).unwrap();
+        assert!(s.request_posters());
+        wait_failure_recorded(&mut s, &service, &url);
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 1);
+        // Inside the 10 s backoff repeated polls enqueue nothing.
+        for _ in 0..10 {
+            assert!(!s.request_posters());
+            pump_images(&mut s, &service);
+        }
+        assert_eq!(stub.image_hits.load(Ordering::SeqCst), 1, "no retry hot-loop during backoff");
+        let failure = s.image_failed_at.get(&url).copied().expect("failure recorded");
+        assert_eq!(failure.attempts, 1);
+        assert!(failure.retry_at_ms > crate::sync::now_ms());
+        drop(s);
+        drop(service);
+        stub.stop();
     }
 }
