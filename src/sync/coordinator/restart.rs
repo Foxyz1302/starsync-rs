@@ -87,7 +87,9 @@ impl Coordinator {
             // A second boot during the hold must not replace the snapshot
             // with an empty room or extend the original deadline.
             if !hold.cancelled {
-                hold.offer_at = Some(now + 500);
+                if let Some(media) = hold.before.media.as_ref() {
+                    hold.offer_at = Some(now + delay(&hold.before, &hold.me, media));
+                }
             }
             self.restart = Some(hold);
             return;
@@ -169,6 +171,10 @@ impl Coordinator {
             for frame in &mut out {
                 if let ClientMsg::Swap(swap) = frame {
                     swap.media.name = media.name.clone();
+                    // A finished restore needs the original duration for
+                    // the server to distinguish the end from a pause.
+                    swap.media.duration = media.duration;
+                    swap.media.live = media.live;
                     swap.media.ref_ = media.ref_.clone();
                     swap.restore = Some(SwapRestore {
                         position,

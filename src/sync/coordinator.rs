@@ -834,11 +834,6 @@ impl Coordinator {
     ) -> Vec<starsync_core::ClientMsg> {
         use starsync_core::ClientMsg;
 
-        if self.restart.is_some() && state.media.is_none() {
-            self.last_state = Some(state.clone());
-            return Vec::new();
-        }
-        let restored = self.land_restart(state, now_ms, sink);
         // Track our own standing as the server holds it (_trackSelf).
         if let Some(me) = state
             .members
@@ -847,6 +842,14 @@ impl Coordinator {
         {
             self.own_presence = me.presence_parsed();
         }
+
+        // Keep presence current while waiting. An empty restart room
+        // suspends media and queue changes only.
+        if self.restart.is_some() && state.media.is_none() {
+            self.last_state = Some(state.clone());
+            return Vec::new();
+        }
+        let restored = self.land_restart(state, now_ms, sink);
 
         // Live resume note + per-media live tracking reset (Dart
         // `_noteLiveResume(_liveBefore, r)`; a new media starts the
@@ -4436,6 +4439,32 @@ mod tests {
             c.on_server_msg(&reboot(empty()), t0() + 10, sink);
             assert_eq!(sink.stops, 0);
         }
+        #[test]
+        fn finished_offer_keeps_duration_and_transport() {
+            let mut c = welcomed();
+            let mut sink = FakePlayer::default();
+            let mut old = with_queue();
+            old.media.as_mut().unwrap().duration = 125.0;
+            old.transport = "finished".into();
+            begin(&mut c, &mut sink, old);
+            let out = c.tick(t0() + 510, &mut sink);
+            assert!(matches!(out.as_slice(), [ClientMsg::Swap(s)] if s.media.duration == 125.0
+                && s.restore.as_ref().unwrap().transport == "finished"));
+        }
+
+        #[test]
+        fn presence_still_updates_while_waiting_for_media() {
+            let mut c = welcomed();
+            let mut sink = FakePlayer::default();
+            begin(&mut c, &mut sink, with_queue());
+            let mut waiting = empty();
+            waiting.members[0].presence = "out".into();
+            c.on_server_msg(&ServerMsg::State(waiting), t0() + 50, &mut sink);
+            assert_eq!(c.own_presence(), Presence::Out);
+            assert!(c.restart.is_some());
+            assert!(c.queue_local_origin("local").is_some());
+        }
+
         #[test]
         fn offline_waits_for_welcome_and_new_pick_preempts_offer() {
             let mut c = welcomed();
