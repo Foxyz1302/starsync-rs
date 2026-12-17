@@ -55,7 +55,7 @@ tempfile = "3"
 # Local-library thumbnails: JPEG encode/readback of grabbed frames
 # only (Dart's mpv screenshot-jpeg path), and SHA1 cache keys
 # mirroring Dart thumbnails.dart's thumbnailKey.
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 sha1 = "0.11"
 # yt-dlp self-download checksum verification (SHA2-256SUMS).
 sha2 = "0.10"

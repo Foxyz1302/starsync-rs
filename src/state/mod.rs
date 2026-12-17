@@ -397,6 +397,26 @@ pub(crate) struct FoldAnim {
 /// Dart `easeTime` (motion.dart:9).
 pub(crate) const FOLD_DURATION_SECS: f64 = 0.32;
 
+/// Hover-intent person card (`PersonHover`, person_card.dart:728-871):
+/// rests 450 ms on a person, stays 220 ms after leaving both person
+/// and card, and pins on a click. Times use the frame clock (`ui_clock`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HoverCard {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) color: Option<String>,
+    pub(crate) anchor: String,
+    pub(crate) everyone: bool,
+    pub(crate) entered_at: Option<f64>,
+    pub(crate) opened: bool,
+    pub(crate) hide_at: Option<f64>,
+    pub(crate) on_person: bool,
+    pub(crate) on_card: bool,
+}
+
+pub(crate) const HOVER_SHOW_AFTER: f64 = 0.45;
+pub(crate) const HOVER_HIDE_AFTER: f64 = 0.22;
+
 /// Dart `outputResizeDelay` (video_view.dart:30): how long the video
 /// view's pixel size must hold before the render target follows it.
 /// A window drag reports new sizes many times a second, and each
@@ -578,8 +598,36 @@ pub(crate) struct State {
     pub(crate) link_other_ways: bool,
     /// Member id whose person panel is open, if any.
     pub(crate) selected_member: Option<String>,
+    /// Whether the pinned person card shows "Everyone in the server"
+    /// (off when pinned from inside the members card, Dart
+    /// PersonHover(everyone: false)).
+    pub(crate) person_everyone: bool,
     /// The members card open (strip server label).
     pub(crate) members_open: bool,
+    /// The full profile card (Dart `showProfileCard`), from the strip's
+    /// own avatar: the editable own card plus the app-wide links.
+    pub(crate) profile_card_open: bool,
+    /// The hover-intent person card (Dart `PersonHover`).
+    pub(crate) hover_card: Option<HoverCard>,
+    /// The full-size member picture overlay (Dart `showPictureView`).
+    pub(crate) picture_view: Option<(String, rune::Image)>,
+    /// The picture crop picker popover (Dart `CropPicker`).
+    pub(crate) picker_open: bool,
+    pub(crate) picker_raw: Option<Vec<u8>>,
+    pub(crate) picker_dims: (u32, u32),
+    pub(crate) picker_preview: Option<rune::Image>,
+    pub(crate) picker_error: Option<String>,
+    pub(crate) picker_zoom: f32,
+    pub(crate) picker_pan: (f32, f32),
+    pub(crate) picker_browsing: bool,
+    pub(crate) picker_dropping: bool,
+    /// Name field whose focus last changed (`profile-name` / `party-name`).
+    pub(crate) profile_name_focus: Option<String>,
+    /// Colour picker HSV state (kept while the picker is open; hue
+    /// survives grey/black picks, Dart `ColorPicker._hsv`).
+    pub(crate) color_hsv: Option<settings::Hsv>,
+    pub(crate) color_hsv_wire: String,
+    pub(crate) color_hex_focused: bool,
     /// First-join name prompt open (Dart `askYourName`): a dial with
     /// no stored name waits here; OK saves + dials, Cancel drops it.
     pub(crate) name_prompt_open: bool,
@@ -1178,7 +1226,24 @@ impl Default for State {
             probe_from_library: false,
             link_other_ways: false,
             selected_member: None,
+            person_everyone: true,
             members_open: false,
+            profile_card_open: false,
+            hover_card: None,
+            picture_view: None,
+            picker_open: false,
+            picker_raw: None,
+            picker_dims: (0, 0),
+            picker_preview: None,
+            picker_error: None,
+            picker_zoom: 1.0,
+            picker_pan: (0.0, 0.0),
+            picker_browsing: false,
+            picker_dropping: false,
+            profile_name_focus: None,
+            color_hsv: None,
+            color_hsv_wire: String::new(),
+            color_hex_focused: false,
             name_prompt_open: false,
             whatsnew_open: false,
             name_prompt_text: TextEdit::new(""),
@@ -2116,6 +2181,11 @@ impl State {
         self.chat_open = false;
         self.chat_seen = 0;
         self.selected_member = None;
+        self.person_everyone = true;
+        self.profile_card_open = false;
+        self.hover_card = None;
+        self.picture_view = None;
+        self.close_picture_picker();
         self.swap_open = false;
         self.scrub_pos = None;
         self.space_cancel();
@@ -2337,6 +2407,7 @@ impl State {
             return;
         }
         self.settings.set_profile_name(&name);
+        self.party_name.replace_text(&name);
         self.name_prompt_open = false;
         self.name_prompt_focused = false;
         self.connect_from_join();
@@ -3148,10 +3219,402 @@ impl State {
     // -- person panel ------------------------------------------------
     pub(crate) fn select_member(&mut self, id: &str) {
         self.selected_member = Some(id.to_owned());
+        self.person_everyone = true;
+        self.profile_card_open = false;
+        self.hover_card = None;
+    }
+
+    /// Pin a person card from inside the members card: no link back
+    /// to the members card (Dart `PersonHover(everyone: false)`).
+    pub(crate) fn select_member_in_members(&mut self, id: &str) {
+        self.selected_member = Some(id.to_owned());
+        self.person_everyone = false;
+        self.profile_card_open = false;
+        self.hover_card = None;
     }
 
     pub(crate) fn close_person(&mut self) {
         self.selected_member = None;
+    }
+
+    // -- profile card / picture view / hover (Dart shell/) --------------
+
+    /// Open the full profile card from the strip's own avatar
+    /// (Dart `showProfileCard`): a fresh card state (draft name,
+    /// closed custom colour picker, synchronised hex/HSV fields).
+    pub(crate) fn open_profile_card(&mut self) {
+        self.selected_member = None;
+        self.hover_card = None;
+        self.members_open = false;
+        self.profile_card_open = true;
+        self.profile_name_focus = None;
+        self.party_name.replace_text(&self.settings.name);
+        self.party_color_custom_open = false;
+        self.color_hex_focused = false;
+        let wire = self.hello_color();
+        self.party_hex.replace_text(wire.trim_start_matches('#'));
+        self.color_hsv = settings::hsv_from_wire(&wire);
+        self.color_hsv_wire = wire;
+    }
+
+    pub(crate) fn close_profile_card(&mut self) {
+        self.profile_card_open = false;
+        self.profile_name_focus = None;
+        self.color_hex_focused = false;
+    }
+
+    /// A footer link in the profile card: close the card and open its
+    /// Settings page (Dart `open(SettingsSection)`).
+    pub(crate) fn open_profile_settings(&mut self, section: SettingsSection) {
+        self.close_profile_card();
+        self.close_picture_picker();
+        self.selected_member = None;
+        self.hover_card = None;
+        self.settings_section = section;
+        self.select_tab(ShellTab::Settings);
+    }
+
+    /// "Everyone in the server": close the card and open the members
+    /// card (Dart `showMembersCard`).
+    pub(crate) fn open_members_from_card(&mut self) {
+        self.close_profile_card();
+        self.close_picture_picker();
+        self.selected_member = None;
+        self.hover_card = None;
+        self.members_open = true;
+    }
+
+    pub(crate) fn open_picture_view(&mut self, name: String, image: rune::Image) {
+        self.picture_view = Some((name, image));
+    }
+
+    pub(crate) fn close_picture_view(&mut self) {
+        self.picture_view = None;
+    }
+
+    /// Hover-intent enter on a person element (`PersonHover._enter`).
+    pub(crate) fn hover_person_enter(
+        &mut self,
+        id: &str,
+        name: &str,
+        color: Option<String>,
+        anchor: &str,
+        everyone: bool,
+        now: f64,
+        tx: &mut Tx,
+    ) {
+        if self.profile_card_open || self.picker_open || self.picture_view.is_some() {
+            return;
+        }
+        if let Some(h) = &mut self.hover_card
+            && h.id == id
+            && h.anchor == anchor
+        {
+            h.on_person = true;
+            h.hide_at = None;
+            if !h.opened {
+                h.entered_at = Some(now);
+                tx.wake_after(std::time::Duration::from_secs_f64(HOVER_SHOW_AFTER));
+            }
+            return;
+        }
+        self.hover_card = Some(HoverCard {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            color,
+            anchor: anchor.to_owned(),
+            everyone,
+            entered_at: Some(now),
+            opened: false,
+            hide_at: None,
+            on_person: true,
+            on_card: false,
+        });
+        tx.wake_after(std::time::Duration::from_secs_f64(HOVER_SHOW_AFTER));
+    }
+
+    /// Hover-intent leave from a person element (`PersonHover._exit`).
+    pub(crate) fn hover_person_leave(&mut self, id: &str, now: f64, tx: &mut Tx) {
+        let Some(h) = &mut self.hover_card else {
+            return;
+        };
+        if h.id != id {
+            return;
+        }
+        h.on_person = false;
+        if !h.opened {
+            self.hover_card = None;
+            return;
+        }
+        if !h.on_card {
+            h.hide_at = Some(now + HOVER_HIDE_AFTER);
+            tx.wake_after(std::time::Duration::from_secs_f64(HOVER_HIDE_AFTER));
+        }
+    }
+
+    pub(crate) fn hover_card_enter(&mut self, now: f64, _tx: &mut Tx) {
+        if let Some(h) = &mut self.hover_card {
+            h.on_card = true;
+            h.hide_at = None;
+            let _ = now;
+        }
+    }
+
+    pub(crate) fn hover_card_leave(&mut self, now: f64, tx: &mut Tx) {
+        if let Some(h) = &mut self.hover_card {
+            h.on_card = false;
+            if !h.on_person && h.opened {
+                h.hide_at = Some(now + HOVER_HIDE_AFTER);
+                tx.wake_after(std::time::Duration::from_secs_f64(HOVER_HIDE_AFTER));
+            }
+        }
+    }
+
+    pub(crate) fn close_hover_card(&mut self) {
+        self.hover_card = None;
+    }
+
+    /// Click on the hover card (not a button in it): pin the person's
+    /// card (Dart `PersonHover._pin`).
+    pub(crate) fn pin_hover_card(&mut self) {
+        let Some(h) = self.hover_card.take() else {
+            return;
+        };
+        if h.everyone {
+            self.select_member(&h.id);
+        } else {
+            self.select_member_in_members(&h.id);
+        }
+    }
+
+    /// Advance the hover card's show/hide timers against the frame
+    /// clock (called from `poll_profile_pushes_at`, every poll).
+    fn poll_hover_card(&mut self, now: f64) -> bool {
+        let Some(h) = &mut self.hover_card else {
+            return false;
+        };
+        let mut changed = false;
+        if !h.opened
+            && h.on_person
+            && h.entered_at.is_some_and(|t| now - t >= HOVER_SHOW_AFTER)
+        {
+            h.opened = true;
+            h.hide_at = None;
+            changed = true;
+        }
+        if h.opened
+            && !h.on_person
+            && !h.on_card
+            && h.hide_at.is_some_and(|t| now >= t)
+        {
+            self.hover_card = None;
+            return true;
+        }
+        changed
+    }
+
+    /// Focus change on an inline profile name field: remember which
+    /// card holds the cursor, and restore the stored name when an
+    /// emptied field is left (`ProfileName._focus` listener).
+    pub(crate) fn on_profile_name_focus(&mut self, key: &str, focused: bool) {
+        if focused {
+            self.profile_name_focus = Some(key.to_owned());
+        } else if self.profile_name_focus.as_deref() == Some(key) {
+            self.profile_name_focus = None;
+            if self.party_name.text.trim().is_empty() {
+                let stored = self.settings.name.clone();
+                self.party_name.replace_text(&stored);
+            }
+        }
+    }
+
+    pub(crate) fn profile_name_focused(&self, key: &str) -> bool {
+        self.profile_name_focus.as_deref() == Some(key)
+    }
+
+    // -- picture picker (Dart CropPicker) -------------------------------
+
+    /// Open the crop picker (Dart `ProfilePicture._change`). The
+    /// previous picker state is discarded.
+    pub(crate) fn open_picture_picker(&mut self) {
+        self.picker_open = true;
+        self.picker_raw = None;
+        self.picker_dims = (0, 0);
+        self.picker_preview = None;
+        self.picker_error = None;
+        self.picker_zoom = 1.0;
+        self.picker_pan = (0.0, 0.0);
+        self.picker_browsing = false;
+        self.picker_dropping = false;
+    }
+
+    pub(crate) fn close_picture_picker(&mut self) {
+        self.picker_open = false;
+        self.picker_raw = None;
+        self.picker_dims = (0, 0);
+        self.picker_preview = None;
+        self.picker_error = None;
+        self.picker_zoom = 1.0;
+        self.picker_pan = (0.0, 0.0);
+        self.picker_browsing = false;
+        self.picker_dropping = false;
+    }
+
+    /// "Browse…": the system file chooser, only when clicked.
+    pub(crate) fn picker_browse(&mut self, tx: &mut Tx) {
+        if self.picker_browsing {
+            return;
+        }
+        self.picker_browsing = true;
+        let options = rune::FileDialogOptions {
+            title: "Pick a picture".to_owned(),
+            ..Default::default()
+        }
+        .filter("Pictures", &settings::PICTURE_EXTENSIONS);
+        tx.open_file(options, |s: &mut State, result, _tx| {
+            s.picker_browsing = false;
+            match result {
+                Ok(Some(path)) => s.picker_load_file(&path),
+                Ok(None) => {}
+                Err(_) => {
+                    s.picker_error = Some(
+                        "The file chooser didn't open. Try again, or paste or drop a picture"
+                            .to_owned(),
+                    )
+                }
+            }
+        });
+    }
+
+    /// "Paste": read the clipboard's picture (`ClipboardImage` PNG).
+    pub(crate) fn picker_paste(&mut self, tx: &mut Tx) {
+        tx.read_clipboard(|s: &mut State, content, _tx| {
+            if let Some(image) = content.image() {
+                let png = image.png().to_vec();
+                s.picker_load_bytes(png);
+            } else {
+                s.picker_error = Some("No picture on the clipboard. Copy one first".to_owned());
+            }
+        });
+    }
+
+    pub(crate) fn picker_load_file(&mut self, path: &std::path::Path) {
+        use std::io::Read as _;
+        let read = std::fs::File::open(path).and_then(|file| {
+            let mut raw = Vec::new();
+            file.take(settings::MAX_PICTURE_BYTES as u64 + 1)
+                .read_to_end(&mut raw)?;
+            Ok(raw)
+        });
+        match read {
+            Ok(raw) if raw.len() <= settings::MAX_PICTURE_BYTES => self.picker_load_bytes(raw),
+            _ => self.picker_error = Some("Couldn't read that file".to_owned()),
+        }
+    }
+
+    /// Decode picked/dropped/pasted bytes for the crop editor. Errors
+    /// are Dart's "Couldn't read that picture".
+    pub(crate) fn picker_load_bytes(&mut self, raw: Vec<u8>) {
+        match settings::picture_preview_rgba(&raw) {
+            Ok((w, h, pw, ph, rgba)) => {
+                self.picker_raw = Some(raw);
+                self.picker_dims = (w, h);
+                self.picker_preview = self
+                    .image_cache
+                    .as_ref()
+                    .map(|cache| cache.rgba(pw, ph, rgba));
+                self.picker_zoom = 1.0;
+                self.picker_pan = (0.0, 0.0);
+                self.picker_error = None;
+            }
+            Err(message) => self.picker_error = Some(message),
+        }
+    }
+
+    /// A file dropped on the picker: accepted picture paths reach here
+    /// (Dart `_drop`: first picture path, else the "not a picture" note).
+    pub(crate) fn picker_drop_paths(&mut self, paths: &[std::path::PathBuf]) {
+        self.picker_dropping = false;
+        let Some(path) = paths.iter().find(|p| settings::is_picture_path(&p.to_string_lossy())) else {
+            self.picker_error = Some("That is not a picture (PNG, JPG, WebP, GIF or BMP)".to_owned());
+            return;
+        };
+        self.picker_load_file(path);
+    }
+
+    pub(crate) fn picker_drop_rejected(&mut self) {
+        self.picker_dropping = false;
+        self.picker_error = Some("That is not a picture (PNG, JPG, WebP, GIF or BMP)".to_owned());
+    }
+
+    pub(crate) fn picker_drop_hover(&mut self, over: bool) {
+        self.picker_dropping = over;
+    }
+
+    fn picker_max_pan(&self) -> (f32, f32) {
+        let (w, h) = (self.picker_dims.0 as f32, self.picker_dims.1 as f32);
+        if w <= 0.0 || h <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let view = 300.0f32;
+        let scale = (view / w).max(view / h) * self.picker_zoom;
+        (((w * scale - view) / 2.0).max(0.0), ((h * scale - view) / 2.0).max(0.0))
+    }
+
+    pub(crate) fn picker_clamp_pan(&self, x: f32, y: f32) -> (f32, f32) {
+        let (mx, my) = self.picker_max_pan();
+        (x.clamp(-mx, mx), y.clamp(-my, my))
+    }
+
+    /// Scroll over the editor: Dart `_zoom * (scrollDelta.dy > 0 ? 0.93 : 1.07)`;
+    /// Rune's wheel `dy > 0` is wheel up (the opposite sign).
+    pub(crate) fn picker_scroll_zoom(&mut self, dy: f32) {
+        if self.picker_raw.is_none() || dy == 0.0 {
+            return;
+        }
+        let factor = if dy > 0.0 { 1.07 } else { 0.93 };
+        self.picker_set_zoom(self.picker_zoom * factor);
+    }
+
+    pub(crate) fn picker_set_zoom(&mut self, zoom: f32) {
+        self.picker_zoom = zoom.clamp(1.0, 6.0);
+        self.picker_pan = self.picker_clamp_pan(self.picker_pan.0, self.picker_pan.1);
+    }
+
+    pub(crate) fn picker_pan_to(&mut self, x: f32, y: f32) {
+        self.picker_pan = self.picker_clamp_pan(x, y);
+    }
+
+    /// "Use this": render the 256 px crop and apply it as the profile
+    /// picture (Dart `_use` → `profile.setPicture`), then close.
+    pub(crate) fn picker_use(&mut self, scale: f32) {
+        let Some(raw) = self.picker_raw.clone() else {
+            return;
+        };
+        match settings::crop_avatar_png(&raw, self.picker_zoom, self.picker_pan) {
+            Ok(png) => {
+                self.set_profile_picture_png(&png, scale);
+                self.close_picture_picker();
+            }
+            Err(message) => self.picker_error = Some(message),
+        }
+    }
+
+    /// Apply a cropped/processed PNG as the profile picture: wire
+    /// encoding, store, refresh, push (Dart `Profile.setPicture`).
+    pub(crate) fn set_profile_picture_png(&mut self, png: &[u8], scale: f32) {
+        match settings::avatar_wire_base64(png) {
+            Ok(b64) => {
+                self.party_avatar_error = None;
+                self.settings.set_avatar_b64(b64.clone());
+                self.refresh_own_avatar_image(scale);
+                if let Some(side) = &mut self.sync {
+                    let msgs = side.coord.profile_intent(None, Some(&b64), None);
+                    self.send_msgs(msgs);
+                }
+            }
+            Err(message) => self.party_avatar_error = Some(message),
+        }
     }
 
     pub(crate) fn person_wait_for(&mut self, id: &str) {
@@ -5668,15 +6131,122 @@ impl State {
             return;
         }
         self.settings.set_profile_color_wire(&cleaned);
-        self.profile_pending_color = Some((cleaned, wall_secs() + 0.25));
+        self.profile_pending_color = Some((cleaned.clone(), wall_secs() + 0.25));
+        let prev = self.profile_color_hsv_opt();
+        self.color_hsv = settings::hsv_from_wire_keep_hue(prev, &cleaned);
+        self.color_hsv_wire = cleaned.clone();
+        if !self.color_hex_focused {
+            let hex = cleaned.trim_start_matches('#').to_owned();
+            self.party_hex.replace_text(&hex);
+        }
     }
 
-    /// The hex field on a valid typed colour: applies it (Dart
-    /// `ColorPicker._typed` sends on every valid parse).
-    pub(crate) fn on_party_hex_edited(&mut self) {
-        if let Some(wire) = starsync_core::settings_schema::color_from_hex(&self.party_hex.text) {
-            self.on_party_color_picked(&wire);
+    /// The colour picker's HSV for the current profile colour (keeps
+    /// the stored hue across grey/black picks — Dart `didUpdateWidget`).
+    pub(crate) fn profile_color_hsv_opt(&self) -> Option<settings::Hsv> {
+        let wire = self.hello_color();
+        if self.color_hsv_wire == wire
+            && let Some(hsv) = self.color_hsv
+        {
+            return Some(hsv);
         }
+        settings::hsv_from_wire_keep_hue(self.color_hsv, &wire)
+    }
+
+    pub(crate) fn profile_color_hsv(&self) -> settings::Hsv {
+        self.profile_color_hsv_opt().unwrap_or((0.0, 0.0, 0.0))
+    }
+
+    fn apply_profile_hsv(&mut self, hsv: settings::Hsv, sync_hex: bool) {
+        let wire = settings::wire_from_hsv(hsv);
+        self.color_hsv = Some(hsv);
+        self.color_hsv_wire = wire.clone();
+        if self.settings.profile_color != wire {
+            self.settings.set_profile_color_wire(&wire);
+            self.profile_pending_color = Some((wire.clone(), wall_secs() + 0.25));
+        } else if self.profile_pending_color.as_ref().is_some_and(|(p, _)| p == &wire) {
+            self.profile_pending_color = Some((wire.clone(), wall_secs() + 0.25));
+        }
+        if sync_hex && !self.color_hex_focused {
+            let hex = wire.trim_start_matches('#').to_owned();
+            self.party_hex.replace_text(&hex);
+        }
+    }
+
+    /// "Custom…" toggles the in-place colour picker.
+    pub(crate) fn toggle_party_color_custom(&mut self) {
+        self.party_color_custom_open = !self.party_color_custom_open;
+        self.color_hex_focused = false;
+        if self.party_color_custom_open {
+            let wire = self.hello_color();
+            let hex = wire.trim_start_matches('#').to_owned();
+            self.party_hex.replace_text(&hex);
+            self.color_hsv = settings::hsv_from_wire_keep_hue(self.color_hsv, &wire);
+            self.color_hsv_wire = wire;
+        }
+    }
+
+    /// Drag on the hue/saturation area (`ColorPicker._area`).
+    pub(crate) fn profile_color_drag_area(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let (_hue, _sat, value) = self.profile_color_hsv();
+        let hue = (x / w).clamp(0.0, 1.0) * 359.999;
+        let sat = 1.0 - (y / h).clamp(0.0, 1.0);
+        self.apply_profile_hsv((hue, sat, value), true);
+    }
+
+    /// Drag on the brightness bar (`ColorPicker._value`).
+    pub(crate) fn profile_color_drag_value(&mut self, x: f32, w: f32) {
+        if w <= 0.0 {
+            return;
+        }
+        let (hue, sat, _value) = self.profile_color_hsv();
+        let value = (x / w).clamp(0.0, 1.0);
+        self.apply_profile_hsv((hue, sat, value), true);
+    }
+
+    /// The hex field on edit: filter to `[#0-9a-fA-F]` (7 max), and on
+    /// a valid code update HSV + colour live (Dart `_typed`).
+    pub(crate) fn on_profile_hex_edited(&mut self) {
+        let raw = self.party_hex.text.clone();
+        let filtered: String = raw
+            .chars()
+            .filter(|c| *c == '#' || c.is_ascii_hexdigit())
+            .take(7)
+            .collect();
+        if filtered != raw {
+            self.party_hex.replace_text(&filtered);
+        }
+        let Some(wire) = starsync_core::settings_schema::color_from_hex(&self.party_hex.text) else {
+            return;
+        };
+        let prev = self.profile_color_hsv_opt();
+        let Some(hsv) = settings::hsv_from_wire_keep_hue(prev, &wire) else {
+            return;
+        };
+        self.apply_profile_hsv(hsv, false);
+    }
+
+    /// Kept for callers of the old hook (same as the picker edit).
+    pub(crate) fn on_party_hex_edited(&mut self) {
+        self.on_profile_hex_edited();
+    }
+
+    pub(crate) fn on_profile_hex_focus(&mut self, focused: bool) {
+        self.color_hex_focused = focused;
+        if !focused {
+            let wire = settings::wire_from_hsv(self.profile_color_hsv());
+            self.party_hex.replace_text(wire.trim_start_matches('#'));
+        }
+    }
+
+    /// Enter in the hex field: re-render the current colour's code
+    /// (`onSubmitted: _hex.text = _wire(_hsv.toColor())`).
+    pub(crate) fn on_profile_hex_submit(&mut self) {
+        let wire = settings::wire_from_hsv(self.profile_color_hsv());
+        self.party_hex.replace_text(wire.trim_start_matches('#'));
     }
 
     /// Settle due profile pushes (called from `poll` on the wall
@@ -5684,7 +6254,7 @@ impl State {
     /// timers. Returns true when a frame went out. An empty pending
     /// name (field cleared) never pushes (Dart ignores empties).
     pub(crate) fn poll_profile_pushes_at(&mut self, now_secs: f64) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_hover_card(self.ui_clock);
         if let Some((name, deadline)) = self.profile_pending_name.clone() {
             if now_secs >= deadline {
                 self.profile_pending_name = None;

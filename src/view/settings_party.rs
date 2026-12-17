@@ -5,198 +5,29 @@
 
 use rune::tok::{self, type_};
 use rune::{Color, El, TextStyle, Tx, col, el, row, text};
-use starsync_core::Presence;
-use starsync_core::settings_schema::{BadgeStyle, PROFILE_COLORS};
+use starsync_core::settings_schema::BadgeStyle;
 
 use crate::state::{State, host_port_valid, parse_address};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
-use crate::view::party::{avatar_el, color_from_wire, standing_words};
+
 use crate::view::settings::{action_button, cycle_select, muted_text, panel, setting_row, text_field};
 use crate::view::primary;
 
-fn pick_avatar(s: &mut State, tx: &mut Tx) {
-    s.diag("file dialog request: Pick a picture (file)");
-    let options = rune::FileDialogOptions {
-        title: "Pick a picture".to_owned(),
-        ..Default::default()
-    }
-    .filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif"]);
-    tx.open_file(options, |s: &mut State, result, tx| match result {
-        Ok(Some(path)) => {
-            s.diag("file dialog result: Pick a picture picked");
-            s.on_avatar_file_picked(&path, tx.scale());
-        }
-        Ok(None) => s.diag("file dialog result: Pick a picture cancelled"),
-        Err(e) => {
-            s.diag(&format!("file dialog result: Pick a picture error: {e}"));
-            let now = tx.clock();
-            s.show_toast_at(now, format!("Couldn't open the file picker: {e}"));
-        }
-    });
-}
-
-fn swatch(key: String, wire: &str, selected: bool, t: &tok::Theme) -> El {
-    let color = color_from_wire(wire).unwrap_or(t.text_secondary);
-    let owned = wire.to_owned();
-    el().key(key)
-        .role("button")
-        .label(owned.clone())
-        .a11y_selected(selected)
-        .focusable(true)
-        .size(22.0, 22.0)
-        .radius(11.0)
-        .fill(color)
-        .border(if selected { 2.0 } else { 1.0 }, if selected { t.text } else { Color::WHITE.alpha(0.16) })
-        .cursor(rune::Cursor::Pointer)
-        .hover(ix::HOVER)
-        .on_press(move |s: &mut State, _tx: &mut Tx| s.on_party_color_picked(&owned))
-}
-
 fn you_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
-    let prim = primary(dark);
-    let color = color_from_wire(&s.hello_color()).unwrap_or(prim);
-    let has_picture = !s.settings.avatar_png_b64.is_empty();
-    let own_member = s.sync.as_ref().and_then(|side| {
-        let own_id = side.coord.own_member_id().to_owned();
-        side.coord.members().into_iter().find(|m| m.id == own_id && !own_id.is_empty())
-    });
-    let online = own_member.is_some();
-    let standing = match &own_member {
-        Some(m) => standing_words(m).to_owned(),
-        None => "Just you".to_owned(),
-    };
-    let name = if s.settings.name.trim().is_empty() { s.profile_name() } else { s.settings.name.clone() };
-
-    let picture_label = if has_picture { "Change your picture" } else { "Add a picture" };
-    let picture_radius = if s.settings.avatar_circle { 32.0 } else { 64.0 * 0.22 };
-    let avatar = avatar_el(
-        "profile-picture".to_owned(),
-        &name,
-        color,
-        s.own_avatar(),
-        own_member.as_ref().map(|m| m.presence_parsed()).unwrap_or(Presence::In),
-        false,
-        false,
-        s.settings.badge_style == BadgeStyle::Words,
-        s.settings.avatar_circle,
-        64.0,
-        false,
-        false,
-        false,
-    )
-    .label(picture_label.to_owned())
-    .on_press(pick_avatar);
-    let avatar = el().size(64.0, 64.0).hover_group()
-        .hover_motion(
-            crate::view::ease_tween(0.32),
-            crate::view::ease_tween(0.32),
-        )
-        .child(avatar)
-        .child(
-            el().absolute(0.0, 0.0).size(64.0, 64.0).radius(picture_radius)
-                .fill(Color::BLACK.alpha(0.54))
-                .group_opacity(0.0, 1.0)
-                .center()
-                .a11y_hidden()
-                .child(
-                    col().items_center().gap(1.0)
-                        .child(icon_text(glyphs::IMAGE, 18.0, Color::WHITE))
-                        .child(text(if has_picture { "Change" } else { "Add" }.to_owned()).font(TextStyle::new(11.0, 400.0)).color(Color::WHITE)),
-                ),
-        );
-
-    let mut body = col().w_full().gap(10.0);
-    let header = row().w(380.0).gap(14.0).items_center()
-        .child(avatar)
-        .child(
-            col().grow(1.0).gap(4.0)
-                .child(text_field(
-                    "party-name",
-                    "Your name",
-                    &s.party_name,
-                    false,
-                    t,
-                    |s: &mut State| {
-                        s.on_party_name_edited();
-                        &mut s.party_name
-                    },
-                    |_s: &mut State, _tx: &mut Tx| {},
-                ))
-                .child(
-                    row().gap(6.0).items_center()
-                        .child(el().size(8.0, 8.0).radius(4.0).fill(if online { Color { r: 0.3, g: 0.85, b: 0.45, a: 1.0 } } else { t.text_secondary }).a11y_hidden())
-                        .child(text(standing).font(TextStyle::new(12.5, 400.0)).color(t.text_secondary)),
-                ),
-        );
-    body = body.child(header);
-
-    // Picture line + change/remove (Dart person card's edit rows).
-    let mut picture_row = row().w_full().gap(8.0).items_center()
-        .child(icon_text(glyphs::IMAGE, 15.0, t.text_secondary));
-    if has_picture {
-        let kb = (s.settings.avatar_png_b64.len() * 3 / 4) / 1024;
-        picture_row = picture_row.child(
-            text(format!("Picture · {kb} KB")).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).grow(1.0),
-        );
-        picture_row = picture_row.child(action_button("profile-remove-picture", "Remove picture", false, t, dark, |s: &mut State, _tx: &mut Tx| {
-            s.remove_profile_picture();
-        }));
-    }
-    picture_row = picture_row.child(action_button("profile-change-picture", if has_picture { "Change picture" } else { "Add a picture" }, false, t, dark, pick_avatar));
-    body = body.child(picture_row);
-
-    if let Some(error) = &s.party_avatar_error {
-        body = body.child(text(error.clone()).font(TextStyle::new(12.0, 400.0)).color(Color { r: 0.9, g: 0.45, b: 0.4, a: 1.0 }));
-    }
-
-    // Colours: swatches, your own when custom, Custom… (hex field).
-    let current = s.hello_color();
-    let mut swatches = row().gap(7.0).items_center();
-    for (i, wire) in PROFILE_COLORS.iter().enumerate() {
-        swatches = swatches.child(swatch(format!("party-color-{i}"), wire, *wire == current, t));
-    }
-    if !PROFILE_COLORS.contains(&current.as_str()) {
-        swatches = swatches.child(swatch("color-own".to_owned(), &current.clone(), true, t));
-    }
-    let colors = row().w_full().items_center()
-        .child(swatches)
-        .child(el().grow(1.0).h_full().a11y_hidden())
-        .child(action_button("color-custom", "Custom…", false, t, dark, |s: &mut State, _tx: &mut Tx| {
-            s.party_color_custom_open = !s.party_color_custom_open;
-        }));
-    body = body.child(colors);
-    if s.party_color_custom_open {
-        body = body.child(
-            row().w_full().gap(10.0).items_center()
-                .child(el().size(28.0, 28.0).radius(8.0).fill(color).border(1.0, Color::WHITE.alpha(0.18)).a11y_hidden())
-                .child(
-                    el().w(104.0).child(text_field(
-                        "color-hex",
-                        "rrggbb",
-                        &s.party_hex,
-                        false,
-                        t,
-                        |s: &mut State| {
-                            s.on_party_hex_edited();
-                            &mut s.party_hex
-                        },
-                        |_s: &mut State, _tx: &mut Tx| {},
-                    )),
-                )
-                .child(text("Type a colour code, like #673ab7").font(TextStyle::new(11.5, 400.0)).color(t.text_secondary).grow(1.0).wrap()),
-        );
-    }
-
-    body = body.child(muted_text(
-        if online {
-            "Name, picture and colour update for everyone in the server right away."
-        } else {
-            "Others see your name, picture and colour when they join you or you join them."
-        },
+    // Dart `YouPanel`: the same PersonCard.you as the profile card, on a
+    // solid surface (`glass: false`), with the Party page's name key.
+    panel(
+        "party-you",
+        "You",
         t,
-    ));
-    panel("party-you", "You", t, body)
+        row()
+            .w_full()
+            .items_start()
+            .pt(4.0)
+            .pb(4.0)
+            .child(crate::view::profile::settings_you_card(s, t, dark)),
+    )
 }
 
 fn people_look(s: &State, t: &tok::Theme) -> El {

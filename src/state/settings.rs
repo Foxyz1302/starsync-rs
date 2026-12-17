@@ -1098,6 +1098,27 @@ impl ConnectSettings {
         }
     }
 
+    /// Decoded byte length of the stored avatar PNG without decoding
+    /// the base64 (Dart `Profile.picture.value.length` for the card's
+    /// "Picture · N KB" row).
+    pub fn avatar_png_len(&self) -> usize {
+        let raw = self.avatar_png_b64.as_str();
+        if raw.is_empty() {
+            return 0;
+        }
+        let bytes: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        if bytes.len() % 4 != 0 {
+            return 0;
+        }
+        let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count().min(2);
+        bytes.len() / 4 * 3 - pad
+    }
+
+    /// `(png.length / 1024).toStringAsFixed(0)` for the card row.
+    pub fn avatar_kb(&self) -> usize {
+        (self.avatar_png_len() as f64 / 1024.0).round() as usize
+    }
+
     /// The vendored Anime4K files extracted beside the settings file
     /// (`<data dir>/shaders/anime4k/`), mpv order for the current
     /// preset+quality. Missing extractions are (re)written from the
@@ -1540,6 +1561,177 @@ pub fn avatar_wire_base64(png: &[u8]) -> Result<String, String> {
     }
 }
 
+// -- profile colour picker (color_picker.dart / identity.dart) --------
+
+/// Hue, saturation, value (Dart `HSVColor`).
+pub(crate) type Hsv = (f32, f32, f32);
+
+/// `#rrggbb` wire -> sRGB bytes; None unless valid.
+pub(crate) fn wire_rgb(wire: &str) -> Option<(u8, u8, u8)> {
+    let cleaned = clean_member_color(wire);
+    if cleaned.len() != 7 {
+        return None;
+    }
+    let hex = u32::from_str_radix(&cleaned[1..], 16).ok()?;
+    Some(((hex >> 16) as u8, (hex >> 8) as u8, hex as u8))
+}
+
+/// `HSVColor.fromColor` over sRGB channels in 0..1.
+pub(crate) fn rgb_to_hsv(r: f32, g: f32, b: f32) -> Hsv {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let hue = if delta == 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * (((g - b) / delta) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    let hue = if hue < 0.0 { hue + 360.0 } else { hue };
+    let saturation = if max == 0.0 { 0.0 } else { delta / max };
+    (hue, saturation, max)
+}
+
+/// `HSVColor.toColor` over sRGB channels in 0..1.
+pub(crate) fn hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> (f32, f32, f32) {
+    let h = ((hue % 360.0) + 360.0) % 360.0;
+    let s = saturation.clamp(0.0, 1.0);
+    let v = value.clamp(0.0, 1.0);
+    let h = h / 60.0;
+    let sector = h.floor();
+    let f = h - sector;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    match sector as i32 {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    }
+}
+
+pub(crate) fn hsv_from_wire(wire: &str) -> Option<Hsv> {
+    let (r, g, b) = wire_rgb(wire)?;
+    Some(rgb_to_hsv(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+    ))
+}
+
+/// Dart `Color.toARGB32() & 0xFFFFFF` for an HSV colour, as `#rrggbb`.
+pub(crate) fn wire_from_hsv(hsv: Hsv) -> String {
+    let (r, g, b) = hsv_to_rgb(hsv.0, hsv.1, hsv.2);
+    let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", to(r), to(g), to(b))
+}
+
+/// Dart `ColorPicker.didUpdateWidget` / `_typed`: a new colour keeps
+/// the hue of a grey or black one.
+pub(crate) fn hsv_from_wire_keep_hue(prev: Option<Hsv>, wire: &str) -> Option<Hsv> {
+    let next = hsv_from_wire(wire)?;
+    if let Some((hue, _, _)) = prev
+        && (next.1 == 0.0 || next.2 == 0.0)
+    {
+        return Some((hue, next.1, next.2));
+    }
+    Some(next)
+}
+
+// -- picture picker (picture_picker.dart) -----------------------------
+
+/// The file types the picker takes.
+pub const PICTURE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
+
+/// Need a small crop preview; bounds the picker's decoded source.
+pub const MAX_PICTURE_BYTES: usize = 32 * 1024 * 1024;
+
+/// `isPicturePath`: an accepted picture by extension.
+pub fn is_picture_path(path: &str) -> bool {
+    let Some(dot) = path.rfind('.') else {
+        return false;
+    };
+    let ext = path[dot + 1..].to_ascii_lowercase();
+    PICTURE_EXTENSIONS.contains(&ext.as_str())
+}
+
+/// Decode bytes into a bounded preview RGBA (max side 1600) for the
+/// crop editor. Returns the original dimensions and the scaled RGBA.
+pub fn picture_preview_rgba(raw: &[u8]) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
+    let decoded = image::load_from_memory(raw).map_err(|_| "Couldn't read that picture".to_owned())?;
+    let (w, h) = (decoded.width(), decoded.height());
+    let max_side = 1600u32;
+    let preview = if w > max_side || h > max_side {
+        decoded.thumbnail(max_side, max_side)
+    } else {
+        decoded
+    };
+    let rgba = preview.to_rgba8();
+    Ok((w, h, rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
+/// The crop picker's "Use this": a 256 px PNG of the 300 px crop
+/// viewport at `zoom` (1..6) and `pan` (viewport pixels), matching
+/// Dart's CropPainter mapping.
+pub fn crop_avatar_png(raw: &[u8], zoom: f32, pan: (f32, f32)) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder as _;
+    let decoded = image::load_from_memory(raw).map_err(|_| "Couldn't read that picture".to_owned())?;
+    let rgba = decoded.to_rgba8();
+    let (iw, ih) = (rgba.width() as f32, rgba.height() as f32);
+    if iw <= 0.0 || ih <= 0.0 {
+        return Err("Couldn't read that picture".to_owned());
+    }
+    let view = 300.0f32;
+    let zoom = zoom.clamp(1.0, 6.0);
+    let scale = (view / iw).max(view / ih) * zoom;
+    let left = (view - iw * scale) / 2.0 + pan.0;
+    let top = (view - ih * scale) / 2.0 + pan.1;
+    let out = 256usize;
+    let mut pixels = vec![0u8; out * out * 4];
+    let src = rgba.as_raw();
+    let sw = rgba.width() as i32;
+    let sh = rgba.height() as i32;
+    let sample = |x: i32, y: i32, c: usize| -> f32 {
+        let x = x.clamp(0, sw - 1);
+        let y = y.clamp(0, sh - 1);
+        f32::from(src[((y * sw + x) as usize) * 4 + c])
+    };
+    for oy in 0..out {
+        let vy = (oy as f32 + 0.5) * view / out as f32;
+        let uy = (vy - top) / scale - 0.5;
+        let y0 = uy.floor();
+        let fy = uy - y0;
+        let y0i = y0 as i32;
+        for ox in 0..out {
+            let vx = (ox as f32 + 0.5) * view / out as f32;
+            let ux = (vx - left) / scale - 0.5;
+            let x0 = ux.floor();
+            let fx = ux - x0;
+            let x0i = x0 as i32;
+            let dst = (oy * out + ox) * 4;
+            for c in 0..4 {
+                let v00 = sample(x0i, y0i, c);
+                let v10 = sample(x0i + 1, y0i, c);
+                let v01 = sample(x0i, y0i + 1, c);
+                let v11 = sample(x0i + 1, y0i + 1, c);
+                let v = v00 + (v10 - v00) * fx + (v01 - v00) * fy + (v00 - v10 - v01 + v11) * fx * fy;
+                pixels[dst + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&pixels, out as u32, out as u32, image::ExtendedColorType::Rgba8)
+        .map_err(|_| "Couldn't make that picture".to_owned())?;
+    Ok(png)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1959,6 +2151,79 @@ mod tests {
         let wire = avatar_wire_base64(&small).unwrap();
         assert_eq!(base64_decode(&wire).unwrap(), small);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_colour_hsv_matches_dart_rules() {
+        // Round-trip every swatch through HSV -> wire.
+        for wire in starsync_core::settings_schema::PROFILE_COLORS {
+            let hsv = hsv_from_wire(wire).expect("valid wire");
+            assert_eq!(wire_from_hsv(hsv), wire, "swatch round-trips {wire}");
+        }
+        // Typed #rgb expands; hex parsing lives in settings_schema.
+        assert_eq!(
+            starsync_core::settings_schema::color_from_hex("#fa0").as_deref(),
+            Some("#ffaa00")
+        );
+        // A grey/black pick keeps the previous hue (didUpdateWidget).
+        let green = hsv_from_wire("#7e57c2").unwrap();
+        let (hue, _, _) = hsv_from_wire("#00ff00").unwrap();
+        let kept = hsv_from_wire_keep_hue(Some((hue, 0.0, 0.0)), "#808080").unwrap();
+        assert!((kept.0 - hue).abs() < 0.01, "grey keeps hue");
+        assert!(kept.1 == 0.0, "grey saturation zero");
+        let kept_black = hsv_from_wire_keep_hue(Some((hue, 0.5, 0.5)), "#000000").unwrap();
+        assert!((kept_black.0 - hue).abs() < 0.01, "black keeps hue");
+        // A chromatic colour takes its own hue.
+        let switched = hsv_from_wire_keep_hue(Some((hue, 0.0, 0.0)), "#7e57c2").unwrap();
+        assert!((switched.0 - green.0).abs() < 0.01);
+        // HSV -> wire matches Dart's rounding: 40% along the hue area (green).
+        let hsv = (0.4 * 359.999, 1.0, 1.0);
+        let wire = wire_from_hsv(hsv);
+        assert_eq!(wire, "#00ff66", "40% hue is green: {wire}");
+    }
+
+    #[test]
+    fn picture_picker_paths_and_crop_like_dart() {
+        use image::ImageEncoder as _;
+        assert!(is_picture_path("/a/b.JPG"));
+        assert!(is_picture_path("/a/b.webp"));
+        assert!(!is_picture_path("/a/b.mkv"));
+        assert!(!is_picture_path("/a/b"));
+        assert_eq!(
+            PICTURE_EXTENSIONS,
+            ["png", "jpg", "jpeg", "webp", "gif", "bmp"]
+        );
+        // 400x200: cover scale 1.5, viewport shows source x 100..300.
+        let img = image::RgbaImage::from_fn(400, 200, |x, _| {
+            if x < 200 {
+                image::Rgba([255, 0, 0, 255])
+            } else {
+                image::Rgba([0, 0, 255, 255])
+            }
+        });
+        let mut raw = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut raw)
+            .write_image(img.as_raw(), 400, 200, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let (w, h, pw, ph, rgba) = picture_preview_rgba(&raw).unwrap();
+        assert_eq!((w, h), (400, 200));
+        assert_eq!((pw, ph), (400, 200));
+        assert_eq!(rgba.len(), 400 * 200 * 4);
+        let png = crop_avatar_png(&raw, 1.0, (0.0, 0.0)).unwrap();
+        let out = image::load_from_memory(&png).unwrap();
+        assert_eq!((out.width(), out.height()), (256, 256), "256 square");
+        // Center x=128 maps to source x=200.4: blue side.
+        let p = out.to_rgba8();
+        let px = p.get_pixel(128, 128);
+        assert!(px[2] > 180 && px[0] < 80, "center is blue side: {px:?}");
+        // Far left edge maps inside source x≈104: red side.
+        let left = p.get_pixel(4, 128);
+        assert!(left[0] > 180 && left[2] < 80, "left edge is red side: {left:?}");
+        // Bad bytes should not decode.
+        assert_eq!(
+            crop_avatar_png(b"nope", 1.0, (0.0, 0.0)).unwrap_err(),
+            "Couldn't read that picture"
+        );
     }
 
     #[test]

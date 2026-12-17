@@ -18,20 +18,6 @@ use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
 use crate::view::{argb, primary};
 
-fn chip_button(key: String, label: &str, t: &tok::Theme, press: fn(&mut State)) -> El {
-    el().key(key)
-        .role("button")
-        .label(label.to_owned())
-        .focusable(true)
-        .px(10.0)
-        .py(6.0)
-        .radius(7.0)
-        .fill(t.control_track)
-        .cursor(rune::Cursor::Pointer)
-        .hover(ix::HOVER)
-        .on_press(press)
-        .child(text(label.to_owned()).font(type_::LABEL).color(t.text))
-}
 
 /// The member's colour: their wire `#rrggbb` when valid, else a
 /// stable hash-of-name pick from the palette.
@@ -52,59 +38,29 @@ pub(crate) fn member_color(member: &Member) -> Color {
     name_color(&member.name)
 }
 
-/// The hash-of-name palette pick (a sender the room no longer lists
-/// still gets their colour in the chat log).
+/// Dart `colorForName` (avatar.dart:114-132): a stable pick from
+/// Flutter's Material palette by the UTF-16 code-unit hash (masked).
 pub(crate) fn name_color(name: &str) -> Color {
-    const PALETTE: [(f32, f32, f32); 8] = [
-        (0.55, 0.35, 0.85),
-        (0.25, 0.65, 0.85),
-        (0.30, 0.80, 0.55),
-        (0.90, 0.65, 0.30),
-        (0.90, 0.45, 0.45),
-        (0.40, 0.75, 0.75),
-        (0.85, 0.50, 0.70),
-        (0.55, 0.70, 0.35),
+    const PALETTE: [u32; 10] = [
+        0xFF009688, // teal
+        0xFFFF9800, // orange
+        0xFFE91E63, // pink
+        0xFF2196F3, // blue
+        0xFF4CAF50, // green
+        0xFF3F51B5, // indigo
+        0xFFFFC107, // amber
+        0xFF00BCD4, // cyan
+        0xFFF44336, // red
+        0xFF673AB7, // deepPurple
     ];
     let mut hash: u32 = 0;
-    for byte in name.bytes() {
-        hash = hash.wrapping_mul(31).wrapping_add(u32::from(byte));
+    for unit in name.encode_utf16() {
+        hash = (hash.wrapping_mul(31).wrapping_add(u32::from(unit))) & 0x7fff_ffff;
     }
-    let (r, g, b) = PALETTE[(hash as usize) % PALETTE.len()];
-    let channel = rune::color::srgb_decode;
-    Color {
-        r: channel(r),
-        g: channel(g),
-        b: channel(b),
-        a: 1.0,
-    }
+    argb(PALETTE[(hash as usize) % PALETTE.len()])
 }
 
-/// The standing in words for the person panel.
-pub(crate) fn standing_words(member: &Member) -> &'static str {
-    if member.gone() {
-        "Reconnecting"
-    } else if member.error.is_some() {
-        "Can't play"
-    } else if member.loading {
-        "Loading…"
-    } else {
-        match member.presence_parsed() {
-            Presence::In => "Watching",
-            Presence::Brb => "BRB",
-            Presence::Afk => "AFK",
-            Presence::Out => "Out",
-        }
-    }
-}
 
-fn first_word(name: &str) -> &str {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        "them"
-    } else {
-        trimmed.split_whitespace().next().unwrap_or("them")
-    }
-}
 
 fn initial(name: &str) -> String {
     name.trim()
@@ -473,7 +429,6 @@ pub(crate) fn party_strip(
             (s.profile_name(), color, Presence::In, false)
         }
     };
-    let own_key = own_member.map(|m| m.id.clone());
     // Activity facts for the avatar marks (Dart `activityOf` +
     // `memberAvatarInfo`): the relay's source, and who is loading
     // (their flag, or the hold's video list) while media plays.
@@ -523,11 +478,8 @@ pub(crate) fn party_strip(
         own_member.is_some_and(|m| !relay_source.is_empty() && relay_source == m.id),
         own_member.is_some_and(|m| is_loading(m)),
     )
-    .on_press(move |s: &mut State| {
-        if let Some(id) = &own_key {
-            s.select_member(id);
-        }
-    });
+    .label("Your profile".to_owned())
+    .on_press(|s: &mut State| s.open_profile_card());
     let own_avatar = avatar_hover_overlay(own_avatar, 48.0, s.settings.avatar_circle);
     strip = strip
         .child(own_avatar)
@@ -551,7 +503,8 @@ pub(crate) fn party_strip(
         for (i, member) in others.iter().take(shown_cap).enumerate() {
             let id = member.id.clone();
             let image = member.avatar_hash.as_deref().and_then(|h| s.member_avatar(h));
-            let mut av = avatar_el(
+            let anchor = format!("member-{}", member.id);
+            let avatar = avatar_el(
                 format!("member-{}", member.id),
                 &member.name,
                 member_color(member),
@@ -567,7 +520,15 @@ pub(crate) fn party_strip(
                 is_loading(member),
             )
             .on_press(move |s: &mut State| s.select_member(&id));
-            av = avatar_hover_overlay(av, 48.0, s.settings.avatar_circle);
+            let mut av = avatar_hover_overlay(avatar, 48.0, s.settings.avatar_circle);
+            av = crate::view::profile::with_person_hover(
+                av,
+                &member.id,
+                &member.name,
+                member.color.clone(),
+                &anchor,
+                true,
+            );
             if i > 0 {
                 av = av.ml(if overlap { -14.0 } else { 8.0 });
             }
@@ -719,109 +680,6 @@ pub(crate) fn party_strip(
     strip
 }
 
-/// The standing in words with its dot colour (Dart
-/// `presenceText`, person_card.dart:104-118): "Watching",
-/// "Loading…", "BRB · 4 min", "AFK · 12 min", "Out",
-/// "Reconnecting (2 min)".
-pub(crate) fn presence_text(member: &Member, now_ms: i64) -> (String, Color) {
-    fn since_text(iso: &Option<String>, now_ms: i64) -> String {
-        let Some(at) = iso.as_deref().and_then(starsync_core::parse_iso8601_utc_ms) else {
-            return String::new();
-        };
-        let d = now_ms - at;
-        if d >= 60_000 {
-            format!("{} min", d / 60_000)
-        } else {
-            format!("{} s", (d / 1000).clamp(0, 59))
-        }
-    }
-    fn since_suffix(iso: &Option<String>, now_ms: i64) -> String {
-        let Some(at) = iso.as_deref().and_then(starsync_core::parse_iso8601_utc_ms) else {
-            return String::new();
-        };
-        if now_ms - at < 60_000 {
-            String::new()
-        } else {
-            format!(" · {}", since_text(iso, now_ms))
-        }
-    }
-    if member.gone() {
-        let standing = match member.presence_parsed() {
-            Presence::In => "",
-            Presence::Brb => " · BRB",
-            _ => " · out",
-        };
-        let gone_since = since_text(&member.gone_since, now_ms);
-        let text = if gone_since.is_empty() {
-            format!("Reconnecting{standing}")
-        } else {
-            format!("Reconnecting ({gone_since}){standing}")
-        };
-        return (text, argb(0xFF9E9E9E));
-    }
-    match member.presence_parsed() {
-        Presence::In if member.loading => ("Loading…".to_owned(), argb(0xFFFFC107)),
-        Presence::In => ("Watching".to_owned(), argb(0xFF69F0AE)),
-        Presence::Brb => (
-            format!("BRB{}", since_suffix(&member.since, now_ms)),
-            argb(0xFFE8C77A),
-        ),
-        Presence::Afk => (
-            format!("AFK{}", since_suffix(&member.since, now_ms)),
-            argb(0xFFB0BEC5),
-        ),
-        Presence::Out => ("Out".to_owned(), argb(0xFF9E9E9E)),
-    }
-}
-
-fn pill(key: &'static str, label: &str, color: Color) -> El {
-    el().key(key)
-        .px(6.0)
-        .py(1.0)
-        .radius(6.0)
-        .fill(color.alpha(0.15))
-        .a11y_hidden()
-        .child(text(label.to_owned()).font(TextStyle::new(10.0, 600.0)).color(color))
-}
-
-fn fact_row(key: &'static str, glyph: &str, color: Color, body: El) -> El {
-    // No `.wrap()` here: wrap is a text-only setting (ignored on
-    // this flex container — the pin warning at party.rs:687).
-    // The text bodies wrap themselves (call sites); the grow
-    // child gets min_w(0) so it can shrink instead of pushing
-    // the row past the card.
-    row().key(key)
-        .pt(6.0)
-        .gap(8.0)
-        .items_start()
-        .child(icon_text(glyph, 15.0, color))
-        .child(body.grow(1.0).min_w(0.0))
-}
-
-fn action_chip<F>(key: String, label: String, glyph: Option<&'static str>, t: &tok::Theme, dark: bool, press: F) -> El
-where
-    F: Fn(&mut State) + 'static,
-{
-    let mut inner = row().items_center().gap(5.0);
-    if let Some(glyph) = glyph {
-        inner = inner.child(icon_text(glyph, 14.0, crate::view::primary(dark)));
-    }
-    inner = inner.child(text(label.clone()).font(TextStyle::new(12.0, 600.0)).color(t.text));
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .px(8.0)
-        .py(6.0)
-        .radius(8.0)
-        .fill(Color::WHITE.alpha(0.06))
-        .border(0.5, argb(0x1FFFFFFF))
-        .cursor(rune::Cursor::Pointer)
-        .hover(ix::HOVER)
-        .on_press(press)
-        .child(inner)
-}
-
 /// A Starsync version, quiet; amber when it is not the one this
 /// app runs (Dart `VersionText`, party_strip.dart:720+).
 fn version_text(key: String, label: Option<&str>, version: &str) -> El {
@@ -834,135 +692,6 @@ fn version_text(key: String, label: Option<&str>, version: &str) -> El {
         .key(key)
         .font(TextStyle::new(12.0, 400.0))
         .color(if differs { argb(0xFFFFC107) } else { Color::WHITE.alpha(0.55) })
-}
-
-/// The first-join name prompt (Dart `NameCard`,
-/// profile_card.dart:84-222): your picture (else the typed name's
-/// initial) beside "Wait, what do we call you?" and the name
-/// field, the colour swatches, the explainer, Cancel/OK. OK saves
-/// the name to the profile and the waiting join goes on.
-pub(crate) fn name_card(s: &State, t: &tok::Theme, dark: bool) -> El {
-    let prim = primary(dark);
-    let tint = color_from_wire(&s.settings.profile_color).unwrap_or(prim);
-    let typed = s.name_prompt_text.text.trim().to_owned();
-    let first = if typed.is_empty() {
-        "?".to_owned()
-    } else {
-        typed.chars().next().map(|c| c.to_string()).unwrap_or_else(|| "?".to_owned())
-    };
-    let img = s.own_avatar();
-    let avatar_el = avatar_el(
-        "name-card-avatar".to_owned(),
-        if typed.is_empty() { "?" } else { &typed },
-        tint,
-        img,
-        Presence::In,
-        false,
-        false,
-        false,
-        s.settings.avatar_circle,
-        64.0,
-        false,
-        false,
-        false,
-    );
-    let _ = &first;
-    let mut swatches = row().key("name-card-colors").gap(8.0).items_center();
-    for wire in starsync_core::settings_schema::PROFILE_COLORS {
-        let selected = s.settings.profile_color == wire;
-        let owned = wire.to_owned();
-        swatches = swatches.child(
-            el().key(format!("name-card-color-{wire}"))
-                .role("button")
-                .label(owned.clone())
-                .a11y_selected(selected)
-                .focusable(true)
-                .size(22.0, 22.0)
-                .radius(if s.settings.avatar_circle { 11.0 } else { 6.0 })
-                .border(2.0, if selected { t.text } else { Color::TRANSPARENT })
-                .fill(color_from_wire(wire).unwrap_or(t.control_track))
-                .cursor(rune::Cursor::Pointer)
-                .hover(ix::HOVER)
-                .on_press(move |s: &mut State| {
-                    s.on_party_color_picked(&owned);
-                }),
-        );
-    }
-    let ok_empty = typed.is_empty();
-    col().key("name-card")
-        .w(360.0)
-        .radius(14.0)
-        .clip_rounded(14.0)
-        .fill(tint.alpha(0.16))
-        .border(1.0, tint.alpha(0.5))
-        .role("dialog")
-        .modal(true, |s: &mut State| s.name_prompt_cancel())
-        .child(
-            col().w_full().px(14.0).pt(14.0).pb(12.0).gap(12.0)
-                .child(
-                    row().w_full().gap(14.0).items_center()
-                        .child(avatar_el)
-                        .child(
-                            col().grow(1.0).min_w(0.0).gap(4.0)
-                                .child(text("Wait, what do we call you?").key("name-card-title").font(TextStyle::new(14.0, 600.0)).color(t.text))
-                                .child(
-                                    rune::text_input(&s.name_prompt_text, TextStyle::new(16.0, 400.0))
-                                        .key("name-card-name")
-                                        .label("Your name".to_owned())
-                                        .placeholder("Your name".to_owned(), t.text_secondary)
-                                        .color(t.text)
-                                        .h(36.0)
-                                        .px(10.0)
-                                        .w_full()
-                                        .radius(8.0)
-                                        .fill(t.control_track)
-                                        .single_line()
-                                        .on_edit(|s: &mut State| &mut s.name_prompt_text)
-                                        .on_submit(|s: &mut State, _tx: &mut Tx| s.name_prompt_ok()),
-                                ),
-                        ),
-                )
-                .child(swatches),
-        )
-        .child(
-            col().px(14.0).pb(2.0).child(
-                text("Others see your name, picture and colour. You can change them later from your avatar.")
-                    .w_full()
-                    .wrap()
-                    .font(TextStyle::new(12.0, 400.0))
-                    .color(t.text_secondary),
-            ),
-        )
-        .child(
-            row().w_full().justify_end().gap(8.0).px(12.0).pt(12.0).pb(12.0)
-                .child(
-                    el().key("name-card-cancel")
-                        .role("button")
-                        .label("Cancel".to_owned())
-                        .focusable(true)
-                        .px(12.0)
-                        .py(7.0)
-                        .radius(8.0)
-                        .cursor(rune::Cursor::Pointer)
-                        .hover(ix::HOVER)
-                        .on_press(|s: &mut State| s.name_prompt_cancel())
-                        .child(text("Cancel").font(type_::LABEL).color(t.text)),
-                )
-                .child(
-                    el().key("name-card-ok")
-                        .role("button")
-                        .label("OK".to_owned())
-                        .focusable(true)
-                        .px(16.0)
-                        .py(7.0)
-                        .radius(8.0)
-                        .fill(if ok_empty { t.control_track } else { prim })
-                        .cursor(if ok_empty { rune::Cursor::Default } else { rune::Cursor::Pointer })
-                        .hover(if ok_empty { Color::TRANSPARENT } else { ix::HOVER })
-                        .on_press(|s: &mut State| s.name_prompt_ok())
-                        .child(text("OK").font(type_::LABEL).color(if ok_empty { t.text_secondary } else { Color::WHITE })),
-                ),
-        )
 }
 
 /// The members card's source line (Dart `SourceLine`,
@@ -1048,7 +777,7 @@ fn source_line(delivery: &starsync_core::delivery::Delivery) -> El {
 fn member_tile(
     s: &State,
     t: &tok::Theme,
-    dark: bool,
+    _dark: bool,
     member: &Member,
     delivery: Option<&starsync_core::delivery::MemberDelivery>,
     server_now_ms: i64,
@@ -1060,6 +789,7 @@ fn member_tile(
     let is_self = member.id == s.sync.as_ref().map(|side| side.coord.own_member_id()).unwrap_or_default()
         && !member.id.is_empty();
     let image = member.avatar_hash.as_deref().and_then(|h| s.member_avatar(h));
+    let anchor = format!("member-tile-avatar-{}", member.id);
     let avatar = avatar_el(
         format!("member-tile-avatar-{}", member.id),
         &member.name,
@@ -1075,8 +805,16 @@ fn member_tile(
         !relay_source.is_empty() && relay_source == member.id,
         is_loading,
     )
-    .on_press(move |s: &mut State| s.select_member(&id));
+    .on_press(move |s: &mut State| s.select_member_in_members(&id));
     let avatar = avatar_hover_overlay(avatar, 40.0, s.settings.avatar_circle);
+    let avatar = crate::view::profile::with_person_hover(
+        avatar,
+        &member.id,
+        &member.name,
+        member.color.clone(),
+        &anchor,
+        false,
+    );
     // Standing + tone (Dart _MemberTile).
     let (standing, tone) = if member.gone() {
         let since = member
@@ -1114,7 +852,32 @@ fn member_tile(
     };
     let health = delivery.and_then(|d| d.health);
     let mut name_row = row().gap(8.0).items_center()
-        .child(text(member.name.clone()).w_full().truncate().font(TextStyle::new(14.0, 600.0)).color(t.text));
+        .child(
+            {
+                let name_id = member.id.clone();
+                let name_anchor = format!("member-tile-name-{}", member.id);
+                crate::view::profile::with_person_hover(
+                    el().key(format!("member-tile-name-{}", member.id))
+                        .role("button")
+                        .label(member.name.clone())
+                        .focusable(true)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(move |s: &mut State| s.select_member_in_members(&name_id)),
+                    &member.id,
+                    &member.name,
+                    member.color.clone(),
+                    &name_anchor,
+                    false,
+                )
+                .child(
+                    text(member.name.clone())
+                        .w_full()
+                        .truncate()
+                        .font(TextStyle::new(14.0, 600.0))
+                        .color(t.text),
+                )
+            },
+        );
     if is_self {
         name_row = name_row.child(text("you").font(TextStyle::new(12.0, 500.0)).color(t.text_secondary));
     }
@@ -1178,7 +941,7 @@ fn member_tile(
                 .radius(8.0)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
-                .on_press(move |s: &mut State| s.select_member(&menu_id))
+                .on_press(move |s: &mut State| s.select_member_in_members(&menu_id))
                 .child(icon_text(glyphs::MORE_VERTICAL, 18.0, t.text_secondary)),
         )
 }
@@ -1318,265 +1081,4 @@ pub(crate) fn members_card(s: &State, t: &tok::Theme, dark: bool) -> El {
             ),
         );
     card
-}
-
-/// The pinned person card (Dart `PersonCard` 328 px): anchored
-/// under the member's strip avatar, tinted with their colour,
-/// 64 px picture, name + standing, host/passing pills, the facts
-/// (can't-play / passing / app version) and the same action chips
-/// as Dart's `memberActions`. A click outside or Esc closes it; an
-/// action closes it too. Your own card is the same card (in-place
-/// profile editing stays on Settings → Party). Anchored at the
-/// root (pin `El::anchored` + modal + scale-anchor entrance,
-/// 200 ms in — `Tx::popup_menu` is a no-op on Linux).
-pub(crate) fn person_popover(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
-    let side = s.sync.as_ref()?;
-    let selected = s.selected_member.as_ref()?;
-    let state = side.coord.last_state()?;
-    let member = state.members.iter().find(|m| &m.id == selected)?.clone();
-    let own_id = side.coord.own_member_id().to_owned();
-    let is_self = member.id == own_id && !own_id.is_empty();
-    let anchor_key = if is_self {
-        "strip-profile".to_owned()
-    } else {
-        format!("member-{}", member.id)
-    };
-    let relay_source = state
-        .media
-        .as_ref()
-        .and_then(|m| m.relay.as_ref())
-        .map(|r| r.source.clone())
-        .unwrap_or_default();
-    let relaying = !relay_source.is_empty() && relay_source == member.id;
-    let hold_video: Vec<String> = state.hold.as_ref().map(|h| h.video.clone()).unwrap_or_default();
-    let loading = !member.gone()
-        && state.media.is_some()
-        && !member.presence_parsed().is_out()
-        && (member.loading || hold_video.iter().any(|id| id == &member.id));
-    let waited = member.presence_parsed() == Presence::Brb || loading;
-    let is_out = member.presence_parsed().is_out();
-    let first = first_word(&member.name).to_owned();
-    let color = member_color(&member);
-    let (presence_label, dot_color) = presence_text(&member, crate::sync::now_ms());
-
-    // Header: picture 64, name, standing, pills.
-    let image = member.avatar_hash.as_deref().and_then(|h| s.member_avatar(h));
-    let picture = avatar_el(
-        "person-picture".to_owned(),
-        &member.name,
-        color,
-        image,
-        member.presence_parsed(),
-        member.gone(),
-        member.error.is_some(),
-        s.settings.badge_style == starsync_core::settings_schema::BadgeStyle::Words,
-        s.settings.avatar_circle,
-        64.0,
-        member.host,
-        relaying,
-        loading,
-    );
-    let mut name_row = row().items_center().gap(6.0).child(
-        text(member.name.clone())
-            .key("person-name")
-            .font(TextStyle::new(16.0, 700.0))
-            .color(t.text),
-    );
-    if is_self {
-        name_row = name_row.child(
-            text("you".to_owned())
-                .font(TextStyle::new(12.0, 500.0))
-                .color(t.text_secondary),
-        );
-    }
-    let mut header_col = col().gap(4.0)
-        .child(name_row)
-        .child(
-            row().items_center().gap(6.0)
-                .child(el().size(8.0, 8.0).radius(4.0).fill(dot_color).a11y_hidden())
-                .child(
-                    text(presence_label)
-                        .key("person-presence")
-                        .font(TextStyle::new(12.5, 400.0))
-                        .color(t.text.alpha(0.78)),
-                ),
-        );
-    if member.host || relaying {
-        let mut pills = row().gap(6.0).pt(2.0);
-        if member.host {
-            pills = pills.child(pill("person-host-pill", "host", argb(0xFFFFC107)));
-        }
-        if relaying {
-            pills = pills.child(pill(
-                "person-relaying-pill",
-                "passing the video on",
-                argb(0xFF40C4FF),
-            ));
-        }
-        header_col = header_col.child(pills);
-    }
-    let header = row().gap(14.0).items_start()
-        .child(picture)
-        .child(header_col.grow(1.0));
-
-    // Facts (delivery's route detail needs Dart's deliveryOf — not
-    // ported; the passing fact below carries the same news coarsely).
-    let mut facts = col().key("person-facts");
-    if let Some(error) = member.error.as_deref().filter(|e| !e.is_empty()) {
-        facts = facts.child(fact_row(
-            "person-error",
-            glyphs::ALERT,
-            argb(0xFFFF8A80),
-            text(format!("Can't play this: {error}"))
-                .wrap()
-                .font(TextStyle::new(12.5, 400.0))
-                .color(t.text),
-        ));
-    }
-    if relaying {
-        let what = s.now_playing().map(|np| match &np.episode {
-            Some(ep) => format!("{} · {ep}", np.title),
-            None => np.title.clone(),
-        });
-        let line = match what {
-            Some(what) => format!("Passing on {what}"),
-            None => "Passing on the video".to_owned(),
-        };
-        facts = facts.child(fact_row(
-            "person-passing",
-            glyphs::SERVER,
-            argb(0xFF40C4FF),
-            text(line).wrap().font(TextStyle::new(12.5, 400.0)).color(t.text),
-        ));
-    }
-    if let Some(app) = member.app.as_deref().filter(|a| !a.is_empty()) {
-        facts = facts.child(fact_row(
-            "person-app",
-            glyphs::INFO,
-            t.text_secondary,
-            row().gap(4.0)
-                .child(text("Starsync".to_owned()).font(TextStyle::new(12.5, 400.0)).color(t.text_secondary))
-                .child(text(app.to_owned()).font(TextStyle::new(12.5, 400.0)).color(t.text)),
-        ));
-    }
-
-    // Actions (`memberActions`, person_card.dart:49-79).
-    let id = member.id.clone();
-    let mut actions = row().key("person-actions").gap(6.0).flex_wrap();
-    if !is_self && waited {
-        let id = id.clone();
-        let label = format!("Don't wait for {first}");
-        actions = actions.child(action_chip(
-            "person-action-dontWaitFor".to_owned(),
-            label,
-            Some(glyphs::SKIP_FORWARD),
-            t,
-            dark,
-            move |s: &mut State| {
-                s.person_dont_wait(&id);
-                s.close_person();
-            },
-        ));
-    } else if !is_self && !is_out && !member.gone() {
-        let id = id.clone();
-        let label = format!("Wait for {first}");
-        actions = actions.child(action_chip(
-            "person-action-waitFor".to_owned(),
-            label,
-            Some(glyphs::COFFEE),
-            t,
-            dark,
-            move |s: &mut State| {
-                s.person_wait_for(&id);
-                s.close_person();
-            },
-        ));
-    }
-    if !is_self {
-        let id_nudge = id.clone();
-        actions = actions.child(action_chip(
-            "person-action-nudge".to_owned(),
-            "Nudge".to_owned(),
-            None,
-            t,
-            dark,
-            move |s: &mut State| {
-                s.person_nudge(&id_nudge);
-                s.close_person();
-            },
-        ));
-    }
-    if is_self && is_out {
-        actions = actions.child(action_chip(
-            "person-action-join".to_owned(),
-            "Join".to_owned(),
-            Some(glyphs::LOG_IN),
-            t,
-            dark,
-            |s: &mut State| {
-                s.person_back_self();
-                s.close_person();
-            },
-        ));
-    } else if !is_out {
-        let id_out = id.clone();
-        actions = actions.child(action_chip(
-            "person-action-out".to_owned(),
-            "Out".to_owned(),
-            Some(glyphs::EYE_OFF),
-            t,
-            dark,
-            move |s: &mut State| {
-                s.person_set_out(&id_out);
-                s.close_person();
-            },
-        ));
-    }
-
-    let body = col()
-        .child(el().key("person-header").px(14.0).pt(14.0).pb(12.0).child(header))
-        .child(
-            el().px(14.0).pb(10.0)
-                .child(
-                    col()
-                        .child(el().h(1.0).fill(Color::WHITE.alpha(0.08)).a11y_hidden())
-                        .child(facts)
-                        .child(el().h(10.0).a11y_hidden())
-                        .child(actions),
-                ),
-        );
-    let card = el().key("person-card")
-        .w(328.0)
-        .radius(16.0)
-        .clip_rounded(16.0)
-        .backdrop_blur(rune::BackdropBlur::new(16.0))
-        .fill(t.card.alpha(0.94))
-        .border(0.5, t.separator.alpha(0.5))
-        .child(
-            el().key("person-tint")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h(190.0)
-                .linear_gradient(
-                    std::f32::consts::PI,
-                    [
-                        (0.0, color.alpha(0.5)),
-                        (0.5, color.alpha(0.2)),
-                        (1.0, color.alpha(0.0)),
-                    ],
-                )
-                .a11y_hidden(),
-        )
-        .child(body)
-        .anchored(anchor_key, rune::Side::Bottom, rune::Align::Start, 8.0)
-        .modal(true, |s: &mut State| s.close_person())
-        .transition(
-            rune::Transition::opacity()
-                .combined(rune::Transition::scale_anchor(0.96, rune::Vec2::new(0.0, 0.0))),
-        )
-        .transition_motion(
-            crate::view::ease_tween(0.2),
-            rune::Curve::tween(0.12, rune::Easing::EASE_IN),
-        );
-    Some(card)
 }
