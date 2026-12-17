@@ -145,6 +145,13 @@ as "complete" when handlers/rows/pages of that surface are absent.
   working around a Rune limitation, check upstream and prefer a bump;
   record workarounds with their removal condition. Bump the pin as its
   own commit, gated by tests.
+- **Wayland HDR10 PQ is an upstream item (owner, 2026-12-17):** the
+  friend's fork pin (PR #23, `poland4000/rune` `wayland-hdr10`, 10-bit
+  AB30 export + SDR inverse tone mapping) is closed — do not adopt a
+  Rune fork. When a future upstream pin bump includes Wayland PQ
+  presentation, port the mpv-session/vendor export changes from
+  `3664ffb` (friend's PR #23 branch) as its own pin-bump commit gated
+  by tests.
 
 ## Commands
 
