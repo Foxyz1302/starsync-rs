@@ -1013,6 +1013,16 @@ pub enum BrowseEvent {
         generation: u64,
         result: Result<Vec<JellyfinItem>, JellyfinError>,
     },
+    /// The series page's `_SeriesData` load (item + seasons + next-up).
+    Series {
+        generation: u64,
+        result: Result<DetailsData, JellyfinError>,
+    },
+    /// One series-page season's episodes.
+    SeriesEpisodes {
+        generation: u64,
+        result: Result<Vec<JellyfinItem>, JellyfinError>,
+    },
     Adjacent {
         generation: u64,
         result: Result<AdjacentData, JellyfinError>,
@@ -1085,6 +1095,17 @@ enum Job {
         item_id: String,
     },
     BrowseEpisodes {
+        generation: u64,
+        account: AccountSnap,
+        series_id: String,
+        season_id: String,
+    },
+    BrowseSeries {
+        generation: u64,
+        account: AccountSnap,
+        item_id: String,
+    },
+    BrowseSeriesEpisodes {
         generation: u64,
         account: AccountSnap,
         series_id: String,
@@ -1484,6 +1505,23 @@ impl JellyfinService {
 
     pub fn start_episodes(&self, generation: u64, account: AccountSnap, series_id: &str, season_id: &str) {
         let _ = self.send(Job::BrowseEpisodes {
+            generation,
+            account,
+            series_id: series_id.to_owned(),
+            season_id: season_id.to_owned(),
+        });
+    }
+
+    pub fn start_series(&self, generation: u64, account: AccountSnap, item_id: &str) {
+        let _ = self.send(Job::BrowseSeries {
+            generation,
+            account,
+            item_id: item_id.to_owned(),
+        });
+    }
+
+    pub fn start_series_episodes(&self, generation: u64, account: AccountSnap, series_id: &str, season_id: &str) {
+        let _ = self.send(Job::BrowseSeriesEpisodes {
             generation,
             account,
             series_id: series_id.to_owned(),
@@ -1944,6 +1982,26 @@ fn run_job(job: Job, out: &JobOut) {
             let key = format!("episodes:{series_id}:{season_id}");
             let result = ctx.items(&client, &key, |c| c.episodes(&series_id, Some(&season_id), false));
             let _ = out.browse_tx.send(BrowseEvent::Episodes { generation, result });
+        }
+        Job::BrowseSeries {
+            generation,
+            account,
+            item_id,
+        } => {
+            let result = run_details(&account, &item_id, &out.memo);
+            let _ = out.browse_tx.send(BrowseEvent::Series { generation, result });
+        }
+        Job::BrowseSeriesEpisodes {
+            generation,
+            account,
+            series_id,
+            season_id,
+        } => {
+            let client = browse_client(&account);
+            let ctx = MemoCtx::new(&out.memo, &account.server_id);
+            let key = format!("episodes:{series_id}:{season_id}");
+            let result = ctx.items(&client, &key, |c| c.episodes(&series_id, Some(&season_id), false));
+            let _ = out.browse_tx.send(BrowseEvent::SeriesEpisodes { generation, result });
         }
         Job::BrowseAdjacent {
             generation,

@@ -335,6 +335,9 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
     if s.browse_page().is_some() {
         return body.child(browse_page_view(s, t, dark, win_w));
     }
+    if s.series_page().is_some() {
+        return body.child(series_page_view(s, t, dark, win_w));
+    }
 
     // First-run welcome band (Dart `WelcomeBand`, welcome.dart):
     // no account, no recents, not dismissed — the three ways in.
@@ -823,6 +826,473 @@ fn filter_chip(
         .cursor(rune::Cursor::Pointer)
         .on_press(on_press)
         .child(text(label.to_owned()).font(TextStyle::new(12.0, 400.0)).color(if selected { prim } else { t.text_secondary }))
+}
+
+/// The Jellyfin series page (Dart `JellyfinSeriesPage`,
+/// series_page.dart): backdrop + logo header with meta, 3-line
+/// expandable overview and the smart Next button + show actions;
+/// season chips in a Wrap with the selected season's mark when
+/// present; the season's episodes as dense 176x99 tiles in a grid
+/// max-cross-axis 760 (113 high) with single-click target /
+/// double-click put up.
+fn series_page_view(s: &State, t: &tok::Theme, dark: bool, win_w: f32) -> El {
+    let Some(page) = s.series_page() else {
+        return el().key("series-page-empty").a11y_hidden();
+    };
+    let prim = primary(dark);
+    let dock = if s.details.is_some() && win_w >= 1000.0 { 400.0 } else { 0.0 };
+    let content_w = (win_w - 40.0 - dock).max(200.0);
+    let scroll_key = format!("series:{}", page.series.id);
+    let mut root = col()
+        .key("series-page")
+        .w_full()
+        .min_h(0.0)
+        .grow(1.0)
+        .px(20.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .on_scroll_offset(scroll_writer(s, &scroll_key));
+
+    if page.loading && page.seasons.is_empty() && page.next.is_none() {
+        return root.child(
+            col().key("series-loading").w_full().pt(40.0).items_center()
+                .child(icon_text(glyphs::LOADER, 20.0, t.text_secondary)),
+        );
+    }
+    if let Some(error) = &page.error {
+        return root.child(
+            col().key("series-error").w_full().pt(16.0).gap(8.0)
+                .child(text(error.clone()).font(type_::BODY).color(t.text_secondary))
+                .child(
+                    el().key("series-retry")
+                        .role("button")
+                        .label("Retry".to_owned())
+                        .focusable(true)
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(8.0)
+                        .fill(t.control_track)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut State| s.retry_series_page())
+                        .child(text("Retry").font(type_::LABEL).color(t.text)),
+                ),
+        );
+    }
+
+    let series = &page.series;
+    let season_id = page.season_id.clone();
+    let h = (content_w * 0.28).clamp(220.0, 380.0);
+
+    // Header banner: backdrop, left-to-right gradient scrim, inner
+    // scrollable content (logo/name, meta, 3-line overview, actions).
+    let mut header = el()
+        .key("series-header")
+        .w_full()
+        .h(h)
+        .radius(12.0)
+        .clip_rounded(12.0)
+        .fill(t.control_track);
+    let backdrop_url = s.series_backdrop_url(&page.server_id, series);
+    if let Some(image) = backdrop_url.as_deref().and_then(|u| s.poster(u)) {
+        header = header.child(
+            el().absolute(0.0, 0.0).w_full().h_full()
+                .pixels_fit(image.pixels(), SurfaceFit::Fill)
+                .a11y_hidden(),
+        );
+    } else {
+        header = header.child(
+            el().absolute(0.0, 0.0).w_full().h_full().center().a11y_hidden()
+                .child(icon_text(glyphs::TV, 28.0, t.text_secondary.alpha(0.35))),
+        );
+    }
+    header = header.child(
+        el().absolute(0.0, 0.0).w_full().h_full()
+            .linear_gradient(
+                std::f32::consts::FRAC_PI_2,
+                [
+                    (0.0, t.bg.alpha(0.96)),
+                    (0.45, t.bg.alpha(0.75)),
+                    (1.0, t.bg.alpha(0.10)),
+                ],
+            )
+            .a11y_hidden(),
+    );
+
+    let mut meta_parts: Vec<String> = Vec::new();
+    if let Some(year) = series.production_year {
+        meta_parts.push(year.to_string());
+    }
+    if let Some(rating) = &series.official_rating {
+        meta_parts.push(rating.clone());
+    }
+    if let Some(rating) = series.community_rating {
+        meta_parts.push(format!("★ {rating:.1}"));
+    }
+    if !page.seasons.is_empty() {
+        meta_parts.push(format!(
+            "{} {}",
+            page.seasons.len(),
+            if page.seasons.len() == 1 { "season" } else { "seasons" }
+        ));
+    }
+    if let Some(eps) = series.recursive_item_count.filter(|n| *n > 0) {
+        meta_parts.push(format!("{eps} episodes"));
+    }
+    if let Some(unwatched) = series.user_data.unplayed_item_count.filter(|n| *n > 0) {
+        meta_parts.push(format!("{unwatched} unwatched"));
+    }
+    let meta = meta_parts.join(" · ");
+
+    let next = page.next.as_ref();
+    let next_label = match next {
+        None => "All watched".to_owned(),
+        Some(n) if n.user_data.is_resumable() => {
+            format!("Resume {}", n.episode_label().unwrap_or_else(|| n.name.clone()))
+        }
+        Some(n) => {
+            let label = format!("{} {}", n.episode_label().unwrap_or_default(), n.name);
+            format!("Next up: {}", label.trim())
+        }
+    };
+    let selected_next = next.is_some_and(|n| s.selected_item_id() == Some(n.id.as_str()));
+
+    let mut inner = col().w_full().gap(8.0);
+    let logo_url = s.series_logo_url(&page.server_id, series);
+    if let Some(image) = logo_url.as_deref().and_then(|u| s.poster(u)) {
+        inner = inner.child(
+            el().key("series-logo").w(320.0).h(72.0)
+                .child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fit).a11y_hidden()),
+        );
+    } else if let Some(name) = (!series.name.is_empty()).then(|| series.name.clone()) {
+        inner = inner.child(
+            text(name).key("series-title").font(TextStyle::new(28.0, 400.0)).color(t.text),
+        );
+    }
+    inner = inner.child(
+        text(meta).key("series-meta").w_full().font(type_::BODY).color(t.text_secondary),
+    );
+    if let Some(overview) = &series.overview {
+        let overview_el = el().key("series-overview-item")
+            .on_press(|s: &mut State| s.toggle_series_overview())
+            .cursor(rune::Cursor::Pointer)
+            .child(
+                text(overview.clone())
+                    .key("series-overview")
+                    .w_full()
+                    .wrap()
+                    .max_lines(if page.overview_more { 999 } else { 3 })
+                    .font(type_::BODY)
+                    .color(t.text),
+            );
+        inner = inner.child(overview_el);
+    }
+    let mut actions = row().w_full().gap(8.0).items_center().flex_wrap().pt(6.0);
+    let mut next_btn = el().key("series-next")
+        .role("button")
+        .label(next_label.clone())
+        .focusable(true)
+        .px(14.0)
+        .py(8.0)
+        .radius(8.0);
+    if next.is_some() {
+        next_btn = next_btn
+            .fill(prim)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut State| s.select_series_next())
+            .child(
+                row().gap(7.0).items_center()
+                    .child(icon_text(if selected_next { glyphs::CHECK } else { glyphs::PLAY }, 16.0, Color::WHITE))
+                    .child(text(next_label).key("series-next-label").font(type_::LABEL).color(Color::WHITE)),
+            );
+    } else {
+        next_btn = next_btn
+            .fill(t.control_track)
+            .child(
+                row().gap(7.0).items_center()
+                    .child(icon_text(glyphs::PLAY, 16.0, t.text_secondary))
+                    .child(text(next_label).key("series-next-label").font(type_::LABEL).color(t.text_secondary)),
+            );
+    }
+    actions = actions.child(next_btn);
+    let add_now = page.server_id.clone();
+    actions = actions.child(
+        el().key("series-add-queue")
+            .role("button")
+            .label("Add to queue".to_owned())
+            .focusable(true)
+            .px(9.0)
+            .py(8.0)
+            .radius(8.0)
+            .fill(t.control_track)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                let now = tx.clock();
+                if let Err(e) = s.series_add_to_queue(now) {
+                    s.show_toast_at(now, e);
+                }
+                let _ = &add_now;
+            })
+            .child(icon_text(glyphs::LIST_VIDEO, 16.0, t.text)),
+    );
+    let played = series.user_data.played;
+    actions = actions.child(
+        el().key(if played { "series-mark-unwatched" } else { "series-mark-watched" })
+            .role("button")
+            .label(if played { "Mark show unwatched".to_owned() } else { "Mark show watched".to_owned() })
+            .focusable(true)
+            .px(9.0)
+            .py(8.0)
+            .radius(8.0)
+            .fill(t.control_track)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut State| s.series_mark(!played))
+            .child(icon_text(glyphs::CHECK, 16.0, t.text)),
+    );
+    if s.series_in_continue() {
+        actions = actions.child(
+            el().key("series-remove-continue")
+                .role("button")
+                .label("Remove from Continue".to_owned())
+                .focusable(true)
+                .px(9.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State| s.series_remove_from_continue())
+                .child(icon_text(glyphs::CIRCLE_MINUS, 16.0, t.text)),
+        );
+    }
+    inner = inner.child(actions);
+    header = header.child(
+        el().absolute(0.0, 0.0).w_full().h_full().padding(24.0).child(
+            col().w_full().h_full().max_w(720.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(inner),
+        ),
+    );
+    root = root.child(header);
+
+    // Season chips (Wrap, spacing 8, run spacing 8) + selected
+    // season's actions (series_page.dart:84-121).
+    let mut seasons_row = row().key("series-seasons").w_full().gap(8.0).py(12.0).items_center().flex_wrap();
+    for season in &page.seasons {
+        let selected = season_id.as_deref() == Some(season.id.as_str());
+        let sid = season.id.clone();
+        let mut chip = row().key(format!("season-{}", season.id))
+            .role("button")
+            .label(season.name.clone())
+            .focusable(true)
+            .a11y_selected(selected)
+            .px(10.0)
+            .py(5.0)
+            .gap(5.0)
+            .items_center()
+            .radius(16.0)
+            .fill(if selected { prim.alpha(0.25) } else { t.control_track })
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut State| s.select_series_season(&sid));
+        if season.user_data.played {
+            chip = chip.child(icon_text(glyphs::CHECK, 14.0, if selected { prim } else { t.text_secondary }));
+        }
+        chip = chip.child(
+            text(season.name.clone()).font(type_::LABEL).color(if selected { prim } else { t.text_secondary }),
+        );
+        seasons_row = seasons_row.child(chip);
+    }
+    if let Some(season) = season_id
+        .as_deref()
+        .and_then(|id| page.seasons.iter().find(|s| s.id == id))
+        .cloned()
+    {
+        let season_played = season.user_data.played;
+        let season_id_btn = season.id.clone();
+        seasons_row = seasons_row.child(
+            el().key(if season_played { "season-mark-unwatched" } else { "season-mark-watched" })
+                .role("button")
+                .label(if season_played { "Mark season unwatched".to_owned() } else { "Mark season watched".to_owned() })
+                .focusable(true)
+                .px(9.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut State| s.series_mark_season(&season_id_btn, !season_played))
+                .child(icon_text(glyphs::CHECK, 15.0, t.text)),
+        );
+    }
+    root = root.child(seasons_row);
+
+    // Episode list (Dart _EpisodeList): spinner / LoadError / No
+    // episodes / SliverGrid maxCrossAxisExtent 760, mainAxisExtent 113.
+    if page.episodes_loading && page.episodes.is_empty() {
+        root = root.child(
+            col().key("series-episodes-loading").w_full().py(32.0).items_center()
+                .child(icon_text(glyphs::LOADER, 20.0, t.text_secondary)),
+        );
+    } else if let Some(error) = &page.episodes_error {
+        root = root.child(
+            row().key("series-episodes-error").w_full().gap(8.0).items_center().padding(16.0)
+                .child(icon_text(glyphs::CLOUD_OFF, 18.0, Color { r: 0.9, g: 0.4, b: 0.4, a: 1.0 }))
+                .child(text(error.clone()).grow(1.0).truncate().font(type_::LABEL).color(t.text_secondary))
+                .child(
+                    el().key("series-episodes-retry")
+                        .role("button")
+                        .label("Retry".to_owned())
+                        .focusable(true)
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(8.0)
+                        .fill(t.control_track)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut State| s.retry_series_episodes())
+                        .child(text("Retry").font(type_::LABEL).color(t.text)),
+                ),
+        );
+    } else if page.episodes.is_empty() {
+        root = root.child(
+            text("No episodes").key("series-episodes-empty").padding(24.0).font(type_::BODY).color(t.text_secondary),
+        );
+    } else {
+        let cols = (((content_w + 12.0) / (760.0 + 12.0)).ceil() as i64).max(1) as usize;
+        let tile_w = ((content_w - 12.0 * (cols.max(1) - 1) as f32) / cols as f32).max(180.0);
+        let mut grid = col().key("series-episodes").w_full().gap(8.0);
+        let selected_id = s.selected_item_id().map(str::to_owned);
+        for chunk in page.episodes.chunks(cols) {
+            let mut line = row().w_full().gap(12.0).items_start();
+            for episode in chunk {
+                line = line.child(episode_tile(
+                    s, t, dark, &page.server_id, episode, tile_w,
+                    selected_id.as_deref() == Some(episode.id.as_str()),
+                ));
+            }
+            grid = grid.child(line);
+        }
+        root = root.child(grid);
+    }
+    root.child(el().h(24.0).a11y_hidden())
+}
+
+/// One series-page episode tile (Dart `EpisodeTile`,
+/// series_page.dart:398-489): 6px padding, 176x99 16:9 thumb with
+/// 3px progress and played/selected check circle, title
+/// `index. name`, meta (label · time left/runtime · date) and 2-line
+/// overview; selected primaryContainer bg + 1.5 primary border.
+fn episode_tile(
+    s: &State,
+    t: &tok::Theme,
+    dark: bool,
+    server_id: &str,
+    episode: &JellyfinItem,
+    width: f32,
+    selected: bool,
+) -> El {
+    use crate::state::library::{format_runtime_secs, progress_of, time_left};
+    let prim = primary(dark);
+    let played = episode.user_data.played;
+    let progress = progress_of(episode);
+    let title = match episode.index_number {
+        Some(n) => format!("{n}. {}", episode.name),
+        None => episode.name.clone(),
+    };
+    let mut meta_parts: Vec<String> = Vec::new();
+    if let Some(label) = episode.episode_label() {
+        meta_parts.push(label);
+    }
+    let left = time_left(episode);
+    if let Some(left) = &left {
+        meta_parts.push(left.clone());
+    } else if let Some(runtime) = episode.run_time_secs() {
+        meta_parts.push(format_runtime_secs(runtime));
+    }
+    if let Some(ms) = episode.premiere_date_ms {
+        meta_parts.push(crate::view::details_premiere_date(ms));
+    }
+    let meta = meta_parts.join(" · ");
+
+    let mut thumb = el()
+        .key(format!("episode-thumb-{}", episode.id))
+        .w(176.0)
+        .h(99.0)
+        .radius(6.0)
+        .clip_rounded(6.0)
+        .fill(t.control_track);
+    let url = s.episode_tile_url(server_id, episode);
+    if let Some(image) = url.as_deref().and_then(|u| s.poster(u)) {
+        thumb = thumb.child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden());
+    } else {
+        thumb = thumb.center().child(icon_text(glyphs::TV, 28.0, t.text_secondary));
+    }
+    if progress > 0.0 {
+        thumb = thumb.child(
+            el().absolute(0.0, 96.0).w_full().h(3.0).fill(Color::srgba(0x0000008A)).a11y_hidden()
+                .child(el().w((176.0 * progress as f32).max(0.0)).h(3.0).fill(prim).a11y_hidden()),
+        );
+    }
+    if played || selected {
+        thumb = thumb.child(
+            el().key(format!("episode-badge-{}", episode.id))
+                .absolute(154.0, 4.0)
+                .size(20.0, 20.0)
+                .radius(10.0)
+                .fill(if selected { prim } else { Color::srgba(0x1B5E20CC) })
+                .center()
+                .a11y_hidden()
+                .child(icon_text(glyphs::CHECK, 13.0, if selected { t.bg } else { Color::WHITE })),
+        );
+    }
+
+    let mut texts = col().grow(1.0).min_w(0.0).gap(2.0)
+        .child(
+            text(title)
+                .key(format!("episode-title-{}", episode.id))
+                .w_full()
+                .truncate()
+                .font(TextStyle::new(13.0, 500.0))
+                .color(if selected { prim } else if played { t.text_secondary } else { t.text }),
+        )
+        .child(
+            text(meta)
+                .key(format!("episode-meta-{}", episode.id))
+                .w_full()
+                .truncate()
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    if let Some(overview) = &episode.overview {
+        texts = texts.child(
+            text(overview.clone())
+                .key(format!("episode-overview-{}", episode.id))
+                .w_full()
+                .wrap()
+                .max_lines(2)
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+
+    let ep_id = episode.id.clone();
+    row()
+        .key(format!("episode-{}", episode.id))
+        .role("button")
+        .label(episode.name.clone())
+        .focusable(true)
+        .a11y_selected(selected)
+        .w(width)
+        .h(113.0)
+        .padding(6.0)
+        .gap(12.0)
+        .items_start()
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .border(1.5, if selected { prim } else { Color::TRANSPARENT })
+        .fill(if selected { prim.alpha(0.20) } else { Color::TRANSPARENT })
+        .hover_fill(t.control_track)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.series_episode_tap(&ep_id, tx.clock());
+        })
+        .child(thumb)
+        .child(texts)
 }
 
 fn search_results(s: &State, t: &tok::Theme, dark: bool) -> El {

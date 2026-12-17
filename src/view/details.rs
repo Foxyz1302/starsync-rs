@@ -157,6 +157,21 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         .on_press(move |s: &mut State| s.mark_details(!subject_played))
         .child(icon_text(if subject_played { glyphs::CHECK } else { glyphs::CHECK }, 16.0, t.text));
     buttons = buttons.child(mark_btn);
+    if s.details_on_show_page() == false && s.details_show_id().is_some() {
+        buttons = buttons.child(
+            el().key("details-open-show")
+                .role("button")
+                .label("Open the show page".to_owned())
+                .focusable(true)
+                .px(9.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State| s.open_show_from_details())
+                .child(icon_text(glyphs::TV, 16.0, t.text)),
+        );
+    }
     if s.details_in_continue() {
         buttons = buttons.child(
             el().key("details-remove-continue")
@@ -299,7 +314,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
 
 /// `YYYY-MM-DD` (UTC) for a premiere timestamp (series_page.dart
 /// EpisodeTile meta), via the civil-from-days algorithm.
-fn premiere_date(ms: i64) -> String {
+pub(crate) fn premiere_date(ms: i64) -> String {
     let days = ms.div_euclid(86_400_000);
     let z = days + 719_468;
     let era = z.div_euclid(146_097);

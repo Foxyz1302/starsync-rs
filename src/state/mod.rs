@@ -662,6 +662,11 @@ pub(crate) struct State {
     pub(crate) jf_details_gen: u64,
     pub(crate) jf_episodes_gen: u64,
     pub(crate) jf_browse_gen: u64,
+    pub(crate) jf_series_gen: u64,
+    pub(crate) jf_series_episodes_gen: u64,
+    /// Last episode tile tap on the series page (double-click-to-play
+    /// window, Dart `EpisodeTile._lastTap`): (episode id, clock secs).
+    pub(crate) series_last_tap: Option<(String, f64)>,
     /// The Jellyfin browser's back stack (browse_scope.dart):
     /// `[Home, Library…]` — the top route is what the Library tab
     /// shows. Pages below the top keep their loaded state.
@@ -1104,6 +1109,9 @@ impl Default for State {
             jf_details_gen: 0,
             jf_episodes_gen: 0,
             jf_browse_gen: 0,
+            jf_series_gen: 0,
+            jf_series_episodes_gen: 0,
+            series_last_tap: None,
             browse_stack: vec![library::BrowseRoute::Home],
             jf_image_gen: 0,
             images: std::collections::HashMap::new(),

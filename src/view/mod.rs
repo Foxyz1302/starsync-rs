@@ -8,6 +8,8 @@
 
 pub(crate) mod chat;
 pub(crate) mod details;
+
+pub(crate) use details::premiere_date as details_premiere_date;
 pub(crate) mod icons;
 pub(crate) mod join;
 pub(crate) mod library;
