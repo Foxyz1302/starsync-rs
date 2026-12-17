@@ -6,7 +6,7 @@
 use chrono::{DateTime, Datelike, Days, Local, NaiveDate, TimeZone, Utc};
 use starsync_core::JellyfinRef;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -18,7 +18,7 @@ use super::{
         Episode, EpisodeStatus, LibraryItem, ScheduleItem, Series, jellyfin_account_for,
     },
     jellyfin_match::{
-        confirm_on_jellyfin, jellyfin_episodes_key, match_direct,
+        confirm_on_jellyfin, direct_series_keys, jellyfin_episodes_key, match_direct,
         needs_jellyfin_lookup, same_air_day, DirectMatch, JellyfinEpisodeRef,
         JellyfinSeriesInfo, JellyfinSeriesMatcher, SeriesIndex,
     },
@@ -302,7 +302,235 @@ impl LoadRequest {
     }
 }
 
+const JELLYFIN_LOOKUP_THREADS: usize = 6;
+const JELLYFIN_SERIES_THREADS: usize = 4;
+
+fn run_parallel<T, R, F>(items: Vec<T>, limit: usize, f: F) -> Vec<R>
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> R + Sync,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let total = items.len();
+    let queue = Mutex::new(items.into_iter().enumerate().collect::<VecDeque<_>>());
+    let results = Mutex::new((0..total).map(|_| None).collect::<Vec<Option<R>>>());
+    let workers = limit.max(1).min(total);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let next = {
+                    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    q.pop_front()
+                };
+                let Some((index, item)) = next else { break };
+                let value = f(item);
+                results.lock().unwrap_or_else(|e| e.into_inner())[index] = Some(value);
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+struct FlowLoad {
+    me: Option<Me>,
+    scheduled: Vec<ScheduleItem>,
+    tracked_series: Vec<Series>,
+    library_series: Vec<LibraryItem>,
+    error: Option<FlowError>,
+    off: bool,
+    token: Option<String>,
+}
+
+impl FlowLoad {
+    fn empty(off: bool) -> Self {
+        Self {
+            me: None,
+            scheduled: Vec::new(),
+            tracked_series: Vec::new(),
+            library_series: Vec::new(),
+            error: None,
+            off,
+            token: None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_flow(
+    address: String,
+    accounts: Vec<AccountInfo>,
+    explicit_server: Option<String>,
+    force: bool,
+    now_secs: f64,
+    from_dt: DateTime<Utc>,
+    to_dt: DateTime<Utc>,
+    delay: Arc<dyn Fn(Duration) + Send + Sync>,
+    caches: Arc<ScheduleCaches>,
+) -> FlowLoad {
+    let mut out = FlowLoad::empty(true);
+    let base = address.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return out;
+    }
+    let client = FlowClient::from_accounts(
+        &address,
+        &accounts,
+        explicit_server.as_deref(),
+        Arc::clone(&caches.flow),
+    )
+    .with_clock(Arc::new(move || now_secs), delay);
+    if force {
+        client.clear_cache();
+    }
+    let me = match client.me(false) {
+        Ok(me) => me,
+        Err(err) => {
+            let off = not_ours(&client, &err);
+            out.off = off;
+            if !off {
+                out.error = Some(err);
+            }
+            out.token = client.current_token();
+            return out;
+        }
+    };
+    let (sched, series, library) = std::thread::scope(|scope| {
+        let sched = scope.spawn(|| client.schedule(from_dt, to_dt));
+        let series = scope.spawn(|| client.series());
+        let library = scope.spawn(|| client.library());
+        let failed = || FlowError::new(0, FlowErrorCode::Unknown, "AnimeFlow worker failed");
+        (
+            sched.join().unwrap_or_else(|_| Err(failed())),
+            series.join().unwrap_or_else(|_| Err(failed())),
+            library.join().unwrap_or_else(|_| Ok(Vec::new())),
+        )
+    });
+    match (sched, series) {
+        (Ok(window), Ok(series)) => {
+            out.scheduled = window.items;
+            out.tracked_series = series;
+            out.library_series = library.unwrap_or_default();
+            out.me = Some(me);
+        }
+        (Err(err), _) => {
+            out.off = false;
+            out.error = Some(err);
+        }
+        (Ok(_), Err(err)) => {
+            out.off = false;
+            out.error = Some(err);
+        }
+    }
+    out.token = client.current_token();
+    out
+}
+
+fn walk_series_servers(
+    ids: &[String],
+    accounts: &[AccountInfo],
+) -> Vec<(String, Option<Vec<JellyfinSeriesInfo>>)> {
+    let jobs: Vec<(String, Option<AccountInfo>)> = ids
+        .iter()
+        .map(|id| {
+            let account = accounts.iter().find(|a| &a.server_id == id).cloned();
+            (id.clone(), account)
+        })
+        .collect();
+    run_parallel(jobs, JELLYFIN_SERIES_THREADS, |(id, account)| {
+        let result = account.and_then(|account| {
+            if account.base_url().is_empty() {
+                return None;
+            }
+            let client = crate::jellyfin::client::JellyfinClient::with_auth(
+                account.base_url(),
+                account.client_info.clone(),
+                Some(account.token.clone()),
+                Some(account.user_id.clone()),
+                Duration::from_secs(10),
+            );
+            let items = client.all_series().ok()?;
+            Some(
+                items
+                    .iter()
+                    .map(|i| JellyfinSeriesInfo::from_item(&id, i))
+                    .collect(),
+            )
+        });
+        (id, result)
+    })
+}
+
+fn load_series_index(
+    servers: Vec<String>,
+    accounts: Vec<AccountInfo>,
+    force: bool,
+    now_secs: f64,
+    caches: Arc<ScheduleCaches>,
+) -> Vec<JellyfinSeriesInfo> {
+    let (wait_ids, refresh_ids) = {
+        let index = caches.series.lock().unwrap_or_else(|e| e.into_inner());
+        index.due_split(&servers, now_secs, force)
+    };
+    if !wait_ids.is_empty() {
+        let results = walk_series_servers(&wait_ids, &accounts);
+        let mut index = caches.series.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, result) in results {
+            index.record(&id, now_secs, result);
+        }
+    }
+    if !refresh_ids.is_empty() {
+        let bg_accounts = accounts.clone();
+        let bg_caches = Arc::clone(&caches);
+        let _ = std::thread::Builder::new()
+            .name("starsync-schedule-series".into())
+            .spawn(move || {
+                let results = walk_series_servers(&refresh_ids, &bg_accounts);
+                let mut index = bg_caches.series.lock().unwrap_or_else(|e| e.into_inner());
+                for (id, result) in results {
+                    index.record(&id, now_secs, result);
+                }
+            });
+    }
+    let index = caches.series.lock().unwrap_or_else(|e| e.into_inner());
+    index.combined(&servers)
+}
+
+struct KeepMeta {
+    dir: PathBuf,
+    key: String,
+    saved_at: DateTime<Local>,
+}
+
 pub fn load(req: LoadRequest) -> Result<Snapshot> {
+    let (snap, keep) = load_core(req)?;
+    if let Some(keep) = keep {
+        store::write_kept(&keep.dir, &keep.key, &snap, keep.saved_at);
+    }
+    Ok(snap)
+}
+
+pub fn load_deferred(req: LoadRequest) -> Result<Snapshot> {
+    let (snap, keep) = load_core(req)?;
+    if let Some(keep) = keep {
+        let snapshot = snap.clone();
+        let _ = std::thread::Builder::new()
+            .name("starsync-schedule-keep".into())
+            .spawn(move || {
+                store::write_kept(&keep.dir, &keep.key, &snapshot, keep.saved_at);
+            });
+    }
+    Ok(snap)
+}
+
+fn load_core(req: LoadRequest) -> Result<(Snapshot, Option<KeepMeta>)> {
     let caches = Arc::clone(&req.caches);
     let start = req.start;
     let end = start + Days::new(28);
@@ -319,96 +547,25 @@ pub fn load(req: LoadRequest) -> Result<Snapshot> {
     )
     .with_clock(
         anilist_clock,
-        req.delay_anilist.unwrap_or_else(|| Arc::new(|d| std::thread::sleep(d))),
+        req.delay_anilist
+            .clone()
+            .unwrap_or_else(|| Arc::new(|d| std::thread::sleep(d))),
     );
-    let ani = match anilist.schedule(from_secs, to_secs, req.force) {
-        Ok(ani) => ani,
-        Err(err) => {
-            return Ok(Snapshot {
-                from: start,
-                to: end,
-                entries: Vec::new(),
-                ani_list_error: Some(err.message),
-                ani_list_stale_since: None,
-                anime_flow_error: None,
-                anime_flow_exception: None,
-                me: None,
-            });
-        }
-    };
-    let mut airings = ani.airings;
-    airings.retain(|a| {
-        let t = a.time.timestamp();
-        (from_secs..to_secs).contains(&t)
-    });
-    airings.sort_by_key(|a| a.time);
-    let mut seen = HashSet::new();
-    airings.retain(|a| seen.insert((a.anilist_id, a.episode, a.time.timestamp())));
-
     let address = req.flow_address.trim().to_owned();
     let base = address.trim_end_matches('/').to_owned();
     let configured = !base.is_empty();
-    let flow_client = configured.then(|| {
-        let client = FlowClient::from_accounts(
-            &address,
-            &req.accounts,
-            req.flow_explicit_server.as_deref(),
-            Arc::clone(&caches.flow),
-        )
-        .with_clock(
-            Arc::new(move || now_secs),
-            req.delay_flow
-                .clone()
-                .unwrap_or_else(|| Arc::new(|d| std::thread::sleep(d))),
-        );
-        if req.force {
-            client.clear_cache();
-        }
-        client
-    });
-
-    let mut flow_error: Option<FlowError> = None;
-    let mut flow_off = true;
-    let mut flow_me: Option<Me> = None;
-    let mut scheduled: Vec<ScheduleItem> = Vec::new();
-    let mut tracked_series: Vec<Series> = Vec::new();
-    let mut library_series: Vec<LibraryItem> = Vec::new();
-    if let Some(client) = &flow_client {
-        match client.me(false) {
-            Err(err) => {
-                let off = not_ours(client, &err);
-                flow_off = off;
-                if !off {
-                    flow_error = Some(err);
-                }
-            }
-            Ok(me) => match (
-                client.schedule(from_dt.with_timezone(&Utc), to_dt.with_timezone(&Utc)),
-                client.series(),
-            ) {
-                (Ok(window), Ok(series)) => {
-                    scheduled = window.items;
-                    tracked_series = series;
-                    library_series = client.library().unwrap_or_default();
-                    flow_me = Some(me);
-                }
-                (Err(a), Err(_)) | (Err(a), _) => flow_error = Some(a),
-                (Ok(_), Err(b)) => flow_error = Some(b),
-            },
-        }
-    }
-    let anime_flow = flow_me.is_some();
-    if let Some(err) = &flow_error {
-        flow_off = false;
-        let _ = err;
-    }
-
+    let preferred_token = if configured {
+        caches
+            .flow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_token_for(&base)
+    } else {
+        None
+    };
     let preferred = jellyfin_account_for(
         &req.accounts,
-        flow_client
-            .as_ref()
-            .and_then(|c| c.current_token())
-            .as_deref(),
+        preferred_token.as_deref(),
         &base,
         req.default_server_id.as_deref(),
     );
@@ -421,42 +578,136 @@ pub fn load(req: LoadRequest) -> Result<Snapshot> {
             servers.push(a.server_id.clone());
         }
     }
-    let series_list: Vec<JellyfinSeriesInfo> = {
-        let mut index = caches.series.lock().unwrap_or_else(|e| e.into_inner());
-        index.series(&servers, now_secs, req.force, &mut |server_id| {
-            let account = req.accounts.iter().find(|a| a.server_id == server_id)?;
-            if account.base_url().is_empty() {
-                return None;
-            }
-            let client = crate::jellyfin::client::JellyfinClient::with_auth(
-                account.base_url(),
-                account.client_info.clone(),
-                Some(account.token.clone()),
-                Some(account.user_id.clone()),
-                Duration::from_secs(10),
-            );
-            let items = client.all_series().ok()?;
-            Some(
-                items
-                    .iter()
-                    .map(|i| JellyfinSeriesInfo::from_item(server_id, i))
-                    .collect(),
-            )
-        })
+    let flow_handle = if configured {
+        let flow_address = address.clone();
+        let accounts = req.accounts.clone();
+        let explicit = req.flow_explicit_server.clone();
+        let force = req.force;
+        let delay = req
+            .delay_flow
+            .clone()
+            .unwrap_or_else(|| Arc::new(|d| std::thread::sleep(d)));
+        let flow_caches = Arc::clone(&caches);
+        let from_utc = from_dt.with_timezone(&Utc);
+        let to_utc = to_dt.with_timezone(&Utc);
+        std::thread::Builder::new()
+            .name("starsync-schedule-flow".into())
+            .spawn(move || {
+                load_flow(
+                    flow_address,
+                    accounts,
+                    explicit,
+                    force,
+                    now_secs,
+                    from_utc,
+                    to_utc,
+                    delay,
+                    flow_caches,
+                )
+            })
+            .ok()
+    } else {
+        None
     };
+    let series_handle = {
+        let accounts = req.accounts.clone();
+        let series_servers = servers.clone();
+        let caches2 = Arc::clone(&caches);
+        let force = req.force;
+        std::thread::Builder::new()
+            .name("starsync-schedule-series".into())
+            .spawn(move || {
+                load_series_index(series_servers, accounts, force, now_secs, caches2)
+            })
+            .ok()
+    };
+    let ani = match anilist.schedule(from_secs, to_secs, req.force) {
+        Ok(ani) => ani,
+        Err(err) => {
+            return Ok((
+                Snapshot {
+                    from: start,
+                    to: end,
+                    entries: Vec::new(),
+                    ani_list_error: Some(err.message),
+                    ani_list_stale_since: None,
+                    anime_flow_error: None,
+                    anime_flow_exception: None,
+                    me: None,
+                },
+                None,
+            ));
+        }
+    };
+    let mut flow = flow_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_else(|| {
+            if configured {
+                let mut f = FlowLoad::empty(false);
+                f.error = Some(FlowError::new(
+                    0,
+                    FlowErrorCode::Unknown,
+                    "AnimeFlow worker failed",
+                ));
+                f
+            } else {
+                FlowLoad::empty(true)
+            }
+        });
+    let series_list = series_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let mut airings = ani.airings;
+    airings.retain(|a| {
+        let t = a.time.timestamp();
+        (from_secs..to_secs).contains(&t)
+    });
+    airings.sort_by_key(|a| a.time);
+    let mut seen = HashSet::new();
+    airings.retain(|a| seen.insert((a.anilist_id, a.episode, a.time.timestamp())));
+
+    let flow_me = flow.me.take();
+    let anime_flow = flow_me.is_some();
+    let flow_off = flow.off;
+    let flow_error = flow.error.take();
+    let scheduled = std::mem::take(&mut flow.scheduled);
+    let tracked_series = std::mem::take(&mut flow.tracked_series);
+    let library_series = std::mem::take(&mut flow.library_series);
+    let flow_token = flow.token.take();
+
     let matcher = if series_list.is_empty() {
         None
     } else {
         Some(JellyfinSeriesMatcher::new(series_list))
     };
 
-    let flow_token = flow_client.as_ref().and_then(|c| c.current_token());
     let direct = if let Some(matcher) = &matcher {
-        let accounts = &req.accounts;
-        let caches_ref = &caches;
-        let mut lookup = |server: &str, series_id: &str| -> Option<Vec<JellyfinEpisodeRef>> {
-            let account = accounts.iter().find(|a| a.server_id == server)?;
-            look_up_episodes(account, caches_ref, series_id, now_secs)
+        let keys = direct_series_keys(&airings, matcher, req.now);
+        let jobs: Vec<((String, String), Option<AccountInfo>)> = keys
+            .into_iter()
+            .map(|(server, id)| {
+                let account = req
+                    .accounts
+                    .iter()
+                    .find(|a| a.server_id == server)
+                    .cloned();
+                ((server, id), account)
+            })
+            .collect();
+        let results = run_parallel(jobs, JELLYFIN_LOOKUP_THREADS, |((server, id), account)| {
+            let eps = account.and_then(|a| look_up_episodes(&a, &caches, &id, now_secs));
+            ((server, id), eps)
+        });
+        let mut found: HashMap<(String, String), Vec<JellyfinEpisodeRef>> = HashMap::new();
+        for (key, eps) in results {
+            if let Some(eps) = eps {
+                found.insert(key, eps);
+            }
+        }
+        let mut lookup = |server: &str, id: &str| {
+            found
+                .get(&(server.to_owned(), id.to_owned()))
+                .cloned()
         };
         match_direct(&airings, matcher, &mut lookup, req.now)
     } else {
@@ -486,17 +737,30 @@ pub fn load(req: LoadRequest) -> Result<Snapshot> {
             keys.push((key, e.jellyfin_server_id.clone(), series_id));
         }
     }
+    let lookups: Vec<(String, AccountInfo, String)> = keys
+        .into_iter()
+        .filter_map(|(key, server_id, series_id)| {
+            let account = account_for(
+                &req.accounts,
+                server_id.as_deref(),
+                flow_token.as_deref(),
+                &base,
+                req.default_server_id.as_deref(),
+            )?;
+            Some((key, account.clone(), series_id))
+        })
+        .collect();
+    let results = run_parallel(
+        lookups,
+        JELLYFIN_LOOKUP_THREADS,
+        |(key, account, series_id)| {
+            let eps = look_up_episodes(&account, &caches, &series_id, now_secs);
+            (key, eps)
+        },
+    );
     let mut found: HashMap<String, Vec<JellyfinEpisodeRef>> = HashMap::new();
-    for (key, server_id, series_id) in keys {
-        let account = account_for(
-            &req.accounts,
-            server_id.as_deref(),
-            flow_token.as_deref(),
-            &base,
-            req.default_server_id.as_deref(),
-        );
-        let Some(account) = account else { continue };
-        if let Some(eps) = look_up_episodes(account, &caches, &series_id, now_secs) {
+    for (key, eps) in results {
+        if let Some(eps) = eps {
             found.insert(key, eps);
         }
     }
@@ -521,7 +785,7 @@ pub fn load(req: LoadRequest) -> Result<Snapshot> {
         anime_flow_exception,
         me: flow_me,
     };
-    if snap.ani_list_stale_since.is_none()
+    let keep = if snap.ani_list_stale_since.is_none()
         && (snap.anime_flow_error.is_none() || flow_off)
         && req.keep
         && let Some(dir) = &req.cache_dir
@@ -546,9 +810,15 @@ pub fn load(req: LoadRequest) -> Result<Snapshot> {
             .timestamp_opt(req.now_secs as i64, 0)
             .single()
             .unwrap_or_else(Local::now);
-        store::write_kept(dir, &key, &snap, saved_at);
-    }
-    Ok(snap)
+        Some(KeepMeta {
+            dir: dir.clone(),
+            key,
+            saved_at,
+        })
+    } else {
+        None
+    };
+    Ok((snap, keep))
 }
 
 fn not_ours(client: &FlowClient, err: &FlowError) -> bool {

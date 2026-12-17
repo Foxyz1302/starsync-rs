@@ -420,12 +420,10 @@ impl DirectMatch {
     }
 }
 
-pub fn match_direct(
+fn direct_groups(
     airings: &[Airing],
     matcher: &JellyfinSeriesMatcher,
-    lookup: &mut dyn FnMut(&str, &str) -> Option<Vec<JellyfinEpisodeRef>>,
-    now: DateTime<Utc>,
-) -> HashMap<i64, DirectMatch> {
+) -> (HashMap<i64, Vec<Airing>>, HashMap<i64, JellyfinSeriesMatch>) {
     let mut groups: Vec<(i64, Vec<Airing>)> = Vec::new();
     let mut group_index: HashMap<i64, usize> = HashMap::new();
     for a in airings {
@@ -442,6 +440,38 @@ pub fn match_direct(
             matches.insert(*id, m);
         }
     }
+    (by_id, matches)
+}
+
+pub fn direct_series_keys(
+    airings: &[Airing],
+    matcher: &JellyfinSeriesMatcher,
+    now: DateTime<Utc>,
+) -> Vec<(String, String)> {
+    let (by_id, matches) = direct_groups(airings, matcher);
+    let mut keys: Vec<(String, String)> = Vec::new();
+    for (id, m) in &matches {
+        let aired = by_id
+            .get(id)
+            .is_some_and(|list| list.iter().any(|a| a.time <= now));
+        if !aired {
+            continue;
+        }
+        let key = (m.series.server_id.clone(), m.series.id.clone());
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+pub fn match_direct(
+    airings: &[Airing],
+    matcher: &JellyfinSeriesMatcher,
+    lookup: &mut dyn FnMut(&str, &str) -> Option<Vec<JellyfinEpisodeRef>>,
+    now: DateTime<Utc>,
+) -> HashMap<i64, DirectMatch> {
+    let (by_id, matches) = direct_groups(airings, matcher);
     let aired = |id: i64| {
         by_id
             .get(&id)
@@ -634,6 +664,61 @@ impl Default for SeriesIndex {
 }
 
 impl SeriesIndex {
+    fn due(&self, id: &str, now: f64, force: bool) -> bool {
+        let failed = self.failed_at.get(id).copied();
+        if !force && failed.is_some_and(|f| now - f < self.retry_after) {
+            return false;
+        }
+        force
+            || match self.kept.get(id) {
+                None => true,
+                Some((at, _)) => now - *at >= self.ttl,
+            }
+    }
+
+    pub fn due_split(
+        &self,
+        servers: &[String],
+        now: f64,
+        force: bool,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut wait = Vec::new();
+        let mut background = Vec::new();
+        for id in servers {
+            if !self.due(id, now, force) {
+                continue;
+            }
+            if force || !self.kept.contains_key(id) {
+                wait.push(id.clone());
+            } else {
+                background.push(id.clone());
+            }
+        }
+        (wait, background)
+    }
+
+    pub fn record(&mut self, id: &str, now: f64, result: Option<Vec<JellyfinSeriesInfo>>) {
+        match result {
+            Some(series) => {
+                self.kept.insert(id.to_owned(), (now, series));
+                self.failed_at.remove(id);
+            }
+            None => {
+                self.failed_at.insert(id.to_owned(), now);
+            }
+        }
+    }
+
+    pub fn combined(&self, servers: &[String]) -> Vec<JellyfinSeriesInfo> {
+        let mut out = Vec::new();
+        for id in servers {
+            if let Some((_, series)) = self.kept.get(id) {
+                out.extend(series.iter().cloned());
+            }
+        }
+        out
+    }
+
     pub fn series(
         &mut self,
         servers: &[String],
@@ -642,37 +727,13 @@ impl SeriesIndex {
         walk: &mut dyn FnMut(&str) -> Option<Vec<JellyfinSeriesInfo>>,
     ) -> Vec<JellyfinSeriesInfo> {
         for id in servers {
-            let failed = self.failed_at.get(id).copied();
-            if !force
-                && failed.is_some_and(|f| now - f < self.retry_after)
-            {
+            if !self.due(id, now, force) {
                 continue;
             }
-            let due = force
-                || match self.kept.get(id) {
-                    None => true,
-                    Some((at, _)) => now - *at >= self.ttl,
-                };
-            if !due {
-                continue;
-            }
-            match walk(id) {
-                Some(series) => {
-                    self.kept.insert(id.clone(), (now, series));
-                    self.failed_at.remove(id);
-                }
-                None => {
-                    self.failed_at.insert(id.clone(), now);
-                }
-            }
+            let result = walk(id);
+            self.record(id, now, result);
         }
-        let mut out = Vec::new();
-        for id in servers {
-            if let Some((_, series)) = self.kept.get(id) {
-                out.extend(series.iter().cloned());
-            }
-        }
-        out
+        self.combined(servers)
     }
 }
 
