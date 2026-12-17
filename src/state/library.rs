@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use rune::{Image, ImageCache, TextEdit, Tx};
 use starsync_core::jellyfin::{ItemKind, UserData as JfUserData};
-use starsync_core::{ImageType, JellyfinItem, JellyfinRef};
+use starsync_core::{ImageRef, ImageType, JellyfinItem, JellyfinRef};
 
 use crate::jellyfin::client::JellyfinClient;
 use crate::jellyfin::{AccountSnap, BrowseEvent, DetailsData, HomeData};
@@ -32,6 +32,9 @@ pub(crate) enum LibrarySource {
 pub(crate) struct DetailsState {
     pub server_id: String,
     pub item: JellyfinItem,
+    /// The series item when an episode is selected/opened (Dart
+    /// `_Data.series`; details_panel.dart:88-109).
+    pub series: Option<JellyfinItem>,
     pub seasons: Vec<JellyfinItem>,
     pub episodes: Vec<JellyfinItem>,
     pub next: Option<JellyfinItem>,
@@ -90,7 +93,7 @@ impl Default for HomeData {
 
 impl Default for DetailsData {
     fn default() -> Self {
-        Self { item: JellyfinItem::default(), seasons: Vec::new(), next: None }
+        Self { item: JellyfinItem::default(), series: None, seasons: Vec::new(), next: None }
     }
 }
 
@@ -615,31 +618,105 @@ pub(crate) fn fake_browse_page(
     starsync_core::ItemPage { items: items[start..end].to_vec(), total_record_count: total, start_index }
 }
 
-/// Queue one card's poster URL if unseen/uncached/not in flight.
-fn consider_url(
-    snap: &AccountSnap,
-    item: &JellyfinItem,
-    thumb: bool,
-    seen: &mut HashSet<String>,
-    images: &HashMap<String, Image>,
-    inflight: &HashMap<u64, String>,
-    wanted: &mut Vec<(String, i64)>,
-) {
-    let ref_ = if thumb {
-        item.own_image(ImageType::Thumb, 0)
-            .or_else(|| item.image(ImageType::Thumb))
-            .or_else(|| item.image(ImageType::Backdrop))
-            .or_else(|| item.image(ImageType::Primary))
-    } else {
-        item.image(ImageType::Primary)
-    };
-    if let Some(ref_) = ref_ {
-        let client = JellyfinClient::with_auth(&snap.base_url, snap.client_info.clone(), None, None, std::time::Duration::from_secs(5));
-        let url = client.image_url(&ref_, Some(480), None, 90);
-        if seen.insert(url.clone()) && !images.contains_key(&url) && !inflight.values().any(|u| *u == url) {
-            wanted.push((url, if thumb { 480 } else { 360 }));
+/// Dart's server-side scale steps (`images.dart:6-13`): nearby sizes
+/// share one URL/cache entry instead of per-pixel variants.
+pub(crate) const IMAGE_WIDTH_STEPS: [i64; 9] = [160, 240, 320, 480, 640, 960, 1280, 1920, 2560];
+
+/// Next step at or above `physical_width` = display box × dpr (last
+/// step for anything larger).
+pub(crate) fn image_width_step(physical_width: f32) -> i64 {
+    for step in IMAGE_WIDTH_STEPS {
+        if step as f32 >= physical_width {
+            return step;
         }
     }
+    *IMAGE_WIDTH_STEPS.last().unwrap()
+}
+
+/// Quality on every Jellyfin image URL (Dart `JellyfinImage`: 85;
+/// our old code sent 90 — images.dart:46).
+pub(crate) const IMAGE_QUALITY: i64 = 85;
+
+/// How long a failed image URL stays out of the queue before we try
+/// again (audit §3.3 fix 4; the art cache's 10 s pattern).
+pub(crate) const IMAGE_RETRY_MS: i64 = 10_000;
+
+/// Dart `cardImage` (cards.dart:32-42): posters use the primary
+/// (episode -> series primary via `item.image`), thumbs prefer the
+/// item's own wide screenshot/primary else thumb/backdrop/primary.
+pub(crate) fn card_image_ref(item: &JellyfinItem, thumb: bool) -> Option<ImageRef> {
+    if !thumb {
+        return item.image(ImageType::Primary);
+    }
+    let own = item.own_image(ImageType::Primary, 0);
+    let primary_is_wide = item.primary_image_aspect_ratio.unwrap_or(0.0) > 1.2
+        || matches!(item.kind(), ItemKind::Episode | ItemKind::Video);
+    if own.is_some() && primary_is_wide {
+        return own;
+    }
+    item.image(ImageType::Thumb)
+        .or_else(|| item.image(ImageType::Backdrop))
+        .or_else(|| item.image(ImageType::Primary))
+}
+
+/// Dart SeriesPage `EpisodeTile` image chain (series_page.dart:430-435):
+/// own primary, else thumb, else backdrop.
+pub(crate) fn episode_tile_image_ref(item: &JellyfinItem) -> Option<ImageRef> {
+    item.own_image(ImageType::Primary, 0)
+        .or_else(|| item.image(ImageType::Thumb))
+        .or_else(|| item.image(ImageType::Backdrop))
+}
+
+/// Dart details-panel episode row chain (details_panel.dart:448-451):
+/// own primary, else thumb.
+pub(crate) fn details_episode_image_ref(item: &JellyfinItem) -> Option<ImageRef> {
+    item.own_image(ImageType::Primary, 0)
+        .or_else(|| item.image(ImageType::Thumb))
+}
+
+/// Dart details banner chain (details_panel.dart:251-254):
+/// backdrop -> thumb -> (episode: own primary) -> primary.
+pub(crate) fn details_banner_ref(shown: &JellyfinItem, opened: &JellyfinItem) -> Option<ImageRef> {
+    shown
+        .image(ImageType::Backdrop)
+        .or_else(|| shown.image(ImageType::Thumb))
+        .or_else(|| if opened.kind() == ItemKind::Episode { opened.own_image(ImageType::Primary, 0) } else { None })
+        .or_else(|| shown.image(ImageType::Primary))
+}
+
+/// Queue one image ref at a render box width (points) if unseen,
+/// uncached, not in flight and not in failure backoff.
+#[allow(clippy::too_many_arguments)]
+fn consider_ref(
+    base_url: &str,
+    ref_: Option<ImageRef>,
+    width_pt: f32,
+    scale: f32,
+    seen: &mut HashSet<String>,
+    images: &HashMap<String, Image>,
+    inflight: &HashMap<u64, (String, f32)>,
+    failed: &HashMap<String, i64>,
+    now_ms: i64,
+    wanted: &mut Vec<(String, f32)>,
+) {
+    let Some(ref_) = ref_ else { return };
+    let step = image_width_step(width_pt * scale);
+    let url = JellyfinClient::image_url_for(base_url, &ref_, Some(step), None, IMAGE_QUALITY);
+    if !seen.insert(url.clone()) {
+        return;
+    }
+    if images.contains_key(&url) || inflight.values().any(|(u, _)| u == &url) {
+        return;
+    }
+    if image_backoff_active(failed, &url, now_ms) {
+        return;
+    }
+    wanted.push((url, width_pt));
+}
+
+/// Whether a failed image URL is still inside its retry backoff.
+pub(crate) fn image_backoff_active(failed: &HashMap<String, i64>, url: &str, now_ms: i64) -> bool {
+    failed.get(url).is_some_and(|at| now_ms.saturating_sub(*at) < IMAGE_RETRY_MS)
 }
 
 // -- library virtualization ranges ---------------------------------------
@@ -764,11 +841,51 @@ impl State {
         self.browse_stack = vec![BrowseRoute::Home];
     }
 
+    /// Refresh button (Dart browser.dart:349-353): drop the server's
+    /// whole browse memo and rebuild Home, the open library stack,
+    /// Search and the details panel (old pages reload in place).
     pub(crate) fn refresh_library(&mut self) {
+        let server_id = self
+            .home_server
+            .clone()
+            .or_else(|| self.details.as_ref().map(|d| d.server_id.clone()))
+            .or_else(|| self.library_account_id());
+        if let (Some(service), Some(id)) = (&self.jellyfin_service, &server_id) {
+            service.invalidate_cache(id);
+        }
+        self.jf_home_gen += 1;
         self.home = None;
         self.home_server = None;
         self.home_error = None;
         self.home_loading = false;
+        for route in &mut self.browse_stack {
+            if let BrowseRoute::Library(page) = route {
+                page.items.clear();
+                page.total = None;
+                page.error = None;
+                page.loading = false;
+            }
+        }
+        if let Some(term) = self.library_search_term.clone() {
+            self.start_library_search(&term);
+        } else {
+            self.search_results.clear();
+        }
+        if let Some((server, item_id)) = self
+            .details
+            .as_ref()
+            .map(|d| (d.server_id.clone(), d.item.id.clone()))
+        {
+            if let Some(d) = &mut self.details {
+                d.error = None;
+                d.loading = true;
+            }
+            self.jf_details_gen += 1;
+            let generation = self.jf_details_gen;
+            if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(&server)) {
+                service.start_details(generation, snap, &item_id);
+            }
+        }
     }
 
     // -- browse stack (browse_scope.dart) ------------------------------
@@ -1012,17 +1129,22 @@ impl State {
             self.clear_library_search();
             return;
         }
-        self.library_search_term = Some(term);
+        self.library_search_term = Some(term.clone());
+        self.start_library_search(&term);
+    }
+
+    fn start_library_search(&mut self, term: &str) {
         if let Some(fake) = &self.library_fake {
             self.search_results = fake.search.clone();
             self.search_loading = false;
             return;
         }
         self.search_loading = true;
+        self.search_results.clear();
         self.jf_search_gen += 1;
         let generation = self.jf_search_gen;
         if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.selected_snap()) {
-            service.start_search(generation, snap, self.library_search_term.as_deref().unwrap_or(""));
+            service.start_search(generation, snap, term);
         } else {
             self.search_loading = false;
         }
@@ -1051,6 +1173,7 @@ impl State {
         self.details = Some(DetailsState {
             server_id: server_id.to_owned(),
             item,
+            series: None,
             seasons: Vec::new(),
             episodes: Vec::new(),
             next: None,
@@ -1083,18 +1206,26 @@ impl State {
         self.join_open = true;
     }
 
-    /// The details banner image URL (backdrop → thumb → episode
-    /// primary → primary, details_panel.dart:251-254).
+    /// Width step URL for [ref_] on [server_id] at render width
+    /// [width_pt] (Dart `JellyfinImage` width step × dpr, quality 85).
+    pub(crate) fn image_url_for(
+        &self,
+        server_id: &str,
+        ref_: &ImageRef,
+        width_pt: f32,
+    ) -> Option<String> {
+        let snap = self.account_snap(server_id)?;
+        let step = image_width_step(width_pt * self.render_scale.max(0.01));
+        Some(JellyfinClient::image_url_for(&snap.base_url, ref_, Some(step), None, IMAGE_QUALITY))
+    }
+
+    /// The details banner image URL (details_panel.dart:251-254, box
+    /// width 400: backdrop → thumb → episode primary → primary).
     pub(crate) fn details_banner_url(&self) -> Option<String> {
         let d = self.details.as_ref()?;
-        let snap = self.account_snap(&d.server_id)?;
-        let shown = &d.item;
-        let ref_ = shown.image(ImageType::Backdrop)
-            .or_else(|| shown.image(ImageType::Thumb))
-            .or_else(|| if shown.kind() == ItemKind::Episode { shown.own_image(ImageType::Primary, 0) } else { None })
-            .or_else(|| shown.image(ImageType::Primary))?;
-        let client = JellyfinClient::with_auth(&snap.base_url, snap.client_info.clone(), None, None, std::time::Duration::from_secs(5));
-        Some(client.image_url(&ref_, Some(800), None, 90))
+        let shown = d.series.as_ref().unwrap_or(&d.item);
+        let ref_ = details_banner_ref(shown, &d.item)?;
+        self.image_url_for(&d.server_id, &ref_, 400.0)
     }
 
     fn find_browsed_item(&self, item_id: &str) -> Option<JellyfinItem> {
@@ -1116,7 +1247,12 @@ impl State {
     }
 
     fn apply_details_data(&mut self, server_id: &str, data: DetailsData, fake_episodes: Vec<JellyfinItem>) {
-        let DetailsData { item, seasons, next } = data;
+        let DetailsData { item, series, seasons, next } = data;
+        let series = match item.kind() {
+            ItemKind::Series => Some(item.clone()),
+            ItemKind::Episode => series,
+            _ => None,
+        };
         let season_id = pick_season(&seasons, next.as_ref());
         let loading = season_id.is_some() && fake_episodes.is_empty() && self.library_fake.is_none();
         let series_id = if item.kind() == ItemKind::Series {
@@ -1131,6 +1267,7 @@ impl State {
         self.details = Some(DetailsState {
             server_id: server_id.to_owned(),
             item,
+            series,
             seasons,
             episodes: fake_episodes,
             next,
@@ -1362,6 +1499,9 @@ impl State {
             return;
         };
         let server_id = self.details.as_ref().map(|d| d.server_id.clone()).unwrap_or_default();
+        if let Some(service) = &self.jellyfin_service {
+            service.invalidate_cache(&server_id);
+        }
         self.apply_played_local(&subject_id, &JfUserData { played, ..Default::default() });
         self.jf_marks.push((subject_id.clone(), played));
         if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(&server_id)) {
@@ -1796,17 +1936,35 @@ impl State {
                 if let Ok(user_data) = result {
                     self.apply_played_local(&item_id, &user_data);
                     self.jf_marks.push((item_id, played));
+                    let server_id = self
+                        .details
+                        .as_ref()
+                        .map(|d| d.server_id.clone())
+                        .or_else(|| self.home_server.clone());
+                    if let Some(id) = server_id {
+                        service.invalidate_cache(&id);
+                    }
                     changed = true;
                 }
             }
             let scale = tx.scale();
             for (generation, result) in service.poll_images() {
-                let Some(url) = self.image_inflight.remove(&generation) else { continue };
-                if let Ok(bytes) = result {
-                    if let Some(cache) = &self.image_cache {
-                        let image = cache.load_scaled(bytes, 320.0, scale);
-                        self.insert_image(url, image);
-                        changed = true;
+                let Some((url, width_pt)) = self.image_inflight.remove(&generation) else { continue };
+                match result {
+                    Ok(bytes) => {
+                        self.image_failed_at.remove(&url);
+                        if let Some(cache) = &self.image_cache {
+                            let image = cache.load_scaled(bytes, width_pt, scale);
+                            self.insert_image(url, image);
+                            changed = true;
+                        }
+                    }
+                    Err(_) => {
+                        let now_ms = crate::sync::now_ms();
+                        if self.image_failed_at.len() >= 512 {
+                            self.image_failed_at.retain(|_, at| now_ms.saturating_sub(*at) < IMAGE_RETRY_MS);
+                        }
+                        self.image_failed_at.insert(url, now_ms);
                     }
                 }
             }
@@ -1980,16 +2138,15 @@ impl State {
         }
         let server_id = self.details.as_ref().map(|d| d.server_id.clone()).unwrap_or_else(|| self.home_server.clone().unwrap_or_default());
         let Some(snap) = self.account_snap(&server_id) else { return false };
-        let mut wanted: Vec<(String, i64)> = Vec::new();
+        let scale = self.render_scale.max(0.01);
+        let now_ms = crate::sync::now_ms();
+        let mut wanted: Vec<(String, f32)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         if let Some(home) = &self.home {
-            // Visible-range fetching (the owner finding: posters
-            // loaded past the visible area): only row blocks
-            // intersecting the page viewport (+overscan) queue
-            // fetches, and within a block only cards intersecting
-            // its horizontal viewport (+one card). Ranges come
-            // from the tracked scroll cells; unknown (first
-            // layout) falls back to everything, in row order.
+            // Visible-range fetching: only row blocks intersecting the
+            // page viewport (+overscan) queue fetches, and within a
+            // block only cards intersecting its horizontal viewport
+            // (+one card), like Dart's lazily built MediaRow children.
             let page = self.scroll_values("");
             let (view_y, view_h) = (page[1], page[3]);
             let mut y = 0.0f32;
@@ -1999,7 +2156,10 @@ impl State {
                 if block_intersects(y, total, view_y, view_h) {
                     let (s, e) = visible_card_range(cont.len(), 260.0, self.scroll_values("row-continue-cards"));
                     for item in cont[s..e].iter() {
-                        consider_url(&snap, item, true, &mut seen, &self.images, &self.image_inflight, &mut wanted);
+                        consider_ref(
+                            &snap.base_url, card_image_ref(item, true), 260.0, scale,
+                            &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
+                        );
                     }
                 }
                 y += total;
@@ -2016,21 +2176,27 @@ impl State {
                     let key = format!("row-latest-{view_id}-cards");
                     let (s, e) = visible_card_range(cards_list.len(), w, self.scroll_values(&key));
                     for card in &cards_list[s..e] {
-                        consider_url(&snap, &card.display, thumb, &mut seen, &self.images, &self.image_inflight, &mut wanted);
+                        consider_ref(
+                            &snap.base_url, card_image_ref(&card.display, thumb), w, scale,
+                            &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
+                        );
                     }
                 }
                 y += total;
             }
         }
         if let Some(d) = &self.details {
-            consider_url(&snap, &d.item, true, &mut seen, &self.images, &self.image_inflight, &mut wanted);
-            if let Some(url) = self.details_banner_url() {
-                if seen.insert(url.clone()) && !self.images.contains_key(&url) && !self.image_inflight.values().any(|u| *u == url) {
-                    wanted.push((url, 800));
-                }
-            }
-            for e in d.episodes.iter().take(12) {
-                consider_url(&snap, e, true, &mut seen, &self.images, &self.image_inflight, &mut wanted);
+            // Details banner (shown = series ?? item, 400 pt box).
+            let shown = d.series.as_ref().unwrap_or(&d.item);
+            consider_ref(
+                &snap.base_url, details_banner_ref(shown, &d.item), 400.0, scale,
+                &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
+            );
+            for e in d.episodes.iter() {
+                consider_ref(
+                    &snap.base_url, details_episode_image_ref(e), 64.0, scale,
+                    &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
+                );
             }
         }
         // Browse-page posters: rows intersecting the browse viewport
@@ -2048,38 +2214,54 @@ impl State {
             for (i, item) in page.items.iter().enumerate() {
                 let row_y = (i / cols.max(1)) as f32 * pitch;
                 if block_intersects(row_y, pitch, cell[1], cell[3]) {
-                    consider_url(&snap, item, thumb, &mut seen, &self.images, &self.image_inflight, &mut wanted);
+                    consider_ref(
+                        &snap.base_url, card_image_ref(item, thumb), min_w, scale,
+                        &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
+                    );
                 }
             }
         }
+        // Search results (audit §0.6: never requested before): the
+        // flat grid renders poster cards 150 pt wide.
+        for item in &self.search_results {
+            consider_ref(
+                &snap.base_url, card_image_ref(item, false), 150.0, scale,
+                &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
+            );
+        }
         let mut changed = false;
-        for (url, _) in wanted {
-            if self.image_inflight.len() >= 6 {
+        for (url, width_pt) in wanted {
+            if self.image_inflight.len() >= 12 {
                 break;
             }
             self.jf_image_gen += 1;
             let generation = self.jf_image_gen;
-            self.image_inflight.insert(generation, url.clone());
+            self.image_inflight.insert(generation, (url.clone(), width_pt));
             service.start_image(generation, &url);
             changed = true;
         }
         changed
     }
 
-    /// Image URL for a card/banner ref on [server_id] (the view's
-    /// cache key; requests happen in `request_posters`).
+    /// Image URL for a card ref on [server_id] (the view's cache key;
+    /// requests happen in `request_posters`): Dart `cardImage` and the
+    /// card's own box width (150 poster / 260 thumb).
     pub(crate) fn card_image_url(&self, server_id: &str, item: &JellyfinItem, thumb: bool) -> Option<String> {
-        let snap = self.account_snap(server_id)?;
-        let ref_ = if thumb {
-            item.own_image(ImageType::Thumb, 0)
-                .or_else(|| item.image(ImageType::Thumb))
-                .or_else(|| item.image(ImageType::Backdrop))
-                .or_else(|| item.image(ImageType::Primary))
-        } else {
-            item.image(ImageType::Primary)
-        }?;
-        let client = JellyfinClient::with_auth(&snap.base_url, snap.client_info.clone(), None, None, std::time::Duration::from_secs(5));
-        Some(client.image_url(&ref_, Some(480), None, 90))
+        let ref_ = card_image_ref(item, thumb)?;
+        self.image_url_for(server_id, &ref_, if thumb { 260.0 } else { 150.0 })
+    }
+
+    /// Episode-tile thumbnail URL at a box width (series page 176 pt,
+    /// details rows 64 pt; Dart `episodeTile` chain).
+    pub(crate) fn episode_image_url(&self, server_id: &str, item: &JellyfinItem, width_pt: f32) -> Option<String> {
+        let ref_ = episode_tile_image_ref(item)?;
+        self.image_url_for(server_id, &ref_, width_pt)
+    }
+
+    /// Details-row episode thumbnail URL (own primary else thumb).
+    pub(crate) fn details_episode_image_url(&self, server_id: &str, item: &JellyfinItem) -> Option<String> {
+        let ref_ = details_episode_image_ref(item)?;
+        self.image_url_for(server_id, &ref_, 64.0)
     }
 
     /// Continue row items (merged) for the current home data,
@@ -2300,7 +2482,7 @@ pub(crate) fn demo_fake_library() -> LibraryFake {
                 ("view2".to_owned(), "Movies".to_owned(), vec![movie]),
             ],
         },
-        details: DetailsData { item: series.clone(), seasons: vec![season], next: Some(ep.clone()) },
+        details: DetailsData { item: series.clone(), series: None, seasons: vec![season], next: Some(ep.clone()) },
         episodes: vec![ep, ep2],
         browse: vec![series, item("series2", "Moon Harbor", "Series"), item("series3", "Paper Kings", "Series")],
         ..LibraryFake::default()
@@ -2608,7 +2790,7 @@ mod continue_tests {
             recently_played: vec![],
             latest: vec![],
         };
-        fake.details = DetailsData { item: series, seasons: vec![], next: Some(resume_ep) };
+        fake.details = DetailsData { item: series, series: None, seasons: vec![], next: Some(resume_ep) };
         let mut s = State::default();
         s.jellyfin_accounts = Some(Arc::new(std::sync::Mutex::new(crate::jellyfin::AccountsStore::ephemeral())));
         s.library_fake = Some(Arc::new(fake));
@@ -2625,5 +2807,74 @@ mod continue_tests {
         drop(store);
         assert!(s.continue_items().is_empty(), "row no longer shows the show");
         assert!(!s.details.as_ref().unwrap().next.as_ref().unwrap().user_data.is_resumable());
+    }
+}
+
+#[cfg(test)]
+mod image_pipeline_tests {
+    use super::*;
+
+    #[test]
+    fn width_step_matches_dart_steps() {
+        // images.dart:6-13: next step >= physical width, last beyond.
+        for (w, want) in [
+            (0.0, 160),
+            (150.0, 160),
+            (160.0, 160),
+            (160.1, 240),
+            (300.0, 320),
+            (520.0, 640),
+            (800.0, 960),
+            (1921.0, 2560),
+            (9000.0, 2560),
+        ] {
+            assert_eq!(image_width_step(w), want, "width {w}");
+        }
+        assert_eq!(IMAGE_QUALITY, 85);
+    }
+
+    #[test]
+    fn card_urls_use_box_x_dpr_width_steps_and_quality() {
+        let mut s = State::default();
+        let mut store = crate::jellyfin::AccountsStore::ephemeral();
+        store.upsert(crate::jellyfin::JellyfinAccount {
+            server_id: "srv1".to_owned(),
+            server_name: "S".to_owned(),
+            server_version: String::new(),
+            urls: vec!["http://jf.example:8096".to_owned()],
+            user_id: "u".to_owned(),
+            user_name: "me".to_owned(),
+            user_image_tag: None,
+            token: "T".to_owned(),
+            expired: false,
+        });
+        s.jellyfin_accounts = Some(Arc::new(std::sync::Mutex::new(store)));
+        s.render_scale = 2.0;
+        let mut item = JellyfinItem::default();
+        item.id = "i1".to_owned();
+        item.item_type = "Movie".to_owned();
+        item.image_tags.insert("Primary".to_owned(), "tag1".to_owned());
+        let poster = s.card_image_url("srv1", &item, false).unwrap();
+        assert!(poster.contains("maxWidth=320"), "150pt*2=300 -> 320: {poster}");
+        assert!(poster.contains("quality=85"), "{poster}");
+        let thumb = s.card_image_url("srv1", &item, true).unwrap();
+        assert!(thumb.contains("maxWidth=640"), "260pt*2=520 -> 640: {thumb}");
+        let ep = s.details_episode_image_url("srv1", &item).unwrap();
+        assert!(ep.contains("maxWidth=160"), "64pt*2=128 -> 160: {ep}");
+        // Scale 1: poster 150 -> 160.
+        s.render_scale = 1.0;
+        let poster1 = s.card_image_url("srv1", &item, false).unwrap();
+        assert!(poster1.contains("maxWidth=160"), "{poster1}");
+    }
+
+    #[test]
+    fn failed_image_backoff_skips_until_ttl_then_retries() {
+        let mut failed = HashMap::new();
+        let t0 = 1_000_000i64;
+        failed.insert("http://img/a".to_owned(), t0);
+        assert!(image_backoff_active(&failed, "http://img/a", t0));
+        assert!(image_backoff_active(&failed, "http://img/a", t0 + IMAGE_RETRY_MS - 1));
+        assert!(!image_backoff_active(&failed, "http://img/a", t0 + IMAGE_RETRY_MS));
+        assert!(!image_backoff_active(&failed, "http://img/other", t0));
     }
 }

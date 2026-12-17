@@ -670,8 +670,15 @@ pub(crate) struct State {
     /// Poster bytes cache by image URL (bounded, FIFO-evicting).
     pub(crate) images: library::ImageMap,
     pub(crate) image_order: library::ImageOrder,
-    /// In-flight image jobs: generation -> URL.
-    pub(crate) image_inflight: std::collections::HashMap<u64, String>,
+    /// In-flight image jobs: generation -> (URL, decode width pt).
+    pub(crate) image_inflight: std::collections::HashMap<u64, (String, f32)>,
+    /// Failed image URLs with their last failure time (epoch ms):
+    /// negative cache so a missing/403 poster is not re-queued every
+    /// poll (Dart retries on next build; the audit asked for backoff).
+    pub(crate) image_failed_at: std::collections::HashMap<String, i64>,
+    /// Device scale (Dpr) from the last poll; image width steps use
+    /// box width × scale like Dart `JellyfinImage` (images.dart:42-46).
+    pub(crate) render_scale: f32,
     pub(crate) image_cache: Option<rune::ImageCache>,
     /// Library scroll trackers by viewport key ("" = the rows
     /// page, else a card row's key): `[offset_x, offset_y,
@@ -1102,6 +1109,8 @@ impl Default for State {
             images: std::collections::HashMap::new(),
             image_order: std::collections::VecDeque::new(),
             image_inflight: std::collections::HashMap::new(),
+            image_failed_at: std::collections::HashMap::new(),
+            render_scale: 1.0,
             image_cache: Some(library::new_image_cache()),
             library_scroll: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             library_fake: None,
@@ -3367,6 +3376,9 @@ impl State {
             let mut store = lock(store_arc);
             Self::store_authenticated(&mut store, done)?
         };
+        if let Some(service) = &self.jellyfin_service {
+            service.invalidate_cache(&server_id);
+        }
         if let (Some(snap), Some(old)) = (old_snap, old_token) {
             if old != new_token {
                 if let Some(service) = &self.jellyfin_service {
@@ -3502,6 +3514,9 @@ impl State {
     pub(crate) fn remove_jellyfin_account_at(&mut self, server_id: &str, now: f64) {
         if let Some(store) = &self.jellyfin_accounts {
             lock(store).remove(server_id);
+        }
+        if let Some(service) = &self.jellyfin_service {
+            service.invalidate_cache(server_id);
         }
         if self.library_account.as_deref() == Some(server_id) {
             self.library_account = None;
@@ -3840,6 +3855,9 @@ impl State {
         }
         if let Some(store) = &self.jellyfin_accounts {
             lock(store).remove(server_id);
+        }
+        if let Some(service) = &self.jellyfin_service {
+            service.invalidate_cache(server_id);
         }
         if self.library_account.as_deref() == Some(server_id) {
             self.library_account = None;

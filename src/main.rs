@@ -306,6 +306,7 @@ fn setup(s: &mut State, waker: Waker) {
 /// below paces buffered/hwdec/chapters/status).
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.ui_clock = now;
+    s.render_scale = tx.scale();
     // Fold height glides are state-driven: keep frames coming
     // until they land, and report the change so the view
     // re-commits with the new progress each frame.
@@ -3387,6 +3388,7 @@ mod tests {
         };
         fake.details = crate::jellyfin::DetailsData {
             item: series,
+            series: None,
             seasons: vec![season],
             next: Some(ep.clone()),
         };

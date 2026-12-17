@@ -653,7 +653,7 @@ fn episode_row(s: &State, t: &tok::Theme, _dark: bool, d: &DetailsState, episode
             episode.run_time_secs().map(format_runtime_secs).unwrap_or_default()
         })
     };
-    let url = s.card_image_url(&d.server_id, episode, true);
+    let url = s.details_episode_image_url(&d.server_id, episode);
     let img = url.as_deref().and_then(|u| s.poster(u));
     let mut thumb = el()
         .key(format!("details-thumb-{}", episode.id))
