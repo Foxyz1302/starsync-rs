@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use rune::{Tx, Waker};
 
-use crate::state::{Place, State, SyncSide, refresh_status, wall_secs};
+use crate::state::{Place, State, refresh_status, wall_secs};
 use crate::sync::link::Link;
 use crate::sync::link::WsLink;
-use crate::sync::{ConnectParams, IdentityStore};
+use crate::sync::ConnectParams;
 use crate::your_server::{
     AddressKind, EmbeddedServer, HostedFile, Invite, InviteAddress, InviteReach, ServerConfig,
     ServerNotice, load_or_create_host_key, new_host_key,
@@ -442,7 +442,7 @@ impl State {
             .ok()
             .unwrap_or(8080);
         let want = u16::try_from(want_parsed).unwrap_or(8080);
-        let Some(runner) = &self.your_server.runner else {
+        if self.your_server.runner.is_none() {
             let reason = self
                 .your_server
                 .start_error
@@ -450,7 +450,7 @@ impl State {
                 .unwrap_or_else(|| "Bad state: your server is not running".to_owned());
             self.invite_failed(want_parsed, &reason, tx);
             return;
-        };
+        }
         if self.your_server.port.is_none() {
             let reason = self
                 .your_server
@@ -1113,4 +1113,780 @@ mod tests {
         assert_eq!(bare.your_server.name, "");
         assert!(!bare.your_server.host_key.is_empty());
     }
+
+    // -- loopback end-to-end tests (real embedded server + real client) ----
+
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration as StdDuration, Instant};
+
+    use rune::{Env, Runtime};
+    use tungstenite::protocol::{Message, WebSocket};
+    use tungstenite::protocol::CloseFrame;
+
+    fn own_state(name: &str) -> (tempfile::TempDir, State, Waker) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = ConnectSettings::load(dir.path().join("settings.txt"));
+        settings.name = name.to_owned();
+        settings.host_port = free_port().to_string();
+        let mut state = State::default();
+        state.settings = settings;
+        state.identity = Some(crate::sync::IdentityStore::load(dir.path().join("identity.txt")));
+        state.no_player = true;
+        let waker: Waker = Arc::new(|| {});
+        state.waker = Some(waker.clone());
+        state.your_server.autoconnect = true;
+        state.start_own_server(waker.clone());
+        (dir, state, waker)
+    }
+
+    fn own_runtime(state: State) -> Runtime<State> {
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(state, crate::view::view, (1280.0, 720.0), env);
+        rt.poll = Some(crate::poll);
+        rt.on_key = Some(crate::on_key);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn pump_until(
+        rt: &mut Runtime<State>,
+        timeout_ms: u64,
+        what: &str,
+        mut condition: impl FnMut(&State) -> bool,
+    ) {
+        let deadline = Instant::now() + StdDuration::from_millis(timeout_ms);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if condition(&rt.state) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for {what} (place={:?}, port={:?}, shared={:?}, busy={}, sync={}, conn={:?})",
+                    rt.state.place,
+                    rt.state.your_server.port,
+                    rt.state.your_server.shared.as_ref().map(|i| i.address()),
+                    rt.state.your_server.busy,
+                    rt.state.sync.is_some(),
+                    rt.state.sync.as_ref().map(|s| s.conn.state().label()),
+                );
+            }
+            std::thread::sleep(StdDuration::from_millis(10));
+        }
+    }
+
+    fn wait_home_online(rt: &mut Runtime<State>) {
+        pump_until(rt, 5000, "home online", |s| {
+            s.place == Place::Home
+                && s.your_server.port.is_some()
+                && s.sync.as_ref().is_some_and(|side| {
+                    side.conn.state().online()
+                        && !side.coord.own_member_id().is_empty()
+                        && side.coord.last_state().is_some()
+                })
+        });
+    }
+
+    fn tap(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is mounted"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn free_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn http_request(port: u16, path: &str, range: Option<&str>) -> (u16, String, Vec<u8>) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(StdDuration::from_secs(3))).unwrap();
+        let mut request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+        if let Some(range) = range {
+            request.push_str(&format!("Range: {range}\r\n"));
+        }
+        request.push_str("\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("http header end");
+        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head, raw[split + 4..].to_vec())
+    }
+
+    fn url_encode_name(name: &str) -> String {
+        let mut out = String::new();
+        for byte in name.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+                _ => out.push_str(&format!("%{byte:02X}")),
+            }
+        }
+        out
+    }
+
+    struct RawClient {
+        sock: WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+        inbox: Vec<serde_json::Value>,
+        token: String,
+        member_id: String,
+    }
+
+    impl RawClient {
+        fn connect(port: u16, name: &str, secret: &str) -> RawClient {
+            let url = format!("ws://127.0.0.1:{port}/sync");
+            let (sock, _) = tungstenite::connect(url.as_str()).expect("raw websocket connect");
+            if let tungstenite::stream::MaybeTlsStream::Plain(stream) = sock.get_ref() {
+                stream
+                    .set_read_timeout(Some(StdDuration::from_millis(100)))
+                    .unwrap();
+            }
+            let mut client = RawClient {
+                sock,
+                inbox: Vec::new(),
+                token: String::new(),
+                member_id: String::new(),
+            };
+            client.send(serde_json::json!({
+                "t": "hello",
+                "protoMin": 17,
+                "proto": 17,
+                "secret": secret,
+                "user": {"name": name, "avatar": ""},
+                "media": {},
+                "client": "AbCdEfGhIjKlMnOpQrStUv",
+                "seq": 1,
+                "app": crate::sync::APP_VERSION,
+                "platform": "linux",
+                "caps": {"source": true, "resolve": true, "jellyfin": false},
+            }));
+            let welcome = client
+                .wait_for(StdDuration::from_secs(3), |v| v.get("t").and_then(|t| t.as_str()) == Some("welcome"))
+                .expect("raw welcome");
+            client.token = welcome["token"].as_str().unwrap_or_default().to_owned();
+            client.member_id = welcome["memberId"].as_str().unwrap_or_default().to_owned();
+            client
+        }
+
+        fn send(&mut self, value: serde_json::Value) {
+            self.sock
+                .write(Message::Text(value.to_string().into()))
+                .unwrap();
+            self.sock.flush().unwrap();
+        }
+
+        fn wait_for(
+            &mut self,
+            timeout: StdDuration,
+            mut matches: impl FnMut(&serde_json::Value) -> bool,
+        ) -> Option<serde_json::Value> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(index) = self.inbox.iter().position(|v| matches(v)) {
+                    return Some(self.inbox.remove(index));
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                match self.sock.read() {
+                    Ok(Message::Text(text)) => {
+                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(text.as_str()) {
+                            self.inbox.push(value);
+                        }
+                    }
+                    Ok(Message::Close(_)) => return None,
+                    Ok(_) => {}
+                    Err(tungstenite::Error::Io(e))
+                        if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                    Err(_) => return None,
+                }
+            }
+        }
+
+        fn wait_state(
+            &mut self,
+            timeout: StdDuration,
+            mut matches: impl FnMut(&serde_json::Value) -> bool,
+        ) -> serde_json::Value {
+            self.wait_for(timeout, |v| {
+                v.get("t").and_then(|t| t.as_str()) == Some("state") && matches(v)
+            })
+            .expect("state frame")
+        }
+
+        /// Reads until the server closes the socket; returns the close code.
+        fn wait_close(&mut self, timeout: StdDuration) -> Option<u16> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                match self.sock.read() {
+                    Ok(Message::Close(frame)) => {
+                        return Some(frame.map(|CloseFrame { code, .. }| u16::from(code)).unwrap_or(0));
+                    }
+                    Ok(_) => {}
+                    Err(tungstenite::Error::Io(e))
+                        if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                    Err(_) => return Some(0),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn own_server_client_boots_home_hosts_with_crown_and_cleans_up() {
+        let (dir, state, _waker) = own_state("Bob");
+        let mut rt = own_runtime(state);
+        wait_home_online(&mut rt);
+        let port = rt.state.your_server.port.unwrap();
+        assert!(dir.path().join("own-server.key").is_file(), "host key in the data dir");
+        // /health is the profile's server name.
+        let health = crate::sync::probe_health_full("127.0.0.1", port).expect("health");
+        assert_eq!(health.name, "Bob's server");
+        assert_eq!(health.viewers, 1);
+        // Our member is the host (crown) and carried the stored profile name.
+        let side = rt.state.sync.as_ref().unwrap();
+        let own_id = side.coord.own_member_id().to_owned();
+        let state = side.coord.last_state().unwrap();
+        let me = state.members.iter().find(|m| m.id == own_id).expect("own member");
+        assert!(me.host, "host key marks this member host");
+        assert_eq!(me.name, "Bob");
+        assert!(rt.find("host-crown").is_some(), "strip own avatar wears the crown");
+        assert!(rt.find("strip-invite").is_some(), "Invite on your own server");
+        assert!(rt.find("strip-leave").is_none(), "no Leave at home");
+        assert!(rt.find("sharing-chip").is_none(), "not shared yet");
+        assert!(rt.find("strip-join").is_some(), "Join a friend available");
+        // App close stops the server: port closed, health fails, runner gone.
+        rt.state.shutdown_own_server();
+        assert!(rt.state.your_server.runner.is_none());
+        assert!(rt.state.your_server.port.is_none());
+        let deadline = Instant::now() + StdDuration::from_secs(3);
+        loop {
+            if crate::sync::probe_health_full("127.0.0.1", port).is_err() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "server stopped listening after shutdown");
+            std::thread::sleep(StdDuration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn own_server_hosted_file_swap_streams_to_a_second_client() {
+        let (dir, state, _waker) = own_state("Alice");
+        let mut rt = own_runtime(state);
+        wait_home_online(&mut rt);
+        let port = rt.state.your_server.port.unwrap();
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let file_name = "ep 2.mkv";
+        let path = dir.path().join(file_name);
+        std::fs::write(&path, &bytes).unwrap();
+        let path_for_queue = path.to_string_lossy().into_owned();
+        rt.update(|s, _tx| {
+            s.no_player = true;
+            s.swap_file_path(&path);
+        });
+        pump_until(&mut rt, 5000, "hosted swap state", |s| {
+            s.sync
+                .as_ref()
+                .and_then(|side| side.coord.last_state())
+                .and_then(|st| st.media.as_ref())
+                .is_some_and(|m| m.name == file_name && m.size == bytes.len() as i64 && m.relay.is_none() && m.url.is_none())
+        });
+        pump_until(&mut rt, 5000, "own file swap settled", |s| {
+            s.your_server.pending_file.is_none()
+        });
+        // Second loopback client joins and sees the hosted media state.
+        let mut guest = RawClient::connect(port, "Guest", "");
+        let guest_state = guest.wait_state(StdDuration::from_secs(3), |v| {
+            v.get("media")
+                .and_then(|m| m.get("name"))
+                .and_then(|n| n.as_str())
+                == Some(file_name)
+        });
+        assert_eq!(guest_state["media"]["size"], bytes.len() as i64);
+        assert!(guest_state["media"].get("url").is_none(), "hosted file has no url in state");
+        assert!(guest_state["media"].get("relay").is_none(), "hosted file is not relayed");
+        // Fetch the hosted file from the server with a Range.
+        // Use our member token to build the /m path (the server serves the
+        // hosted file to any member token).
+        let own_token = rt.state.sync.as_ref().unwrap().coord.own_token().to_owned();
+        let path = format!("/m/default/{}/{}", own_token, url_encode_name(file_name));
+        let (status, head, body) = http_request(port, &path, Some("bytes=10-19"));
+        assert_eq!(status, 206, "range served: {head}");
+        assert!(head.to_ascii_lowercase().contains(&format!("content-range: bytes 10-19/{}", bytes.len())), "{head}");
+        assert_eq!(body, &bytes[10..20]);
+        // Full file too.
+        let (status, _, full) = http_request(port, &path, None);
+        assert_eq!(status, 200);
+        assert_eq!(full, bytes);
+        // Own state also carries the media name (media id assigned) and the
+        // room is no longer alone.
+        let side = rt.state.sync.as_ref().unwrap();
+        assert!(side.coord.last_state().unwrap().media.is_some());
+        pump_until(&mut rt, 3000, "no longer alone", |s| {
+            s.sync.as_ref().is_some_and(|side| !side.coord.is_alone())
+        });
+
+        // Chat goes through the own server to the guest.
+        rt.update(|s, _tx| {
+            s.chat_draft = rune::TextEdit::new("hello room");
+            s.send_chat_draft();
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            guest
+                .wait_for(StdDuration::from_secs(3), |v| {
+                    v.get("t").and_then(|t| t.as_str()) == Some("chat")
+                        && v.get("text").and_then(|t| t.as_str()) == Some("hello room")
+                })
+                .is_some(),
+            "guest received chat through the own server"
+        );
+        // Presence: BRB reaches the guest.
+        rt.update(|s, _tx| {
+            if let Some(side) = &mut s.sync {
+                let msgs = side.coord.set_brb(true, false);
+                s.send_msgs(msgs);
+            }
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            guest
+                .wait_for(StdDuration::from_secs(3), |v| {
+                    v.get("t").and_then(|t| t.as_str()) == Some("state")
+                        && v.get("members").and_then(|m| m.as_array()).is_some_and(|members| {
+                            members.iter().any(|m| {
+                                m.get("name").and_then(|n| n.as_str()) == Some("Alice")
+                                    && m.get("presence").and_then(|p| p.as_str()) == Some("brb")
+                            })
+                        })
+                })
+                .is_some(),
+            "guest saw host BRB presence"
+        );
+        // Up next: adding a local file to the queue shows up in the state.
+        rt.update(|s, tx| {
+            let _ = s.add_file_to_queue(&path_for_queue, false, tx.clock());
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            guest
+                .wait_for(StdDuration::from_secs(3), |v| {
+                    v.get("t").and_then(|t| t.as_str()) == Some("state")
+                        && v.get("queue")
+                            .and_then(|q| q.as_array())
+                            .is_some_and(|q| q.len() == 1)
+                })
+                .is_some(),
+            "guest saw the Up next item added through the own server"
+        );
+        drop(guest);
+        rt.state.shutdown_own_server();
+    }
+
+    #[test]
+    fn own_server_share_invite_copies_lists_addresses_and_unshares() {
+        let (_dir, state, _waker) = own_state("Alice");
+        let share_port: u16 = free_port();
+        let mut state = state;
+        state.settings.host_port = share_port.to_string();
+        state.settings.host_secret = "pw".to_owned();
+        // Deterministic internet lookup: no public address.
+        state.your_server.public_fake = Some(None);
+        let mut rt = own_runtime(state);
+        wait_home_online(&mut rt);
+        assert!(rt.state.your_server.port.is_some());
+
+        // Invite from the strip: opens the configured port and copies the link.
+        tap(&mut rt, "strip-invite");
+        pump_until(&mut rt, 5000, "share completed", |s| {
+            s.your_server.shared.is_some() && !s.your_server.busy
+        });
+        let shared = rt.state.your_server.shared.clone().unwrap();
+        assert_eq!(shared.port, share_port);
+        assert_eq!(shared.name, "Alice's server");
+        assert!(shared.password);
+        assert!(!rt.state.your_server.looking(), "lookup answered (none)");
+        let uri = rt.state.last_invite_uri.clone().expect("invite link copied");
+        let link = starsync_core::InviteLink::parse(&uri).expect("invite link parses");
+        assert_eq!(link.port, share_port);
+        assert_eq!(link.password.as_deref(), Some("pw"));
+        assert_eq!(link.name.as_deref(), Some("Alice's server"));
+        assert_eq!(uri, shared.link("pw").to_uri());
+        let write = rt.take_copy_request().expect("copy queued");
+        assert_eq!(write.content().text(), uri);
+        let id = write.id().expect("completion id");
+        assert!(rt.complete_copy(id, Ok(())));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            rt.state.toasts.current().map(|t| t.text.as_str()),
+            Some("Invite link copied")
+        );
+        // Alone at home while shared: the Sharing chip shows the port; click
+        // opens the members card with YourInvite's controls.
+        assert!(rt.find("sharing-chip").is_some(), "sharing chip in the strip");
+        tap(&mut rt, "sharing-chip");
+        assert!(rt.state.members_open, "chip opens the members card");
+        assert!(rt.find("members-card").is_some());
+        assert!(rt.find("your-invite").is_some(), "YourInvite mounted");
+        assert!(rt.find("copy-invite").is_some(), "Copy invite link button");
+        assert!(rt.find("stop-sharing").is_some(), "Stop sharing button");
+        assert!(
+            rt.find("invite-note").is_some(),
+            "no-internet hint shown when lookup found none"
+        );
+        // Other addresses expand when more than one address exists; with a
+        // single address (or none) the toggle is absent like Dart.
+        let choices = rt
+            .state
+            .your_server
+            .invite_choices(&rt.state.your_server.shared.clone().unwrap());
+        assert_eq!(rt.find("invite-other-addresses").is_some(), choices.len() > 1);
+
+        // A guest joins through the shared port with the password.
+        let mut guest = RawClient::connect(share_port, "Guest", "pw");
+        assert!(guest
+            .wait_for(StdDuration::from_secs(3), |v| {
+                v.get("t").and_then(|t| t.as_str()) == Some("state")
+                    && v.get("members").and_then(|m| m.as_array()).is_some_and(|a| a.len() >= 2)
+            })
+            .is_some(), "guest sees host + self");
+        pump_until(&mut rt, 5000, "host sees guest", |s| {
+            s.sync
+                .as_ref()
+                .and_then(|side| side.coord.last_state())
+                .is_some_and(|st| st.members.len() == 2)
+        });
+        // Stop sharing: the guest is told (4016) and leaves; host stays home.
+        tap(&mut rt, "stop-sharing");
+        pump_until(&mut rt, 5000, "unshared", |s| {
+            s.your_server.shared.is_none() && !s.your_server.busy
+        });
+        assert_eq!(guest.wait_close(StdDuration::from_secs(3)), Some(4016));
+        pump_until(&mut rt, 5000, "guest gone from host state", |s| {
+            s.sync
+                .as_ref()
+                .and_then(|side| side.coord.last_state())
+                .is_some_and(|st| st.members.len() == 1)
+        });
+        assert_eq!(rt.state.place, Place::Home, "still home after unshare");
+        assert!(rt.find("sharing-chip").is_none(), "chip gone after unshare");
+        // Members card still open on YourInvite's not-shared state.
+        assert!(rt.find("your-invite").is_some());
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(0.0);
+
+        // A port in use is a plain notice, nothing shared; fixing the port
+        // and pressing Invite works again.
+        let hog = TcpListener::bind(("127.0.0.1", share_port)).unwrap();
+        tap(&mut rt, "strip-invite");
+        pump_until(&mut rt, 5000, "share failure surfaced", |s| {
+            s.your_server.invite_error.is_some() && !s.your_server.busy
+        });
+        assert!(rt.state.your_server.shared.is_none());
+        assert!(rt.state.your_server.invite_error.is_some());
+        let toast = rt.state.toasts.current().map(|t| t.text.clone()).unwrap_or_default();
+        assert!(
+            toast.contains(&format!("couldn't open your server on port {share_port}"))
+                && toast.contains("pick another port in Settings → Party"),
+            "bind error toast: {toast:?}"
+        );
+        drop(hog);
+        tap(&mut rt, "strip-invite");
+        pump_until(&mut rt, 5000, "retry shares", |s| {
+            s.your_server.shared.is_some() && !s.your_server.busy
+        });
+        rt.state.shutdown_own_server();
+    }
+
+    #[test]
+    fn leaving_a_friends_server_returns_to_your_own_server() {
+        let (_dir, state, waker) = own_state("Bob");
+        let mut rt = own_runtime(state);
+        wait_home_online(&mut rt);
+        let home_port = rt.state.your_server.port.unwrap();
+
+        // A friend's server (no shared host key for us: we are a guest).
+        let friend_dir = tempfile::tempdir().unwrap();
+        let mut friend = EmbeddedServer::start(
+            ServerConfig {
+                name: "Friend's server".to_owned(),
+                host_key: "friend-host-key-not-ours-1234".to_owned(),
+                yt_dlp_dir: friend_dir.path().join("yt-dlp").to_string_lossy().into_owned(),
+                log_dir: Some(friend_dir.path().join("logs").to_string_lossy().into_owned()),
+            },
+            waker.clone(),
+        )
+        .unwrap();
+        let friend_port = {
+            let deadline = Instant::now() + StdDuration::from_secs(4);
+            let mut ready = None;
+            loop {
+                let (notices, _) = friend.poll_notices();
+                for notice in notices {
+                    if let ServerNotice::Ready { port } = notice {
+                        ready = Some(port);
+                    }
+                }
+                if let Some(port) = ready {
+                    break port;
+                }
+                assert!(Instant::now() < deadline, "friend server never reported ready");
+                std::thread::sleep(StdDuration::from_millis(10));
+            }
+        };
+
+        // Join the friend from home (the own server stays up).
+        rt.update(|s, _tx| {
+            s.join_address = rune::TextEdit::new("127.0.0.1");
+            s.join_port = rune::TextEdit::new(friend_port.to_string());
+            s.join_password = rune::TextEdit::new("");
+            s.join_open = true;
+            s.connect_from_join();
+        });
+        pump_until(&mut rt, 5000, "in friend's server", |s| {
+            s.place == Place::Friend
+                && !s.join_open
+                && s.sync.as_ref().is_some_and(|side| {
+                    side.conn.state().online()
+                        && !side.coord.own_member_id().is_empty()
+                        && side.coord.last_state().is_some()
+                })
+        });
+        assert_eq!(rt.state.your_server.port, Some(home_port), "own server stayed up");
+        assert!(rt.find("strip-leave").is_some(), "Leave shown in a friend's server");
+        assert!(rt.find("strip-invite").is_none(), "Invite hidden in a friend's server");
+        assert!(rt.find("host-crown").is_none(), "guest is not the host");
+        let side = rt.state.sync.as_ref().unwrap();
+        let own_id = side.coord.own_member_id().to_owned();
+        let state = side.coord.last_state().unwrap();
+        let me = state.members.iter().find(|m| m.id == own_id).expect("guest member");
+        assert!(!me.host, "own host key is not sent to a friend's server");
+
+        // Leave asks first, then returns to the own server with the crown.
+        tap(&mut rt, "strip-leave");
+        assert!(rt.state.leave_confirm_open, "Leave confirm opens");
+        assert!(rt.find("confirm-leave").is_some());
+        tap(&mut rt, "confirm-leave");
+        pump_until(&mut rt, 5000, "back home online", |s| {
+            s.place == Place::Home
+                && s.your_server.port == Some(home_port)
+                && s.sync.as_ref().is_some_and(|side| {
+                    side.conn.state().online()
+                        && side.coord.last_state().is_some_and(|st| {
+                            !side.coord.own_member_id().is_empty()
+                                && st
+                                    .members
+                                    .iter()
+                                    .any(|m| m.id == side.coord.own_member_id() && m.host)
+                        })
+                })
+        });
+        assert!(rt.find("host-crown").is_some(), "host crown back at home");
+        assert!(rt.find("strip-invite").is_some());
+        assert!(rt.find("strip-leave").is_none());
+        // The friend's server saw us leave (no viewers left for long).
+        let deadline = Instant::now() + StdDuration::from_secs(3);
+        loop {
+            let health = crate::sync::probe_health_full("127.0.0.1", friend_port).unwrap();
+            if health.viewers == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "guest left friend's server (viewers {})", health.viewers);
+            std::thread::sleep(StdDuration::from_millis(20));
+        }
+        rt.state.shutdown_own_server();
+        friend.shutdown(StdDuration::from_secs(2));
+    }
+    fn spawn_origin(payload: Vec<u8>) -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(conn) => conn,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(StdDuration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                stream.set_read_timeout(Some(StdDuration::from_secs(2))).unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 2048];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw);
+                let range = head.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if !name.trim().eq_ignore_ascii_case("range") {
+                        return None;
+                    }
+                    let spec = value.trim().strip_prefix("bytes=")?;
+                    let (start, end) = spec.split_once('-')?;
+                    let start: usize = start.trim().parse().ok()?;
+                    let end = if end.trim().is_empty() {
+                        payload.len().saturating_sub(1)
+                    } else {
+                        end.trim().parse::<usize>().ok()?.min(payload.len().saturating_sub(1))
+                    };
+                    (start <= end && start < payload.len()).then_some((start, end))
+                });
+                let (status, extra, body): (&str, String, &[u8]) = match range {
+                    Some((start, end)) => (
+                        "206 Partial Content",
+                        format!(
+                            "Content-Range: bytes {start}-{end}/{}\r\n",
+                            payload.len()
+                        ),
+                        &payload[start..=end],
+                    ),
+                    None => ("200 OK", String::new(), &payload[..]),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: video/x-matroska\r\nAccept-Ranges: bytes\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+        (port, stop, handle)
+    }
+
+    #[test]
+    fn own_server_link_relay_source_channel_feeds_guests() {
+        let (_dir, state, _waker) = own_state("Alice");
+        let mut rt = own_runtime(state);
+        wait_home_online(&mut rt);
+        let port = rt.state.your_server.port.unwrap();
+        let payload: Vec<u8> = (0..6000u32).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let (origin_port, origin_stop, origin_join) = spawn_origin(payload.clone());
+        let url = format!("http://127.0.0.1:{origin_port}/movie.mkv");
+
+        // A guest joins the own server first (not alone: one link track
+        // through this member serves the guest from our relay source).
+        let mut guest = RawClient::connect(port, "Guest", "");
+        pump_until(&mut rt, 3000, "host sees guest", |s| {
+            s.sync.as_ref().is_some_and(|side| !side.coord.is_alone())
+        });
+        let host_id = rt
+            .state
+            .sync
+            .as_ref()
+            .unwrap()
+            .coord
+            .own_member_id()
+            .to_owned();
+        let track = starsync_core::LinkTrackSource {
+            pieces: None,
+            kind: String::new(),
+            url: url.clone(),
+            headers: Vec::new(),
+            chunk_size: None,
+            known_size: Some(payload.len() as u64),
+        };
+        rt.update(|s, _tx| {
+            if let Some(side) = &mut s.sync {
+                let msgs = side
+                    .coord
+                    .swap_link_relayed(&url, "movie.mkv", payload.len() as i64, &[track]);
+                s.send_msgs(msgs);
+            }
+        });
+        // Our relay source starts when the state claims us as the source.
+        pump_until(&mut rt, 8000, "relay source serving", |s| {
+            s.source_note.as_deref() == Some("passing it on through the server")
+        });
+        let guest_state = guest.wait_state(StdDuration::from_secs(8), |v| {
+            v.get("media")
+                .and_then(|m| m.get("name"))
+                .and_then(|n| n.as_str())
+                == Some("movie.mkv")
+                && v.get("media")
+                    .and_then(|m| m.get("relay"))
+                    .and_then(|r| r.get("source"))
+                    .and_then(|s| s.as_str())
+                    == Some(host_id.as_str())
+                && v.get("media")
+                    .and_then(|m| m.get("relay"))
+                    .and_then(|r| r.get("live"))
+                    .and_then(|l| l.as_bool())
+                    == Some(true)
+        });
+        let media_id = guest_state["mediaId"].as_i64().unwrap_or_default().to_string();
+        let path = format!(
+            "/r/default/{}/{}/{}",
+            guest.token,
+            media_id,
+            url_encode_name("movie.mkv")
+        );
+        // Fetch a range through the server's relay buffer (fed by our
+        // source channel), then the full file.
+        let mut fetched = None;
+        let deadline = Instant::now() + StdDuration::from_secs(8);
+        while Instant::now() < deadline {
+            let (status, head, body) = http_request(port, &path, Some("bytes=100-199"));
+            if status == 206 {
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains(&format!("content-range: bytes 100-199/{}", payload.len())),
+                    "{head}"
+                );
+                fetched = Some(body);
+                break;
+            }
+            std::thread::sleep(StdDuration::from_millis(50));
+        }
+        assert_eq!(fetched.as_deref(), Some(&payload[100..200]), "relay range bytes");
+        let (status, _, full) = http_request(port, &path, None);
+        assert_eq!(status, 200);
+        assert_eq!(full, payload, "relay full bytes");
+        drop(guest);
+        rt.state.stop_source();
+        rt.state.shutdown_own_server();
+        origin_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = origin_join.join();
+    }
+
 }

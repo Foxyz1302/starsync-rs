@@ -14,7 +14,7 @@ use starsync_core::{ClientMsg, InviteLink};
 use starsync_core::{Presence, SpaceAction, SpaceGesture};
 
 use crate::jellyfin::{
-    AccountSnap, AccountsStore, AuthEvent, JellyfinAccount, JellyfinService, PlayerSnapshot,
+    AccountSnap, AccountsStore, AuthEvent, JellyfinAccount, JellyfinService,
     TrackPrefsStore, env_accounts,
 };
 use crate::media::relay_source::{RelaySourceHandle, ServeSpec, ServeTrack, SourceEvent};

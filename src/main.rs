@@ -1331,6 +1331,118 @@ fn scene_online_room(s: &mut State) {
     s.video_size = (1280.0, 660.0);
 }
 
+/// Own-server invite state for headless `--scene your-server-*` snaps:
+/// shared on a public address with LAN + VPN alternatives.
+fn seed_own_server_shared(s: &mut State) {
+    s.place = state::Place::Home;
+    s.your_server.port = Some(18090);
+    s.your_server.name = "Bob's server".to_owned();
+    s.your_server.secret = "pw".to_owned();
+    s.your_server.busy = false;
+    s.your_server.shared = Some(crate::your_server::Invite {
+        host: "203.0.113.7".to_owned(),
+        port: 8080,
+        name: "Bob's server".to_owned(),
+        password: true,
+        version: sync::APP_VERSION.to_owned(),
+        fp: None,
+    });
+    s.your_server.reach = Some(crate::your_server::InviteReach::new(
+        Some("203.0.113.7".to_owned()),
+        vec!["192.168.1.20".to_owned(), "100.64.1.2".to_owned()],
+        false,
+    ));
+}
+
+/// `--scene your-server-sharing`: alone at home while sharing (strip
+/// Sharing chip + Join + Invite), the default library behind.
+fn scene_your_server_sharing(s: &mut State) {
+    seed_own_server_shared(s);
+}
+
+/// `--scene your-server-invite`: your server's members card with the
+/// host crown, delivery/source line and YourInvite (Other addresses
+/// unfolded to show Internet/Home network/VPN rows).
+fn scene_your_server_invite(s: &mut State) {
+    use starsync_core::{Media, MediaRelay, Member, StateBroadcast, WelcomeMessage};
+    let waker: rune::Waker = std::sync::Arc::new(|| {});
+    let mut side = state::SyncSide {
+        link: Box::new(crate::sync::link::FakeLink::new()),
+        conn: sync::Connection::with_seed(
+            sync::ConnectParams {
+                host: "127.0.0.1".to_owned(),
+                port: 18090,
+                secret: String::new(),
+                name: "Bob".to_owned(),
+            },
+            sync::IdentityStore::ephemeral(),
+            3,
+        ),
+        coord: sync::coordinator::Coordinator::new(),
+        waker: waker.clone(),
+        audio: false,
+        opener: Box::new(media::YtDlpResolver::new(waker.clone())),
+        jellyfin: None,
+    };
+    let seed_now = crate::sync::now_ms();
+    side.conn.begin(seed_now);
+    let welcome = starsync_core::ServerMsg::Welcome(WelcomeMessage {
+        token: "tok".to_owned(),
+        member_id: "m1".to_owned(),
+        instance: "boot".to_owned(),
+        ..WelcomeMessage::default()
+    });
+    side.conn.on_event(&crate::sync::link::LinkEvent::Frame(welcome.clone()), seed_now);
+    let mut sink = sync::coordinator::FakePlayer::default();
+    side.coord.on_server_msg(&welcome, seed_now, &mut sink);
+    let st = StateBroadcast {
+        event_id: 1,
+        transport: "playing".to_owned(),
+        position: 600.0,
+        server_time: starsync_core::format_iso8601_utc_ms(seed_now),
+        media_id: 1,
+        media: Some(Media {
+            name: "The Ninth".to_owned(),
+            duration: 1440.0,
+            relay: Some(MediaRelay {
+                source: "m2".to_owned(),
+                live: true,
+                rate: 4_100_000,
+                need: 2_300_000,
+                ..MediaRelay::default()
+            }),
+            ..Media::default()
+        }),
+        members: vec![
+            Member {
+                id: "m1".to_owned(),
+                name: "Bob".to_owned(),
+                presence: "in".to_owned(),
+                host: true,
+                buffered: 9.0,
+                rate: 3_200_000,
+                ..Member::default()
+            },
+            Member {
+                id: "m2".to_owned(),
+                name: "Alice".to_owned(),
+                presence: "in".to_owned(),
+                buffered: 0.5,
+                rate: 3_200_000,
+                ..Member::default()
+            },
+        ],
+        ..StateBroadcast::default()
+    };
+    side.coord.on_server_msg(&starsync_core::ServerMsg::State(st), seed_now, &mut sink);
+    s.sync = Some(side);
+    s.media_opened = true;
+    s.video_size = (1280.0, 660.0);
+    seed_own_server_shared(s);
+    s.your_server.invite_others_open = true;
+    s.members_open = true;
+}
+
 /// Demo seed for `--scene welcome-demo` (parity-2): the default
 /// newcomer state (no account, no recents) — the welcome band.
 fn scene_welcome_demo(_s: &mut State) {}
@@ -2061,6 +2173,8 @@ fn main() {
             ("link-demo", scene_link_demo),
             ("welcome-demo", scene_welcome_demo),
             ("members-card", scene_members_card),
+            ("your-server-sharing", scene_your_server_sharing),
+            ("your-server-invite", scene_your_server_invite),
             ("out-card", scene_out_card),
             ("player-panel", scene_player_panel),
             ("offer", scene_offer),
@@ -3689,6 +3803,105 @@ mod tests {
             rt.state.toasts.current().map(|t| t.text.as_str()),
             Some("Invite link copied"),
             "toast after the copy settles"
+        );
+    }
+
+    #[test]
+    fn your_invite_shared_card_lists_addresses_picks_and_copies_own_link() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.update(|s, _tx| {
+            s.place = state::Place::Home;
+            s.your_server.port = Some(18090);
+            s.your_server.secret = "pw".to_owned();
+            s.your_server.name = "Bob's server".to_owned();
+            s.your_server.shared = Some(crate::your_server::Invite {
+                host: "203.0.113.7".to_owned(),
+                port: 8080,
+                name: "Bob's server".to_owned(),
+                password: true,
+                version: sync::APP_VERSION.to_owned(),
+                fp: None,
+            });
+            s.your_server.reach = Some(crate::your_server::InviteReach::new(
+                Some("203.0.113.7".to_owned()),
+                vec!["192.168.1.20".to_owned(), "100.64.1.2".to_owned()],
+                false,
+            ));
+            s.your_server.invite_pick = None;
+            s.your_server.invite_others_open = false;
+            s.your_server.busy = false;
+            s.members_open = true;
+        });
+        frames(&mut rt, 3);
+        for key in ["members-card", "your-invite", "copy-invite", "stop-sharing", "invite-other-addresses"] {
+            assert!(rt.find(key).is_some(), "{key} mounted");
+        }
+        assert!(rt.find("invite-note").is_some(), "forwarding hint for the public address");
+        assert!(
+            rt.elements().iter().any(|e| e
+                .text
+                .as_deref()
+                .is_some_and(|t| t.contains("need port 8080 forwarded to this computer"))),
+            "forwarding note wording"
+        );
+        // Other addresses expands and lists each with its kind.
+        tap(&mut rt, "invite-other-addresses");
+        assert!(rt.state.your_server.invite_others_open);
+        for host in ["203.0.113.7", "192.168.1.20", "100.64.1.2"] {
+            assert!(rt.find(&format!("invite-address-{host}")).is_some(), "{host} row mounted");
+        }
+        let labels: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect();
+        assert!(labels.iter().any(|t| t == "Internet"));
+        assert!(labels.iter().any(|t| t == "Home network"));
+        assert!(labels.iter().any(|t| t == "VPN"));
+        // Pick the home-network address: picked changes, forwarding hint goes.
+        tap(&mut rt, "invite-address-192.168.1.20");
+        assert_eq!(rt.state.your_server.invite_pick.as_deref(), Some("192.168.1.20"));
+        assert!(rt.find("invite-note").is_none(), "no hint for a local address");
+        // Copy invite link uses the picked address with the share secret.
+        tap(&mut rt, "copy-invite");
+        let uri = rt.state.last_invite_uri.clone().expect("invite link copied");
+        assert_eq!(uri, "starsync://192.168.1.20:8080/?name=Bob%27s+server&pw=pw");
+        let write = rt.take_copy_request().expect("copy queued");
+        assert_eq!(write.content().text(), uri);
+        let id = write.id().expect("completion id");
+        assert!(rt.complete_copy(id, Ok(())));
+        frames(&mut rt, 2);
+        assert_eq!(
+            rt.state.toasts.current().map(|t| t.text.as_str()),
+            Some("Invite link copied")
+        );
+        // Looking up the internet address shows the progress line, no note.
+        rt.update(|s, _tx| {
+            s.your_server.reach = Some(crate::your_server::InviteReach::new(
+                None,
+                vec!["192.168.1.20".to_owned()],
+                true,
+            ));
+            s.your_server.invite_pick = None;
+        });
+        frames(&mut rt, 2);
+        assert!(rt.find("invite-looking").is_some(), "looking line mounted");
+        assert!(rt.find("invite-note").is_none(), "no note while looking");
+        // Stop sharing clears the shared state (no runner: local clear path);
+        // the card falls back to its not-shared Invite prompt.
+        tap(&mut rt, "stop-sharing");
+        assert!(rt.state.your_server.shared.is_none());
+        assert!(rt.state.your_server.shared.is_none());
+        frames(&mut rt, 2);
+        assert!(rt.find("your-invite").is_some());
+        assert!(rt.find("stop-sharing").is_none());
+        assert!(rt.find("copy-invite").is_some(), "not-shared Invite button");
+        assert!(
+            rt.elements().iter().any(|e| e
+                .text
+                .as_deref()
+                .is_some_and(|t| t.contains("Only you can reach it. Invite opens it to friends"))),
+            "not-shared wording"
         );
     }
 

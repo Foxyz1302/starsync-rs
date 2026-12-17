@@ -1112,7 +1112,7 @@ fn your_invite(s: &State, t: &tok::Theme, dark: bool) -> El {
         .pb(12.0)
         .items_start()
         .child(
-            row().w_full().flex_wrap().gap(8.0).items_center()
+            row().key("invite-actions").w_full().flex_wrap().gap(8.0).items_center()
                 .child(copy)
                 .child(stop),
         );
@@ -1129,9 +1129,8 @@ fn your_invite(s: &State, t: &tok::Theme, dark: bool) -> El {
         );
     } else if let Some(note) = note {
         column = column.child(
-            el().pl(4.0).pr(4.0).pt(8.0).child(
+            el().key("invite-note").pl(4.0).pr(4.0).pt(8.0).child(
                 text(note)
-                    .key("invite-note")
                     .font(TextStyle::new(12.0, 400.0))
                     .color(muted)
                     .wrap(),

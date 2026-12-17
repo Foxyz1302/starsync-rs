@@ -613,10 +613,6 @@ impl EmbeddedServer {
         let _ = self.cmd_tx.send(ControlCommand::Unshare { id });
     }
 
-    pub(crate) fn send_stop(&self) {
-        let _ = self.cmd_tx.send(ControlCommand::Stop);
-    }
-
     /// Non-blocking drain of the notices queue.
     pub(crate) fn poll_notices(&mut self) -> (Vec<ServerNotice>, bool) {
         let mut out = Vec::new();
