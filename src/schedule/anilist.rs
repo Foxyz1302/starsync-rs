@@ -20,7 +20,7 @@ const DISK_TTL: f64 = 3600.0;
 
 const QUERY: &str = r#"query($from:Int,$to:Int,$page:Int){Page(page:$page,perPage:50){pageInfo{hasNextPage}
 airingSchedules(airingAt_greater:$from,airingAt_lesser:$to,sort:TIME){airingAt episode
-media{id idMal title{romaji english native} synonyms coverImage{large color} bannerImage isAdult popularity format}}}"#;
+media{id idMal title{romaji english native} synonyms coverImage{large color} bannerImage isAdult popularity format}}}}"#;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Airing {
@@ -491,6 +491,69 @@ mod tests {
         assert_eq!(back.color.as_deref(), Some("#1a2b3c"));
         assert_eq!(back.popularity, 123456);
         assert_eq!(a.names(), vec!["Frieren", "Sousou no Frieren", "葬送のフリーレン", "Frieren at the Funeral"]);
+    }
+
+    #[test]
+    fn schedule_query_matches_flutter_anilist_dart() {
+        // Pinned to `AniListClient.query` in Flutter's anilist.dart. AniList
+        // 400s on a malformed query ("Syntax Error: Expected Name, found
+        // <EOF>"), which the schedule surfaces only as stale cached data,
+        // so a dropped closing brace must fail here, not in production.
+        assert_eq!(
+            QUERY,
+            r#"query($from:Int,$to:Int,$page:Int){Page(page:$page,perPage:50){pageInfo{hasNextPage}
+airingSchedules(airingAt_greater:$from,airingAt_lesser:$to,sort:TIME){airingAt episode
+media{id idMal title{romaji english native} synonyms coverImage{large color} bannerImage isAdult popularity format}}}}"#
+        );
+    }
+
+    #[test]
+    fn schedule_sends_syntactically_valid_query() {
+        use std::io::{BufRead, BufReader, Read as _, Write as _};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut input = BufReader::new(&stream);
+            let mut size = 0;
+            for line in input.by_ref().lines() {
+                let line = line.unwrap().to_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(n) = line.strip_prefix("content-length: ") {
+                    size = n.parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; size];
+            input.read_exact(&mut bytes).unwrap();
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            let query = request["query"].as_str().unwrap().to_owned();
+            // Mimic AniList: unbalanced braces are a 400 syntax error.
+            let balanced = query.bytes().filter(|b| *b == b'{').count()
+                == query.bytes().filter(|b| *b == b'}').count();
+            let (status, body) = if balanced {
+                (200, r#"{"data":{"Page":{"pageInfo":{"hasNextPage":false},"airingSchedules":[{"airingAt":1796590800,"episode":3,"media":{"id":7,"title":{"romaji":"X"},"popularity":1}}]}}}"#)
+            } else {
+                (400, r#"{"errors":[{"message":"Syntax Error: Expected Name, found <EOF>"}]}"#)
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            query
+        });
+        let client = AniListClient::new(
+            address,
+            None,
+            Arc::new(Mutex::new(AniListCache::default())),
+        );
+        let sched = client.schedule(1796590800, 1799010000, true).unwrap();
+        assert_eq!(sched.airings.len(), 1);
+        assert_eq!(sched.stale_since, None);
+        assert_eq!(worker.join().unwrap(), QUERY);
     }
 
     #[test]
