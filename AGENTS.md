@@ -253,6 +253,21 @@ around workarounds.
   evidence). Label claims verified/unverified with pin + date.
 - Compiler cache: `kache` wraps rustc machine-globally (do not run
   `kache init`; `KACHE_DISABLED=1` bypasses). Check `df` before builds.
+- **Keep the Rust target free of dead units (rule).** The shared
+  target is `/home/foxyz/Projects/Apps/starsync/target`; kache's store
+  and daemon prune are configured in `~/.config/kache/config.toml`
+  (8 GiB store, 3-day unused-unit retention, 2 superseded executables,
+  recover below 25 GiB free). Never blanket-delete `target/`,
+  `~/.cache/kache` or the kache index, and never prune while a cargo
+  process is running. Safe reclaim: remove stale
+  `target/debug/build/<crate>/<hash>` units and
+  `debug/incremental.kache-auto` graphs unused for >2h (after a fresh
+  current-graph build; kache's access-time policy), or
+  `kache clean --units` when a target-liveness receipt exists (receipt
+  capture needs `kache cargo`, and fails on workspace files over
+  16 MiB such as `dist/` tarballs). Keep only the current pin and
+  documented fallback revisions in `~/.cargo/git/checkouts/rune-*`.
+  Do this after heavy multi-agent batches, not during them.
 - **Never run cargo in two worktrees at once** (even targeted tests):
   Cargo 1.100's `target/debug/build/<pkg>/<hash>/out` artifact paths
   collide across worktrees and kache can serve the other tree's
