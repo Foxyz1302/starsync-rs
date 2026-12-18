@@ -868,9 +868,19 @@ pub(crate) fn settings_view(s: &State, dark: bool, win_w: f32) -> El {
     let narrow = win_w < 760.0;
     let nav: El = if narrow {
         // Dart: HScroll horizontal chips (mouse drag; plain wheel
-        // scrolls the page, Shift+wheel the row — pin `scroll_x`
-        // defaults match, see the scroll audit in the slice notes).
-        let mut chips = row().key("settings-nav-chips").w_full().min_w(0.0).px(20.0).py(8.0).gap(8.0).items_center().scroll_x();
+        // scrolls the page, Shift+wheel the row — declarative mouse
+        // drag opt-in plus `scroll_x` wheel defaults match).
+        let mut chips = row()
+            .key("settings-nav-chips")
+            .w_full()
+            .min_w(0.0)
+            .px(20.0)
+            .py(8.0)
+            .gap(8.0)
+            .items_center()
+            .scroll_x()
+            .scroll_drag_pointer_kinds([rune::PointerKind::Touch, rune::PointerKind::Mouse, rune::PointerKind::Pen])
+            .overscroll_behavior_x(rune::OverscrollBehavior::None);
         for section in SettingsSection::ALL {
             let selected = s.settings_section == section;
             let prim = primary(dark);

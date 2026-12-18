@@ -7,7 +7,7 @@
 
 use leaf_ui::fade_in_image;
 use rune::tok::{self, type_};
-use rune::{Color, El, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row, text};
+use rune::{Color, El, PointerKind, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row, text};
 use starsync_core::jellyfin::ItemKind;
 use starsync_core::library::LocalKind;
 
@@ -457,7 +457,7 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
             for season in &d.seasons {
                 let selected = d.season_id.as_deref() == Some(season.id.as_str());
                 let sid = season.id.clone();
-                chips = chips.child(crate::view::library::with_row_drag_public(
+                chips = chips.child(
                     el().key(format!("details-season-{}", season.id))
                         .role("button")
                         .label(season.name.clone())
@@ -472,10 +472,12 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                         .pressable()
                         .on_press(move |s: &mut State| s.select_season(&sid))
                         .child(text(season.name.clone()).font(type_::LABEL).color(if selected { prim } else { t.text_secondary })),
-                    "details-seasons",
-                ));
+                );
             }
-            let chips = crate::view::library::drag_scroll_row_public(chips, "details-seasons");
+            let chips = chips
+                .scroll_x()
+                .scroll_drag_pointer_kinds([PointerKind::Touch, PointerKind::Mouse, PointerKind::Pen])
+                .overscroll_behavior_x(rune::OverscrollBehavior::None);
             section = section.child(chips);
         }
         if d.episodes.is_empty() && !d.loading {

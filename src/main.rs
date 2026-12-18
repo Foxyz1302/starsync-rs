@@ -7504,6 +7504,86 @@ mod tests {
     }
 
     #[test]
+    fn library_header_chips_mouse_drag_scrolls_without_opening() {
+        let mut fake = fake_library();
+        for i in 2..=14 {
+            let mut view = jf_item(&format!("view{i}"), &format!("Library {i}"), "CollectionFolder");
+            view.collection_type = Some("tvshows".to_owned());
+            fake.home.views.push(view);
+        }
+        let mut rt = library_runtime(fake);
+        frames(&mut rt, 4);
+        let (max, _) = rt.scroll_max_f64("library-header-chips").expect("header chips scroll");
+        assert!(max > 80.0, "header chips overflow: {max}");
+        let before = rt.scroll_offset_f64("library-header-chips").expect("offset").0;
+        let r = key_rect(&rt, "library-view1");
+        let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_down(cx, cy);
+        for step in 1..=5 {
+            rt.pointer_move(cx - step as f32 * 24.0, cy);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(cx - 120.0, cy);
+        frames(&mut rt, 3);
+        let after = rt.scroll_offset_f64("library-header-chips").expect("offset").0;
+        assert!(
+            after > before + 20.0,
+            "dragging a chip scrolled header chips: {before} -> {after}"
+        );
+        assert_eq!(rt.state.browse_stack.len(), 1, "drag did not open a library");
+        assert!(rt.state.browse_page().is_none());
+    }
+
+    #[test]
+    fn details_season_chips_mouse_drag_scrolls_and_still_selects() {
+        let mut fake = fake_library();
+        fake.details.seasons = (1..=16)
+            .map(|i| {
+                let mut season = jf_item(&format!("season{i}"), &format!("Season {i}"), "Season");
+                season.series_id = Some("series1".to_owned());
+                season.index_number = Some(i);
+                season
+            })
+            .collect();
+        let mut rt = library_runtime(fake);
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 8);
+        assert!(rt.find("jf-details").is_some(), "details panel mounted");
+        let (max, _) = rt.scroll_max_f64("details-seasons").expect("season chips scroll");
+        assert!(max > 30.0, "season chips overflow: {max}");
+        let selected_before = rt.state.details.as_ref().and_then(|d| d.season_id.clone());
+        let before = rt.scroll_offset_f64("details-seasons").expect("offset").0;
+        let r = key_rect(&rt, "details-season-season2");
+        let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_down(cx, cy);
+        for step in 1..=5 {
+            rt.pointer_move(cx - step as f32 * 20.0, cy);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(cx - 100.0, cy);
+        frames(&mut rt, 3);
+        let after = rt.scroll_offset_f64("details-seasons").expect("offset").0;
+        assert!(
+            after > before + 20.0,
+            "dragging a season chip scrolled the row: {before} -> {after}"
+        );
+        assert_eq!(
+            rt.state.details.as_ref().and_then(|d| d.season_id.clone()),
+            selected_before,
+            "drag did not select a season"
+        );
+        rt.update(|_, tx| tx.stop_scroll("details-seasons"));
+        frames(&mut rt, 2);
+        tap(&mut rt, "details-season-season4");
+        frames(&mut rt, 2);
+        assert_eq!(
+            rt.state.details.as_ref().and_then(|d| d.season_id.clone()),
+            Some("season4".to_owned()),
+            "plain season chip click still selects"
+        );
+    }
+
+    #[test]
     fn no_account_panel_switches_sources_and_opens_inline_signin() {
         let mut rt = runtime();
         tap(&mut rt, "no-jf-files");
@@ -7783,7 +7863,7 @@ mod tests {
     }
 
     #[test]
-    fn home_row_drag_fling_stop_bounds_and_clicks() {
+    fn home_row_mouse_drag_coast_stop_bounds_and_clicks() {
         let row_key = "row-latest-view1-cards";
         // Plain click still opens the card.
         let mut rt = library_runtime(heavy_library_rows());
@@ -7898,7 +7978,7 @@ mod tests {
     }
 
     #[test]
-    fn home_row_fling_handed_to_runes_native_momentum() {
+    fn home_row_declarative_drag_coasts_and_wheel_takes_over() {
         let row_key = "row-latest-view1-cards";
         // A fling runs on Rune's scroll physics and settles by itself.
         let mut rt = library_runtime(heavy_library_rows());
@@ -7911,7 +7991,7 @@ mod tests {
         for _ in 0..600 {
             rt.frame(1.0 / 60.0);
             let x = rt.scroll_offset_f64(row_key).expect("offset").0;
-            if (x - rest).abs() < 0.2 {
+            if (x - rest).abs() < 0.01 {
                 still += 1;
                 if still >= 10 {
                     rest = x;
@@ -7959,6 +8039,28 @@ mod tests {
             "wheel-settled row at rest: {after_wheel} -> {rest}"
         );
 
+        // Pressing a coasting row catches it (stops the coast) without pressing the card.
+        let mut rt = library_runtime(heavy_library_rows());
+        frames(&mut rt, 4);
+        drag_card(&mut rt, "jf-card-m1", -240.0, 8);
+        rt.frame(1.0 / 60.0);
+        let r = key_rect(&rt, "jf-card-m1");
+        let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        let caught = rt.scroll_offset_f64(row_key).expect("offset").0;
+        frames(&mut rt, 12);
+        let settled = rt.scroll_offset_f64(row_key).expect("offset").0;
+        assert!(
+            (settled - caught).abs() < 0.6,
+            "click-to-catch stopped the coast: {caught} -> {settled}"
+        );
+        assert!(
+            rt.state.details.is_none(),
+            "click-to-catch did not press the moving card"
+        );
+
         // Leaving the tab unmounts the viewport; coming back has no stale coast.
         let mut rt = library_runtime(heavy_library_rows());
         frames(&mut rt, 4);
@@ -7986,7 +8088,63 @@ mod tests {
     }
 
     #[test]
-    fn files_chips_drag_scrolls_with_runes_fling() {
+    fn schedule_card_mouse_drag_tap_and_right_click_menu() {
+        let rec = RecordingLink::default();
+        let mut rt = online_idle_runtime(&rec);
+        rt.poll = None;
+        rt.update(|s, _| {
+            let side = s.sync.as_mut().expect("sync side");
+            let welcome = starsync_core::ServerMsg::Welcome(starsync_core::WelcomeMessage {
+                token: "tok".to_owned(),
+                member_id: "m1".to_owned(),
+                instance: "boot".to_owned(),
+                ..starsync_core::WelcomeMessage::default()
+            });
+            side.conn.on_event(&sync::link::LinkEvent::Frame(welcome), sync::now_ms());
+            crate::schedule::demo(s);
+        });
+        rt.frame(0.0);
+        frames(&mut rt, 4);
+        rt.update(|s, tx| {
+            let x = s.schedule_today_x();
+            tx.scroll_to_instant("schedule-board", x, 0.0);
+        });
+        frames(&mut rt, 4);
+        right_click(&mut rt, "card-1-7");
+        assert!(rt.find("schedule-menu").is_some(), "right click opens schedule menu");
+        tap(&mut rt, "schedule-menu-queue");
+        frames(&mut rt, 2);
+        assert!(rt.find("schedule-menu").is_none());
+        let before = rt.scroll_offset_f64("schedule-board").expect("board offset").0;
+        let (cx, cy) = rt.find("card-1-7").expect("card mounted");
+        rt.pointer_down(cx, cy);
+        for step in 1..=5 {
+            rt.pointer_move(cx - step as f32 * 20.0, cy);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(cx - 100.0, cy);
+        frames(&mut rt, 3);
+        assert!(
+            rt.scroll_offset_f64("schedule-board").expect("board offset").0 > before + 20.0,
+            "dragging the card scrolls the board"
+        );
+        assert!(rt.find("schedule-menu").is_none(), "drag does not open the menu");
+        rt.update(|s, tx| {
+            tx.stop_scroll("schedule-board");
+            let x = s.schedule_today_x();
+            tx.scroll_to_instant("schedule-board", x, 0.0);
+        });
+        frames(&mut rt, 4);
+        tap(&mut rt, "card-1-7");
+        assert_eq!(
+            rt.state.toasts.current().map(|t| t.text.as_str()),
+            Some("Demo: playing episode"),
+            "plain card tap still plays after mouse drag"
+        );
+    }
+
+    #[test]
+    fn files_chips_drag_scrolls_with_native_momentum() {
         let mut state = State::default();
         scene_files_demo(&mut state);
         state.settings.folders = (0..12)

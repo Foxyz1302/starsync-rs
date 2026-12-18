@@ -439,7 +439,7 @@ fn strip_tab(s: &State, t: &tok::Theme, dark: bool, tab: ShellTab, compact: bool
         .hover(ix::HOVER)
         .pressable()
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            s.row_drag_stop_all(tx);
+            s.stop_library_scrolls(tx);
             s.press_tab(tab);
         });
     if tab == ShellTab::Settings {

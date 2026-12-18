@@ -2790,6 +2790,24 @@ fn schedule_board_mouse_drag_scrolls_sideways_not_columns() {
         .scroll_offset_f64("schedule-board")
         .unwrap_or((0.0, 0.0));
     assert!((board_after2 - bx).abs() < 5.0);
+    // A mouse drag past the left edge clamps at 0 (no rubber-band overscroll).
+    rt.update(|_, tx| tx.scroll_to_instant("schedule-board", 0.0, 0.0));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_down(300.0, 360.0);
+    for step in 1..=5 {
+        rt.pointer_move(300.0 + step as f32 * 20.0, 360.0);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_up(400.0, 360.0);
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (clamped, _) = rt
+        .scroll_offset_f64("schedule-board")
+        .unwrap_or((0.0, 0.0));
+    assert!(clamped.abs() < 0.5, "drag at left bound clamps at 0: {clamped}");
 }
 
 #[test]

@@ -314,20 +314,24 @@ around workarounds.
   does the same when lab decodes become ready. Overlay/menu/card transitions use
   `view::PopTransition` (`pop_in`, `pop_in_anchored`, `scrim_fade`); poll-driven
   layers (updater band/dialogs, poll-shown toasts, clipboard offer) call `tx.animated()`.
-- Mouse drag-to-scroll on horizontal rows/board is glue only: record
-  the start offset on `Down`, `scroll_to_instant/x` on `Move`, and
-  `tx.fling(key, [drag.velocity()[0], 0.0])` on `Up`. Rune owns all
-  momentum/decay/stop-on-pause physics; never hand-roll velocity
-  sampling or tick loops. Viewports still lack a declarative primary
-  mouse-drag pan (upstream issue anomalyco/rune#9334); drop the drag
-  glue when that option lands. Home-row glue lives in
-  `state/row_drag.rs` (viewport + card handlers share an owner map,
-  rows set `overscroll_behavior_x(None)`, and leaving a tab/source
-  calls `Tx::stop_scroll` because Rune retains a flung scroll state
-  across unmount). Scroll offsets ride `on_scroll_offset` into a
-  shared cell that does not mark State changed, so virtualized home
-  rows put an `on_layout_tx` observer on the first mounted card that
-  skips `live_only` only when `visible_card_range` changed.
+- Declarative drag-to-scroll: horizontal rows/chips/board opt in on
+  the scroll viewport with
+  `El::scroll_drag_pointer_kinds([PointerKind::Touch, PointerKind::Mouse, PointerKind::Pen])`
+  (Flutter `HScroll` dragDevices: all pointer kinds) plus
+  `overscroll_behavior_x(OverscrollBehavior::None)` to clamp at the
+  bounds. Plain clicks still press, movement past click slop pans 1:1,
+  releases coast via Rune's native momentum (deceleration, click-to-catch,
+  wheel takeover, axis lock). Keep `on_drag` for sliders/timeline/mini/
+  seek/color/crop only; unconstrained or same-axis child `on_drag`
+  handlers win over declarative scroll drag, and never hand-roll
+  drag/velocity/`Tx::fling` glue on a scroll surface. Home-row mounted
+  card ranges live in `state/row_mount.rs`; scroll offsets ride
+  `on_scroll_offset` into a shared cell that does not mark State
+  changed, so virtualized rows put an `on_layout_tx` observer on the
+  first mounted card that skips `live_only` only when
+  `visible_card_range` changed. Leaving a tab/source calls
+  `State::stop_library_scrolls` (`Tx::stop_scroll` for tracked keys)
+  so a coasting scroll state does not survive the unmount/remount.
 - Windows export handles: mpv-engine owns the pool buffers' shared
   NT handles and Rune closes what it owns — never hand Rune the
   borrowed handle (double-close). Duplicate once per pool buffer
