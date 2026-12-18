@@ -3665,6 +3665,18 @@ impl State {
         *self.scroll_cell(key).lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Stop every tracked scroll viewport's coast before a tab/source
+    /// switch unmounts it (Rune owns the momentum itself).
+    pub(crate) fn stop_library_scrolls(&self, tx: &mut rune::Tx) {
+        let keys: Vec<String> = {
+            let map = self.library_scroll.lock().unwrap_or_else(|e| e.into_inner());
+            map.keys().cloned().collect()
+        };
+        for key in keys {
+            tx.stop_scroll(key);
+        }
+    }
+
     fn request_posters(&mut self) -> bool {
         let Some(service) = self.jellyfin_service.clone() else { return false };
         if self.library_fake.is_some() {

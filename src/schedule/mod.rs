@@ -4,7 +4,6 @@
 mod anilist;
 pub(crate) mod animeflow;
 mod data;
-mod drag;
 mod jellyfin_match;
 mod prefs;
 mod store;
@@ -246,7 +245,6 @@ pub struct Board {
     pending_jump: bool,
     posters: HashSet<String>,
     pub demo: bool,
-    pub(in crate::schedule) drag: drag::DragScroll,
     caches: Arc<ScheduleCaches>,
     pub(super) flow_card: FlowCardState,
 }
@@ -302,7 +300,6 @@ impl Default for Board {
             pending_jump: false,
             posters: HashSet::new(),
             demo: false,
-            drag: drag::DragScroll::default(),
             caches: Arc::new(ScheduleCaches::default()),
             flow_card: FlowCardState::default(),
         }
@@ -719,21 +716,6 @@ impl State {
             );
         }
         (kind, None)
-    }
-
-    pub(in crate::schedule) fn schedule_drag_step(
-        &mut self,
-        owner: drag::DragOwner,
-        drag: &mut rune::Drag,
-        tx: &mut rune::Tx,
-    ) {
-        let cell = self.scroll_cell("schedule-board");
-        let mut vals = *cell.lock().unwrap_or_else(|e| e.into_inner());
-        let max = self.schedule_max_offset(vals[2]);
-        if let Some(target) = self.schedule.drag.step(owner, drag, vals[0], max, tx) {
-            vals[0] = target.clamp(0.0, max);
-            *cell.lock().unwrap_or_else(|e| e.into_inner()) = vals;
-        }
     }
 
     fn schedule_show_snapshot(

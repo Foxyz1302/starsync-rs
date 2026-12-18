@@ -137,7 +137,7 @@ mod warm_guest;
 mod room_watch;
 pub(crate) mod queue;
 pub(crate) mod library;
-pub(crate) mod row_drag;
+pub(crate) mod row_mount;
 pub(crate) mod menu;
 pub(crate) mod settings;
 pub(crate) mod your_server;
@@ -1005,8 +1005,8 @@ pub(crate) struct State {
     /// state, so it writes a shared cell). Drives poster-fetch
     /// and card-mount virtualization (visible range + overscan).
     pub(crate) library_scroll: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::Mutex<[f32; 4]>>>>>,
-    /// Per-row horizontal drag owners + mounted card ranges (row_drag.rs).
-    pub(crate) row_drag: Arc<std::sync::Mutex<row_drag::RowDragState>>,
+    /// Mounted card ranges for virtualized home rows (row_mount.rs).
+    pub(crate) row_mount: Arc<std::sync::Mutex<row_mount::RowMountState>>,
     /// Test seam: synchronous fake browse answers.
     pub(crate) library_fake: Option<Arc<LibraryFake>>,
     /// Marks landed (item id, played) — diagnostic/test record.
@@ -1566,7 +1566,7 @@ impl Default for State {
             pending_image_wakes: Vec::new(),
             image_lab: None,
             library_scroll: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            row_drag: Default::default(),
+            row_mount: Default::default(),
             library_fake: None,
             jf_marks: Vec::new(),
             jf_cleared_resume: Vec::new(),

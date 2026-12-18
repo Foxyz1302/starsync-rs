@@ -10,7 +10,6 @@
 
 use super::{
     day_column_key, day_head_key,
-    drag::DragOwner,
     store::{kept_schedule_is_old, kept_when},
     *,
 };
@@ -26,7 +25,7 @@ use crate::view::{
 };
 use chrono::{Datelike, Local, NaiveDate};
 use rune::{
-    Color, El, LoopSpec, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row, text, tok,
+    Color, El, LoopSpec, PointerKind, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row, text, tok,
 };
 use std::borrow::Cow;
 use std::f32::consts::FRAC_PI_4;
@@ -37,17 +36,6 @@ pub(crate) const COMPACT_POSTER_W: f32 = 34.0;
 pub(crate) const COMPACT_POSTER_H: f32 = 48.0;
 const WAITING_HINT: &str = "Aired in Japan; downloads automatically when a release appears";
 const NO_FLOW_HINT: &str = "Link the Jellyfin server AnimeFlow runs on to use requests";
-
-fn schedule_drag(el: El, owner: DragOwner) -> El {
-    el.claims_drag_axis(true)
-        .drag_threshold(4.0)
-        .on_drag(move |s: &mut State, drag: &mut rune::Drag, tx: &mut Tx| {
-            // The drag state is polled, not drawn: live-only keeps drag moves
-            // from committing the whole view every frame.
-            tx.live_only();
-            s.schedule_drag_step(owner, drag, tx);
-        })
-}
 
 fn green_accent() -> Color {
     argb(0xFF69F0AE)
@@ -843,18 +831,15 @@ fn card(
     let badge = status_badge(e, now);
 
     if b.compact {
-        let mut root = schedule_drag(
-            row()
-                .key(card_key)
-                .w_full()
-                .radius(10.0)
-                .fill(t.card)
-                .clip_rounded(10.0)
-                .padding(6.0)
-                .gap(8.0)
-                .items_center(),
-            DragOwner::Card,
-        );
+        let mut root = row()
+            .key(card_key)
+            .w_full()
+            .radius(10.0)
+            .fill(t.card)
+            .clip_rounded(10.0)
+            .padding(6.0)
+            .gap(8.0)
+            .items_center();
         if tap {
             root = root
                 .cursor(rune::Cursor::Pointer)
@@ -949,17 +934,14 @@ fn card(
         return root;
     }
 
-    let mut root = schedule_drag(
-        col()
-            .key(card_key)
-            .w_full()
-            .radius(12.0)
-            .fill(t.card)
-            .clip_rounded(12.0)
-            .padding(8.0)
-            .gap(8.0),
-        DragOwner::Card,
-    );
+    let mut root = col()
+        .key(card_key)
+        .w_full()
+        .radius(12.0)
+        .fill(t.card)
+        .clip_rounded(12.0)
+        .padding(8.0)
+        .gap(8.0);
     if tap {
         root = root
             .cursor(rune::Cursor::Pointer)
@@ -1196,7 +1178,7 @@ fn day_column(
         }
         body = body.child(list);
     }
-    schedule_drag(column.child(body), DragOwner::Column)
+    column.child(body)
 }
 
 fn board_layout(s: &mut State, r: [f32; 4], tx: &mut Tx) {
@@ -1300,13 +1282,9 @@ fn board_view(s: &State, t: &tok::Theme, dark: bool) -> El {
         .pt(BOARD_PAD_TOP)
         .pb(BOARD_PAD_BOTTOM)
         .scroll_x()
-        .claims_drag_axis(true)
-        .drag_threshold(4.0)
-        .on_scroll_offset(scroll_writer(s))
-        .on_drag(|s: &mut State, drag: &mut rune::Drag, tx: &mut Tx| {
-            tx.live_only();
-            s.schedule_drag_step(DragOwner::Viewport, drag, tx);
-        });
+        .scroll_drag_pointer_kinds([PointerKind::Touch, PointerKind::Mouse, PointerKind::Pen])
+        .overscroll_behavior_x(rune::OverscrollBehavior::None)
+        .on_scroll_offset(scroll_writer(s));
     if wrap {
         board = board.on_layout_tx(board_layout);
     }
