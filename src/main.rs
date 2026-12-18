@@ -14643,6 +14643,7 @@ mod tests {
             );
         });
         frames(&mut rt, 2);
+        rt.frame(0.35);
         assert!(any_text(&rt, "Fix number 0"));
         assert!(!any_text(&rt, "Fix number 5"), "past the first four while folded");
         assert!(rt.find("whats-new-all").is_some());
