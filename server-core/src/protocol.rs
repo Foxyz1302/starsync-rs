@@ -5966,8 +5966,9 @@ mod tests {
     #[test]
     fn parse_client_frame_enforces_avatar_and_chat_limits() {
         let small = "A".repeat(10);
-        let at_limit = "A".repeat(262_144);
-        let over_limit = "A".repeat(262_145);
+        let cap = crate::constants::RelayConstants::MAX_AVATAR_BYTES;
+        let at_limit = "A".repeat(cap);
+        let over_limit = "A".repeat(cap + 1);
 
         let result = parse_client_frame(&json!({"t": "profile", "avatar": small}));
         assert!(matches!(

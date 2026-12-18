@@ -700,19 +700,38 @@ pub(crate) fn party_strip(
         .child(el().grow(1.0).h_full().a11y_hidden());
 
     if social {
-        let others: Vec<&Member> = members
-            .iter()
-            .filter(|m| m.id != own_id || own_id.is_empty())
-            .collect();
+        // Everyone in the server, you included (Dart `partyAvatars` +
+        // AvatarStack rank): host, watching, BRB, out, gone.
+        let rank = |m: &Member| -> i32 {
+            if m.host {
+                0
+            } else if m.gone() {
+                8
+            } else if m.presence_parsed().is_out() {
+                6
+            } else if m.presence_parsed() == Presence::Brb {
+                4
+            } else {
+                2
+            }
+        };
+        let mut ranked: Vec<&Member> = members.iter().collect();
+        ranked.sort_by_key(|m| rank(m));
         let shown_cap = if compact { 3 } else { 5 };
         // Avatars in the top bar (Settings → Party): overlapping
         // (each tucked -14) or side by side (8 px gaps); until
         // picked, as the avatar shape has it.
         let overlap = s.settings.overlap_avatars();
         let mut stack = row().key("party-avatars").items_center();
-        for (i, member) in others.iter().take(shown_cap).enumerate() {
+        for (i, member) in ranked.iter().take(shown_cap).enumerate() {
             let id = member.id.clone();
-            let image = member.avatar_hash.as_deref().and_then(|h| s.member_avatar(h));
+            let is_self = !own_id.is_empty() && member.id == own_id;
+            let image = if is_self {
+                s.own_avatar()
+                    .or_else(|| member.avatar_hash.as_deref().and_then(|h| s.member_avatar(h)))
+            } else {
+                member.avatar_hash.as_deref().and_then(|h| s.member_avatar(h))
+            };
             let anchor = format!("member-{}", member.id);
             let loading = is_loading(member);
             let progress = loading_progress(member, loading, state, server_now);
@@ -747,16 +766,27 @@ pub(crate) fn party_strip(
             }
             stack = stack.child(av);
         }
-        if others.len() > shown_cap {
+        if ranked.len() > shown_cap {
             stack = stack.child(
                 el().key("party-more")
+                    .role("button")
+                    .label("Everyone in the server".to_owned())
+                    .help("Everyone in the server")
+                    .focusable(true)
                     .size(48.0, 48.0)
                     .ml(if overlap { -14.0 } else { 8.0 })
                     .radius(if s.settings.avatar_circle { 24.0 } else { 48.0 * 0.22 })
                     .fill(t.control_track)
+                    .cursor(rune::Cursor::Pointer)
+                    .hover(ix::HOVER)
+                    .pressable()
+                    .on_press(|s: &mut State| {
+                        s.members_open = true;
+                        s.selected_member = None;
+                    })
                     .center()
                     .child(
-                        text(format!("+{}", others.len() - shown_cap))
+                        text(format!("+{}", ranked.len() - shown_cap))
                             .font(type_::LABEL)
                             .color(t.text_secondary),
                     ),

@@ -44,7 +44,9 @@ pub const MIN_CLIENT_ID_LENGTH: i64 = 16;
 pub const MAX_CLIENT_ID_LENGTH: i64 = 64;
 pub const MAX_MEDIA_REF_BYTES: i64 = 2048;
 
-pub const MAX_AVATAR_BYTES: i64 = 256 * 1024;
+// Deliberate extension over Dart's 256 KiB: high-res animated GIF/WebP
+// avatars need room; all Starsync RS peers and the Rust server agree.
+pub const MAX_AVATAR_BYTES: i64 = 4 * 1024 * 1024;
 pub const MAX_POSTER_BYTES: i64 = 256 * 1024;
 pub const MAX_BANNER_BYTES: i64 = 768 * 1024;
 pub const MAX_NAME_LENGTH: i64 = 32;

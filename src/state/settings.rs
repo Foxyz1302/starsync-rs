@@ -1537,9 +1537,9 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
 // -- avatar pipeline (widgets/avatar_pipeline.dart) -------------------
 
 /// Any image's bytes shrunk to fit 128x128 as base64 PNG, or an
-/// animated GIF/WebP re-encoded as a looping GIF shrunk to fit the
-/// wire cap (avatar-sized originals stay untouched); the Dart error
-/// strings, user-facing.
+/// animated GIF/WebP re-encoded as a looping GIF up to 256 px, shrunk
+/// adaptively to fit the wire cap (avatar-sized originals stay
+/// untouched); the Dart error strings, user-facing.
 pub fn encode_avatar_bytes(raw: &[u8]) -> Result<String, String> {
     crate::state::avatar_image::encode_avatar_bytes(raw)
 }
@@ -1668,6 +1668,8 @@ pub const PICTURE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", 
 
 /// Need a small crop preview; bounds the picker's decoded source.
 pub const MAX_PICTURE_BYTES: usize = 32 * 1024 * 1024;
+/// Long side of the crop picker's decoded preview raster.
+pub const PICTURE_PREVIEW_MAX_SIDE: u32 = 1600;
 
 /// `isPicturePath`: an accepted picture by extension.
 pub fn is_picture_path(path: &str) -> bool {
@@ -1686,7 +1688,7 @@ pub fn picture_preview_rgba(raw: &[u8]) -> Result<(u32, u32, u32, u32, Vec<u8>),
     }
     let decoded = image::load_from_memory(raw).map_err(|_| "Couldn't read that picture".to_owned())?;
     let (w, h) = (decoded.width(), decoded.height());
-    let max_side = 1600u32;
+    let max_side = PICTURE_PREVIEW_MAX_SIDE;
     let preview = if w > max_side || h > max_side {
         decoded.thumbnail(max_side, max_side)
     } else {
@@ -2110,8 +2112,8 @@ mod tests {
         assert_eq!((decoded.width(), decoded.height()), (128, 64));
         assert!(b64.len() <= MAX_AVATAR_BYTES as usize);
 
-        // The cap constant is Dart's 256 KiB of base64.
-        assert_eq!(MAX_AVATAR_BYTES, 256 * 1024);
+        // Raised from Dart's 256 KiB to 4 MiB of base64 for high-res animated avatars.
+        assert_eq!(MAX_AVATAR_BYTES, 4 * 1024 * 1024);
 
         // Non-image and empty inputs carry Dart's messages.
         assert_eq!(

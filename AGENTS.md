@@ -314,6 +314,17 @@ around workarounds.
   does the same when lab decodes become ready. Overlay/menu/card transitions use
   `view::PopTransition` (`pop_in`, `pop_in_anchored`, `scrim_fade`); poll-driven
   layers (updater band/dialogs, poll-shown toasts, clipboard offer) call `tx.animated()`.
+- Avatar uploads: 4 MiB base64 cap (deliberate extension over Dart's 256 KiB,
+  defined in BOTH `core/src/constants.rs` and `server-core/src/constants.rs`;
+  keep them equal). `MAX_AVATAR_FETCH_BYTES` follows the same cap. The crop
+  picker outputs 256 px static PNG and 256 px animated GIF/WebP
+  (`state/avatar_image.rs`), adaptively shrinking only when the wire cap needs
+  it; static direct encode stays 128 px like Dart. The crop editor previews
+  animations through `picker_anim_preview` (`ImageCache::load_scaled_with_limits`
+  + `with_stream_animations_over`), not the static first-frame RGBA. APNG
+  upload still stores a still PNG. Animated playback can later be paused
+  globally with `Tx::set_animated_images_paused` or per view with
+  `rune::AnimationControl`; Dart servers still reject avatars over 256 KiB.
 - Declarative drag-to-scroll: horizontal rows/chips/board opt in on
   the scroll viewport with
   `El::scroll_drag_pointer_kinds([PointerKind::Touch, PointerKind::Mouse, PointerKind::Pen])`

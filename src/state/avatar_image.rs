@@ -11,13 +11,15 @@ use image::{AnimationDecoder, ImageDecoder, RgbaImage};
 
 use super::settings::base64_encode;
 
-/// Avatar target long side, matching the static pipeline.
-pub(crate) const AVATAR_TARGET_PX: u32 = 128;
-/// The crop picker's static result is 256 px (Dart `CropPicker`); an
-/// animated crop is rendered at avatar size.
+/// Avatar crop/animated target long side, matching the crop picker's
+/// 256 px static output (Dart `CropPicker`). The larger wire cap lets
+/// animated GIF/WebP keep this resolution.
+pub(crate) const AVATAR_TARGET_PX: u32 = 256;
+/// Direct static imports keep Dart's 128 px `encodeAvatarBytes` size.
+const STATIC_AVATAR_TARGET_PX: u32 = 128;
 const CROP_STATIC_OUT: u32 = 256;
-const CROP_ANIMATED_OUT: u32 = 128;
-/// Stored downscaled frames cap (128x128 RGBA is 64 KiB each).
+const CROP_ANIMATED_OUT: u32 = AVATAR_TARGET_PX;
+/// Stored downscaled frames cap (256x256 RGBA is 256 KiB each).
 const MAX_ANIMATED_FRAMES: usize = 600;
 /// Hard stop for absurd frame counts; remaining time folds into the
 /// last stored frame.
@@ -590,7 +592,7 @@ pub(crate) fn encode_avatar_bytes(raw: &[u8]) -> Result<String, String> {
     }
     use image::ImageEncoder as _;
     let decoded = image::load_from_memory(raw).map_err(|_| READ_ERROR.to_owned())?;
-    let resized = decoded.thumbnail(AVATAR_TARGET_PX, AVATAR_TARGET_PX);
+    let resized = decoded.thumbnail(STATIC_AVATAR_TARGET_PX, STATIC_AVATAR_TARGET_PX);
     let mut png = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png)
         .write_image(
@@ -687,7 +689,7 @@ mod tests {
         let out = decode_b64(&b64);
         assert!(out.starts_with(b"GIF89a") || out.starts_with(b"GIF87a"));
         let (w, h, frames, repeat, delays) = gif_info(&out);
-        assert_eq!((w, h), (128, 64), "fit within 128 preserving aspect");
+        assert_eq!((w, h), (256, 128), "fit within 256 preserving aspect");
         assert_eq!(frames, 3, "distinct frames kept");
         assert_eq!(repeat, gif::Repeat::Finite(3), "loop count preserved");
         assert_eq!(delays, vec![100, 250, 100], "frame delays preserved");
@@ -695,8 +697,8 @@ mod tests {
 
     #[test]
     fn large_animated_gif_input_is_accepted_and_shrunk_under_wire_cap() {
-        // 400x400 noise frames: big source file, impossible at 128 px
-        // unshrunk, must adapt (resolution and/or frame count).
+        // 400x400 noise frames: larger than the 256 px avatar target and
+        // under the raised wire cap; it must still fit and keep motion.
         let width = 400u16;
         let height = 400u16;
         let mut encoder = gif::Encoder::new(Vec::new(), width, height, &[]).unwrap();
@@ -730,7 +732,7 @@ mod tests {
         );
         let out = decode_b64(&b64);
         let (w, h, frames, repeat, _) = gif_info(&out);
-        assert!(w <= 128 && h <= 128, "resized to avatar size: {w}x{h}");
+        assert!(w <= 256 && h <= 256, "resized to avatar size: {w}x{h}");
         assert!(frames >= 2, "motion kept: {frames} frames");
         assert_eq!(repeat, gif::Repeat::Infinite, "loop count preserved");
     }
@@ -755,7 +757,7 @@ mod tests {
             }
             _ => {
                 let (w, h, frames, _, _) = gif_info(&out);
-                assert!(w <= 128 && h <= 128, "WebP size {w}x{h}");
+                assert!(w <= 256 && h <= 256, "WebP size {w}x{h}");
                 assert!(frames >= 2, "WebP keeps motion: {frames} frames");
             }
         }
@@ -831,11 +833,11 @@ mod tests {
         let gif = crop_for_picker(&raw, 1.0, (0.0, 0.0)).expect("animated crop");
         let decoder = GifDecoder::new(Cursor::new(&gif)).unwrap();
         let (w, h) = decoder.dimensions();
-        assert_eq!((w, h), (128, 128), "animated crop is avatar sized");
+        assert_eq!((w, h), (256, 256), "animated crop matches the 256 px static crop");
         let frames: Vec<_> = decoder.into_frames().collect::<Result<_, _>>().unwrap();
         assert_eq!(frames.len(), 2, "both frames kept");
         let center = |frame: &image::Frame| {
-            let px = frame.buffer().get_pixel(64, 64).0;
+            let px = frame.buffer().get_pixel(128, 128).0;
             if px[2] > 180 && px[0] < 80 { "blue" } else if px[0] > 180 && px[2] < 80 { "red" } else { "other" }
         };
         assert_eq!(center(&frames[0]), "blue", "frame 0 center blue");

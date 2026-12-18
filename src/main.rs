@@ -9070,6 +9070,17 @@ mod tests {
             "animated GIF detected for picker note"
         );
         assert!(rt.find("picture-animated-note").is_some(), "animated note shown");
+        for _ in 0..200 {
+            if rt.state.picker_anim_preview.as_ref().is_some_and(|image| image.is_ready() && image.error().is_none()) {
+                break;
+            }
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let preview = rt.state.picker_anim_preview.as_ref().expect("animated crop preview");
+        assert!(preview.is_ready() && preview.error().is_none(), "animated preview decoded");
+        assert!(preview.is_animated(), "picker preview keeps the animation");
+        assert!(preview.frame_count() >= 2, "picker preview has every frame");
         assert!(rt.find("picture-use").is_some());
         tap(&mut rt, "picture-use");
         // Animated crop/encode runs on the worker; wait for poll to land it.
@@ -10181,6 +10192,7 @@ mod tests {
         for key in [
             "party-strip",
             "strip-profile",
+            "member-m1",
             "member-m2",
             "member-m3",
             "seek-bar",
@@ -10385,6 +10397,27 @@ mod tests {
     }
 
     #[test]
+    fn party_stack_shows_self_and_own_member_card_stats() {
+        use starsync_core::ServerMsg;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        frames(&mut rt, 2);
+        assert!(rt.find("member-m1").is_some(), "self appears in the party stack");
+        let mut st = rt.state.sync.as_ref().unwrap().coord.last_state().cloned().unwrap();
+        st.event_id += 1;
+        st.members[0].app = Some("0.1.0".to_owned());
+        let mut sink = sync::coordinator::FakePlayer::default();
+        rt.state.sync.as_mut().unwrap().coord.on_server_msg(&ServerMsg::State(st), 10, &mut sink);
+        rt.frame(0.05);
+        our_tap(&mut rt, "member-m1");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.selected_member.as_deref(), Some("m1"), "self avatar opens the member card");
+        assert!(rt.find("person-card").is_some());
+        assert!(rt.find("person-app").is_some(), "own member facts are shown");
+        assert!(rt.find("person-action-out").is_some());
+    }
+
+    #[test]
     fn person_popover_host_crown_and_words_badges() {
         let rec = RecordingLink::default();
         let mut rt = online_runtime(&rec);
@@ -10397,7 +10430,8 @@ mod tests {
             sync::now_ms(),
             &mut sink,
         );
-        rt.frame(0.05);
+        // The stack reorders host-first with a glide; let it settle.
+        frames(&mut rt, 20);
         assert!(rt.find("host-crown").is_some(), "host crown on Bob's strip avatar");
         tap(&mut rt, "member-m2");
         assert!(rt.find("person-host-pill").is_some(), "host pill in the card header");

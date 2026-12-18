@@ -1,9 +1,9 @@
 //! Member-picture fetching worker (Dart `sync/avatar_cache.dart`
 //! `PictureCache`): one blocking thread runs bounded HTTP GETs
 //! (`/<route>/default/<token>/<hash>` on the dialled host, 10 s
-//! connect / 15 s read timeouts there; here a 1 MiB cap — an avatar
-//! is at most ~192 KiB of PNG under the wire cap, and an unending
-//! body must not grow without bound). The app drains results each
+//! connect / 15 s read timeouts there; here a 4 MiB cap matching the
+//! wire/server limit — an unending body must not grow without bound).
+//! The app drains results each
 //! frame, keeps a bounded cache keyed by content hash, and retries
 //! failures after 10 s (the Dart `_retryAfter`).
 
@@ -15,7 +15,7 @@ use rune::Waker;
 
 /// Largest avatar body accepted (Dart reads to EOF; the cap only
 /// changes behaviour for bodies no honest avatar reaches).
-pub const MAX_AVATAR_FETCH_BYTES: usize = 1024 * 1024;
+pub const MAX_AVATAR_FETCH_BYTES: usize = starsync_core::constants::MAX_AVATAR_BYTES as usize;
 
 struct Inner {
     tx: Mutex<Option<mpsc::Sender<(u64, String)>>>,

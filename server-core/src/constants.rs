@@ -120,11 +120,11 @@ impl RelayConstants {
     pub const MAX_MEDIA_REF_BYTES: usize = 2048;
 
     /// Base64-char count of the avatar string, enforced at hello and
-    /// profile. 256 KiB leaves wide headroom over any 128x128 pipeline PNG
-    /// (raw bitmap <= 64 KiB, worst-case base64 ~95 KiB chars) — deliberate
-    /// over-size for private-server use. PNG keeps transparency; JPEG did
-    /// not. Only the hash rides in `state`; the bytes are fetched once.
-    pub const MAX_AVATAR_BYTES: usize = 256 * 1024;
+    /// profile. 4 MiB (deliberate extension over Dart's 256 KiB) carries
+    /// 256 px animated GIF/WebP avatars, including multi-frame crops, with
+    /// room to spare; PNG keeps transparency, JPEG did not. Only the hash
+    /// rides in `state`; the bytes are fetched once.
+    pub const MAX_AVATAR_BYTES: usize = 4 * 1024 * 1024;
 
     /// Decoded-byte caps of the current media's art (`art` message).
     pub const MAX_POSTER_BYTES: usize = 256 * 1024;
@@ -321,7 +321,7 @@ mod tests {
 
     #[test]
     fn caps_limits_and_diagnostics_match_dart() {
-        assert_eq!(RelayConstants::MAX_AVATAR_BYTES, 262_144);
+        assert_eq!(RelayConstants::MAX_AVATAR_BYTES, 4_194_304);
         assert_eq!(RelayConstants::MAX_POSTER_BYTES, 262_144);
         assert_eq!(RelayConstants::MAX_BANNER_BYTES, 786_432);
         assert_eq!(RelayConstants::MAX_NAME_LENGTH, 32);

@@ -653,6 +653,9 @@ pub(crate) struct State {
     pub(crate) picker_raw: Option<Vec<u8>>,
     pub(crate) picker_dims: (u32, u32),
     pub(crate) picker_preview: Option<rune::Image>,
+    /// Animated preview of the picked GIF/WebP, decoded through Rune's
+    /// animated image path so the crop editor moves like the result.
+    pub(crate) picker_anim_preview: Option<rune::Image>,
     pub(crate) picker_error: Option<String>,
     pub(crate) picker_zoom: f32,
     pub(crate) picker_pan: (f32, f32),
@@ -1388,6 +1391,7 @@ impl Default for State {
             picker_raw: None,
             picker_dims: (0, 0),
             picker_preview: None,
+            picker_anim_preview: None,
             picker_error: None,
             picker_zoom: 1.0,
             picker_pan: (0.0, 0.0),
@@ -3737,6 +3741,7 @@ impl State {
         self.picker_raw = None;
         self.picker_dims = (0, 0);
         self.picker_preview = None;
+        self.picker_anim_preview = None;
         self.picker_error = None;
         self.picker_zoom = 1.0;
         self.picker_pan = (0.0, 0.0);
@@ -3753,6 +3758,7 @@ impl State {
         self.picker_raw = None;
         self.picker_dims = (0, 0);
         self.picker_preview = None;
+        self.picker_anim_preview = None;
         self.picker_error = None;
         self.picker_zoom = 1.0;
         self.picker_pan = (0.0, 0.0);
@@ -3823,7 +3829,6 @@ impl State {
                 self.picker_job_rx = None;
                 self.picker_use_busy = false;
                 self.picker_animated = avatar_image::animated_upload_kind(&raw);
-                self.picker_raw = Some(raw);
                 self.picker_dims = (w, h);
                 self.picker_preview = self
                     .image_cache
@@ -3832,6 +3837,25 @@ impl State {
                 if let Some(preview) = self.picker_preview.clone() {
                     self.note_image_shown(&preview);
                 }
+                let anim_preview = if self.picker_animated.is_some() {
+                    self.image_cache.as_ref().map(|cache| {
+                        let max_side = w.max(h).min(settings::PICTURE_PREVIEW_MAX_SIDE).max(1) as f32;
+                        cache.load_scaled_with_limits(
+                            raw.clone(),
+                            max_side,
+                            1.0,
+                            rune::ImageLimits::new()
+                                .with_stream_animations_over(AVATAR_ANIMATED_STREAM_BYTES),
+                        )
+                    })
+                } else {
+                    None
+                };
+                if let Some(image) = &anim_preview {
+                    self.note_image_shown(image);
+                }
+                self.picker_anim_preview = anim_preview;
+                self.picker_raw = Some(raw);
                 self.picker_zoom = 1.0;
                 self.picker_pan = (0.0, 0.0);
                 self.picker_error = None;

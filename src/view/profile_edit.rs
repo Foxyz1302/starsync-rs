@@ -521,7 +521,12 @@ pub(crate) fn crop_picker_card(s: &State, t: &tok::Theme, dark: bool) -> El {
     }
     card = card.child(el().h(16.0).a11y_hidden());
     let mut stage: Option<El> = None;
-    if let Some(preview) = s.picker_preview.as_ref() {
+    let preview = s
+        .picker_anim_preview
+        .as_ref()
+        .filter(|image| image.is_ready() && image.error().is_none())
+        .or(s.picker_preview.as_ref());
+    if let Some(preview) = preview {
         let (iw, ih) = (s.picker_dims.0 as f32, s.picker_dims.1 as f32);
         let view = 300.0f32;
         let scale = (view / iw).max(view / ih) * s.picker_zoom;

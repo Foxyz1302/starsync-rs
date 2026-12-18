@@ -986,11 +986,9 @@ pub(crate) fn person_popover(s: &State, t: &tok::Theme, dark: bool) -> Option<El
     let facts = session_facts(s);
     let info = card_info(s, &facts, &member);
     let is_self = info.self_;
-    let anchor_key = if is_self {
-        "strip-profile".to_owned()
-    } else {
-        format!("member-{}", member.id)
-    };
+    // Right-stack or members-card avatar: anchor under the clicked avatar
+    // (the left strip avatar opens the profile card instead).
+    let anchor_key = format!("member-{}", member.id);
     let card = card_view(
         s,
         t,
