@@ -2151,6 +2151,7 @@ fn wait_card(s: &State, dark: bool, controls_visible: bool) -> Option<El> {
     }
     Some(
         el().key("wait-display-layer")
+            .scrim_fade()
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
@@ -4055,6 +4056,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         if let Some(menu) = more_menu(s) {
             stack = stack.child(
                 el().key("more-menu-layer")
+                    .scrim_fade()
                     .absolute(0.0, 0.0).w_full().h_full()
                     .child(
                         el().key("more-menu-scrim")
@@ -4072,6 +4074,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         if let Some(menu) = chapters_menu(s) {
             stack = stack.child(
                 el().key("chapters-menu-layer")
+                    .scrim_fade()
                     .absolute(0.0, 0.0).w_full().h_full()
                     .child(
                         el().key("chapters-menu-scrim")
@@ -4096,6 +4099,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
             let card_h = rows.clamp(1, 12) as f32 * 38.0 + 12.0;
             stack = stack.child(
                 el().key("track-menu-layer")
+                    .scrim_fade()
                     .absolute(0.0, 0.0).w_full().h_full()
                     .child(
                         el().key("track-menu-scrim")
@@ -4119,6 +4123,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         // aligned (Dart LeafPopover topRight/bottomRight, spacing 8).
         stack = stack.child(
             el().key("queue-panel-layer")
+                .scrim_fade()
                 // The modal includes the scrim so drops anywhere reach Up next.
                 .modal(true, |s: &mut State| s.queue_panel_open = false)
                 .on_drop_files(State::drop_media_files)

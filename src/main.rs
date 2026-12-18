@@ -336,6 +336,7 @@ fn setup(s: &mut State, waker: Waker) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.ui_clock = now;
     s.render_scale = tx.scale();
+    let toast_seq_before = s.toasts.seq();
     poll_window_memory(s, now, tx);
     // Fold height glides are state-driven: keep frames coming
     // until they land, and report the change so the view
@@ -399,6 +400,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.poll_art(tx.scale()) {
         changed = true;
     }
+    if s.poll_image_lab(tx.scale()) {
+        changed = true;
+    }
     if s.poll_image_readiness() {
         changed = true;
     }
@@ -406,9 +410,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // A new image landed or became ready: this poll commit is unprompted,
         // so mark it animated for the fade-in and swap crossfade.
         tx.animated();
-        changed = true;
-    }
-    if s.poll_image_lab(tx.scale()) {
         changed = true;
     }
     if s.poll_ytdlp_probe(now) {
@@ -821,6 +822,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= s.poll_danmaku(now, tx);
+    if s.toasts.seq() != toast_seq_before {
+        // A toast shown by a poll handler still enters from an unprompted
+        // commit; animate it so the pill fades/scales in instead of popping.
+        tx.animated();
+        changed = true;
+    }
     changed
 }
 
@@ -8973,6 +8980,9 @@ mod tests {
             }
         }
         let mut rt = profile_test_runtime(state);
+        // Reduced Motion lands the avatar's entrance fade at rest on the
+        // next frame; the animated picture still plays under the wrapper.
+        rt.set_system_reduced_motion(true);
         rt.frame(0.0);
         let before = image_quad_colors(&rt);
         assert!(
@@ -10968,30 +10978,40 @@ mod tests {
         for _ in 0..24 {
             rt.frame(1.0 / 60.0);
         }
-        let settled = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(wrap_key.as_str()))
-            .expect("queue thumb fade layer mounted");
-        assert!(settled.opacity > 0.99, "first mount settles: {}", settled.opacity);
+        let thumb_layers = |rt: &Runtime<State>| -> Vec<rune::ElementInfo> {
+            rt.elements()
+                .into_iter()
+                .filter(|e| e.key.as_deref() == Some(wrap_key.as_str()))
+                .collect()
+        };
+        // The same head thumb also rides the NEXT chip, so the queue
+        // panel's copy is one of several layers sharing the image key.
+        let before_close = thumb_layers(&rt);
+        assert!(before_close.len() >= 2, "queue panel + NEXT chip thumb layers mounted");
+        assert!(
+            before_close.iter().all(|e| e.opacity > 0.99),
+            "first mount settles"
+        );
 
         rt.update(|s, tx| {
             s.queue_panel_open = false;
             tx.instant();
         });
         rt.frame(1.0 / 60.0);
-        assert!(rt.find(&wrap_key).is_none(), "closing the panel unmounts the thumb");
+        let after_close = thumb_layers(&rt);
+        assert_eq!(
+            after_close.len(),
+            before_close.len() - 1,
+            "closing the panel unmounts its thumb layer"
+        );
         rt.update(|s, _tx| s.queue_panel_open = true);
         rt.frame(1.0 / 60.0);
-        let remounted = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(wrap_key.as_str()))
-            .expect("reopening remounts the thumb layer");
+        let after_open = thumb_layers(&rt);
+        assert_eq!(after_open.len(), before_close.len(), "reopening remounts the thumb layer");
         assert!(
-            remounted.opacity < 0.99,
-            "a scroll/panel remount replays the image fade: {}",
-            remounted.opacity
+            after_open.iter().any(|e| e.opacity < 0.99),
+            "a scroll/panel remount replays the image fade: {:?}",
+            after_open.iter().map(|e| e.opacity).collect::<Vec<_>>()
         );
     }
 
@@ -14843,6 +14863,178 @@ mod tests {
             dims("lab-backdrop-exact-dims").contains("decoded 1410×793 px"),
             "exact backdrop dims: {}",
             dims("lab-backdrop-exact-dims")
+        );
+    }
+
+    #[test]
+    fn pop_layers_fade_and_scale_on_open_and_close() {
+        let mut state = State::default();
+        scene_context_menu(&mut state);
+        let menu = state.context_menu.clone().expect("seeded context menu");
+        let mut rt = seeded_library_runtime(state, 1280.0, 720.0);
+        assert!(rt.find("jellyfin-menu").is_some(), "menu seeded on first frame");
+
+        rt.update(|s, tx| {
+            s.context_menu = None;
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("jellyfin-menu").is_none(), "menu unmounted");
+
+        rt.update(|s, tx| {
+            s.context_menu = Some(menu);
+            tx.animated();
+        });
+        rt.frame(1.0 / 60.0);
+        let entering = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("jellyfin-menu"))
+            .expect("menu reopens");
+        assert!(
+            entering.opacity < 0.99 && entering.scale < 0.999,
+            "pop layer fades and scales in: opacity {} scale {}",
+            entering.opacity,
+            entering.scale
+        );
+        rt.frame(0.35);
+        let settled = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("jellyfin-menu"))
+            .expect("menu stays");
+        assert!((settled.opacity - 1.0).abs() < 1e-3, "pop settles opaque: {}", settled.opacity);
+        assert!((settled.scale - 1.0).abs() < 1e-3, "pop settles at scale 1: {}", settled.scale);
+
+        rt.update(|s, tx| {
+            s.close_context_menu();
+            tx.animated();
+        });
+        rt.frame(1.0 / 60.0);
+        let exiting = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("jellyfin-menu"))
+            .expect("closing menu stays for its exit fade");
+        assert!(exiting.exiting || exiting.opacity < 0.99, "pop fades out on close");
+        rt.frame(0.35);
+        assert!(rt.find("jellyfin-menu").is_none(), "menu unmounts after the exit");
+    }
+
+    #[test]
+    fn poll_driven_update_band_fades_in() {
+        use std::sync::Arc;
+        let mut state = State::default();
+        state.updater.current_version = Some("1.0.0".to_owned());
+        state.updater.exe = Some("/tmp/starsync-rs".to_owned());
+        state.updater.root_override = Some(Some(std::path::PathBuf::from("/tmp/starsync-root")));
+        state.updater.auto_check_enabled = true;
+        state.updater.test_check = Some(Arc::new(|_, _| {
+            Ok(update_test_release("2.0.0", 17, "Notes line", None, &[]))
+        }));
+        let mut rt = Runtime::new(state, view::view, (1280.0, 720.0), Env { system_dark: true, scale: 1.0 });
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.core_mut().enable_motion_needs_cause();
+        rt.frame(0.0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut landed = false;
+        while !landed {
+            rt.frame(1.0 / 60.0);
+            landed = rt.state.updater.status.phase == crate::update::UpdatePhase::Available;
+            assert!(std::time::Instant::now() < deadline, "update check lands");
+            if !landed {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        let bar = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("update-bar"))
+            .expect("update bar mounts when the polled check lands");
+        assert!(
+            bar.opacity < 0.99,
+            "poll-driven update bar fades in instead of popping: {}",
+            bar.opacity
+        );
+        rt.frame(0.35);
+        let settled = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("update-bar"))
+            .expect("update bar stays");
+        assert!((settled.opacity - 1.0).abs() < 1e-3, "update bar settles opaque: {}", settled.opacity);
+    }
+
+    #[test]
+    fn virtualized_files_grid_remount_replays_poster_fade() {
+        let mut state = State::default();
+        scene_files_demo(&mut state);
+        let videos: Vec<_> = (0..160)
+            .map(|i| {
+                starsync_core::library::LocalFile::new(
+                    format!("/demo/Film {i:05} (2023).mkv"),
+                    123,
+                    0,
+                )
+            })
+            .collect();
+        state.files_libs.insert(
+            state::files::LIBRARY_PLACE_KEY.to_owned(),
+            starsync_core::library::group_local(&videos, &["/demo".into()]),
+        );
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        let thumb = cache.rgba(8, 12, vec![90u8, 140, 200, 255].repeat(8 * 12));
+        assert_eq!(thumb.wait(), Ok([8, 12]));
+        for video in &videos {
+            state.thumbs.insert(
+                video.path.clone(),
+                state::files::ThumbEntry {
+                    key: format!("k:{}", video.path),
+                    duration_ms: 60_000,
+                    image: Some(thumb.clone()),
+                    failed: false,
+                },
+            );
+        }
+        let mut rt = seeded_library_runtime(state, 1280.0, 720.0);
+        rt.set_wheel_glide(false);
+        for _ in 0..24 {
+            rt.frame(1.0 / 60.0);
+        }
+        let initial: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.key)
+            .filter(|k| k.starts_with("files-poster-img:"))
+            .collect();
+        assert!(!initial.is_empty(), "virtualized files grid mounts posters");
+        assert!(
+            rt.elements()
+                .iter()
+                .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("files-poster-img:")))
+                .all(|e| e.opacity > 0.99),
+            "initial poster fade settles"
+        );
+
+        rt.wheel(600.0, 410.0, -2500.0);
+        let mut fresh = None;
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+            fresh = rt.elements().into_iter().find(|e| {
+                e.key.as_deref().is_some_and(|k| {
+                    k.starts_with("files-poster-img:") && !initial.iter().any(|old| old == k)
+                })
+            });
+            if fresh.is_some() {
+                break;
+            }
+        }
+        let fresh = fresh.expect("scrolling mounts a new virtualized movie row");
+        assert!(
+            fresh.opacity < 0.99,
+            "a scroll-remounted poster fades in instead of popping: {}",
+            fresh.opacity
         );
     }
 }

@@ -2,6 +2,7 @@
 //! comparison row from `state::image_lab` with live decoded texture
 //! dimensions under every panel.
 
+use leaf_ui::{fade_in_layer, image_fade_key};
 use rune::tok::{self, type_};
 use rune::{Color, El, ImageFilter, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row, text};
 
@@ -48,7 +49,10 @@ fn variant_card(variant: &LabVariant, lab_row: &LabRow, t: &tok::Theme, label_fi
         if variant.nearest {
             img = img.image_filter(ImageFilter::Nearest);
         }
-        panel = panel.child(img);
+        panel = panel.child(fade_in_layer(
+            image_fade_key(format!("{}-img", variant.key), &variant.image),
+            img,
+        ));
     } else {
         panel = panel.center().child(
             text("decoding…".to_owned())

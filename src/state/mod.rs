@@ -2176,7 +2176,9 @@ impl State {
         let mut became_ready = false;
         self.pending_image_wakes.retain(|image| {
             if image.is_ready() {
-                became_ready = true;
+                if image.error().is_none() {
+                    became_ready = true;
+                }
                 false
             } else {
                 true
@@ -2574,7 +2576,7 @@ impl State {
         self.clip_check_queued = false;
         self.clip_read_inflight = true;
         self.diag("clipboard read requested (offer check)");
-        tx.read_clipboard(|s: &mut State, content, _tx| {
+        tx.read_clipboard(|s: &mut State, content, tx| {
             s.clip_read_inflight = false;
             let text = content.text().to_owned();
             s.diag(&format!(
@@ -2582,7 +2584,9 @@ impl State {
                 text.chars().count(),
                 content.files().len()
             ));
-            s.offer_from_clipboard_text(&text);
+            if s.offer_from_clipboard_text(&text) {
+                tx.animated();
+            }
         });
         true
     }

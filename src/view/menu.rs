@@ -459,6 +459,7 @@ pub(crate) fn context_menu_layer(s: &State, t: &tok::Theme, dark: bool, win_w: f
     };
     Some(
         el().key("context-menu-layer")
+            .scrim_fade()
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
@@ -545,6 +546,7 @@ pub(crate) fn confirm_show_mark_layer(s: &State, t: &tok::Theme, dark: bool, win
         .pop_in();
     Some(
         el().key("jf-confirm-mark-layer")
+            .scrim_fade()
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()

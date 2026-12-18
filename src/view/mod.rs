@@ -55,6 +55,8 @@ pub(crate) fn ease_tween(dur: f32) -> Curve {
 pub(crate) trait PopTransition: Sized {
     fn pop_in(self) -> Self;
     fn pop_in_anchored(self, anchor: rune::Vec2) -> Self;
+    /// Opacity-only entrance/exit for scrims and full-window layers.
+    fn scrim_fade(self) -> Self;
 }
 
 impl PopTransition for El {
@@ -68,6 +70,11 @@ impl PopTransition for El {
             Transition::opacity().combined(Transition::scale_anchor(0.96, anchor)),
         )
         .transition_motion(ease_tween(0.16), Curve::tween(0.12, Easing::EASE_IN))
+    }
+
+    fn scrim_fade(self) -> Self {
+        self.transition(Transition::opacity())
+            .transition_motion(ease_tween(0.18), Curve::tween(0.12, Easing::EASE_IN))
     }
 }
 
@@ -306,6 +313,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.join_open {
         root = root.child(
             el().key("join-layer")
+                .scrim_fade()
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -342,6 +350,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.leave_confirm_open {
         root = root.child(
             el().key("leave-confirm-layer")
+                .scrim_fade()
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -438,6 +447,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.handoff.is_some() {
         root = root.child(
             el().key("handoff-layer")
+                .scrim_fade()
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -461,6 +471,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.whatsnew_open {
         root = root.child(
             el().key("whatsnew-layer")
+                .scrim_fade()
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -484,6 +495,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.updater.dialog_open {
         root = root.child(
             el().key("update-dialog-layer")
+                .scrim_fade()
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -507,6 +519,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.updater.go_back_confirm.is_some() {
         root = root.child(
             el().key("update-go-back-layer")
+                .scrim_fade()
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -530,6 +543,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.name_prompt_open {
         root = root.child(
             el().key("name-prompt-layer")
+                .scrim_fade()
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -554,6 +568,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.members_open && s.sync.is_some() {
         root = root.child(
             el().key("members-layer")
+                .scrim_fade()
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -583,6 +598,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(menu_url) = s.link_menu_url.clone() {
         root = root.child(
             el().key("link-menu-layer")
+                .scrim_fade()
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -597,7 +613,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )
                 .child(
                     row().w_full().h_full().justify_center().items_center().padding(16.0)
-                        .child(library::link_menu_card(s, &t, dark, &menu_url)),
+                        .child(library::link_menu_card(s, &t, dark, &menu_url).pop_in()),
                 ),
         );
     }
@@ -618,6 +634,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         let card_w = 520.0f32.min((win_w - 32.0).max(240.0));
         root = root.child(
             el().key("jf-reconnect-layer")
+                .scrim_fade()
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()

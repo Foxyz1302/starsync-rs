@@ -290,6 +290,15 @@ around workarounds.
   side) and other art at the 160×240 cover box. The `--scene image-lab`
   screen compares the old/new/full-res/Linear/Nearest decode paths
   side-by-side with decoded dimensions.
+- Images (posters, covers, backdrops, avatars, thumbs, queue art, image lab) use
+  `leaf_ui::fade_in_image`/`fade_in_layer` with `image_fade_key`: the 180 ms one-shot
+  opacity sequence replays on mounts/remounts even in unprompted poll and virtual
+  commits, and keys include the decoded image id so a new decode crossfades. Video
+  frames and the screenshot overlay's captured frame stay instant. `State::note_image_shown`
+  + `poll_image_readiness` mark image-landing poll commits animated; `poll_image_lab`
+  does the same when lab decodes become ready. Overlay/menu/card transitions use
+  `view::PopTransition` (`pop_in`, `pop_in_anchored`, `scrim_fade`); poll-driven
+  layers (updater band/dialogs, poll-shown toasts, clipboard offer) call `tx.animated()`.
 - Mouse drag-to-scroll on horizontal rows/board is glue only: record
   the start offset on `Down`, `scroll_to_instant/x` on `Move`, and
   `tx.fling(key, [drag.velocity()[0], 0.0])` on `Up`. Rune owns all

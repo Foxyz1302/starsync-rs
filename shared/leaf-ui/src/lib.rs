@@ -467,6 +467,7 @@ mod tests {
             (120.0, 120.0),
             Env::new(true, 1.0),
         );
+        rt.core_mut().enable_motion_needs_cause();
         rt.frame(0.0);
         assert!(rt.find(&red_key).is_none());
 
@@ -507,7 +508,8 @@ mod tests {
         assert!(settled_green > 0.99);
 
         // An unprompted remount (no tx.animated, as a poll or scroll remount)
-        // after a real unmount still replays the sequence fade.
+        // after a real unmount still replays the sequence fade, even though
+        // Rune suppresses presence transitions in unprompted commits.
         rt.update(|app, tx| {
             app.show = false;
             tx.instant();
@@ -551,6 +553,7 @@ mod tests {
         }
 
         let mut rt = Runtime::new((), view, (300.0, 240.0), Env::new(true, 1.0));
+        rt.core_mut().enable_motion_needs_cause();
         rt.frame(0.0);
         for _ in 0..30 {
             rt.frame(1.0 / 60.0);
@@ -580,5 +583,40 @@ mod tests {
             fresh.opacity,
             fresh.key
         );
+    }
+
+    #[test]
+    fn fade_in_sequence_respects_reduced_motion() {
+        use rune::{Env, Runtime};
+
+        struct App {
+            image: Image,
+            show: bool,
+        }
+        fn view(app: &App, _cx: &mut rune::Cx<App>) -> El {
+            let mut root = el().size(80.0, 80.0).fill(Color::BLACK);
+            if app.show {
+                root = root.child(fade_in_image(&app.image, "reduced-pic", SurfaceFit::Fill));
+            }
+            root
+        }
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        let image = ready_image(&cache, RED_PNG);
+        let key = image_fade_key("reduced-pic", &image);
+        let mut rt = Runtime::new(
+            App { image, show: false },
+            view,
+            (80.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.update(|app, tx| {
+            app.show = true;
+            tx.animated();
+        });
+        rt.frame(1.0 / 60.0);
+        let (_, op, _) = layer_opacity(&rt, &key).expect("image mounts under reduced motion");
+        assert!((op - 1.0).abs() < 1e-3, "reduced motion lands the fade at rest: {op}");
     }
 }

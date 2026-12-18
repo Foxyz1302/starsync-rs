@@ -6,6 +6,7 @@ use crate::{
     view::settings::action_button,
 };
 use crate::view::interaction::PressFeedback;
+use crate::view::PopTransition;
 use leaf_ui::fade_in_image;
 use rune::{
     El, TextStyle, Tx, col, el, row, text, text_input,
@@ -230,6 +231,7 @@ fn base_name(path: &str) -> String {
 
 fn dialog_layer(key: &str, t: &tok::Theme, card: El) -> El {
     el().key(key)
+        .scrim_fade()
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -243,7 +245,13 @@ fn dialog_layer(key: &str, t: &tok::Theme, card: El) -> El {
                 .on_press(|s: &mut State| s.identification.close_dialogs()),
         )
         .child(
-            row().w_full().h_full().justify_center().items_center().padding(16.0).child(card),
+            row()
+                .w_full()
+                .h_full()
+                .justify_center()
+                .items_center()
+                .padding(16.0)
+                .child(card.pop_in()),
         )
 }
 

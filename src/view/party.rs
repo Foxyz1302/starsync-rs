@@ -305,11 +305,11 @@ pub(crate) fn avatar_el_with_progress(
                 ),
         );
     if let Some(image) = image {
-        av = av.child(
-            fade_in_image(image, img_prefix, rune::SurfaceFit::Fill)
-                .radius(radius)
-                .clip_rounded(radius),
-        );
+        av = av.clip_rounded(radius).child(fade_in_image(
+            image,
+            img_prefix,
+            rune::SurfaceFit::Fill,
+        ));
     }
     // AFK/Out darken the picture itself (never transparency).
     if presence.is_out() {

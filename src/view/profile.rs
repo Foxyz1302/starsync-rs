@@ -1166,6 +1166,7 @@ pub(crate) fn picker_layer(s: &State, t: &tok::Theme, dark: bool, _win_w: f32, _
     }
     Some(
         el().key("picture-picker-layer")
+            .scrim_fade()
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()

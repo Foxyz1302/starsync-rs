@@ -18,6 +18,7 @@ use crate::state::State;
 use crate::view::interaction as ix;
 use crate::view::interaction::PressFeedback;
 use crate::view::{
+    PopTransition,
     argb,
     icons::{glyphs, icon_text},
     primary,
@@ -1722,7 +1723,8 @@ fn chooser_overlay(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
             .h_full()
             .fill(argb(0x8C000000))
             .center()
-            .child(dialog),
+            .scrim_fade()
+            .child(dialog.pop_in()),
     )
 }
 
@@ -1771,6 +1773,7 @@ fn menu_overlay(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
     let top = (menu.y - 60.0).max(0.0);
     Some(
         el().key("schedule-menu-layer")
+            .scrim_fade()
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
@@ -1781,7 +1784,10 @@ fn menu_overlay(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
                     .h_full()
                     .on_press(|s: &mut State, _tx: &mut Tx| s.schedule_close_menu()),
             )
-            .child(items.absolute(menu.x.max(0.0), top)),
+            .child(
+                items.pop_in_anchored(rune::Vec2::new(0.0, 0.0))
+                    .absolute(menu.x.max(0.0), top),
+            ),
     )
 }
 
