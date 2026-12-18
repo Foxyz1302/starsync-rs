@@ -4,6 +4,7 @@ use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
 use crate::view::interaction::PressFeedback;
 use crate::view::{argb, ease_tween, primary};
+use leaf_ui::fade_in_image;
 use rune::shape::Gradient;
 use rune::tok;
 use rune::{
@@ -126,7 +127,22 @@ fn line_el(
         } else {
             av_size * 0.22
         };
-        let mut avatar = el().size(av_size, av_size).radius(radius).fill(l.tint);
+        let initial = l
+            .prefix
+            .trim_start()
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().collect::<String>())
+            .unwrap_or_else(|| "?".to_owned());
+        let mut avatar = el().size(av_size, av_size).radius(radius).fill(l.tint)
+            .child(
+                el().absolute(0.0, 0.0).size(av_size, av_size).center().a11y_hidden()
+                    .child(
+                        text(initial)
+                            .font(TextStyle::new(av_size * 0.42, 400.0))
+                            .color(text_on(l.tint)),
+                    ),
+            );
         let image = if l.own {
             s.own_avatar()
         } else {
@@ -135,24 +151,10 @@ fn line_el(
                 .and_then(|hash| s.member_avatar(hash))
         };
         if let Some(image) = image {
-            avatar = avatar.clip_rounded(radius).child(
-                el().w_full()
-                    .h_full()
-                    .pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
-                    .a11y_hidden(),
-            );
-        } else {
-            let initial = l
-                .prefix
-                .trim_start()
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().collect::<String>())
-                .unwrap_or_else(|| "?".to_owned());
-            avatar = avatar.center().child(
-                text(initial)
-                    .font(TextStyle::new(av_size * 0.42, 400.0))
-                    .color(text_on(l.tint)),
+            avatar = avatar.child(
+                fade_in_image(image, format!("danmaku-avatar-{}", l.prefix), rune::SurfaceFit::Fill)
+                    .radius(radius)
+                    .clip_rounded(radius),
             );
         }
         line = line

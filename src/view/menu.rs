@@ -10,7 +10,7 @@ use crate::state::State;
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
 use crate::view::interaction::PressFeedback;
-use crate::view::primary;
+use crate::view::{PopTransition, primary};
 
 const MENU_WIDTH: f32 = 280.0;
 const ROW_HEIGHT: f32 = 36.0;
@@ -71,7 +71,7 @@ fn menu_card(key: &str, rows: Vec<El>, x: f32, y: f32, t: &tok::Theme) -> El {
         card = card.child(row_el);
     }
     let _ = t;
-    card
+    card.pop_in()
 }
 
 /// The anchored context menu layer, if a menu is open.
@@ -459,6 +459,7 @@ pub(crate) fn context_menu_layer(s: &State, t: &tok::Theme, dark: bool, win_w: f
     };
     Some(
         el().key("context-menu-layer")
+            .scrim_fade()
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
@@ -541,9 +542,11 @@ pub(crate) fn confirm_show_mark_layer(s: &State, t: &tok::Theme, dark: bool, win
                         .on_press(|s: &mut State, tx: &mut Tx| s.confirm_show_mark_ok(tx.clock()))
                         .child(text(ok_label).font(type_::LABEL).color(prim)),
                 ),
-        );
+        )
+        .pop_in();
     Some(
         el().key("jf-confirm-mark-layer")
+            .scrim_fade()
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()

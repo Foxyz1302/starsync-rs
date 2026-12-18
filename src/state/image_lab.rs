@@ -493,6 +493,9 @@ impl crate::state::State {
         if changed {
             lab.ready_count = ready;
         }
+        if changed && ready > 0 {
+            self.image_fade_dirty = true;
+        }
         built || changed
     }
 }

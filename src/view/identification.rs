@@ -6,6 +6,8 @@ use crate::{
     view::settings::action_button,
 };
 use crate::view::interaction::PressFeedback;
+use crate::view::PopTransition;
+use leaf_ui::fade_in_image;
 use rune::{
     El, TextStyle, Tx, col, el, row, text, text_input,
     tok::{self, type_},
@@ -229,6 +231,7 @@ fn base_name(path: &str) -> String {
 
 fn dialog_layer(key: &str, t: &tok::Theme, card: El) -> El {
     el().key(key)
+        .scrim_fade()
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -242,7 +245,13 @@ fn dialog_layer(key: &str, t: &tok::Theme, card: El) -> El {
                 .on_press(|s: &mut State| s.identification.close_dialogs()),
         )
         .child(
-            row().w_full().h_full().justify_center().items_center().padding(16.0).child(card),
+            row()
+                .w_full()
+                .h_full()
+                .justify_center()
+                .items_center()
+                .padding(16.0)
+                .child(card.pop_in()),
         )
 }
 
@@ -386,8 +395,11 @@ fn wrong_show_dialog(s: &State, t: &tok::Theme, dark: bool) -> El {
                 });
             let mut thumb = el().size(32.0, 48.0).radius(4.0).clip_rounded(4.0).fill(t.control_track);
             if let Some(img) = cover {
-                thumb = thumb.child(el().w_full().h_full()
-                    .pixels_fit(img.pixels(), rune::SurfaceFit::Fill).a11y_hidden());
+                thumb = thumb.child(fade_in_image(
+                    img,
+                    format!("identification-hit-{id}"),
+                    rune::SurfaceFit::Fill,
+                ));
             }
             row_el = row_el
                 .child(thumb)

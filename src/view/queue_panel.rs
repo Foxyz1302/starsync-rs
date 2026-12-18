@@ -20,6 +20,7 @@ use crate::state::State;
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
 use crate::view::interaction::PressFeedback;
+use crate::view::PopTransition;
 use crate::view::session::{blank_thumb, meta_line};
 
 fn glass_card() -> El {
@@ -506,6 +507,8 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
     }
     let _ = vw;
     glass_card()
+        .key("queue-panel")
         .role("dialog")
         .child(card_inner)
+        .pop_in_anchored(rune::Vec2::new(1.0, 0.0))
 }

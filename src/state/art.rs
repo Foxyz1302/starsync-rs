@@ -233,6 +233,7 @@ impl State {
             if !self.art_images.contains_key(&hash) {
                 self.art_order.push_back(hash.clone());
             }
+            self.note_image_shown(&image);
             self.art_images.insert(hash.clone(), image);
             self.art_bytes.insert(hash, bytes);
         }

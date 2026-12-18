@@ -35,7 +35,8 @@ use crate::state::{State, toggle_mute};
 use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
 use crate::view::interaction::PressFeedback;
-use crate::view::{ease_tween, primary};
+use crate::view::{PopTransition, ease_tween, primary};
+use leaf_ui::{fade_in_image, fade_in_layer, image_fade_key};
 
 /// MinimalStyle colours (style.dart + app_menu.dart).
 fn pill_glass() -> Color {
@@ -516,17 +517,6 @@ pub(crate) fn queue_clock(secs: f64) -> String {
 /// (wide 16:9, cover-fit), else the blank thumb + how icon
 /// (Dart `_blank`/`howIcon`, queue_ui.dart).
 pub(crate) fn blank_thumb(s: &State, item: &QueueItem, width: f32, radius: f32) -> El {
-    if !item.thumb.is_empty() {
-        if let Some(image) = s.art_image(&item.thumb) {
-            return el().key(format!("queue-thumb-{}", item.id))
-                .size(width, width * 9.0 / 16.0)
-                .radius(radius)
-                .clip_rounded(radius)
-                .fill(Color::srgba(0xFFFFFF1F))
-                .a11y_hidden()
-                .child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill).a11y_hidden());
-        }
-    }
     let glyph = match item.how {
         QueueHow::Through => glyphs::LINK,
         QueueHow::Server => glyphs::SERVER,
@@ -534,7 +524,8 @@ pub(crate) fn blank_thumb(s: &State, item: &QueueItem, width: f32, radius: f32) 
         QueueHow::Jellyfin => glyphs::LIBRARY,
         QueueHow::File => glyphs::FILE_VIDEO,
     };
-    el().size(width, width * 9.0 / 16.0)
+    let mut thumb = el().key(format!("queue-thumb-{}", item.id))
+        .size(width, width * 9.0 / 16.0)
         .radius(radius)
         .clip_rounded(radius)
         .fill(Color::srgba(0xFFFFFF1F))
@@ -544,7 +535,17 @@ pub(crate) fn blank_thumb(s: &State, item: &QueueItem, width: f32, radius: f32) 
             glyph,
             (width / 4.0).clamp(12.0, 32.0),
             Color::srgba(0xFFFFFF61),
-        ))
+        ));
+    if !item.thumb.is_empty() {
+        if let Some(image) = s.art_image(&item.thumb) {
+            thumb = thumb.child(fade_in_image(
+                image,
+                format!("queue-thumb-img-{}", item.id),
+                SurfaceFit::Fill,
+            ));
+        }
+    }
+    thumb
 }
 
 /// The meta line under a queue item's title (Dart `_MetaLine`
@@ -599,25 +600,26 @@ fn cover_image(s: &State) -> Option<rune::Image> {
 /// arrived, else the quiet placeholder tile with a film icon.
 fn cover_el(s: &State, w: f32, h: f32, radius: f32, key_base: &str) -> El {
     let image = cover_image(s);
-    let mut cover = el().key(key_base.to_owned()).size(w, h).radius(radius).clip_rounded(radius).center();
-    match image {
-        Some(image) => {
-            cover = cover.child(
-                el().key(format!("{key_base}-img"))
-                    .w_full()
-                    .h_full()
-                    .pixels_fit(image.pixels(), SurfaceFit::Fill)
-                    .a11y_hidden(),
-            );
-        }
-        None => {
-            cover = cover
-                .fill(Color::srgba(0x2A2D35FF))
-                .child(
-                    icon_text(glyphs::FILM, w * 0.45, Color::srgba(0xFFFFFF61))
-                        .key(format!("{key_base}-placeholder")),
-                );
-        }
+    let mut cover = el().key(key_base.to_owned())
+        .size(w, h)
+        .radius(radius)
+        .clip_rounded(radius)
+        .fill(Color::srgba(0x2A2D35FF))
+        .center()
+        .child(
+            icon_text(glyphs::FILM, w * 0.45, Color::srgba(0xFFFFFF61))
+                .key(format!("{key_base}-placeholder")),
+        );
+    if let Some(image) = image {
+        let img = el().key(format!("{key_base}-img"))
+            .w_full()
+            .h_full()
+            .pixels_fit(image.pixels(), SurfaceFit::Fill)
+            .a11y_hidden();
+        cover = cover.child(fade_in_layer(
+            image_fade_key(format!("{key_base}-img"), &image),
+            img,
+        ));
     }
     cover.border(0.5, Color::srgba(0xFFFFFF1F))
 }
@@ -2149,6 +2151,7 @@ fn wait_card(s: &State, dark: bool, controls_visible: bool) -> Option<El> {
     }
     Some(
         el().key("wait-display-layer")
+            .scrim_fade()
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
@@ -2437,49 +2440,47 @@ pub(crate) fn start_backdrop(
     let poster = (!poster_hash.is_empty())
         .then(|| s.art_image(poster_hash))
         .flatten();
+    let preferred = banner.map(|image| (image, 1.0)).or_else(|| poster.map(|image| (image, 0.5)));
     let mut layer = el().key(key)
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .fill(Color::srgba(0x0C0D11FF));
-    if let Some(image) = banner {
-        layer = layer.child(
-            el().key(format!("{key}-img"))
+        .fill(Color::srgba(0x0C0D11FF))
+        .child(
+            // Flutter RadialGradient center Alignment(-0.7, 0.5) radius
+            // 1.2: normalized centre [0.15, 0.75], radius shortest-side*1.2.
+            // Kept under the art so its fade-in never pops the backdrop.
+            el().key(format!("{key}-radial"))
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .child(
-                    el().w_full().h_full()
-                        .pixels_fit(image.pixels(), SurfaceFit::Fill)
-                        .a11y_hidden(),
+                .opacity(if preferred.is_some() { 0.0 } else { 1.0 })
+                .opacity_motion(ease_tween(0.12))
+                .radial_gradient(
+                    [0.15, 0.75],
+                    radial_radius.max(1.0),
+                    [
+                        (0.0, Color::srgba(0x23262EFF)),
+                        (1.0, Color::srgba(0x0C0D11FF)),
+                    ],
                 )
                 .a11y_hidden(),
         );
-    } else if let Some(image) = poster {
-        layer = layer.child(
-            el().key(format!("{key}-img"))
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .opacity(0.5)
-                .child(
-                    el().w_full().h_full()
-                        .pixels_fit(image.pixels(), SurfaceFit::Fill)
-                        .a11y_hidden(),
-                )
-                .a11y_hidden(),
-        );
-    } else {
-        // Flutter RadialGradient center Alignment(-0.7, 0.5) radius
-        // 1.2: normalized centre [0.15, 0.75], radius shortest-side*1.2.
-        layer = layer.radial_gradient(
-            [0.15, 0.75],
-            radial_radius.max(1.0),
-            [
-                (0.0, Color::srgba(0x23262EFF)),
-                (1.0, Color::srgba(0x0C0D11FF)),
-            ],
-        );
+    if let Some((image, opacity)) = preferred {
+        let inner = el().key(format!("{key}-img"))
+            .w_full()
+            .h_full()
+            .opacity(opacity)
+            .child(
+                el().w_full().h_full()
+                    .pixels_fit(image.pixels(), SurfaceFit::Fill)
+                    .a11y_hidden(),
+            )
+            .a11y_hidden();
+        layer = layer.child(fade_in_layer(
+            image_fade_key(format!("{key}-img"), &image),
+            inner,
+        ));
     }
     layer
         .child(
@@ -3649,6 +3650,7 @@ fn player_panel(s: &State, dark: bool) -> El {
                         .child(text("Mark a problem").font(type_::LABEL).color(WHITE)),
                 ),
         )
+        .pop_in_anchored(rune::Vec2::new(1.0, 0.0))
 }
 
 /// A player-panel fold body, height-gliding like the settings
@@ -4057,6 +4059,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         if let Some(menu) = more_menu(s) {
             stack = stack.child(
                 el().key("more-menu-layer")
+                    .scrim_fade()
                     .absolute(0.0, 0.0).w_full().h_full()
                     .child(
                         el().key("more-menu-scrim")
@@ -4074,6 +4077,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         if let Some(menu) = chapters_menu(s) {
             stack = stack.child(
                 el().key("chapters-menu-layer")
+                    .scrim_fade()
                     .absolute(0.0, 0.0).w_full().h_full()
                     .child(
                         el().key("chapters-menu-scrim")
@@ -4098,6 +4102,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
             let card_h = rows.clamp(1, 12) as f32 * 38.0 + 12.0;
             stack = stack.child(
                 el().key("track-menu-layer")
+                    .scrim_fade()
                     .absolute(0.0, 0.0).w_full().h_full()
                     .child(
                         el().key("track-menu-scrim")
@@ -4121,6 +4126,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         // aligned (Dart LeafPopover topRight/bottomRight, spacing 8).
         stack = stack.child(
             el().key("queue-panel-layer")
+                .scrim_fade()
                 // The modal includes the scrim so drops anywhere reach Up next.
                 .modal(true, |s: &mut State| s.queue_panel_open = false)
                 .on_drop_files(State::drop_media_files)

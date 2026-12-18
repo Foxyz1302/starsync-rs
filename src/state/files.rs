@@ -640,6 +640,9 @@ impl State {
                     let image = self.image_cache.as_ref().map(|cache| {
                         cache.load_scaled(result.bytes.clone(), 480.0, scale)
                     });
+                    if let Some(image) = &image {
+                        self.note_image_shown(image);
+                    }
                     // Raw jpeg bytes kept for the file-art send path
                     // (state/art.rs FilePath), same lifecycle as `thumbs`.
                     self.touch_thumb(&path);

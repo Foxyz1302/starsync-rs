@@ -1101,6 +1101,12 @@ impl State {
             self.updater.dialog_open = false;
             changed = true;
         }
+        if changed {
+            // Update status arrives from a background check/worker poll
+            // (unprompted): animate so the band/dialog/What's new fade in
+            // and out instead of popping.
+            tx.animated();
+        }
         changed
     }
 }

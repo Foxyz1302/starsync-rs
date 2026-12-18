@@ -79,6 +79,8 @@ pub(crate) fn shot_overlay(s: &State, vw: f32, vh: f32) -> Option<El> {
         .w_full()
         .h_full()
         .fill(Color::BLACK)
+        .transition(rune::Transition::opacity())
+        .transition_motion(crate::view::ease_tween(0.14), rune::Curve::tween(0.12, rune::Easing::EASE_IN))
         .cursor(rune::Cursor::Crosshair)
         .pointer_buttons([PointerButton::Secondary])
         .on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {

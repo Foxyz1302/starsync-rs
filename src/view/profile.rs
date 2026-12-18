@@ -21,7 +21,8 @@ use crate::view::party::{
 use crate::view::profile_edit::{
     self as edit, AvatarSpec, NameClose,
 };
-use crate::view::{argb, ease_tween, primary};
+use crate::view::{PopTransition, argb, ease_tween, primary};
+use leaf_ui::fade_in_image;
 
 const CARD_W: f32 = 328.0;
 const PICTURE_SIZE: f32 = 64.0;
@@ -1134,19 +1135,18 @@ pub(crate) fn picture_view_layer(
             .cursor(Cursor::Default)
             .modal(true, |s: &mut State| s.close_picture_view())
             .on_press(|s: &mut State| s.close_picture_view())
+            .transition(Transition::opacity())
+            .transition_opacity_motion(ease_tween(0.16), ease_tween(0.12))
             .child(
                 row().w_full().h_full().justify_center().items_center().child(
-                    col().key("person-picture-view").items_center().gap(14.0)
+                    col().key("person-picture-view").items_center().gap(14.0).pop_in()
                         .child(
                             el().size(side, side)
                                 .radius(24.0)
                                 .clip_rounded(24.0)
+                                .fill(argb(0x2218181C))
                                 .shadow(12.0, 32.0, argb(0x88000000))
-                                .child(
-                                    el().w_full().h_full()
-                                        .pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
-                                        .a11y_hidden(),
-                                ),
+                                .child(fade_in_image(image, "picture-view-img", rune::SurfaceFit::Fill)),
                         )
                         .child(
                             text(name.clone())
@@ -1166,6 +1166,7 @@ pub(crate) fn picker_layer(s: &State, t: &tok::Theme, dark: bool, _win_w: f32, _
     }
     Some(
         el().key("picture-picker-layer")
+            .scrim_fade()
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
@@ -1314,6 +1315,7 @@ pub(crate) fn name_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                 false
             }
         })
+        .pop_in()
 }
 
 /// Attach `PersonHover`'s enter/leave events to a person element

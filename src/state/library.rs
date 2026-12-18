@@ -3586,6 +3586,7 @@ impl State {
                 }
             }
         }
+        self.note_image_shown(&image);
         self.images.insert(url, image);
     }
 

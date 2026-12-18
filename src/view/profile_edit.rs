@@ -17,7 +17,8 @@ use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
 use crate::view::interaction::PressFeedback;
 use crate::view::party::{avatar_el, color_from_wire};
-use crate::view::primary;
+use crate::view::{PopTransition, primary};
+use leaf_ui::{fade_in_keyed, image_fade_key};
 
 /// One person's picture inputs (Dart `AvatarInfo` subset the picture
 /// and name widgets draw).
@@ -528,11 +529,14 @@ pub(crate) fn crop_picker_card(s: &State, t: &tok::Theme, dark: bool) -> El {
         let x = (view - w) / 2.0 + s.picker_pan.0;
         let y = (view - h) / 2.0 + s.picker_pan.1;
         let pixels = preview.pixels();
-        let image_at = |dx: f32, dy: f32, sw: f32, sh: f32, opacity: f32| {
-            el().absolute(dx, dy)
-                .size(sw, sh)
-                .opacity(opacity)
-                .child(el().w_full().h_full().pixels_fit(pixels, SurfaceFit::Fill).a11y_hidden())
+        let image_at = |prefix: &str, dx: f32, dy: f32, sw: f32, sh: f32, opacity: f32| {
+            fade_in_keyed(
+                el().absolute(dx, dy)
+                    .size(sw, sh)
+                    .opacity(opacity)
+                    .child(el().w_full().h_full().pixels_fit(pixels, SurfaceFit::Fill).a11y_hidden()),
+                image_fade_key(prefix, preview),
+            )
         };
         let corner_r = view * shape_corner;
         let border_color = if s.picker_dropping {
@@ -564,14 +568,14 @@ pub(crate) fn crop_picker_card(s: &State, t: &tok::Theme, dark: bool) -> El {
             })
             .child(
                 el().absolute(0.0, 0.0).size(view, view).radius(18.0).clip_rounded(18.0)
-                    .child(image_at(x, y, w, h, 0.3)),
+                    .child(image_at("picture-editor-dim", x, y, w, h, 0.3)),
             )
             .child(
                 el().absolute(0.0, 0.0)
                     .size(view, view)
                     .radius(corner_r)
                     .clip_rounded(corner_r)
-                    .child(image_at(x, y, w, h, 1.0)),
+                    .child(image_at("picture-editor", x, y, w, h, 1.0)),
             )
             .child(
                 el().absolute(0.0, 0.0)
@@ -592,7 +596,7 @@ pub(crate) fn crop_picker_card(s: &State, t: &tok::Theme, dark: bool) -> El {
             previews = previews
                 .child(
                     el().size(size, size).radius(r).clip_rounded(r)
-                        .child(image_at(x * k, y * k, w * k, h * k, 1.0)),
+                        .child(image_at(&format!("picture-preview-{caption}"), x * k, y * k, w * k, h * k, 1.0)),
                 )
                 .child(el().h(4.0).a11y_hidden())
                 .child(text(caption.to_owned()).font(TextStyle::new(11.0, 400.0)).color(grey()));
@@ -772,7 +776,7 @@ pub(crate) fn crop_picker_card(s: &State, t: &tok::Theme, dark: bool) -> El {
             .child(el().w(8.0).a11y_hidden())
             .child(use_this),
     );
-    card
+    card.pop_in()
 }
 
 #[allow(clippy::too_many_arguments)]

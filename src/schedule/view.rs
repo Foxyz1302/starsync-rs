@@ -18,6 +18,7 @@ use crate::state::State;
 use crate::view::interaction as ix;
 use crate::view::interaction::PressFeedback;
 use crate::view::{
+    PopTransition,
     argb,
     icons::{glyphs, icon_text},
     primary,
@@ -655,14 +656,20 @@ fn poster(s: &State, dark: bool, e: &Entry, compact: bool, now: chrono::DateTime
     p = p.child(tint_el);
     if let Some(img) = e.airing.cover.as_deref().and_then(|u| s.poster(u)) {
         let mut im = el()
-            .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .pixels_fit(img.pixels(), SurfaceFit::Fill);
+            .pixels_fit(img.pixels(), SurfaceFit::Fill)
+            .a11y_hidden();
         if played {
             im = im.opacity(0.6);
         }
-        p = p.child(im.a11y_hidden());
+        p = p.child(leaf_ui::fade_in_layer(
+            leaf_ui::image_fade_key(
+                format!("schedule-cover-{}-{}", e.airing.anilist_id, e.airing.episode),
+                img,
+            ),
+            im,
+        ));
     }
     if !compact {
         p = p.child(
@@ -1716,7 +1723,8 @@ fn chooser_overlay(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
             .h_full()
             .fill(argb(0x8C000000))
             .center()
-            .child(dialog),
+            .scrim_fade()
+            .child(dialog.pop_in()),
     )
 }
 
@@ -1765,6 +1773,7 @@ fn menu_overlay(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
     let top = (menu.y - 60.0).max(0.0);
     Some(
         el().key("schedule-menu-layer")
+            .scrim_fade()
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
@@ -1775,7 +1784,10 @@ fn menu_overlay(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
                     .h_full()
                     .on_press(|s: &mut State, _tx: &mut Tx| s.schedule_close_menu()),
             )
-            .child(items.absolute(menu.x.max(0.0), top)),
+            .child(
+                items.pop_in_anchored(rune::Vec2::new(0.0, 0.0))
+                    .absolute(menu.x.max(0.0), top),
+            ),
     )
 }
 
