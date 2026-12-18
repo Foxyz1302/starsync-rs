@@ -207,7 +207,7 @@ as "complete" when handlers/rows/pages of that surface are absent.
   (it sat 10 days / hundreds of commits behind the pin on
   2026-12-16 and caused a wrong dmabuf claim). Source of truth for
   "how to Rune" at our pin is the **pin checkout itself**:
-  `~/.cargo/git/checkouts/rune-c9b805e9ed8a3730/f1e6c9a/` (match the
+  `~/.cargo/git/checkouts/rune-c9b805e9ed8a3730/5618a90/` (match the
   `rev` in `[workspace.dependencies]`), its `docs/` + `examples/`,
   then runebooru's dated, pin-labeled findings. Before trusting any
   API claim, verify `git -C ~/sources/rune rev-parse HEAD` against
