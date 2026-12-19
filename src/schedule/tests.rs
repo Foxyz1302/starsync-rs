@@ -3875,6 +3875,66 @@ fn poll_schedule_runtime(
 }
 
 #[test]
+fn schedule_watch_refresh_bypasses_episode_cache() {
+    check_watch_change(false);
+}
+
+#[test]
+fn schedule_watch_switch_user_on_same_server() {
+    check_watch_change(true);
+}
+
+fn check_watch_change(switch_user: bool) {
+    let at = Utc::now() - chrono::Duration::days(1);
+    let played = Arc::new(AtomicBool::new(true));
+    let remote = Arc::clone(&played);
+    let server = FakeServer::start(move |req| match req.path.as_str() {
+        "/anilist" => reply_json(200, json!({"data": {"Page": {
+            "pageInfo": {"hasNextPage": false},
+            "airingSchedules": [anilist_row(100, 3, at, "R100")],
+        }}})),
+        "/Items" => reply_json(200, json!({"Items": [
+            {"Id": "jf100", "Name": "R100", "Type": "Series", "ProviderIds": {"AniList": "100"}}
+        ], "TotalRecordCount": 1})),
+        "/Shows/jf100/Episodes" => reply_json(200, json!({"Items": [{
+            "Id": "ep3", "Name": "Three", "Type": "Episode",
+            "ParentIndexNumber": 1, "IndexNumber": 3,
+            "PremiereDate": at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "UserData": {"Played": req.query_param("userId") == Some("u") && remote.load(Ordering::SeqCst)}
+        }], "TotalRecordCount": 1})),
+        _ => reply_json(404, json!({})),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = poll_schedule_runtime(&server.url, dir.path().to_path_buf(), true);
+    rt.frame(0.0);
+    let load = |rt: &mut rune::Runtime<crate::state::State>, now| {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        poll_at(rt, now);
+        while rt.state.schedule.load.is_some() {
+            assert!(Instant::now() < deadline, "schedule load stalled");
+            std::thread::sleep(Duration::from_millis(5));
+            poll_at(rt, now);
+        }
+        rt.state.schedule.snapshot.as_ref().unwrap().entries[0].watch
+    };
+    assert_eq!(load(&mut rt, 1.0), Some(EpisodeWatch::new(true, 0.0)));
+    // An automatic poll inside the memo lifetime should reuse the result.
+    assert_eq!(load(&mut rt, 62.0), Some(EpisodeWatch::new(true, 0.0)));
+    assert!(rt.find("watched-100-3").is_some());
+    if switch_user {
+        rt.state.jellyfin_accounts =
+            state_with_account(account("srv", &server.url, "tok2", "u2")).jellyfin_accounts;
+    } else {
+        played.store(false, Ordering::SeqCst);
+        tap_key(&mut rt, "schedule-refresh");
+    }
+    assert_eq!(load(&mut rt, 63.0), Some(EpisodeWatch::new(false, 0.0)));
+    assert!(rt.find("watched-100-3").is_none());
+    let calls = server.seen().iter().filter(|r| r.path.ends_with("/Episodes")).count();
+    assert_eq!(calls, 2);
+}
+
+#[test]
 fn schedule_poll_applies_kept_snapshot_async_and_retains_it() {
     let server = FakeServer::start(|req| match req.path.as_str() {
         "/anilist" => {
