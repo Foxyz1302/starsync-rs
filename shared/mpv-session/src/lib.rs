@@ -635,6 +635,14 @@ impl Session {
         }
     }
 
+    /// Expand SDR highlights on supported HDR outputs, including paused video.
+    #[cfg(target_os = "linux")]
+    pub fn set_inverse_tone_mapping(&mut self, enabled: bool) {
+        if let Backend::Exported(session) = &mut self.0 {
+            session.set_inverse_tone_mapping(enabled);
+        }
+    }
+
     /// Cap the render size at 1080p-class (`true`, the default) or
     /// render at screen size ("sharp video", Dart's
     /// `ScreenResSetting`): applies on the next `poll`'s target
@@ -670,11 +678,11 @@ mod tests {
     /// wedge. The lock lives beside the shared target dir when
     /// `CARGO_TARGET_DIR` names one (the guard script exports the
     /// workspace-shared target), else in `/tmp/opencode`.
-    struct EngineGuard {
+    pub(super) struct EngineGuard {
         _file: File,
     }
 
-    fn acquire_engine_guard() -> EngineGuard {
+    pub(super) fn acquire_engine_guard() -> EngineGuard {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .filter(|v| !v.is_empty())
             .map(std::path::PathBuf::from)

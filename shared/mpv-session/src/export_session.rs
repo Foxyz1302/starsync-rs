@@ -11,7 +11,10 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex};
 
 use mpv_engine::{Engine, ExportOptions, ExportedFrame};
-use rune::native_surface::linux::{Dmabuf, DmabufBuffer, DmabufPlane, import_target};
+use rune::native_surface::linux::{
+    DRM_FORMAT_ABGR2101010, DRM_FORMAT_MOD_LINEAR, Dmabuf, DmabufBuffer, DmabufPlane,
+    import_formats, import_target,
+};
 use rune::{NativeSurface, Waker};
 
 use crate::is_stream_source;
@@ -60,6 +63,12 @@ fn buffer_key(frame: &ExportedFrame) -> BufferKey {
 /// One playing source. `poll` moves the newest exported frame into the
 /// `NativeSurface`; transport calls go straight to mpv.
 pub(crate) struct ExportSession {
+    /// Only AB30 frames rendered after switching mpv targets carry PQ.
+    pq: bool,
+    hdr_capable: Option<bool>,
+    inverse_tone_mapping: bool,
+    // libmpv reloads glsl-shaders by path when the Anime4K chain changes.
+    expansion: Option<tempfile::TempPath>,
     pub(super) engine: Arc<Engine>,
     surface: NativeSurface,
     buffers: HashMap<BufferKey, Arc<DmabufBuffer>>,
@@ -120,7 +129,7 @@ impl ExportSession {
             // Rune samples our AR24/XR24 DMA-BUF as sRGB. libmpv has
             // no window profile here and auto can encode tone-mapped
             // PQ as gamma 2.2 instead. Match the consumer for both SDR
-            // and HDR sources and leave peak detection to mpv.
+            // and tone-mapped HDR until a PQ target is negotiated.
             .property("target-prim", "bt.709")
             .property("target-trc", "srgb")
             .property("hwdec", "auto-safe")
@@ -217,6 +226,10 @@ impl ExportSession {
             size: (0, 0),
             frame_info: None,
             source_size: None,
+            pq: false,
+            hdr_capable: None,
+            inverse_tone_mapping: false,
+            expansion: None,
             target: (0, 0),
             render_cap: true,
             export_size: initial,
@@ -363,7 +376,16 @@ impl ExportSession {
     }
 
     pub fn set_property_str(&self, name: &str, value: &str) {
-        let _ = self.engine.set_property(name, value);
+        if name == "glsl-shaders"
+            && let Some(path) = self.expansion.as_deref()
+        {
+            let separator = if value.is_empty() { "" } else { ":" };
+            let _ = self
+                .engine
+                .set_property(name, format!("{value}{separator}{}", path.display()));
+        } else {
+            let _ = self.engine.set_property(name, value);
+        }
     }
 
     /// Reopen the current source from the top (mpv `loadfile` of
@@ -481,7 +503,14 @@ impl ExportSession {
     }
 
     pub fn glsl_shaders(&self) -> Option<String> {
-        self.engine.get_property::<String>("glsl-shaders").ok()
+        let list = self.engine.get_property::<String>("glsl-shaders").ok()?;
+        // The settings UI validates the Anime4K chain independently.
+        if let Some(path) = self.expansion.as_deref()
+            && let Some(prefix) = list.strip_suffix(path.to_str()?)
+        {
+            return Some(prefix.trim_end_matches([',', ':', ';']).to_owned());
+        }
+        Some(list)
     }
 
     pub fn take_shader_error(&mut self) -> Option<String> {
@@ -504,6 +533,102 @@ impl ExportSession {
         }
         self.render_cap = capped;
         self.recompute_size();
+    }
+
+    pub fn set_inverse_tone_mapping(&mut self, enabled: bool) {
+        if enabled != self.inverse_tone_mapping {
+            self.inverse_tone_mapping = enabled;
+            // Wake a paused renderer so the next poll can renegotiate.
+            self.engine.set_export_10bit(self.pq);
+        }
+    }
+
+    fn expand_sdr(&mut self, enable: bool) -> bool {
+        use std::io::Write;
+        if !enable {
+            if let Some(path) = self.expansion.take() {
+                let _ = self.engine.command(
+                    "change-list",
+                    &["glsl-shaders", "remove", &path.to_string_lossy()],
+                );
+            }
+            return false;
+        }
+        if self.expansion.is_some() {
+            return true;
+        }
+        let install = || {
+            let mut f = tempfile::Builder::new().suffix(".glsl").tempfile().ok()?;
+            f.write_all(include_bytes!("inverse.glsl")).ok()?;
+            let path = f.into_temp_path();
+            self.engine
+                .command("change-list", &["glsl-shaders", "append", path.to_str()?])
+                .ok()?;
+            Some(path)
+        };
+        self.expansion = install();
+        if self.expansion.is_none() {
+            self.inverse_tone_mapping = false;
+            self.error = Some("Could not install inverse tone mapping".into());
+        }
+        self.expansion.is_some()
+    }
+
+    // Never relabel the frame that triggered a mode switch. Pool buffers still in
+    // flight retain their fourcc and are retired on the render thread.
+    fn accept_output(&mut self, fourcc: u32) -> bool {
+        if self.hdr_capable.is_none() && import_target().is_some() {
+            self.hdr_capable = Some(
+                std::env::var_os("WAYLAND_DISPLAY").is_some()
+                    && std::env::var("STARSYNC_HDR").as_deref() != Ok("0")
+                    && import_formats().contains(&(DRM_FORMAT_ABGR2101010, DRM_FORMAT_MOD_LINEAR)),
+            );
+        }
+        let gamma = if self.hdr_capable == Some(true) {
+            self.engine
+                .get_property::<String>("video-params/gamma")
+                .ok()
+        } else {
+            None
+        };
+        let was_expanded = self.expansion.is_some();
+        let expand = self.expand_sdr(self.inverse_tone_mapping && is_sdr(gamma.as_deref()));
+        let want = expand || gamma.as_deref() == Some("pq");
+        let ten_bit = fourcc == DRM_FORMAT_ABGR2101010;
+        if want == self.pq && (!want || ten_bit) {
+            // An SDR/PQ stream change can keep the same AB30 layout.
+            // Discard the frame rendered with the previous shader chain.
+            if was_expanded != expand {
+                self.engine.set_export_10bit(want);
+                return false;
+            }
+            return ten_bit == want;
+        }
+        // A late 8-bit frame may also indicate a rejected GBM allocation.
+        // Query the renderer again before waiting for another 10-bit frame.
+        self.pq = want
+            && self.engine.set_property("target-prim", "bt.2020").is_ok()
+            && self.engine.set_property("target-trc", "pq").is_ok()
+            && self.engine.set_property("target-peak", "10000").is_ok()
+            && self.engine.set_property("dither-depth", "10").is_ok()
+            && self.engine.set_export_10bit(true);
+        if !self.pq {
+            self.expand_sdr(false);
+            if want {
+                self.hdr_capable = Some(false);
+            }
+            let _ = self.engine.set_property("target-prim", "bt.709");
+            let _ = self.engine.set_property("target-trc", "srgb");
+            let _ = self.engine.set_property("target-peak", "auto");
+            let _ = self.engine.set_property("dither-depth", "auto");
+            self.engine.set_export_10bit(false);
+        }
+        self.buffers.clear();
+        self.buffer_order.clear();
+        if dmabuf_log() {
+            eprintln!("mpv-session: PQ output {}", self.pq);
+        }
+        false
     }
 
     fn recompute_size(&mut self) {
@@ -596,6 +721,9 @@ impl ExportSession {
         let Some(frame) = newest else {
             return false;
         };
+        if !self.accept_output(frame.fourcc()) {
+            return false;
+        }
         let (width, height) = (frame.width(), frame.height());
         let info = (frame.fourcc(), frame.modifier(), frame.stride());
         let key = buffer_key(&frame);
@@ -677,7 +805,15 @@ impl ExportSession {
         // the callback is dropped without running and the frame's own
         // Drop returns the slot instead.
         let read_errors = Arc::clone(&self.read_errors);
-        let dmabuf = Dmabuf::new(buffer).on_read(move |read: Result<(), String>| {
+        let mut dmabuf = Dmabuf::new(buffer);
+        if self.pq {
+            dmabuf = dmabuf.with_color(rune::image::ColorInfo {
+                transfer: rune::image::Transfer::Pq,
+                gamut: rune::image::ColorGamut::Bt2020,
+                ..Default::default()
+            });
+        }
+        let dmabuf = dmabuf.on_read(move |read: Result<(), String>| {
             if let Err(e) = &read {
                 eprintln!("mpv-session: dmabuf on_read error: {e}");
                 *read_errors.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
@@ -708,4 +844,161 @@ impl Drop for ExportSession {
         self.surface.clear();
         self.engine.detach_render();
     }
+}
+
+fn is_sdr(gamma: Option<&str>) -> bool {
+    matches!(
+        gamma,
+        Some(
+            "srgb"
+                | "bt.1886"
+                | "bt.709"
+                | "gamma1.8"
+                | "gamma2.0"
+                | "gamma2.2"
+                | "gamma2.4"
+                | "gamma2.6"
+                | "gamma2.8"
+        )
+    )
+}
+
+#[test]
+fn only_sdr_requests_highlight_expansion() {
+    for gamma in [
+        None,
+        Some("unknown"),
+        Some("pq"),
+        Some("hlg"),
+        Some("linear"),
+    ] {
+        assert!(!is_sdr(gamma));
+    }
+    for gamma in ["srgb", "bt.1886", "gamma2.2"] {
+        assert!(is_sdr(Some(gamma)));
+    }
+}
+
+#[test]
+fn paused_pq_switch_replaces_the_buffer_and_restores_sdr() {
+    paused_switch(false);
+}
+
+#[test]
+fn paused_sdr_expansion_survives_shader_changes_and_restores_sdr() {
+    paused_switch(true);
+}
+
+#[cfg(test)]
+fn paused_switch(expand: bool) {
+    use std::time::{Duration, Instant};
+    let _guard = crate::tests::acquire_engine_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("clip.mkv");
+    let source = if expand {
+        "color=white:s=64x64:d=1,format=yuv420p,setparams=color_trc=bt709:color_primaries=bt709:colorspace=bt709"
+    } else {
+        "color=white:s=64x64:d=1,format=yuv420p10le,setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc"
+    };
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-v", "error", "-y", "-f", "lavfi", "-i", source, "-c:v", "ffv1",
+        ])
+        .arg(&clip)
+        .status();
+    if !matches!(status, Ok(s) if s.success()) {
+        eprintln!("skipping PQ smoke test, ffmpeg or ffv1 unavailable");
+        return;
+    }
+    let result = ExportSession::open(
+        clip.to_string_lossy().into_owned(),
+        Vec::new(),
+        (64, 64),
+        Arc::new(|| {}),
+        crate::SessionOptions {
+            start_paused: true,
+            ..crate::SessionOptions::silent()
+        },
+    );
+    let Ok(mut session) = result else {
+        eprintln!("skipping PQ smoke test, exported backend unavailable");
+        return;
+    };
+    // Simulate an AB30 importer. No compositor or Vulkan device is needed.
+    session.hdr_capable = Some(true);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    if expand {
+        while !session.poll() {
+            assert!(Instant::now() < deadline, "missing initial SDR frame");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!session.pq);
+    }
+    session.set_inverse_tone_mapping(true);
+    loop {
+        if session.poll() && (session.pq || session.hdr_capable == Some(false)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no paused frame after target change"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ab30 = DRM_FORMAT_ABGR2101010;
+    if session.pq {
+        assert_eq!(session.expansion.is_some(), expand);
+        if expand {
+            let shader = dir.path().join("identity.glsl");
+            std::fs::write(
+                &shader,
+                "//!HOOK MAIN\n//!BIND HOOKED\nvec4 hook() { return HOOKED_tex(HOOKED_pos); }\n",
+            )
+            .unwrap();
+            session.set_property_str("glsl-shaders", shader.to_str().unwrap());
+            assert_eq!(session.glsl_shaders().as_deref(), shader.to_str());
+            session.set_property_str("glsl-shaders", "");
+            assert_eq!(session.glsl_shaders().as_deref(), Some(""));
+            assert!(
+                session
+                    .engine
+                    .get_property::<String>("glsl-shaders")
+                    .unwrap()
+                    .contains(".glsl")
+            );
+        }
+        assert_eq!(session.frame_info().unwrap().0, ab30);
+        assert_eq!(
+            session.surface.latest().unwrap().color.transfer,
+            rune::image::Transfer::Pq
+        );
+        if expand {
+            session.set_inverse_tone_mapping(false);
+        } else {
+            session.hdr_capable = Some(false);
+        }
+        assert!(!session.accept_output(ab30));
+        assert!(session.expansion.is_none());
+        assert_eq!(session.glsl_shaders().as_deref(), Some(""));
+        assert!(
+            !session.accept_output(ab30),
+            "late PQ frame accepted as SDR"
+        );
+        while !session.poll() {
+            assert!(
+                Instant::now() < deadline,
+                "no paused SDR frame after demotion"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_ne!(session.frame_info().unwrap().0, ab30);
+    assert_eq!(
+        session.surface.latest().unwrap().color.transfer,
+        rune::image::Transfer::Srgb
+    );
+    assert_eq!(
+        session.engine.get_property::<String>("target-trc").unwrap(),
+        "srgb"
+    );
 }
