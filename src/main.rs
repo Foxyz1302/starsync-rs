@@ -860,6 +860,9 @@ fn global_shortcut(key: &rune::KeyEvent) -> bool {
 pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     // Any key is activity (auto sit-out, Dart `markInput`).
     s.mark_input_clock(tx.clock());
+    if s.problem_open {
+        return false;
+    }
     // The screenshot selection claims every key while it is up
     // (Dart `ShotOverlay`'s KeyboardClaim): Esc drops/cancels,
     // Enter picks, T switches the subtitles.
@@ -3176,6 +3179,8 @@ mod tests {
         tap(&mut rt, "control-settings");
         scroll_panel_to(&mut rt, "panel-mark-problem");
         tap(&mut rt, "panel-mark-problem");
+        assert!(rt.find("mark-problem-card").is_some());
+        tap(&mut rt, "mark-problem-go");
         let toast = rt.state.toasts.current().map(|t| t.text.clone()).unwrap_or_default();
         assert_eq!(toast, "Problem marked");
         // All settings opens the last-used section's page (Controls
@@ -13104,6 +13109,30 @@ mod tests {
     }
 
     #[test]
+    fn problem_prompt_cancel_and_escape_discard_only_the_player_draft() {
+        let mut rt = session_runtime();
+        rt.state.diag_note = rune::TextEdit::new("Settings draft");
+        for cancel in [true, false] {
+            tap(&mut rt, "controls-more");
+            tap(&mut rt, "more-mark-problem");
+            rt.key(rune::KeyEvent::from(rune::Key::Text("x".repeat(240))));
+            rt.frame(0.);
+            assert_eq!(rt.state.problem_draft.text.len(), 200);
+            if cancel {
+                tap(&mut rt, "mark-problem-cancel");
+            } else {
+                rt.key(rune::KeyEvent::from(rune::Key::Escape));
+                frames(&mut rt, 2);
+            }
+            assert!(!rt.state.problem_open);
+            assert!(rt.state.problem_draft.text.is_empty());
+            assert_eq!(rt.state.diag_note.text, "Settings draft");
+            assert!(!rt.state.diag_ring.text().contains("PROBLEM MARKED"));
+            assert!(rt.find("video-area").is_some());
+        }
+    }
+
+    #[test]
     fn diag_upload_posts_gzip_batch_to_loopback_stub() {
         use std::io::{Read as _, Write as _};
         // One-shot HTTP stub: capture the request, answer 204.
@@ -13138,10 +13167,19 @@ mod tests {
             tx.send((head, raw[header_end..header_end + len].to_vec())).unwrap();
         });
 
-        let mut s = State::default();
-        s.settings.share_diagnostics = true;
-        s.diag("connecting with password=hunter2secret");
-        s.diag_uploader.mark_problem("the glitch", sync::now_ms());
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.state.settings.share_diagnostics = true;
+        rt.state.diag("connecting with password=hunter2secret");
+        tap(&mut rt, "controls-more");
+        tap(&mut rt, "more-mark-problem");
+        for ch in "  the glitch  ".chars() {
+            rt.key(rune::KeyEvent::from(rune::Key::Text(ch.to_string())));
+        }
+        rt.key(rune::KeyEvent::from(rune::Key::Enter));
+        frames(&mut rt, 2);
+        let s = &mut rt.state;
+        assert!(!s.problem_open);
+        assert!(s.diag_ring.text().contains("*** PROBLEM MARKED: the glitch ***"));
         let target = state::diag::DiagTarget {
             base: format!("http://127.0.0.1:{port}"),
             token: "tok123".to_owned(),
@@ -13158,9 +13196,10 @@ mod tests {
         assert!(head.to_ascii_lowercase().contains("content-type: application/gzip"), "gzip content type: {head}");
         let json: serde_json::Value =
             serde_json::from_str(&state::diag::gunzip_batch(&body)).expect("gzip of JSON");
-        let message = json["lines"][0]["m"].as_str().unwrap();
-        assert!(message.contains("password=***"), "redacted on the wire: {message}");
-        assert!(!message.contains("hunter2secret"), "secret never sent: {message}");
+        assert!(json["lines"].as_array().unwrap().iter().any(|line|
+            line["m"].as_str().is_some_and(|m| m.contains("password=***"))
+        ), "redacted on the wire");
+        assert!(!json.to_string().contains("hunter2secret"), "secret never sent");
         assert_eq!(json["marks"][0]["note"], "the glitch");
         assert!(json["v"].as_str().unwrap().starts_with("Starsync "), "version sent: {json}");
     }
@@ -14080,8 +14119,10 @@ mod tests {
         assert_eq!(el(&rt, "more-change-video").label.as_deref(), Some("Change video"));
         assert_eq!(el(&rt, "more-mark-problem").label.as_deref(), Some("Mark a problem"));
         assert_eq!(el(&rt, "more-leave").label.as_deref(), Some("Leave server"));
-        // Mark a problem row marks (note dialog deferred): ring line + toast.
+        // Opening the prompt alone never marks the log.
         tap(&mut rt, "more-mark-problem");
+        assert!(!rt.state.diag_ring.text().contains("PROBLEM MARKED"));
+        tap(&mut rt, "mark-problem-go");
         assert!(rt.state.diag_ring.text().contains("*** PROBLEM MARKED ***"));
         assert_eq!(rt.state.toasts.current().map(|t| t.text.as_str()), Some("Problem marked"));
         assert!(!rt.state.more_menu_open);

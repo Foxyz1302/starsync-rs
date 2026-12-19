@@ -688,6 +688,15 @@ impl DiagUploader {
         }
     }
 
+    /// A final batch can still reach the old room, but a failed upload
+    /// must never retry the user's notes in a different room.
+    pub fn end_session_marks(&mut self, inflight: Option<&mut PendingBatch>) {
+        self.marks.clear();
+        if let Some(batch) = inflight {
+            batch.marks.clear();
+        }
+    }
+
     /// "Mark a problem": clean the note (one line, cut to 200 chars,
     /// control runs to spaces — Dart `markProblem`) and queue it.
     /// Returns the cleaned note.
@@ -1137,6 +1146,21 @@ mod tests {
         let ok = up.flush(2000, Some(&target()), &mut |_, _| true);
         assert!(ok && up.pending() == 0, "retry drains");
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn problem_notes_do_not_follow_a_failed_upload_to_another_room() {
+        let mut up = DiagUploader::new("v".to_owned());
+        up.set_share(true);
+        up.mark_problem("in flight", 10);
+        let mut old = up.take_batch(20, &target()).unwrap();
+        up.mark_problem("queued", 30);
+        up.end_session_marks(Some(&mut old));
+        up.mark_problem("new session", 40);
+        up.settle_batch(old, false);
+        let batch = up.take_batch(50, &target()).unwrap();
+        assert_eq!(batch.marks.len(), 1);
+        assert_eq!(batch.marks[0].note, "new session");
     }
 
     #[test]

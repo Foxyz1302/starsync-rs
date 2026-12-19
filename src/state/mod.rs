@@ -1239,6 +1239,9 @@ pub(crate) struct State {
     pub(crate) diag_inflight: Option<diag::PendingBatch>,
     /// The Mark-a-problem note field.
     pub(crate) diag_note: TextEdit,
+    // Keep the player draft independent from the Settings field.
+    pub(crate) problem_open: bool,
+    pub(crate) problem_draft: TextEdit,
     /// The About licenses block is expanded.
     pub(crate) about_licenses_open: bool,
     /// Last connection label diagged (change detection in poll).
@@ -1689,6 +1692,8 @@ impl Default for State {
             diag_worker: None,
             diag_inflight: None,
             diag_note: TextEdit::new(""),
+            problem_open: false,
+            problem_draft: TextEdit::new(""),
             about_licenses_open: false,
             last_conn_diag_label: String::new(),
             shot: None,
@@ -5428,6 +5433,19 @@ impl State {
         clean
     }
 
+    pub(crate) fn close_problem(&mut self) {
+        self.problem_open = false;
+        self.problem_draft = TextEdit::new("");
+    }
+
+    pub(crate) fn submit_problem(&mut self, tx: &mut Tx) {
+        if self.problem_open {
+            let note = self.problem_draft.text.clone();
+            self.close_problem();
+            self.mark_problem(&note, tx.clock());
+        }
+    }
+
     /// Mark a problem (Ctrl+Shift+B / Help & about): a starred line
     /// in the ring at this moment, with the optional note, plus a
     /// session-log mark queued for the next upload (due at once;
@@ -5439,8 +5457,11 @@ impl State {
         } else {
             self.diag_local(&format!("*** PROBLEM MARKED: {note} ***"));
         }
-        self.diag_uploader.mark_problem(note, crate::sync::now_ms());
-        self.diag_force_flush = true;
+        if self.sync.is_some() {
+            let safe = diag::scrub_secrets(note, &self.diag_secrets());
+            self.diag_uploader.mark_problem(&safe, crate::sync::now_ms());
+            self.diag_force_flush = true;
+        }
         self.show_toast_at(now, "Problem marked");
     }
 
