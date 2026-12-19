@@ -1,15 +1,7 @@
 //! The Up next panel (Dart `QueuePanel`, queue_ui.dart:520-1048):
 //! a 424 px glass card hanging under the NEXT chip — header with
-//! count, the queue rows (thumb/title/sub/meta, play/remove and
-//! move buttons), "Continues with" (the auto item + Clear), and
-//! the "+ Add link" footer. Scrim-tap and Esc dismiss.
-//!
-//! Deviations from Dart (flagged): rows reorder with up/down move
-//! buttons instead of drag handles (Rune drag-to-reorder across
-//! rows was judged costly here; moves go through the same
-//! `queue move` intent); play/remove are always visible instead
-//! of hover-only. Linked Jellyfin viewers can promote later episodes
-//! to the shared queue. Queue thumbnails load from the room by hash.
+//! count, draggable manual rows, a separate automatic continuation,
+//! and the "+ Add link" footer. Scrim-tap and Esc dismiss.
 
 use rune::tok::type_;
 use rune::{Color, El, TextStyle, Tx, col, el, row, text};
@@ -66,10 +58,52 @@ where
         .child(icon_el)
 }
 
+// The payload contains only the stable queue id. Resolve both ids again on
+// release, since another member may have changed the order during the drag.
+struct QueueDrag(String);
+
+fn destination(s: &State, item: &QueueDrag, target: &str, p: rune::PointerEvent) -> Option<(i64, bool)> {
+    if !s.queue_panel_open || item.0 == target {
+        return None;
+    }
+    let room = s.sync.as_ref()?.coord.last_state()?;
+    let index = |id: &str| room.queue.iter().filter(|q| !q.auto).position(|q| q.id == id);
+    let from = index(&item.0)?;
+    let row = index(target)?;
+    // At the center, replace the target's position in either direction.
+    let after = if (p.y - p.h * 0.5).abs() <= 1. { from < row } else { p.y > p.h * 0.5 };
+    let to = row + usize::from(after) - usize::from(from < row);
+    (from != to).then_some((to as i64, after))
+}
+
+fn grip(item: &QueueItem, index: usize, count: usize) -> El {
+    let id = item.id.clone();
+    el().key(format!("queue-grip-{id}"))
+        .role("button")
+        .label(format!("Reorder {}", item.title))
+        .help("Drag to reorder or use the up and down arrows")
+        .focusable(true)
+        .w(28.).h(48.).radius(6.).center()
+        .hover(ix::HOVER)
+        .cursor(rune::Cursor::Grab)
+        .drag_payload(QueueDrag(id.clone()))
+        .drag_preview_label(item.title.clone())
+        .on_payload_drag_end(|s: &mut State, _, _| s.queue_drop = None)
+        .on_key(move |s: &mut State, key: &rune::KeyEvent, _| {
+            let to = match key.key {
+                rune::Key::Up if index > 0 => index - 1,
+                rune::Key::Down if index + 1 < count => index + 1,
+                _ => return false,
+            };
+            s.move_queue_item(&id, to as i64);
+            true
+        })
+        .child(icon_text(glyphs::LIST, 16., Color::WHITE.alpha(0.65)))
+}
+
 fn queue_row(s: &State, item: &QueueItem, index: usize, count: usize, self_id: &str) -> El {
     let id = item.id.clone();
-    let id_up = id.clone();
-    let id_down = id.clone();
+    let hover_id = id.clone();
     let id_play = id.clone();
     let id_remove = id.clone();
     let mut texts = col().grow(1.0).min_w(0.0).justify_center()
@@ -88,48 +122,6 @@ fn queue_row(s: &State, item: &QueueItem, index: usize, count: usize, self_id: &
         );
     }
     texts = texts.child(el().h(2.0)).child(meta_line(item, self_id, 12.0));
-    let _ = s;
-    // Grip column carries the move buttons (up/down stack around a
-    // grip glyph); play/remove overlay at the right like Dart's
-    // hover actions (always visible here, flagged).
-    let grip_col = col().w(22.0).h_full().center().gap(1.0)
-        .child(
-            el().key(format!("queue-up-{id_up}"))
-                .role("button")
-                .label("Move up")
-                .help("Move up")
-                .focusable(true)
-                .size(20.0, 18.0)
-                .radius(4.0)
-                .cursor(rune::Cursor::Pointer)
-                .hover(ix::HOVER)
-                .center()
-                .pressable()
-                .on_press(move |s: &mut State| {
-                    let to = (index.saturating_sub(1)) as i64;
-                    s.move_queue_item(&id_up, to);
-                })
-                .child(text("↑").font(TextStyle::new(11.0, 600.0)).color(Color::srgba(0xFFFFFF99)).a11y_hidden()),
-        )
-        .child(icon_text(glyphs::LIST, 14.0, Color::srgba(0xFFFFFF40)))
-        .child(
-            el().key(format!("queue-down-{id_down}"))
-                .role("button")
-                .label("Move down")
-                .help("Move down")
-                .focusable(true)
-                .size(20.0, 18.0)
-                .radius(4.0)
-                .cursor(rune::Cursor::Pointer)
-                .hover(ix::HOVER)
-                .center()
-                .pressable()
-                .on_press(move |s: &mut State| {
-                    let to = ((index + 1).min(count.saturating_sub(1))) as i64;
-                    s.move_queue_item(&id_down, to);
-                })
-                .child(text("↓").font(TextStyle::new(11.0, 600.0)).color(Color::srgba(0xFFFFFF99)).a11y_hidden()),
-        );
     // Panel inner width is 424; the row is full-width inside it.
     let actions = row().absolute(340.0, 15.0)
         .gap(2.0)
@@ -158,7 +150,22 @@ fn queue_row(s: &State, item: &QueueItem, index: usize, count: usize, self_id: &
             },
         ));
     let menu_item = item.clone();
-    row().key(format!("queue-row-{id}"))
+    let mut line = row().key(format!("queue-row-{id}"))
+        .on_payload_hover(move |s: &mut State, ev, _| {
+            s.queue_drop = ev.point().and_then(|p| {
+                let item = ev.downcast_ref::<QueueDrag>()?;
+                let (_, after) = destination(s, item, &hover_id, p)?;
+                Some((hover_id.clone(), after))
+            });
+        })
+        .on_payload_drop_as::<State, QueueDrag>({
+            let target = id.clone();
+            move |s, item, p, _| {
+                if let Some((to, _)) = destination(s, item, &target, p) {
+                    s.move_queue_item(&item.0, to);
+                }
+            }
+        })
         .w_full()
         .h(64.0)
         .pr(8.0)
@@ -170,11 +177,17 @@ fn queue_row(s: &State, item: &QueueItem, index: usize, count: usize, self_id: &
         .on_secondary_press(move |s: &mut State, p, _tx: &mut Tx| {
             s.open_queue_menu_at(p.x, p.y, menu_item.clone());
         })
-        .child(grip_col)
+        .child(grip(item, index, count))
         .child(blank_thumb(s, item, 80.0, 6.0))
         .child(el().w(12.0))
         .child(texts)
-        .child(actions)
+        .child(actions);
+    if let Some((target, after)) = &s.queue_drop && target == &id {
+        line = line.child(el().key("queue-insertion")
+            .absolute(0., if *after { 61. } else { 0. })
+            .w_full().h(3.).radius(1.5).fill(crate::view::primary(true)));
+    }
+    line
 }
 
 fn continues_row(s: &State, item: &QueueItem) -> El {
@@ -491,8 +504,9 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
     let mut card_inner = col().w(424.0).h(card_h)
         .child(header)
         .child(
-            col().w_full().grow(1.0).min_h(0.0)
+            col().key("queue-scroll").w_full().grow(1.0).min_h(0.0)
                 .scroll(rune::ScrollSpec { stick_bottom: false })
+                .scroll_drag_auto_scroll(rune::DragAutoScroll::new(40., 420.))
                 .child(list),
         )
         .child(footer);

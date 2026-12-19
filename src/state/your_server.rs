@@ -1409,6 +1409,95 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses ffmpeg, two mpv clients and an embedded room"]
+    fn local_queue_drag_reorders_for_both_clients_and_plays_new_head() {
+        let (dir, mut state, _) = own_state("Owner");
+        let first = dir.path().join("Start.mkv");
+        assert!(std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=440", "-t", "14", "-c:v", "mpeg4", "-c:a", "aac"])
+            .arg(&first).status().unwrap().success());
+        state.no_player = false;
+        let mut owner = own_runtime(state);
+        wait_home_online(&mut owner);
+        let port = owner.state.your_server.port.unwrap();
+        let (_guest_dir, mut state, _) = own_state("Guest");
+        state.no_player = false;
+        let mut guest = own_runtime(state);
+        wait_home_online(&mut guest);
+        guest.update(|s, _| {
+            s.join_address = rune::TextEdit::new("127.0.0.1");
+            s.join_port = rune::TextEdit::new(port.to_string());
+            s.join_password = rune::TextEdit::new("");
+            s.join_open = true;
+            s.connect_from_join();
+        });
+        pump_until(&mut guest, 6000, "join owner", |s| s.place == Place::Friend
+            && !s.join_open && s.sync.as_ref().is_some_and(|side| !side.coord.is_alone()));
+        owner.update(|s, _| s.swap_file_path(&first));
+        fn room(rt: &Runtime<State>) -> &starsync_core::StateBroadcast {
+            rt.state.sync.as_ref().unwrap().coord.last_state().unwrap()
+        }
+        let wait = |a: &mut Runtime<State>, b: &mut Runtime<State>, title: &str, order: &[&str]| {
+            let deadline = Instant::now() + StdDuration::from_secs(12);
+            loop {
+                a.frame(1. / 60.);
+                b.frame(1. / 60.);
+                if [&*a, &*b].iter().all(|rt| {
+                    let r = room(rt);
+                    r.media.as_ref().is_some_and(|m| m.name == title)
+                        && r.queue.iter().map(|q| q.media.name.as_str()).eq(order.iter().copied())
+                        && rt.state.session.as_ref().is_some_and(|p| p.has_frame())
+                }) { break; }
+                assert!(Instant::now() < deadline, "waiting for {title} with {order:?}");
+                std::thread::sleep(StdDuration::from_millis(15));
+            }
+        };
+        wait(&mut owner, &mut guest, "Start.mkv", &[]);
+        let names = ["Red.mkv", "Blue.mkv", "Gold.mkv"];
+        for name in names {
+            let file = dir.path().join(name);
+            std::fs::copy(&first, &file).unwrap();
+            owner.update(|s, tx| s.add_file_to_queue(file.to_str().unwrap(), false, tx.clock()).unwrap());
+        }
+        wait(&mut owner, &mut guest, "Start.mkv", &names);
+        tap(&mut guest, "up-next-button");
+        let drag = |rt: &mut Runtime<State>, from: usize, to: usize| {
+            let q = &room(rt).queue;
+            let (x, y) = rt.find(&format!("queue-grip-{}", q[from].id)).unwrap();
+            let (end_x, end_y) = rt.find(&format!("queue-row-{}", q[to].id)).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_move(x + 10., y);
+            rt.pointer_move(end_x, end_y);
+            rt.frame(0.);
+            assert!(rt.find("queue-insertion").is_some());
+            rt.pointer_up(end_x, end_y);
+            rt.frame(0.);
+            assert!(rt.find("queue-insertion").is_none());
+        };
+        drag(&mut guest, 2, 0);
+        wait(&mut owner, &mut guest, "Start.mkv", &["Gold.mkv", "Red.mkv", "Blue.mkv"]);
+        drag(&mut guest, 0, 1);
+        wait(&mut owner, &mut guest, "Start.mkv", &["Red.mkv", "Gold.mkv", "Blue.mkv"]);
+        drag(&mut guest, 0, 2);
+        wait(&mut owner, &mut guest, "Start.mkv", &["Gold.mkv", "Blue.mkv", "Red.mkv"]);
+        owner.update(|s, _| assert!(s.play_next()));
+        wait(&mut owner, &mut guest, "Gold.mkv", &["Blue.mkv", "Red.mkv"]);
+        owner.update(|s, _| s.toggle_play_group());
+        let deadline = Instant::now() + StdDuration::from_secs(6);
+        while [&owner, &guest].iter().any(|rt| {
+            rt.state.session.as_ref().and_then(|p| p.position()).unwrap_or_default() < 0.5
+        }) {
+            owner.frame(1. / 60.);
+            guest.frame(1. / 60.);
+            assert!(Instant::now() < deadline, "both players should advance");
+            std::thread::sleep(StdDuration::from_millis(15));
+        }
+        guest.state.shutdown_own_server();
+        owner.state.shutdown_own_server();
+    }
+
+    #[test]
     fn own_server_client_boots_home_hosts_with_crown_and_cleans_up() {
         let (dir, state, _waker) = own_state("Bob");
         let mut rt = own_runtime(state);
