@@ -327,6 +327,12 @@ around workarounds.
   upload still stores a still PNG. Animated playback can later be paused
   globally with `Tx::set_animated_images_paused` or per view with
   `rune::AnimationControl`; Dart servers still reject avatars over 256 KiB.
+- Rune desktop shortcuts arrive as `Key::Command(c)` with `mods.cmd` and
+  `mods.ctrl` set (Linux/Windows), and a modified `Key::Text` can still
+  reach preview; match both forms through `shortcut_char`/`global_shortcut`
+  in `main.rs` for Ctrl+V / R / F / 0–6 / comma / Shift+B and the picture
+  picker, never only `Key::Text`. Keep text-field paste native by checking
+  focus before app paste handling.
 - Declarative drag-to-scroll: horizontal rows/chips/board opt in on
   the scroll viewport with
   `El::scroll_drag_pointer_kinds([PointerKind::Touch, PointerKind::Mouse, PointerKind::Pen])`
