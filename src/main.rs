@@ -10726,11 +10726,22 @@ mod tests {
         assert!(rt.find("minimal-hover-tip").is_none(), "tip gone after exit");
     }
 
+    fn status_runtime(rec: &RecordingLink) -> Runtime<State> {
+        // The recording fixture's welcome predates the real poll clock.
+        let now = sync::now_ms();
+        rec.push(sync::link::LinkEvent::Frame(starsync_core::ServerMsg::Pong(
+            starsync_core::PongMessage { client_ms: now, server_ms: now },
+        )));
+        let mut rt = online_runtime(rec);
+        rt.state.no_player = true;
+        rt
+    }
+
     #[test]
     fn player_status_retry_cancel_and_reload() {
         use sync::link::LinkEvent;
         let rec = RecordingLink::default();
-        let mut rt = online_runtime(&rec);
+        let mut rt = status_runtime(&rec);
         rt.state.page_request.fault = Some("Expired URL".into());
         rt.update(|_, _| {});
         frames(&mut rt, 2);
@@ -10751,7 +10762,7 @@ mod tests {
         use starsync_core::{ClientMsg, Presence, ServerMsg};
         for presence in ["brb", "afk"] {
             let rec = RecordingLink::default();
-            let mut rt = online_runtime(&rec);
+            let mut rt = status_runtime(&rec);
             let mut room = rt.state.sync.as_ref().unwrap().coord.last_state().unwrap().clone();
             room.members[0].presence = presence.into();
             room.hold.as_mut().unwrap().brb.push("m1".into());
