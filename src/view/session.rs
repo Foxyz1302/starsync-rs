@@ -94,11 +94,7 @@ pub(crate) fn playback_preview(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bo
     }
     // Ctrl+, (Dart CallbackShortcuts) and Ctrl+Shift+B (Dart AppKeys
     // before its text check) stay live while a field has focus.
-    let ctrl_comma = key.mods.ctrl && matches!(&key.key, Key::Text(text) if text == ",");
-    let mark_key = key.mods.ctrl
-        && key.mods.shift
-        && matches!(&key.key, Key::Text(text) if text.eq_ignore_ascii_case("b"));
-    if ctrl_comma || mark_key {
+    if crate::global_shortcut(key) {
         return crate::on_key(s, key, tx);
     }
     if tx.text_focused() {
