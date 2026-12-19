@@ -14,6 +14,55 @@ use starsync_core::{
 
 use crate::state::{State, file_name_of, lock};
 
+/// UpNextButton in queue_ui.dart. Give the pointer time to cross the
+/// gap between chip and preview. The card never takes keyboard focus.
+#[derive(Default)]
+pub(crate) struct QueuePreview {
+    pub(crate) visible: bool,
+    pub(crate) readiness: Option<super::preload::Readiness>,
+    toggle_at: Option<f64>,
+}
+
+impl State {
+    pub(crate) fn hover_up_next(&mut self, inside: bool, tx: &mut Tx) {
+        self.queue_preview.toggle_at = None;
+        if inside != self.queue_preview.visible && !self.queue_panel_open {
+            let delay = if inside { 0.6 } else { 0.2 };
+            self.queue_preview.toggle_at = Some(tx.clock() + delay);
+            tx.wake_after(std::time::Duration::from_secs_f64(delay));
+        }
+    }
+
+    pub(crate) fn poll_queue_preview(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let was = self.queue_preview.visible;
+        if !was && self.queue_preview.toggle_at.is_none() {
+            return false;
+        }
+        let head = self.sync.as_ref().and_then(|side| side.coord.last_state())
+            .and_then(|r| r.queue.first());
+        if self.player_mode() != super::PlayerMode::Full || self.any_overlay_open()
+            || self.shot.is_some() || head.is_none()
+        {
+            self.queue_preview = Default::default();
+            return was;
+        }
+        let preview = &mut self.queue_preview;
+        if let Some(at) = preview.toggle_at {
+            if now >= at {
+                preview.visible = !was;
+                preview.toggle_at = None;
+            } else {
+                tx.wake_after(std::time::Duration::from_secs_f64(at - now));
+            }
+        }
+        let old = preview.readiness;
+        if preview.visible {
+            preview.readiness = head.and_then(|item| self.preload.readiness(&item.id));
+        }
+        was != preview.visible || old != preview.readiness
+    }
+}
+
 /// What the player shows about the current media (Dart
 /// `NowPlaying`, now_playing.dart): a title, an episode line, and
 /// art by content hash (`state.media.art`, fetched from `/i/`).
@@ -822,6 +871,7 @@ impl State {
 
     /// Close every Minimal overlay menu/panel.
     pub(crate) fn close_player_overlays(&mut self) {
+        self.queue_preview = Default::default();
         self.more_menu_open = false;
         self.track_menu = None;
         self.chapters_menu_open = false;

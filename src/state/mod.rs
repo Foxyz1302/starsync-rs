@@ -800,6 +800,7 @@ pub(crate) struct State {
     /// Current Next episode offer and its brief announcement over hidden controls.
     pub(crate) next_prompt_seen: Option<i64>,
     pub(crate) next_prompt_until: f64,
+    pub(crate) queue_preview: player::QueuePreview,
     /// The Up next panel (from the NEXT chip) is open.
     pub(crate) queue_panel_open: bool,
     /// Queue add-link field open in the panel footer.
@@ -1476,6 +1477,7 @@ impl Default for State {
             skip_announce_until: 0.0,
             next_prompt_seen: None,
             next_prompt_until: 0.,
+            queue_preview: Default::default(),
             skip_announce_active: false,
             queue_panel_open: false,
             queue_add_typing: false,
@@ -6371,6 +6373,7 @@ impl State {
             || self.chapters_menu_open
             || self.player_panel_open
             || self.queue_panel_open
+            || self.queue_preview.visible
             || self
                 .last_pointer_at
                 .is_none_or(|at| now - at < 3.0);
