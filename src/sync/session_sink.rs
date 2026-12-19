@@ -48,6 +48,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub trait SessionBackend {
     fn links(&mut self) -> Option<&mut crate::media::shared::Links> { None }
     fn take_page(&mut self, _url: &str, _config: &PageConfig) -> Option<Page> { None }
+    fn ready_to_seek(&self) -> bool { true }
     fn position(&self) -> f64;
     fn duration(&self) -> f64;
     fn buffered_secs(&self) -> f64;
@@ -124,6 +125,10 @@ impl SessionBackend for RealBackend<'_> {
     fn take_page(&mut self, url: &str, config: &PageConfig) -> Option<Page> {
         self.preload.take_page(url, config)
     }
+    fn ready_to_seek(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.position().is_some())
+    }
+
     fn position(&self) -> f64 {
         self.session.as_ref().and_then(|s| s.position()).unwrap_or(0.0)
     }
@@ -794,6 +799,9 @@ pub(crate) struct PageRequest {
     pub(crate) bili: Option<Box<crate::media::bili::Playback>>,
     generation: u64,
     pending: Option<u64>,
+    fresh: bool,
+    // mpv can accept loadfile several drains before it accepts a seek.
+    just_opened: bool,
 }
 
 fn page_subtitles(media: &ResolvedMedia) -> Vec<ExternalSubtitle> {
@@ -831,7 +839,6 @@ pub struct SessionSink<'a, B: SessionBackend = RealBackend<'a>> {
     opened: bool,
     pub(crate) page: PageRequest,
     resolved: Option<ResolvedMedia>,
-    just_opened: bool,
     pub(crate) queue_art: Option<&'a std::collections::HashMap<String, Vec<u8>>>,
     /// The dialled server's host:port; its own URLs open directly.
     server: Option<(String, u16)>,
@@ -855,7 +862,6 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
             opened: false,
             page: PageRequest::default(),
             resolved: None,
-            just_opened: false,
             server: None,
             queue_art: None,
             jellyfin,
@@ -901,7 +907,13 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
         self.page.pending = None;
         // Keep page metadata, captions and artwork, but never forward site
         // headers to the local shared HTTP endpoint.
-        let shared = self.backend.links().and_then(|links| links.load());
+        // Keep serving the existing shared reader to guests. The viewer
+        // explicitly requested the newly resolved URL and headers.
+        let shared = if self.page.fresh {
+            None
+        } else {
+            self.backend.links().and_then(|links| links.load())
+        };
         let (load, headers) = match shared {
             Some(url) if !media.is_live => (url, vec![]),
             _ => (media.load.clone(), media.headers.clone()),
@@ -920,10 +932,63 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
                 self.backend.attach_subtitles(subtitles, preferred);
                 self.page.bili = bili;
                 self.opened = true;
-                self.just_opened = true;
+                self.page.just_opened = true;
             }
             Err(error) => {
                 self.pending_error = Some(error);
+            }
+        }
+    }
+
+    fn open_url(&mut self, url: &str, fresh: bool) {
+        self.page.fresh = fresh;
+        self.page.bili = None;
+        self.page.generation += 1;
+        self.page.pending = None;
+        self.resolved = None;
+        self.page.just_opened = false;
+        if let Some(jf) = self.jellyfin.as_deref_mut() {
+            jf.supersede(&self.backend);
+        }
+        // This server's own URL (a relay/file/Jellyfin-relay link the
+        // coordinator built): direct whatever its name looks like.
+        let own_server = self
+            .server
+            .as_ref()
+            .is_some_and(|(host, port)| url_is_on_server(url, host, *port));
+        let plan = if own_server {
+            OpenPlan::Direct
+        } else {
+            self.opener.plan(url)
+        };
+        match plan {
+            OpenPlan::Direct => {
+                self.backend.set_live(self.live_hint);
+                let shared = self.backend.links().and_then(|links| links.load());
+                match self.backend.open(shared.as_deref().unwrap_or(url), &[]) {
+                    Ok(()) => {
+                        self.opened = true;
+                        self.page.just_opened = fresh;
+                    }
+                    Err(error) => {
+                        self.pending_error = Some(error);
+                    }
+                }
+            }
+            OpenPlan::Page => {
+                // Nobody sees the previous media while the page
+                // resolves (Dart's pipeline stops it at once).
+                self.backend.stop();
+                if !self.live_hint && !self.page.fresh
+                    && let Some(config) = self.opener.page_config()
+                    && let Some(page) = self.backend.take_page(url, &config)
+                {
+                    self.opener.remember_page(&page.0);
+                    self.open_page(page);
+                    return;
+                }
+                self.opener.start(url, self.page.generation);
+                self.page.pending = Some(self.page.generation);
             }
         }
     }
@@ -988,55 +1053,12 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         self.backend.set_rate(rate);
     }
 
+    fn open_fresh(&mut self, url: &str) {
+        self.open_url(url, true);
+    }
+
     fn open(&mut self, url: &str) {
-        self.page.bili = None;
-        self.page.generation += 1;
-        self.page.pending = None;
-        self.resolved = None;
-        self.just_opened = false;
-        if let Some(jf) = self.jellyfin.as_deref_mut() {
-            jf.supersede(&self.backend);
-        }
-        // This server's own URL (a relay/file/Jellyfin-relay link the
-        // coordinator built): direct whatever its name looks like.
-        let own_server = self
-            .server
-            .as_ref()
-            .is_some_and(|(host, port)| url_is_on_server(url, host, *port));
-        let plan = if own_server {
-            OpenPlan::Direct
-        } else {
-            self.opener.plan(url)
-        };
-        match plan {
-            OpenPlan::Direct => {
-                self.backend.set_live(self.live_hint);
-                let shared = self.backend.links().and_then(|links| links.load());
-                match self.backend.open(shared.as_deref().unwrap_or(url), &[]) {
-                    Ok(()) => {
-                        self.opened = true;
-                    }
-                    Err(error) => {
-                        self.pending_error = Some(error);
-                    }
-                }
-            }
-            OpenPlan::Page => {
-                // Nobody sees the previous media while the page
-                // resolves (Dart's pipeline stops it at once).
-                self.backend.stop();
-                if !self.live_hint
-                    && let Some(config) = self.opener.page_config()
-                    && let Some(page) = self.backend.take_page(url, &config)
-                {
-                    self.opener.remember_page(&page.0);
-                    self.open_page(page);
-                    return;
-                }
-                self.opener.start(url, self.page.generation);
-                self.page.pending = Some(self.page.generation);
-            }
-        }
+        self.open_url(url, false);
     }
 
     fn stop(&mut self) {
@@ -1044,7 +1066,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         self.page.generation += 1;
         self.page.pending = None;
         self.resolved = None;
-        self.just_opened = false;
+        self.page.just_opened = false;
         if let Some(jf) = self.jellyfin.as_deref_mut() {
             jf.supersede(&self.backend);
         }
@@ -1064,7 +1086,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
             let outcome = jf.poll(&mut self.backend);
             if outcome.opened_now {
                 self.opened = true;
-                self.just_opened = true;
+                self.page.just_opened = true;
             }
             if let Some(error) = outcome.error {
                 self.pending_error = Some(error);
@@ -1073,9 +1095,11 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
     }
 
     fn take_just_opened(&mut self) -> bool {
-        let just = self.just_opened;
-        self.just_opened = false;
-        just
+        if !self.page.just_opened || !self.backend.ready_to_seek() {
+            return false;
+        }
+        self.page.just_opened = false;
+        true
     }
 
     fn open_jellyfin(
@@ -1089,7 +1113,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         self.page.generation += 1;
         self.page.pending = None;
         self.resolved = None;
-        self.just_opened = false;
+        self.page.just_opened = false;
         // A Jellyfin item is never a live stream.
         self.backend.set_live(false);
         if let Some(jf) = self.jellyfin.as_deref_mut() {
@@ -1101,6 +1125,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
                 }
                 JfStart::RelayOpened => {
                     self.opened = true;
+                    self.page.just_opened = !self.backend.ready_to_seek();
                 }
                 JfStart::RelayWaiting => {
                     self.backend.stop();
@@ -1114,6 +1139,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
             match self.backend.open(url, &[]) {
                 Ok(()) => {
                     self.opened = true;
+                    self.page.just_opened = !self.backend.ready_to_seek();
                 }
                 Err(e) => {
                     self.pending_error = Some(e);

@@ -96,6 +96,10 @@ pub trait PlayerSink {
     /// URL may only start resolving here; the open lands via
     /// `poll_pending` (see `take_just_opened`).
     fn open(&mut self, url: &str);
+    /// Manual reload must resolve the page again even if it is also queued.
+    fn open_fresh(&mut self, url: &str) {
+        self.open(url);
+    }
     /// Drop the current media.
     fn stop(&mut self);
     fn take_error(&mut self) -> Option<String>;
@@ -244,6 +248,7 @@ pub struct Coordinator {
     can_resolve_pages: bool,
     /// Media this coordinator actually opened in the sink.
     opened_media_id: Option<i64>,
+    reload_requested: Option<i64>,
     /// The opened route stays fixed even if the next plan says to wait.
     opened_member_relay: bool,
     recovery: Option<recovery::Recovery>,
@@ -400,6 +405,7 @@ impl Coordinator {
             server_port: 0,
             can_resolve_pages: true,
             opened_media_id: None,
+            reload_requested: None,
             opened_member_relay: false,
             recovery: None,
             pending_media_id: None,
@@ -530,6 +536,15 @@ impl Coordinator {
 
     pub(crate) fn playback_unloaded(&self) -> bool {
         self.playback_unloaded
+    }
+
+    /// The sink is available on the next drain. Bind the request to the
+    /// current item so a swap in that drain cannot reload its replacement.
+    pub(crate) fn request_reload(&mut self) {
+        if !self.playback_unloaded && self.restart.is_none() {
+            self.reload_requested = self.last_state.as_ref()
+                .filter(|s| s.media.is_some()).map(|s| s.media_id);
+        }
     }
 
     /// Release the viewer only. The relay source and the room connection
@@ -685,6 +700,7 @@ impl Coordinator {
             ServerMsg::Welcome(welcome) => {
                 self.pending_resume = None;
                 self.restart_welcome(welcome, now_ms);
+                self.reload_requested = None;
                 self.restart_online = true;
                 self.own_member_id = welcome.member_id.clone();
                 self.own_token = welcome.token.clone();
@@ -891,8 +907,6 @@ impl Coordinator {
         now_ms: i64,
         sink: &mut dyn PlayerSink,
     ) -> Vec<starsync_core::ClientMsg> {
-        use starsync_core::ClientMsg;
-
         // Track our own standing as the server holds it (_trackSelf).
         if let Some(me) = state
             .members
@@ -940,6 +954,17 @@ impl Coordinator {
         queue_out.extend(self.queue_on_state(state, now_ms));
         queue_out.extend(self.resume_on_swap(state, now_ms));
 
+        self.apply_viewer(state, now_ms, sink, false);
+        queue_out
+    }
+
+    fn apply_viewer(
+        &mut self,
+        state: &StateBroadcast,
+        now_ms: i64,
+        sink: &mut dyn PlayerSink,
+        reload: bool,
+    ) {
         let server_now = self.clock.server_now(now_ms);
         let server_pos = server_position_at(state, server_now);
         let new_event = state.event_id != self.last_event_id;
@@ -970,7 +995,7 @@ impl Coordinator {
                     if !relay.source.is_empty() && relay.source == self.own_member_id {
                         // An in-flight state can still name us as source of
                         // the previous episode after we sent the next swap.
-                        let new_media = !before.as_ref().is_some_and(|s| s.media_id == state.media_id);
+                        let new_media = !self.last_state.as_ref().is_some_and(|s| s.media_id == state.media_id);
                         let matches_pick = match &self.pending_origin {
                             Some(MediaOrigin::Jellyfin { ref_, .. }) => {
                                 new_media && media.jellyfin.as_ref().is_some_and(|item| {
@@ -1036,8 +1061,9 @@ impl Coordinator {
                     }
                     _ => false,
                 };
+                // A local refresh never changes who serves the room.
                 if guest || matches!(plan, ViewerSource::OwnFile { .. } | ViewerSource::OwnLink { .. }) {
-                    if self.serving_media_id != Some(state.media_id) {
+                    if !reload && self.serving_media_id != Some(state.media_id) {
                         if let Some(origin) = claimed_origin.clone() {
                             self.source_actions.push(SourceAction::Start {
                                 origin,
@@ -1047,7 +1073,7 @@ impl Coordinator {
                             self.serving_media_id = Some(state.media_id);
                         }
                     }
-                } else {
+                } else if !reload {
                     if self.serving_media_id.take().is_some() {
                         self.source_actions.push(SourceAction::Stop);
                     }
@@ -1057,7 +1083,7 @@ impl Coordinator {
                 if self.playback_unloaded {
                     self.jf_current = None;
                     self.last_state = Some(state.clone());
-                    return queue_out;
+                    return;
                 }
                 let is_opened = self.opened_media_id == Some(state.media_id);
                 // Own-account Jellyfin goes through the sink's
@@ -1181,7 +1207,11 @@ impl Coordinator {
                             ViewerSource::Relayed { fetch: false, .. }
                             | ViewerSource::Jellyfin { server_login: None, member_relay: Some(_), .. }
                         );
-                        sink.open(&url);
+                        if reload {
+                            sink.open_fresh(&url);
+                        } else {
+                            sink.open(&url);
+                        }
                         self.opened_media_id = Some(state.media_id);
                         self.diff.reset();
                         self.seek_gate.reset();
@@ -1246,7 +1276,7 @@ impl Coordinator {
 
         if self.playback_unloaded {
             self.last_state = Some(state.clone());
-            return queue_out;
+            return;
         }
         self.seek_gate.observe(state, &self.own_member_id.clone());
 
@@ -1256,7 +1286,7 @@ impl Coordinator {
         if is_live_state(state) {
             self.apply_live(state, now_ms, sink);
             self.last_state = Some(state.clone());
-            return queue_out;
+            return;
         }
 
         // The diff, with Dart _applyState's allowance/gate stripping
@@ -1311,8 +1341,6 @@ impl Coordinator {
         }
 
         self.last_state = Some(state.clone());
-        let _ = ClientMsg::Play; // keep the import honest for readers
-        queue_out
     }
 
     /// A live stream in a state (Dart `_applyLive`,
@@ -1514,6 +1542,17 @@ impl Coordinator {
         // page's own `is_live`).
         if let Some(state) = &self.last_state {
             sink.set_live_hint(is_live_state(state));
+        }
+        // Re-plan only local playback. Replaying a broadcast here would
+        // also process queue, resume and restart actions a second time.
+        if let Some(id) = self.reload_requested.take()
+            && !self.playback_unloaded && self.restart.is_none()
+            && let Some(state) = self.last_state.clone()
+            && state.media_id == id && state.media.is_some()
+        {
+            self.unload_viewer(sink);
+            self.recovery = None;
+            self.apply_viewer(&state, now_ms, sink, true);
         }
         // A finished page resolution opens now, before anything
         // reads the player (report position, retry target below).
@@ -3223,6 +3262,29 @@ mod tests {
     }
 
     #[test]
+    fn reload_follows_room_time_once_and_does_not_follow_a_swap() {
+        let mut c = welcomed();
+        let mut sink = FakePlayer::default();
+        let mut st = state(1, "playing", 10.0, 1);
+        st.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(st.clone()), t0(), &mut sink);
+        c.request_reload();
+        c.tick(t0() + 500, &mut sink);
+        assert_eq!(sink.opened.len(), 2);
+        assert!(sink.seeks.contains(&10.5));
+        assert!(sink.is_playing());
+        c.request_reload();
+        st.media_id += 1;
+        c.on_server_msg(&ServerMsg::State(st), t0() + 600, &mut sink);
+        c.tick(t0() + 700, &mut sink);
+        assert_eq!(sink.opened.len(), 3);
+        c.playback_unloaded = true;
+        c.request_reload();
+        c.tick(t0() + 800, &mut sink);
+        assert_eq!(sink.opened.len(), 3);
+    }
+
+    #[test]
     fn transport_flip_plays_and_pauses_the_sink() {
         let mut c = welcomed();
         let mut sink = FakePlayer::default();
@@ -4022,6 +4084,21 @@ mod tests {
         let jf = report_of(&out).expect("report").jf.expect("jf present");
         assert_eq!(jf.len(), 8);
         assert!(jf.values().all(|v| *v));
+    }
+
+    #[test]
+    fn reload_retries_a_blocked_jellyfin_item_without_an_account_change() {
+        let mut c = welcomed();
+        c.set_jellyfin_servers(vec!["srv1".into()]);
+        let mut sink = FakePlayer::default();
+        sink.jf_blocked = Some("unreachable".into());
+        c.on_server_msg(&ServerMsg::State(jellyfin_state(1, 5, "srv1", "ep1")), t0(), &mut sink);
+        assert_eq!(c.pending_media_note(), Some("unreachable"));
+        sink.jf_blocked = None;
+        c.request_reload();
+        c.tick(t0() + 100, &mut sink);
+        assert_eq!(sink.jf_opens.len(), 2);
+        assert_eq!(c.pending_media_note(), None);
     }
 
     #[test]

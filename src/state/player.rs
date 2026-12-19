@@ -716,15 +716,16 @@ impl State {
         );
     }
 
-    /// Reload the current video (Dart `reloadVideo`): the session
-    /// reopens its source; the group position re-lands via the diff.
+    /// A room source may need new credentials or a fresh signed URL,
+    /// including when the previous attempt never created an mpv session.
     pub(crate) fn reload_current(&mut self) {
-        if let Some(session) = &mut self.session {
+        if let Some(side) = &mut self.sync {
+            side.coord.request_reload();
+        } else if let Some(session) = &mut self.session {
             session.reload();
-            // Tracks/chapters may shift on reopen: resample next poll.
-            self.chapters.clear();
-            self.tracks.clear();
         }
+        self.chapters.clear();
+        self.tracks.clear();
     }
 
     /// Pick a track in the player (Dart `selectTrack`): apply to
