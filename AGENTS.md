@@ -341,16 +341,26 @@ around workarounds.
   bounds. Plain clicks still press, movement past click slop pans 1:1,
   releases coast via Rune's native momentum (deceleration, click-to-catch,
   wheel takeover, axis lock). Keep `on_drag` for sliders/timeline/mini/
-  seek/color/crop only; unconstrained or same-axis child `on_drag`
-  handlers win over declarative scroll drag, and never hand-roll
-  drag/velocity/`Tx::fling` glue on a scroll surface. Home-row mounted
-  card ranges live in `state/row_mount.rs`; scroll offsets ride
-  `on_scroll_offset` into a shared cell that does not mark State
-  changed, so virtualized rows put an `on_layout_tx` observer on the
-  first mounted card that skips `live_only` only when
+  seek/color/crop and the full-player right-button radial hold only;
+  unconstrained or same-axis child `on_drag` handlers win over
+  declarative scroll drag, and never hand-roll drag/velocity/`Tx::fling`
+  glue on a scroll surface. Queue reorder uses Rune's in-app payload
+  drag (`drag_payload` / `on_payload_hover` / `on_payload_drop_as` with
+  `scroll_drag_auto_scroll`), resolving queue ids against the current
+  broadcast on drop; don't replace it with custom pointer-drag glue.
+  Home-row mounted card ranges live in `state/row_mount.rs`; scroll
+  offsets ride `on_scroll_offset` into a shared cell that does not mark
+  State changed, so virtualized rows put an `on_layout_tx` observer on
+  the first mounted card that skips `live_only` only when
   `visible_card_range` changed. Leaving a tab/source calls
   `State::stop_library_scrolls` (`Tx::stop_scroll` for tracked keys)
   so a coasting scroll state does not survive the unmount/remount.
+- Full-player radial hold lives in `view/session/radial.rs`: secondary
+  `on_drag` on `video-area` (150 ms hold or flick; plain right-click
+  stays silent; centre, left quarter, Esc and cancelled drags do not
+  pick), with its layer above player menus and below the screenshot
+  overlay. It clears on media/mode change and holds the transport up
+  only while shown.
 - Windows export handles: mpv-engine owns the pool buffers' shared
   NT handles and Rune closes what it owns — never hand Rune the
   borrowed handle (double-close). Duplicate once per pool buffer
