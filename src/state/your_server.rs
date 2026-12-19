@@ -1449,6 +1449,16 @@ mod tests {
     #[test]
     #[ignore = "uses ffmpeg and two mpv sessions"]
     fn local_hosted_episode_plays_its_continuation() {
+        hosted_episode(false);
+    }
+
+    #[test]
+    #[ignore = "uses ffmpeg, two mpv clients and an embedded room"]
+    fn local_radial_next_episode() {
+        hosted_episode(true);
+    }
+
+    fn hosted_episode(radial: bool) {
         let (dir, mut state, _) = own_state("Owner");
         let first = dir.path().join("Orion - 01.mkv");
         let next = dir.path().join("Orion - 02.mkv");
@@ -1488,8 +1498,20 @@ mod tests {
                 assert!(room.media.as_ref().unwrap().relay.is_none());
                 assert!(room.queue[0].auto);
                 assert_eq!(room.queue[0].media.name, "Orion - 02.mkv");
-                let id = room.queue[0].id.clone();
-                owner.update(|s, _| s.play_queue_item(&id));
+                if radial {
+                    let (x, y) = owner.find("video-area").unwrap();
+                    owner.secondary_down(x, y);
+                    for _ in 0..12 { owner.frame(1. / 60.); }
+                    assert!(owner.find("player-radial").is_some());
+                    owner.pointer_move(x + 78., y);
+                    owner.frame(0.);
+                    owner.secondary_up(x + 78., y);
+                    owner.frame(0.);
+                    assert!(owner.find("player-radial").is_none());
+                } else {
+                    let id = room.queue[0].id.clone();
+                    owner.update(|s, _| s.play_queue_item(&id));
+                }
                 promoted = true;
             } else if promoted && ready && viewer.state.preload.promotions == 1 {
                 assert_eq!(room.media.as_ref().unwrap().name, "Orion - 02.mkv");

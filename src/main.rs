@@ -347,6 +347,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.animated();
     }
     let mut changed = fold_animating;
+    changed |= view::session::radial::poll(s, now, tx);
     if s.poll_updater(now, tx) {
         changed = true;
     }
@@ -1234,11 +1235,10 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
                 None => false,
             }
         }
-        // Esc in the full player (Dart `_playerKey`: radial (not
-        // ported) → panel → chat → fullscreen → shrink to mini),
-        // stamped and debounced like the rest.
+        // Esc dismisses the held wheel before leaving the player.
         rune::Key::Escape => {
             s.last_player_key_at = Some(now);
+            if s.radial.take().is_some() { return true; }
             if s.player_panel_open {
                 s.player_panel_open = false;
             } else if s.chat_open {
@@ -10618,6 +10618,63 @@ mod tests {
     /// Dart `DoubleClickListener` (frame.dart:228-248): two primary
     /// presses on the picture <400 ms/<24 pt apart toggle fullscreen;
     /// one press does nothing; presses in the bars do not count.
+    #[test]
+    fn radial_right_uses_opening_then_fixed_skip_and_disables_missing_next() {
+        let mut rt = session_runtime();
+        rt.state.duration = 1400.;
+        rt.state.chapters = vec![
+            mpv_session::Chapter { title: "OP".into(), time: 0. },
+            mpv_session::Chapter { title: "Main".into(), time: 120. },
+            mpv_session::Chapter { title: "ED".into(), time: 1250. },
+        ];
+        let (x, y) = rt.find("video-area").unwrap();
+        for (position, expected) in [(60., 120.), (220., 310.), (1260., 1260.)] {
+            rt.state.position = position;
+            rt.secondary_down(x, y);
+            rt.pointer_move(x + 80., y);
+            rt.frame(0.);
+            assert!(rt.find("player-radial").is_some());
+            rt.secondary_up(x + 80., y);
+            rt.frame(0.);
+            assert_eq!(rt.state.position, expected);
+        }
+    }
+
+    #[test]
+    fn radial_hold_flick_cancel_and_blank() {
+        use starsync_core::Presence;
+        let mut rt = online_runtime(&RecordingLink::default());
+        let (x, y) = rt.find("video-area").unwrap();
+        let me = |rt: &Runtime<State>| rt.state.sync.as_ref().unwrap().coord.own_presence();
+        rt.secondary_down(x, y);
+        frames(&mut rt, 3);
+        assert!(rt.find("player-radial").is_none());
+        rt.secondary_up(x, y);
+        frames(&mut rt, 12);
+        assert!(rt.find("player-radial").is_none());
+        rt.secondary_down(x, y);
+        frames(&mut rt, 12);
+        assert!(rt.find("player-radial").is_some());
+        rt.pointer_move(x, y - 80.);
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.secondary_up(x, y - 80.);
+        frames(&mut rt, 2);
+        assert!(rt.find("player-radial").is_none());
+        assert_eq!(me(&rt), Presence::In);
+        for (dx, dy, expected) in [
+            (-80., 0., Presence::In), (0., 15., Presence::In),
+            (0., -80., Presence::Brb), (0., -80., Presence::In),
+            (0., 80., Presence::Out), (0., -80., Presence::Out), (0., 80., Presence::In),
+        ] {
+            rt.secondary_down(x, y);
+            rt.pointer_move(x + dx, y + dy);
+            rt.frame(0.);
+            rt.secondary_up(x + dx, y + dy);
+            rt.frame(0.);
+            assert_eq!(me(&rt), expected);
+        }
+    }
+
     #[test]
     fn double_click_video_toggles_fullscreen() {
         let mut rt = online_runtime(&RecordingLink::default());
