@@ -22,6 +22,7 @@
 //! is immediate here — flagged); menu/panel entrances ride the
 //! 320 ms ease (`view::ease_tween`).
 
+pub(crate) mod radial;
 mod standard;
 
 use rune::tok::{self, type_};
@@ -3886,12 +3887,8 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                 s.video_pointer_exit();
             }
         })
-        // Primary: the double-click-to-fullscreen detector (single
-        // presses do nothing, as in Dart). Dart's right button on the
-        // video is the hold-and-release radial (player_radial.dart),
-        // absent here; a plain right-click shows nothing in Dart and
-        // does nothing here. Wheel: volume steps.
-        .pointer_buttons([PointerButton::Primary])
+        .pointer_buttons([PointerButton::Primary, PointerButton::Secondary])
+        .on_drag(radial::drag)
         .on_press(|s: &mut State, tx: &mut Tx| {
             if tx.button() == PointerButton::Primary {
                 s.video_primary_press(tx);
@@ -4174,6 +4171,10 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                 .h(panel_h)
                 .absolute((vw - 312.0 - 12.0).max(0.0), 80.0),
         );
+    }
+
+    if let Some(wheel) = radial::wheel(s) {
+        stack = stack.child(wheel);
     }
 
     // The screenshot area selection (S): topmost over everything,

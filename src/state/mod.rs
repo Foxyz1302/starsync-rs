@@ -848,6 +848,7 @@ pub(crate) struct State {
     pub(crate) last_pointer_pos: Option<(f32, f32)>,
     /// Window coords of the last video-area pointer position (the
     /// 0.5 pt movement threshold reference, Dart ControlsFrame._moved).
+    pub(crate) radial: Option<crate::view::session::radial::Hold>,
     pub(crate) video_pointer_pos: Option<(f32, f32)>,
     /// `Tx::clock` of the last volume step that flashes the readout
     /// pill (Dart `VolumeFlash.hold` = 1 s, volume.dart:92).
@@ -1428,6 +1429,7 @@ impl Default for State {
             seek_width: 0.0,
             last_pointer_at: None,
             last_pointer_pos: None,
+            radial: None,
             video_pointer_pos: None,
             volume_flash_at: None,
             last_player_key_at: None,
@@ -6364,6 +6366,7 @@ impl State {
 
     pub(crate) fn update_transport_visibility(&mut self, now: f64) -> bool {
         let show = self.paused
+            || self.radial.is_some_and(|hold| hold.shown)
             || self.scrub_pos.is_some()
             || self.live_scrub.is_some()
             || self.more_menu_open
