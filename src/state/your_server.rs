@@ -1948,6 +1948,12 @@ mod tests {
                 let head = String::from_utf8_lossy(&raw);
                 // A small Jellyfin fixture for the two-client queue test.
                 let path = head.split_whitespace().nth(1).unwrap_or("").split('?').next().unwrap();
+                if path == "/refresh-page" {
+                    let name = if transferred.load(std::sync::atomic::Ordering::Relaxed) == 0 { "first" } else { "second" };
+                    let html = format!(r#"<html><title>Clip</title><video src="http://127.0.0.1:{port}/{name}.mkv"></video></html>"#);
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
+                    continue;
+                }
                 if path == "/Items/11111111111111111111111111111111" || path == "/Shows/series/Episodes" {
                     let episode = |id: u8, season: u8, n: u8| serde_json::json!({
                         "Id": id.to_string().repeat(32), "SeriesId":"series", "Type":"Episode",
@@ -2037,7 +2043,7 @@ mod tests {
                     ),
                     None => ("200 OK", String::new(), &payload[..]),
                 };
-                if path == "/next.mkv" && body.len() > 1 {
+                if matches!(path, "/next.mkv" | "/first.mkv") && body.len() > 1 {
                     transferred.fetch_add(body.len(), std::sync::atomic::Ordering::Relaxed);
                 }
                 let response = format!(
@@ -2375,6 +2381,96 @@ mod tests {
     #[ignore = "requires yt-dlp, ffmpeg, libmpv and native video export"]
     fn local_warm_shared_page() {
         warm_guest_room(starsync_core::QueueHow::Through, "/watch");
+    }
+
+    #[test]
+    #[ignore = "uses ffmpeg, mpv, yt-dlp and a loopback page"]
+    fn local_reload_page() {
+        reload_room_media(true);
+    }
+
+    #[test]
+    #[ignore = "uses ffmpeg, mpv and a loopback Jellyfin server"]
+    fn local_reload_jellyfin() {
+        reload_room_media(false);
+    }
+
+    fn reload_room_media(page: bool) {
+        use crate::jellyfin::{AccountsStore, JellyfinAccount, JellyfinService};
+        let (dir, mut state, wake) = own_state("Owner");
+        let clip = dir.path().join("episode.mkv");
+        assert!(std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=440", "-t", "14", "-c:v", "mpeg4", "-c:a", "aac"])
+            .arg(&clip).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (port, stop, join) = spawn_reporting_origin(
+            std::fs::read(clip).unwrap(), Arc::default(), Some(tx), None,
+        );
+        let mut store = AccountsStore::ephemeral();
+        store.upsert(JellyfinAccount {
+            server_id: "abc123".into(), server_name: "Fixture".into(),
+            server_version: "10.11.11".into(), urls: vec![format!("http://127.0.0.1:{port}")],
+            user_id: "u".into(), user_name: "Test".into(), user_image_tag: None,
+            token: "test".into(), expired: false,
+        });
+        state.jellyfin_accounts = Some(Arc::new(std::sync::Mutex::new(store)));
+        state.jellyfin_service = Some(JellyfinService::new(wake));
+        state.no_player = false;
+        let mut owner = own_runtime(state);
+        wait_home_online(&mut owner);
+        owner.update(|s, _| {
+            let coord = &mut s.sync.as_mut().unwrap().coord;
+            let msgs = if page {
+                coord.swap_url(&format!("http://127.0.0.1:{port}/refresh-page"))
+            } else {
+                coord.swap_jellyfin(&starsync_core::JellyfinRef {
+                    item_id: "0123456789abcdef0123456789abcdef".into(),
+                    server_id: "abc123".into(), title: "Episode".into(), ..Default::default()
+                }, None)
+            };
+            s.send_msgs(msgs);
+        });
+        pump_until(&mut owner, 12000, "first open", |s| {
+            s.session.as_ref().is_some_and(|p| p.position().is_some())
+        });
+        fn room(s: &State) -> &starsync_core::StateBroadcast {
+            s.sync.as_ref().unwrap().coord.last_state().unwrap()
+        }
+        let id = room(&owner.state).media_id;
+        if page {
+            assert!(owner.state.session.as_ref().unwrap().opened_load().unwrap().0.contains("first.mkv"));
+        } else {
+            assert!(rx.try_iter().any(|path| path.ends_with("/PlaybackInfo")));
+        }
+        owner.update(|s, _| s.user_seek_to(5.0, 1.0));
+        pump_until(&mut owner, 4000, "room seek", |s| room(s).position >= 4.9);
+        let mut key = rune::KeyEvent::from(rune::Key::Command('r'));
+        key.mods.ctrl = true;
+        key.mods.cmd = true;
+        owner.key(key);
+        let mut refreshed = false;
+        pump_until(&mut owner, 12000, "fresh stream at room position", |s| {
+            assert_eq!(room(s).media_id, id);
+            refreshed |= rx.try_iter().any(|path| path.ends_with("/PlaybackInfo"));
+            s.session.as_ref().is_some_and(|p| {
+                let fresh = if page {
+                    p.opened_load().is_some_and(|(url, _)| url.contains("second.mkv"))
+                } else {
+                    refreshed
+                };
+                fresh && p.has_frame() && p.is_paused()
+                    && p.position().is_some_and(|pos| (pos - 5.0).abs() < 0.25)
+            })
+        });
+        owner.update(|s, _| s.toggle_play_group());
+        pump_until(&mut owner, 5000, "play refreshed media", |s| {
+            room(s).media_id == id && s.session.as_ref()
+                .is_some_and(|p| p.position().unwrap_or_default() > 5.5)
+        });
+        owner.state.shutdown_own_server();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        join.join().unwrap();
     }
 
     #[test]
