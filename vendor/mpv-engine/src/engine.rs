@@ -1330,6 +1330,15 @@ impl Engine {
             None => Ok(()),
         }
     }
+
+    /// Request Linux AB30 output. Returns false if GBM rejected the format.
+    #[cfg(all(export_backend, target_os = "linux"))]
+    pub fn set_export_10bit(&self, enable: bool) -> bool {
+        match self.render.lock().as_ref() {
+            Some(RenderBackend::Exported(r)) => r.shared().set_10bit(enable),
+            _ => false,
+        }
+    }
 }
 
 // No resource-management `Drop`: the render context co-owns the core

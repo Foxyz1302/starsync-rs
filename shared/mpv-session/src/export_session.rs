@@ -11,7 +11,10 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex};
 
 use mpv_engine::{Engine, ExportOptions, ExportedFrame};
-use rune::native_surface::linux::{Dmabuf, DmabufBuffer, DmabufPlane, import_target};
+use rune::native_surface::linux::{
+    DRM_FORMAT_ABGR2101010, DRM_FORMAT_MOD_LINEAR, Dmabuf, DmabufBuffer, DmabufPlane,
+    import_formats, import_target,
+};
 use rune::{NativeSurface, Waker};
 
 use crate::is_stream_source;
@@ -60,6 +63,9 @@ fn buffer_key(frame: &ExportedFrame) -> BufferKey {
 /// One playing source. `poll` moves the newest exported frame into the
 /// `NativeSurface`; transport calls go straight to mpv.
 pub(crate) struct ExportSession {
+    /// Only AB30 frames rendered after switching mpv targets carry PQ.
+    pq: bool,
+    hdr_capable: Option<bool>,
     pub(super) engine: Arc<Engine>,
     surface: NativeSurface,
     buffers: HashMap<BufferKey, Arc<DmabufBuffer>>,
@@ -120,7 +126,7 @@ impl ExportSession {
             // Rune samples our AR24/XR24 DMA-BUF as sRGB. libmpv has
             // no window profile here and auto can encode tone-mapped
             // PQ as gamma 2.2 instead. Match the consumer for both SDR
-            // and HDR sources and leave peak detection to mpv.
+            // and tone-mapped HDR until a PQ target is negotiated.
             .property("target-prim", "bt.709")
             .property("target-trc", "srgb")
             .property("hwdec", "auto-safe")
@@ -217,6 +223,8 @@ impl ExportSession {
             size: (0, 0),
             frame_info: None,
             source_size: None,
+            pq: false,
+            hdr_capable: None,
             target: (0, 0),
             render_cap: true,
             export_size: initial,
@@ -506,6 +514,49 @@ impl ExportSession {
         self.recompute_size();
     }
 
+    // Never relabel the frame that triggered a mode switch. Pool buffers still in
+    // flight retain their fourcc and are retired on the render thread.
+    fn accept_output(&mut self, fourcc: u32) -> bool {
+        if self.hdr_capable.is_none() && import_target().is_some() {
+            self.hdr_capable = Some(
+                std::env::var_os("WAYLAND_DISPLAY").is_some()
+                    && std::env::var("STARSYNC_HDR").as_deref() != Ok("0")
+                    && import_formats().contains(&(DRM_FORMAT_ABGR2101010, DRM_FORMAT_MOD_LINEAR)),
+            );
+        }
+        let want = self.hdr_capable == Some(true)
+            && self
+                .engine
+                .get_property::<String>("video-params/gamma")
+                .is_ok_and(|gamma| gamma == "pq");
+        let ten_bit = fourcc == DRM_FORMAT_ABGR2101010;
+        if want == self.pq && (!want || ten_bit) {
+            return ten_bit == want;
+        }
+        // A late 8-bit frame may also indicate a rejected GBM allocation.
+        // Query the renderer again before waiting for another 10-bit frame.
+        self.pq = want
+            && self.engine.set_property("target-prim", "bt.2020").is_ok()
+            && self.engine.set_property("target-trc", "pq").is_ok()
+            && self.engine.set_property("target-peak", "10000").is_ok()
+            && self.engine.set_export_10bit(true);
+        if !self.pq {
+            if want {
+                self.hdr_capable = Some(false);
+            }
+            let _ = self.engine.set_property("target-prim", "bt.709");
+            let _ = self.engine.set_property("target-trc", "srgb");
+            let _ = self.engine.set_property("target-peak", "auto");
+            self.engine.set_export_10bit(false);
+        }
+        self.buffers.clear();
+        self.buffer_order.clear();
+        if dmabuf_log() {
+            eprintln!("mpv-session: PQ output {}", self.pq);
+        }
+        false
+    }
+
     fn recompute_size(&mut self) {
         let size = fit_render_size_capped(self.target, self.source_size, self.render_cap);
         if size == self.export_size || size.0 < 2 || size.1 < 2 {
@@ -596,6 +647,9 @@ impl ExportSession {
         let Some(frame) = newest else {
             return false;
         };
+        if !self.accept_output(frame.fourcc()) {
+            return false;
+        }
         let (width, height) = (frame.width(), frame.height());
         let info = (frame.fourcc(), frame.modifier(), frame.stride());
         let key = buffer_key(&frame);
@@ -677,7 +731,15 @@ impl ExportSession {
         // the callback is dropped without running and the frame's own
         // Drop returns the slot instead.
         let read_errors = Arc::clone(&self.read_errors);
-        let dmabuf = Dmabuf::new(buffer).on_read(move |read: Result<(), String>| {
+        let mut dmabuf = Dmabuf::new(buffer);
+        if self.pq {
+            dmabuf = dmabuf.with_color(rune::image::ColorInfo {
+                transfer: rune::image::Transfer::Pq,
+                gamut: rune::image::ColorGamut::Bt2020,
+                ..Default::default()
+            });
+        }
+        let dmabuf = dmabuf.on_read(move |read: Result<(), String>| {
             if let Err(e) = &read {
                 eprintln!("mpv-session: dmabuf on_read error: {e}");
                 *read_errors.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
@@ -708,4 +770,82 @@ impl Drop for ExportSession {
         self.surface.clear();
         self.engine.detach_render();
     }
+}
+
+#[test]
+fn paused_pq_switch_replaces_the_buffer_and_restores_sdr() {
+    use std::time::{Duration, Instant};
+    let _guard = crate::tests::acquire_engine_guard();
+    let clip = std::env::temp_dir().join(format!("starsync-pq-{}.mkv", std::process::id()));
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-v", "error", "-y", "-f", "lavfi", "-i",
+            "color=white:s=64x64:d=1,format=yuv420p10le,setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc",
+            "-c:v", "ffv1",
+        ])
+        .arg(&clip)
+        .status();
+    if !matches!(status, Ok(s) if s.success()) {
+        eprintln!("skipping PQ smoke test, ffmpeg or ffv1 unavailable");
+        return;
+    }
+    let result = ExportSession::open(
+        clip.to_string_lossy().into_owned(),
+        Vec::new(),
+        (64, 64),
+        Arc::new(|| {}),
+        crate::SessionOptions {
+            start_paused: true,
+            ..crate::SessionOptions::silent()
+        },
+    );
+    let Ok(mut session) = result else {
+        let _ = std::fs::remove_file(clip);
+        eprintln!("skipping PQ smoke test, exported backend unavailable");
+        return;
+    };
+    // Simulate an AB30 importer. No compositor or Vulkan device is needed.
+    session.hdr_capable = Some(true);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if session.poll() && (session.pq || session.hdr_capable == Some(false)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no paused frame after target change"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = std::fs::remove_file(clip);
+    let ab30 = DRM_FORMAT_ABGR2101010;
+    if session.pq {
+        assert_eq!(session.frame_info().unwrap().0, ab30);
+        assert_eq!(
+            session.surface.latest().unwrap().color.transfer,
+            rune::image::Transfer::Pq
+        );
+        session.hdr_capable = Some(false);
+        assert!(!session.accept_output(ab30));
+        assert!(
+            !session.accept_output(ab30),
+            "late PQ frame accepted as SDR"
+        );
+        while !session.poll() {
+            assert!(
+                Instant::now() < deadline,
+                "no paused SDR frame after demotion"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_ne!(session.frame_info().unwrap().0, ab30);
+    assert_eq!(
+        session.surface.latest().unwrap().color.transfer,
+        rune::image::Transfer::Srgb
+    );
+    assert_eq!(
+        session.engine.get_property::<String>("target-trc").unwrap(),
+        "srgb"
+    );
 }

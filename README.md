@@ -87,3 +87,13 @@ to withdraw it. Changing videos or restarting the server also clears
 the track. One viewer publishes at a time. The limit is 8,192 cues and
 512 KiB of dialogue. Older clients and servers continue using protocol
 17 without this optional feature.
+
+## HDR video on Linux
+
+On Wayland, Starsync automatically switches its existing window to HDR10
+while showing PQ video. Controls and subtitles stay in the same window.
+Returning to SDR video or leaving playback restores SDR. This requires
+a 10-bit DMA-BUF export/import path and a Vulkan surface offering BT.2020
+PQ. The compositor handles display mapping. HLG stays on the SDR path.
+
+Set `STARSYNC_HDR=0` before launch to keep mpv's SDR tone mapping.

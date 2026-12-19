@@ -670,11 +670,11 @@ mod tests {
     /// wedge. The lock lives beside the shared target dir when
     /// `CARGO_TARGET_DIR` names one (the guard script exports the
     /// workspace-shared target), else in `/tmp/opencode`.
-    struct EngineGuard {
+    pub(super) struct EngineGuard {
         _file: File,
     }
 
-    fn acquire_engine_guard() -> EngineGuard {
+    pub(super) fn acquire_engine_guard() -> EngineGuard {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .filter(|v| !v.is_empty())
             .map(std::path::PathBuf::from)
