@@ -831,6 +831,21 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Rune delivers native primary shortcuts as Command, but a modified
+/// Text event can also reach preview. Only match a single ASCII key.
+fn shortcut_char(key: &rune::KeyEvent) -> Option<char> {
+    let c = match &key.key {
+        rune::Key::Command(c) => *c,
+        rune::Key::Text(text) if text.len() == 1 => char::from(text.as_bytes()[0]),
+        _ => return None,
+    };
+    c.is_ascii().then(|| c.to_ascii_lowercase())
+}
+
+fn global_shortcut(key: &rune::KeyEvent) -> bool {
+    key.mods.ctrl && matches!((shortcut_char(key), key.mods.shift), (Some(','), _) | (Some('b'), true))
+}
+
 /// Session keyboard (Dart GUIDE "Keyboard shortcuts", verified
 /// against `session_player.dart:420-458` + `space_key.dart`; keys
 /// never act while typing in a text field — `tx.text_focused()`, which
@@ -902,17 +917,12 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     // stay live while a text field is focused (Dart CallbackShortcuts
     // and AppKeys check before textInputFocused; preview lets them
     // through the field's gate too).
-    if key.mods.ctrl && matches!(&key.key, rune::Key::Text(text) if text == ",") {
-        // Settings (the last-shown page); from the full player it
-        // shrinks to the mini first (Dart `_selectTab`).
-        s.select_tab(state::ShellTab::Settings);
-        return true;
-    }
-    if key.mods.ctrl
-        && key.mods.shift
-        && matches!(&key.key, rune::Key::Text(text) if text.eq_ignore_ascii_case("b"))
-    {
-        s.mark_problem("", tx.clock());
+    if global_shortcut(key) {
+        if shortcut_char(key) == Some(',') {
+            s.select_tab(state::ShellTab::Settings);
+        } else {
+            s.mark_problem("", tx.clock());
+        }
         return true;
     }
     if tx.text_focused() {
@@ -925,7 +935,7 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if (key.mods.ctrl || key.mods.cmd)
         && !key.mods.shift
         && !key.mods.alt
-        && matches!(&key.key, rune::Key::Text(text) if text.eq_ignore_ascii_case("v"))
+        && shortcut_char(key) == Some('v')
     {
         if s.queue_panel_open && s.sync.is_some() {
             s.request_queue_paste(tx);
@@ -939,7 +949,7 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
     // Ctrl+F focuses library search too (GUIDE "Jellyfin library").
     if key.mods.ctrl
-        && matches!(&key.key, rune::Key::Text(text) if text.eq_ignore_ascii_case("f"))
+        && shortcut_char(key) == Some('f')
         && s.tab == state::ShellTab::Library
         && s.library_source == state::LibrarySource::Jellyfin
         && s.player_mode() != state::PlayerMode::Full
@@ -1102,6 +1112,7 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if s.last_player_key_at.is_some_and(|last| now - last < 0.35) {
         return false;
     }
+    let shortcut = shortcut_char(key);
     match &key.key {
         rune::Key::Text(text)
             if text.eq_ignore_ascii_case("s")
@@ -1146,7 +1157,7 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         // Ctrl+R: reload the video.
-        rune::Key::Text(text) if key.mods.ctrl && text.eq_ignore_ascii_case("r") => {
+        _ if key.mods.ctrl && shortcut == Some('r') => {
             s.last_player_key_at = Some(now);
             s.reload_current();
             true
@@ -1196,22 +1207,22 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
         // Dart matches the F key with no modifier exclusion (Ctrl+F
         // also toggles fullscreen while the full player owns the keys).
-        rune::Key::Text(text) if text.eq_ignore_ascii_case("f") => {
+        _ if shortcut == Some('f') && (key.mods.ctrl || matches!(key.key, rune::Key::Text(_))) => {
             s.last_player_key_at = Some(now);
             s.toggle_fullscreen();
             true
         }
         // Ctrl+1…6 / Ctrl+0: shader presets (Dart player keys; only
         // Ctrl is checked there, Shift/Alt are not excluded).
-        rune::Key::Text(text) if key.mods.ctrl => {
-            let preset = match text.as_str() {
-                "0" => Some(starsync_core::ShaderPreset::Off),
-                "1" => Some(starsync_core::ShaderPreset::A),
-                "2" => Some(starsync_core::ShaderPreset::B),
-                "3" => Some(starsync_core::ShaderPreset::C),
-                "4" => Some(starsync_core::ShaderPreset::Aa),
-                "5" => Some(starsync_core::ShaderPreset::Bb),
-                "6" => Some(starsync_core::ShaderPreset::Ca),
+        _ if key.mods.ctrl && shortcut.is_some() => {
+            let preset = match shortcut {
+                Some('0') => Some(starsync_core::ShaderPreset::Off),
+                Some('1') => Some(starsync_core::ShaderPreset::A),
+                Some('2') => Some(starsync_core::ShaderPreset::B),
+                Some('3') => Some(starsync_core::ShaderPreset::C),
+                Some('4') => Some(starsync_core::ShaderPreset::Aa),
+                Some('5') => Some(starsync_core::ShaderPreset::Bb),
+                Some('6') => Some(starsync_core::ShaderPreset::Ca),
                 _ => None,
             };
             match preset {
@@ -3714,10 +3725,15 @@ mod tests {
         }
     }
 
-    fn ctrl_v(rt: &mut Runtime<State>) {
-        let mut ev = rune::KeyEvent::from(rune::Key::Text("v".to_owned()));
+    fn native_ctrl(c: char) -> rune::KeyEvent {
+        let mut ev = rune::KeyEvent::from(rune::Key::Command(c));
+        ev.mods.cmd = true;
         ev.mods.ctrl = true;
-        rt.key(ev);
+        ev
+    }
+
+    fn ctrl_v(rt: &mut Runtime<State>) {
+        rt.key(native_ctrl('v'));
         rt.frame(0.0);
     }
 
@@ -3833,13 +3849,17 @@ mod tests {
         assert!(rt.find("handoff-card").is_some(), "handoff card mounted");
         assert!(rt.find("handoff-put-up").is_some());
         assert!(rt.find("handoff-queue").is_some(), "queue offered in a server");
+        assert!(rt.find("handoff-play-next").is_some());
         assert!(rt.find("handoff-open-link").is_some());
         // Esc dismisses (Dart popover).
         rt.key(rune::KeyEvent::from(rune::Key::Escape));
         frames(&mut rt, 2);
         assert!(rt.find("handoff-card").is_none(), "Esc closes the card");
-        // Again: Other ways… lands on the Link page filled.
-        ctrl_v(&mut rt);
+        // Hosts delivering a modified text event still open the same card.
+        let mut ev = rune::KeyEvent::from(rune::Key::Text("v".to_owned()));
+        ev.mods.ctrl = true;
+        rt.key(ev);
+        rt.frame(0.0);
         answer_clipboard(&mut rt, rune::ClipboardContent::new("https://example.org/watch?v=1"));
         tap(&mut rt, "handoff-open-link");
         assert_eq!(rt.state.tab, state::ShellTab::Library);
@@ -3936,22 +3956,35 @@ mod tests {
     /// Ctrl+F (search), Backspace/Alt+← (browse back), Esc clears
     /// search before going back, Shift+S (whole-frame screenshot).
     #[test]
+    fn native_ctrl_player_shortcuts() {
+        use starsync_core::ShaderPreset::*;
+        let mut rt = online_runtime(&RecordingLink::default());
+        for (digit, preset) in "1234560".chars().zip([A, B, C, Aa, Bb, Ca, Off]) {
+            rt.frame(0.4);
+            rt.key(native_ctrl(digit));
+            rt.frame(0.0);
+            assert_eq!(rt.state.settings.shader_preset, preset, "Ctrl+{digit}");
+        }
+        rt.frame(0.4);
+        let before = rt.state.fullscreen;
+        rt.key(native_ctrl('f'));
+        rt.frame(0.0);
+        assert_ne!(rt.state.fullscreen, before);
+    }
+
+    #[test]
     fn shortcut_rows_ctrl_comma_ctrl_f_backspace_altleft_esc_clears() {
         // Ctrl+, opens Settings (last page); from the player it
         // shrinks to mini first.
         let mut rt = online_runtime(&RecordingLink::default());
-        let mut comma = rune::KeyEvent::from(rune::Key::Text(",".to_owned()));
-        comma.mods.ctrl = true;
-        rt.key(comma);
+        rt.key(native_ctrl(','));
         rt.frame(0.0);
         assert_eq!(rt.state.tab, state::ShellTab::Settings, "Ctrl+, opens Settings");
 
         // Library: Ctrl+F focuses search; Esc clears it (field
         // focused) before any back navigation.
         let mut rt = library_runtime(fake_library());
-        let mut ctrl_f = rune::KeyEvent::from(rune::Key::Text("f".to_owned()));
-        ctrl_f.mods.ctrl = true;
-        rt.key(ctrl_f);
+        rt.key(native_ctrl('f'));
         rt.frame(0.0);
         assert_eq!(rt.presented_focus_key(), Some("library-search"), "Ctrl+F focuses search");
         rt.update(|s, _tx| {
@@ -9194,8 +9227,8 @@ mod tests {
         assert!(rt.find("picture-browse").is_some());
         assert!(rt.find("picture-cancel").is_some());
         assert!(rt.find("picture-use").is_some());
-        // Clipboard without a picture says so.
-        tap(&mut rt, "picture-paste");
+        // The picture picker owns Ctrl+V while it is open.
+        ctrl_v(&mut rt);
         frames(&mut rt, 2);
         answer_clipboard(&mut rt, rune::ClipboardContent::new(""));
         frames(&mut rt, 2);
@@ -13191,10 +13224,10 @@ mod tests {
         rt.frame(0.0);
         assert!(!rt.state.quick_chat_open, "Esc closes quick chat");
         // Ctrl+R reloads (no session here: a safe no-op, no panic).
-        let mut ctrl_r = rune::KeyEvent::from(rune::Key::Text("r".to_owned()));
-        ctrl_r.mods.ctrl = true;
-        rt.key(ctrl_r);
+        rt.state.last_player_key_at = None;
+        rt.key(native_ctrl('r'));
         rt.frame(0.0);
+        assert!(rt.state.last_player_key_at.is_some(), "Ctrl+R reached the reload handler");
         // '>' with nothing next: play_next is false (Dart/`<` leave
         // the key unhandled), so nothing happens.
         assert!(!rt.state.play_next(), "no next here");
@@ -14022,9 +14055,7 @@ mod tests {
         frames(&mut rt, 2);
         let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
         assert_eq!(focused.as_deref(), Some("chat-input"), "chat field has focus");
-        let mut comma = rune::KeyEvent::from(rune::Key::Text(",".to_owned()));
-        comma.mods.ctrl = true;
-        rt.key(comma);
+        rt.key(native_ctrl(','));
         rt.frame(0.0);
         assert_eq!(rt.state.tab, state::ShellTab::Settings, "Ctrl+, opens Settings with a field focused");
         assert_eq!(rt.state.player_mode(), state::PlayerMode::Mini, "full shrinks to mini");
@@ -14039,8 +14070,7 @@ mod tests {
             rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key).as_deref(),
             Some("chat-input")
         );
-        let mut mark = rune::KeyEvent::from(rune::Key::Text("B".to_owned()));
-        mark.mods.ctrl = true;
+        let mut mark = native_ctrl('b');
         mark.mods.shift = true;
         rt.key(mark);
         rt.frame(0.0);

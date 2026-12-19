@@ -483,7 +483,7 @@ pub(crate) fn crop_picker_card(s: &State, t: &tok::Theme, dark: bool) -> El {
         .autofocus()
         .modal(true, |s: &mut State| s.close_picture_picker())
         .on_key_preview(|s: &mut State, key_ev: &rune::KeyEvent, tx: &mut Tx| {
-            let paste = matches!(key_ev.key, rune::Key::Text(ref text) if text.eq_ignore_ascii_case("v"))
+            let paste = crate::shortcut_char(key_ev) == Some('v')
                 && (key_ev.mods.ctrl || key_ev.mods.cmd)
                 || (matches!(key_ev.key, rune::Key::Insert) && key_ev.mods.shift);
             if paste {
