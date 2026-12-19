@@ -2168,21 +2168,27 @@ fn wait_card(s: &State, dark: bool, controls_visible: bool) -> Option<El> {
     )
 }
 
-fn status_pill(s: &State) -> Option<El> {
-    // A waiting card shows the waiting itself (player_status.dart):
-    // in Card/FadingCard modes the pill drops the wait line.
-    if s.settings.wait_display != starsync_core::settings_schema::WaitDisplay::Pill
-        && wait_line_facts(s).is_some()
-    {
+fn status_pill(s: &State, width: f32) -> Option<El> {
+    use crate::state::player::StatusAction;
+    let status = s.player_status()?;
+    if status.waiting && s.settings.wait_display != starsync_core::settings_schema::WaitDisplay::Pill {
         return None;
     }
-    let (line, detail) = s.status_text_detail()?;
+    let (line, detail) = (status.text, status.detail);
+    // Flutter labels both retrying the connection and reloading the video "Retry".
+    let button = match status.action {
+        Some(StatusAction::Cancel) => Some(("cancel", "Cancel", "Stop reconnecting")),
+        Some(StatusAction::Retry) => Some(("retry", "Retry", "Retry connection")),
+        Some(StatusAction::Reload) => Some(("reload", "Retry", "Reload video")),
+        _ => None,
+    };
+    let room = width.min(600.) - 40. - if button.is_some() { 80. } else { 0. };
     // Main text, then the muted detail under it when there is one
     // (Dart player_status.dart:303-310: 11.5 px white60).
     // Dart caps the status pill (player_status.dart: maxWidth
     // 560, both lines maxLines 1 + ellipsis): an error carrying a
     // full relay URL must elide, never overflow the window.
-    let mut texts = col().key("player-status-texts").max_w(560.0).child(
+    let mut texts = col().key("player-status-texts").max_w(room.max(1.)).child(
         text(line)
             .key("player-status")
             .truncate()
@@ -2198,16 +2204,32 @@ fn status_pill(s: &State) -> Option<El> {
                 .color(WHITE.alpha(0.6)),
         );
     }
-    Some(
-        el().key("player-status-pill")
-            .px(14.0)
-            .py(7.0)
-            .radius(999.0)
-            .backdrop_blur(rune::BackdropBlur::new(16.0))
-            .fill(pill_glass())
-            .border(0.5, border_color())
-            .child(texts),
-    )
+    let mut pill = row().key("player-status-pill")
+        .items_center().gap(8.).px(14.).py(7.)
+        .radius(999.)
+        .backdrop_blur(rune::BackdropBlur::new(16.))
+        .fill(pill_glass())
+        .border(0.5, border_color())
+        .child(texts);
+    if let Some(action) = status.action {
+        let hit = |element: El, label: &'static str| {
+            element.role("button").label(label).help(label)
+                .focusable(true).cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER).pressable()
+                .on_press(move |s: &mut State| s.run_status_action(action))
+        };
+        if let Some((id, label, help)) = button {
+            pill = pill.child(hit(
+                el().key(format!("player-status-{id}"))
+                    .px(12.).h(26.).radius(13.).center().fill(WHITE.alpha(0.12))
+                    .child(text(label).font(TextStyle::new(12., 600.)).color(WHITE)),
+                help,
+            ));
+        } else {
+            pill = hit(pill, if action == StatusAction::Join { "Join" } else { "I'm back" });
+        }
+    }
+    Some(pill)
 }
 
 fn skip_pill(s: &State) -> Option<El> {
@@ -4008,7 +4030,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
     // pills/card at the right (end card wins over the skip pill).
     // Out suppresses the pill: the card says it (player_status).
     if visible && !s.self_is_out() {
-        if let Some(pill) = status_pill(s) {
+        if let Some(pill) = status_pill(s, vw) {
             stack = stack.child(
                 row().w_full().justify_center()
                     .absolute(0.0, (vh - bottom_h - 52.0).max(0.0))
