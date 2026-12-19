@@ -1907,12 +1907,13 @@ mod tests {
         friend.shutdown(StdDuration::from_secs(2));
     }
     fn spawn_origin(payload: Vec<u8>, transferred: Arc<std::sync::atomic::AtomicUsize>) -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
-        spawn_reporting_origin(payload, transferred, None)
+        spawn_reporting_origin(payload, transferred, None, None)
     }
 
     fn spawn_reporting_origin(
         payload: Vec<u8>, transferred: Arc<std::sync::atomic::AtomicUsize>,
         reports: Option<std::sync::mpsc::Sender<String>>,
+        fail_first_probe: Option<Arc<std::sync::atomic::AtomicUsize>>,
     ) -> (u16, Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2018,6 +2019,13 @@ mod tests {
                     };
                     (start <= end && start < payload.len()).then_some((start, end))
                 });
+                if path.ends_with("/stream") && range == Some((0, 0))
+                    && let Some(count) = &fail_first_probe
+                    && count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0
+                {
+                    let _ = stream.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
                 let (status, extra, body): (&str, String, &[u8]) = match range {
                     Some((start, end)) => (
                         "206 Partial Content",
@@ -2438,11 +2446,17 @@ mod tests {
     #[test]
     #[ignore = "uses ffmpeg, two mpv clients and a loopback Jellyfin server"]
     fn local_late_jellyfin_guest() {
-        late_jellyfin_guest(false);
-        late_jellyfin_guest(true);
+        late_jellyfin_guest(false, false);
+        late_jellyfin_guest(true, false);
     }
 
-    fn late_jellyfin_guest(stale_capability: bool) {
+    #[test]
+    #[ignore = "uses ffmpeg, two mpv clients and a loopback Jellyfin server"]
+    fn local_jellyfin_guest_recovers_after_failed_probe() {
+        late_jellyfin_guest(false, true);
+    }
+
+    fn late_jellyfin_guest(stale_capability: bool, fail_probe: bool) {
         use crate::jellyfin::{AccountsStore, JellyfinAccount, JellyfinService};
         let (dir, mut state, wake) = own_state("Owner");
         let clip = dir.path().join("episode.mkv");
@@ -2450,7 +2464,10 @@ mod tests {
             .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
                 "-f", "lavfi", "-i", "sine=frequency=440", "-t", "14", "-c:v", "mpeg4", "-c:a", "aac"])
             .arg(&clip).status().unwrap().success());
-        let (port, stop, join) = spawn_origin(std::fs::read(clip).unwrap(), Arc::default());
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (port, stop, join) = spawn_reporting_origin(
+            std::fs::read(clip).unwrap(), Arc::default(), None, fail_probe.then(|| probes.clone()),
+        );
         let mut store = AccountsStore::ephemeral();
         store.upsert(JellyfinAccount {
             server_id: "abc123".into(), server_name: "Fixture".into(),
@@ -2515,6 +2532,9 @@ mod tests {
             assert!(Instant::now() < deadline, "stale={stale_capability} live={live} source={:?}", owner.state.source_note);
             std::thread::sleep(StdDuration::from_millis(15));
         }
+        if fail_probe {
+            assert_eq!(probes.load(std::sync::atomic::Ordering::Relaxed), 2);
+        }
         viewer.state.shutdown_own_server();
         owner.state.shutdown_own_server();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2564,7 +2584,7 @@ mod tests {
         }
         let (tx, reports) = std::sync::mpsc::channel();
         let (origin_port, stop, join) = spawn_reporting_origin(std::fs::read(&clip).unwrap(),
-            transferred.clone(), (link == "/outro").then_some(tx));
+            transferred.clone(), (link == "/outro").then_some(tx), None);
         let base = format!("http://127.0.0.1:{origin_port}");
         let (_dir, mut state, wake) = own_state("Viewer");
         state.no_player = false;

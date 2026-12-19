@@ -31,6 +31,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use starsync_core::constants::RELAY_UPSTREAM_CHUNK_BYTES;
@@ -136,8 +137,34 @@ fn http_agent(redirects: u32) -> ureq::Agent {
 }
 
 impl HttpRangeSource {
-    pub(crate) fn jellyfin(url: String) -> Self {
-        Self { agent: http_agent(0), ..Self::new(url, Vec::new()) }
+    /// Probe on the guest preparation worker, before handing the source
+    /// to the relay. A failed first len() would otherwise be cached forever.
+    pub(crate) fn jellyfin(url: String, cancel: &AtomicBool) -> Self {
+        let mut source = Self { agent: http_agent(0), ..Self::new(url, Vec::new()) };
+        let mut size = None;
+        // A new episode or an abandoned preload drops Pending and cancels
+        // this backoff. Never retry credentials, redirects or invalid media.
+        'probe: for delay in [0, 1, 3, 15] {
+            for _ in 0..delay * 10 {
+                if cancel.load(Ordering::Acquire) {
+                    break 'probe;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(response) = source.request("bytes=0-0") else { continue };
+            let status = response.status().as_u16();
+            match status {
+                408 | 429 | 500..=599 => continue,
+                200 | 206 => size = Self::response_len(status, collect_headers(response.headers())),
+                _ => {}
+            }
+            break;
+        }
+        source.size = Mutex::new(Some(size));
+        source
     }
 
     pub fn new(url: impl Into<String>, headers: Vec<(String, String)>) -> Self {
@@ -172,6 +199,10 @@ impl HttpRangeSource {
         if require_ranges && status != 206 {
             return None;
         }
+        Self::response_len(status, headers)
+    }
+
+    fn response_len(status: u16, headers: Vec<(String, String)>) -> Option<u64> {
         let header = |name: &str| {
             headers
                 .iter()
@@ -556,6 +587,26 @@ mod tests {
         let err = src.read_range(8, 99).unwrap_err();
         assert_eq!(err, "upstream ignores Range");
         let _ = stub.next_request();
+    }
+
+    #[test]
+    fn jellyfin_probe_stops_on_denial_or_cancellation() {
+        let denied = stub(|_| b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_vec());
+        let src = HttpRangeSource::jellyfin(denied.url("/stream"), &AtomicBool::new(false));
+        assert_eq!(src.len(), None);
+        assert!(denied.next_request().contains("bytes=0-0"));
+        assert!(denied.requests.try_recv().is_err());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let busy = stub(move |_| {
+            flag.store(true, Ordering::Release);
+            b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n".to_vec()
+        });
+        let src = HttpRangeSource::jellyfin(busy.url("/stream"), &cancel);
+        assert_eq!(src.len(), None);
+        assert!(busy.next_request().contains("bytes=0-0"));
+        assert!(busy.requests.try_recv().is_err());
     }
 
     #[test]
