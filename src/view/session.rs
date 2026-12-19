@@ -663,7 +663,27 @@ pub(crate) fn play_tooltip(s: &State) -> &'static str {
     }
 }
 
-fn top_bar(s: &State, dark: bool, _vw: f32) -> El {
+// Like Flutter WindowButtons, these leave keyboard focus on the player.
+// Rune runs the usual on_close cleanup for close_window.
+fn fullscreen_buttons() -> El {
+    let button = |key: &'static str, label: &'static str, icon: El, action: fn(&mut State, &mut Tx)| {
+        el().key(key).role("button").label(label).help(label)
+            .size(40., 32.).radius(8.).center()
+            .cursor(rune::Cursor::Pointer)
+            .hover_fill(if key == "window-close" { Color::srgba(0xF4433670) } else { ix::MIN_HOVER })
+            .on_press(action)
+            .child(icon)
+    };
+    row().key("fullscreen-window-buttons").ml(8.).items_center()
+        .child(button("window-minimize", "Minimize", el().size(12., 1.5).fill(WHITE),
+            |_, tx| tx.minimize()))
+        .child(button("window-restore", "Restore", icon_text(glyphs::COPY, 15., WHITE),
+            |s, _| s.exit_fullscreen()))
+        .child(button("window-close", "Close", icon_text(glyphs::CLOSE, 15., WHITE),
+            |_, tx| tx.close_window()))
+}
+
+fn top_bar(s: &State, dark: bool, vw: f32) -> El {
     let standard = s.standard_controls();
     let now = s.now_playing();
     let mut left = row().grow(1.0).min_w(0.0).items_center();
@@ -709,7 +729,7 @@ fn top_bar(s: &State, dark: bool, _vw: f32) -> El {
         .items_center()
         .child(left);
 
-    if s.sync.is_some() {
+    if s.sync.is_some() && (!s.fullscreen || vw >= 580.) {
         bar = bar.child(up_next_chip(s, dark));
     }
     // ⋯ (controls-more): a three-dot label (the icon font subset has
@@ -754,6 +774,9 @@ fn top_bar(s: &State, dark: bool, _vw: f32) -> El {
             }
         },
     ));
+    if fullscreen {
+        bar = bar.child(fullscreen_buttons());
+    }
     el().key(if standard { "standard-top-grad" } else { "minimal-top-grad" })
         .w_full()
         .h(96.0)
@@ -3930,6 +3953,9 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
 
     if visible {
         stack = stack.child(top_bar(s, dark, vw).absolute(0.0, 0.0));
+        if s.fullscreen && let Some(party) = super::party::fullscreen_party(s, &t, vw) {
+            stack = stack.child(party);
+        }
         stack = stack.child(
             (if standard {
                 standard::bar(s, dark, vw)

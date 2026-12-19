@@ -10523,6 +10523,51 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_party_cards_hold_controls_and_restore() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        assert!(rt.find("fullscreen-window-buttons").is_none());
+        rt.update(|s, _| s.toggle_fullscreen());
+        frames(&mut rt, 30);
+        for key in ["fullscreen-party", "member-m1", "member-m2", "state-brb",
+                    "window-minimize", "window-restore", "window-close"] {
+            assert!(rt.find(key).is_some(), "{key}");
+        }
+        our_tap(&mut rt, "member-m2");
+        assert!(rt.find("person-card").is_some());
+        assert_eq!(rt.state.selected_member.as_deref(), Some("m2"));
+        rt.state.paused = false;
+        rt.state.last_pointer_at = Some(0.);
+        rt.state.update_transport_visibility(8.);
+        assert!(rt.state.transport_visible);
+        rt.update(|s, _| {
+            s.close_person();
+            s.paused = true;
+            s.player_panel_open = true;
+        });
+        frames(&mut rt, 30);
+        let ([x, _, w, _], _) = rt.presented("fullscreen-party").unwrap();
+        assert!(x >= 0. && x + w <= 960. - 324., "clear of player panel");
+        rt.update(|s, _| s.player_panel_open = false);
+        frames(&mut rt, 30);
+        tap(&mut rt, "window-restore");
+        frames(&mut rt, 30);
+        assert!(!rt.state.fullscreen);
+        assert!(rt.find("party-strip").is_some());
+        assert!(rt.find("fullscreen-party").is_none());
+    }
+
+    #[test]
+    fn fullscreen_party_window_close_uses_normal_shell_request() {
+        let mut rt = online_runtime_brb_w(&RecordingLink::default(), false, 480., 420.);
+        rt.update(|s, _| s.toggle_fullscreen());
+        frames(&mut rt, 30);
+        let ([x, _, w, _], _) = rt.presented("window-close").unwrap();
+        assert!(x >= 0. && x + w <= 480.);
+        tap(&mut rt, "window-close");
+        assert!(rt.take_shell_request().is_some());
+    }
+
+    #[test]
     fn party_stack_shows_self_and_own_member_card_stats() {
         use starsync_core::ServerMsg;
         let rec = RecordingLink::default();

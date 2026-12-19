@@ -577,6 +577,136 @@ fn strip_button(key: &'static str, label: &str, t: &tok::Theme, filled: bool, da
         .child(text(label.to_owned()).font(type_::LABEL).color(fg))
 }
 
+fn is_loading(m: &Member, state: &starsync_core::StateBroadcast) -> bool {
+    !m.gone() && state.media.is_some() && !m.presence_parsed().is_out()
+        && (m.loading || state.hold.as_ref().is_some_and(|h| h.video.contains(&m.id)))
+}
+
+/// Shared between the title strip and the fullscreen controls so cards,
+/// presence badges and loading rings stay identical in both places.
+fn avatar_stack(s: &State, t: &tok::Theme, shown_cap: usize) -> El {
+    let Some(side) = &s.sync else { return el() };
+    let Some(state) = side.coord.last_state() else { return el() };
+    let members = &state.members;
+    let own_id = side.coord.own_member_id();
+    let server_now = side.coord.server_now_ms(crate::sync::now_ms());
+    let relay_source = state.media.as_ref().and_then(|m| m.relay.as_ref())
+        .map_or("", |r| r.source.as_str());
+    // Everyone in the server, you included (Dart `partyAvatars` +
+    // AvatarStack rank): host, watching, BRB, out, gone.
+    let rank = |m: &Member| -> i32 {
+        if m.host {
+            0
+        } else if m.gone() {
+            8
+        } else if m.presence_parsed().is_out() {
+            6
+        } else if m.presence_parsed() == Presence::Brb {
+            4
+        } else {
+            2
+        }
+    };
+    let mut ranked: Vec<&Member> = members.iter().collect();
+    ranked.sort_by_key(|m| rank(m));
+    // Avatars in the top bar (Settings → Party): overlapping
+    // (each tucked -14) or side by side (8 px gaps); until
+    // picked, as the avatar shape has it.
+    let overlap = s.settings.overlap_avatars();
+    let mut stack = row().key("party-avatars").items_center();
+    for (i, member) in ranked.iter().take(shown_cap).enumerate() {
+        let id = member.id.clone();
+        let is_self = !own_id.is_empty() && member.id == own_id;
+        let image = if is_self {
+            s.own_avatar()
+                .or_else(|| member.avatar_hash.as_deref().and_then(|h| s.member_avatar(h)))
+        } else {
+            member.avatar_hash.as_deref().and_then(|h| s.member_avatar(h))
+        };
+        let anchor = format!("member-{}", member.id);
+        let loading = is_loading(member, state);
+        let progress = loading_progress(member, loading, Some(state), server_now);
+        let avatar = avatar_el_with_progress(
+            format!("member-{}", member.id),
+            &member.name,
+            member_color(member),
+            image,
+            member.presence_parsed(),
+            member.gone(),
+            member.error.is_some(),
+            s.settings.badge_style == starsync_core::settings_schema::BadgeStyle::Words,
+            s.settings.avatar_circle,
+            48.0,
+            member.host,
+            !relay_source.is_empty() && relay_source == member.id,
+            loading,
+            progress,
+        )
+        .on_press(move |s: &mut State| s.select_member(&id));
+        let mut av = avatar_hover_overlay(avatar, 48.0, s.settings.avatar_circle);
+        av = crate::view::profile::with_person_hover(
+            av,
+            &member.id,
+            &member.name,
+            member.color.clone(),
+            &anchor,
+            true,
+        );
+        if i > 0 {
+            av = av.ml(if overlap { -14.0 } else { 8.0 });
+        }
+        stack = stack.child(av);
+    }
+    if ranked.len() > shown_cap {
+        stack = stack.child(
+            el().key("party-more")
+                .role("button")
+                .label("Everyone in the server".to_owned())
+                .help("Everyone in the server")
+                .focusable(true)
+                .size(48.0, 48.0)
+                .ml(if shown_cap == 0 { 0.0 } else if overlap { -14.0 } else { 8.0 })
+                .radius(if s.settings.avatar_circle { 24.0 } else { 48.0 * 0.22 })
+                .fill(t.control_track)
+                .cursor(rune::Cursor::Pointer)
+                .hover(ix::HOVER)
+                .pressable()
+                .on_press(|s: &mut State| {
+                    s.members_open = true;
+                    s.selected_member = None;
+                })
+                .center()
+                .child(
+                    text(format!("+{}", ranked.len() - shown_cap))
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        );
+    }
+    stack
+}
+
+/// Fullscreen hides the strip. Leave room for the settings panel and
+/// collapse excess people into the same +N button as the strip.
+pub(super) fn fullscreen_party(s: &State, t: &tok::Theme, width: f32) -> Option<El> {
+    let side = s.sync.as_ref()?;
+    if side.coord.is_alone() { return None; }
+    let count = side.coord.last_state()?.members.len();
+    let right = if s.player_panel_open { 312. + 24. } else { 12. };
+    let step = if s.settings.overlap_avatars() { 34. } else { 56. };
+    let space = width - right - 12.;
+    if space < 48. || count == 0 { return None; }
+    let places = (1 + ((space - 48.) / step) as usize).min(6);
+    let cap = if count > places { places - 1 } else { places.min(5) };
+    let slots = count.min(cap + 1);
+    let w = 48. + (slots - 1) as f32 * step;
+    Some(el().key("fullscreen-party")
+        .absolute(width - right - w, 80.).size(w, 48.)
+        .transition(rune::Transition::opacity())
+        .transition_motion(ix::motion_120(), ix::motion_120())
+        .child(avatar_stack(s, t, cap)))
+}
+
 /// The persistent party strip (party_strip.dart:50-254): own avatar
 /// 48, tabs, then the social branch (online: avatar stack of the
 /// others ≤5/≤3 compact, server label + ready count, chat button
@@ -607,17 +737,10 @@ pub(crate) fn party_strip(
     let social = friend || (online && !alone);
     let can_invite = s.your_server.port.is_some() && !s.your_server.busy;
     let invite_dimmed = !can_invite && s.your_server.enabled;
-    let members: Vec<Member> = s
-        .sync
-        .as_ref()
-        .map(|side| side.coord.members())
-        .unwrap_or_default();
-    let own_id = s
-        .sync
-        .as_ref()
-        .map(|side| side.coord.own_member_id().to_owned())
-        .unwrap_or_default();
-    let own_member = members.iter().find(|m| m.id == own_id && !own_id.is_empty());
+    let own_member = s.sync.as_ref().and_then(|side| {
+        let own_id = side.coord.own_member_id();
+        side.coord.last_state()?.members.iter().find(|m| m.id == own_id && !own_id.is_empty())
+    });
 
     // Own avatar: the profile picture when one is stored (fetched
     // from the profile, no round trip — Dart `memberAvatarImage`),
@@ -641,22 +764,9 @@ pub(crate) fn party_strip(
         .as_ref()
         .map(|side| side.coord.server_now_ms(now_ms))
         .unwrap_or(now_ms);
-    let (relay_source, hold_video, has_media) = state
-        .map(|state| {
-            (
-                state.media.as_ref().and_then(|m| m.relay.as_ref()).map(|r| r.source.clone()).unwrap_or_default(),
-                state.hold.as_ref().map(|h| h.video.clone()).unwrap_or_default(),
-                state.media.is_some(),
-            )
-        })
-        .unwrap_or_default();
-    let is_loading = |m: &Member| {
-        !m.gone()
-            && has_media
-            && !m.presence_parsed().is_out()
-            && (m.loading || hold_video.iter().any(|id| id == &m.id))
-    };
-    let own_loading = own_member.is_some_and(|m| is_loading(m));
+    let relay_source = state.and_then(|st| st.media.as_ref()).and_then(|m| m.relay.as_ref())
+        .map_or("", |r| r.source.as_str());
+    let own_loading = own_member.is_some_and(|m| state.is_some_and(|st| is_loading(m, st)));
     let own_progress = own_member.and_then(|m| loading_progress(m, own_loading, state, server_now));
     let mut strip = row()
         .key("party-strip")
@@ -700,98 +810,7 @@ pub(crate) fn party_strip(
         .child(el().grow(1.0).h_full().a11y_hidden());
 
     if social {
-        // Everyone in the server, you included (Dart `partyAvatars` +
-        // AvatarStack rank): host, watching, BRB, out, gone.
-        let rank = |m: &Member| -> i32 {
-            if m.host {
-                0
-            } else if m.gone() {
-                8
-            } else if m.presence_parsed().is_out() {
-                6
-            } else if m.presence_parsed() == Presence::Brb {
-                4
-            } else {
-                2
-            }
-        };
-        let mut ranked: Vec<&Member> = members.iter().collect();
-        ranked.sort_by_key(|m| rank(m));
-        let shown_cap = if compact { 3 } else { 5 };
-        // Avatars in the top bar (Settings → Party): overlapping
-        // (each tucked -14) or side by side (8 px gaps); until
-        // picked, as the avatar shape has it.
-        let overlap = s.settings.overlap_avatars();
-        let mut stack = row().key("party-avatars").items_center();
-        for (i, member) in ranked.iter().take(shown_cap).enumerate() {
-            let id = member.id.clone();
-            let is_self = !own_id.is_empty() && member.id == own_id;
-            let image = if is_self {
-                s.own_avatar()
-                    .or_else(|| member.avatar_hash.as_deref().and_then(|h| s.member_avatar(h)))
-            } else {
-                member.avatar_hash.as_deref().and_then(|h| s.member_avatar(h))
-            };
-            let anchor = format!("member-{}", member.id);
-            let loading = is_loading(member);
-            let progress = loading_progress(member, loading, state, server_now);
-            let avatar = avatar_el_with_progress(
-                format!("member-{}", member.id),
-                &member.name,
-                member_color(member),
-                image,
-                member.presence_parsed(),
-                member.gone(),
-                member.error.is_some(),
-                s.settings.badge_style == starsync_core::settings_schema::BadgeStyle::Words,
-                s.settings.avatar_circle,
-                48.0,
-                member.host,
-                !relay_source.is_empty() && relay_source == member.id,
-                loading,
-                progress,
-            )
-            .on_press(move |s: &mut State| s.select_member(&id));
-            let mut av = avatar_hover_overlay(avatar, 48.0, s.settings.avatar_circle);
-            av = crate::view::profile::with_person_hover(
-                av,
-                &member.id,
-                &member.name,
-                member.color.clone(),
-                &anchor,
-                true,
-            );
-            if i > 0 {
-                av = av.ml(if overlap { -14.0 } else { 8.0 });
-            }
-            stack = stack.child(av);
-        }
-        if ranked.len() > shown_cap {
-            stack = stack.child(
-                el().key("party-more")
-                    .role("button")
-                    .label("Everyone in the server".to_owned())
-                    .help("Everyone in the server")
-                    .focusable(true)
-                    .size(48.0, 48.0)
-                    .ml(if overlap { -14.0 } else { 8.0 })
-                    .radius(if s.settings.avatar_circle { 24.0 } else { 48.0 * 0.22 })
-                    .fill(t.control_track)
-                    .cursor(rune::Cursor::Pointer)
-                    .hover(ix::HOVER)
-                    .pressable()
-                    .on_press(|s: &mut State| {
-                        s.members_open = true;
-                        s.selected_member = None;
-                    })
-                    .center()
-                    .child(
-                        text(format!("+{}", ranked.len() - shown_cap))
-                            .font(type_::LABEL)
-                            .color(t.text_secondary),
-                    ),
-            );
-        }
+        let stack = avatar_stack(s, t, if compact { 3 } else { 5 });
         strip = strip.child(stack).child(el().w(10.0).h_full().a11y_hidden());
         if !compact {
             // Server name (the health probe's name, else the host)
