@@ -925,7 +925,8 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if (key.mods.ctrl || key.mods.cmd)
         && !key.mods.shift
         && !key.mods.alt
-        && matches!(&key.key, rune::Key::Text(text) if text.eq_ignore_ascii_case("v"))
+        && (key.is_command('v')
+            || matches!(&key.key, rune::Key::Text(text) if text.eq_ignore_ascii_case("v")))
     {
         if s.queue_panel_open && s.sync.is_some() {
             s.request_queue_paste(tx);
@@ -3704,7 +3705,9 @@ mod tests {
     }
 
     fn ctrl_v(rt: &mut Runtime<State>) {
-        let mut ev = rune::KeyEvent::from(rune::Key::Text("v".to_owned()));
+        // Rune maps desktop Ctrl+V to a command before key preview.
+        let mut ev = rune::KeyEvent::from(rune::Key::Command('v'));
+        ev.mods.cmd = true;
         ev.mods.ctrl = true;
         rt.key(ev);
         rt.frame(0.0);
@@ -3822,13 +3825,17 @@ mod tests {
         assert!(rt.find("handoff-card").is_some(), "handoff card mounted");
         assert!(rt.find("handoff-put-up").is_some());
         assert!(rt.find("handoff-queue").is_some(), "queue offered in a server");
+        assert!(rt.find("handoff-play-next").is_some());
         assert!(rt.find("handoff-open-link").is_some());
         // Esc dismisses (Dart popover).
         rt.key(rune::KeyEvent::from(rune::Key::Escape));
         frames(&mut rt, 2);
         assert!(rt.find("handoff-card").is_none(), "Esc closes the card");
-        // Again: Other ways… lands on the Link page filled.
-        ctrl_v(&mut rt);
+        // Hosts delivering a modified text event still open the same card.
+        let mut ev = rune::KeyEvent::from(rune::Key::Text("v".to_owned()));
+        ev.mods.ctrl = true;
+        rt.key(ev);
+        rt.frame(0.0);
         answer_clipboard(&mut rt, rune::ClipboardContent::new("https://example.org/watch?v=1"));
         tap(&mut rt, "handoff-open-link");
         assert_eq!(rt.state.tab, state::ShellTab::Library);
