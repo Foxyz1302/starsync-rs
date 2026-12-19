@@ -8418,7 +8418,7 @@ mod tests {
     fn wait_card_variants_follow_the_setting() {
         use starsync_core::settings_schema::WaitDisplay;
         // Bob is BRB in this seed: a wait line is up.
-        let mut rt = online_runtime(&RecordingLink::default());
+        let mut rt = status_runtime(&RecordingLink::default());
         frames(&mut rt, 4);
         assert!(rt.find("session-screen").is_some(), "player up");
         assert!(rt.find("wait-card").is_none(), "pill is the default: no card");
