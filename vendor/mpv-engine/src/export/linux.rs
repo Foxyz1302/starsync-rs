@@ -179,6 +179,8 @@ use super::gl_consts::{
 };
 
 const GL_NO_ERROR: u32 = 0;
+/// GL_RGB10_A2 and Vulkan Rgb10a2Unorm share this little-endian layout.
+const AB30: u32 = u32::from_le_bytes(*b"AB30");
 
 /// DRM fourcc `'AR24'` (`DRM_FORMAT_ARGB8888`): little-endian B,G,R,A
 /// bytes — the layout Vulkan calls `B8G8R8A8_UNORM` and wgpu calls
@@ -587,8 +589,19 @@ fn exportable_layout(modifier: u64, planes: c_int, force_linear: bool) -> bool {
 
 /// Preserve native explicit layouts (including NVIDIA scanout tiling).
 /// Retry the entire EGL setup with linear storage if this attempt fails.
-fn create_bo(gbm: *mut GbmDevice, width: u32, height: u32, force_linear: bool) -> Result<GbmAlloc> {
-    for fourcc in [FOURCC_ARGB8888, FOURCC_XRGB8888] {
+fn create_bo(
+    gbm: *mut GbmDevice,
+    width: u32,
+    height: u32,
+    force_linear: bool,
+    ten_bit: bool,
+) -> Result<GbmAlloc> {
+    let formats: &[u32] = if ten_bit {
+        &[AB30]
+    } else {
+        &[FOURCC_ARGB8888, FOURCC_XRGB8888]
+    };
+    for &fourcc in formats {
         // Mesa can return an implicit layout even with GBM_USE_LINEAR.
         // Request fresh, explicitly linear storage instead of guessing the
         // layout of an implicit buffer. Keep the flag path for drivers
@@ -639,8 +652,9 @@ fn create_bo(gbm: *mut GbmDevice, width: u32, height: u32, force_linear: bool) -
         });
     }
     Err(Error::ExportSetup(format!(
-        "no explicit GBM layout for {width}x{height} {}AR24/XR24",
-        if force_linear { "linear " } else { "" }
+        "no explicit GBM layout for {width}x{height} {}{}",
+        if force_linear { "linear " } else { "" },
+        if ten_bit { "AB30" } else { "AR24/XR24" }
     )))
 }
 
@@ -671,10 +685,21 @@ fn export_plane_fds(bo: *mut GbmBo, plane_count: usize) -> Result<Vec<OwnedFd>> 
 }
 
 impl SurfaceBuffer {
-    /// One buffer setup attempt under the given allocation policy. Render
-    /// thread only, GL context current.
-    fn try_new(gl: &GlContext, width: u32, height: u32, force_linear: bool) -> Result<Self> {
-        let alloc = create_bo(gl.gbm.0, width, height, force_linear)?;
+    pub(super) fn is_10bit(&self) -> bool {
+        self.fourcc == AB30
+    }
+    pub(super) fn new_10bit(gl: &GlContext, width: u32, height: u32) -> Result<Self> {
+        Self::try_new(gl, width, height, true, true)
+    }
+    /// One buffer setup attempt on the render thread with its GL context current.
+    fn try_new(
+        gl: &GlContext,
+        width: u32,
+        height: u32,
+        force_linear: bool,
+        ten_bit: bool,
+    ) -> Result<Self> {
+        let alloc = create_bo(gl.gbm.0, width, height, force_linear, ten_bit)?;
         let GbmAlloc {
             bo,
             fourcc,
@@ -829,13 +854,13 @@ impl ExportBuffer for SurfaceBuffer {
     /// fails — some drivers cannot create or import a non-linear
     /// renderable bo.
     fn new(gl: &GlContext, width: u32, height: u32) -> Result<Self> {
-        match Self::try_new(gl, width, height, false) {
+        match Self::try_new(gl, width, height, false, false) {
             Ok(buffer) => Ok(buffer),
             Err(error) => {
                 tracing::debug!(
                     "export: driver-chosen buffer setup failed ({error}); retrying with a linear allocation"
                 );
-                Self::try_new(gl, width, height, true)
+                Self::try_new(gl, width, height, true, false)
             }
         }
     }
@@ -922,7 +947,19 @@ impl ExportBuffer for SurfaceBuffer {
             // readable bytes, so `src` covers `stride * h` of them.
             let src = base.cast::<u8>().add(offset);
             let out = if self.modifier == MODIFIER_LINEAR {
-                super::pack_bgra_rows(src, stride, w, h)
+                let mut pixels = super::pack_bgra_rows(src, stride, w, h);
+                if self.is_10bit() {
+                    for px in pixels.chunks_exact_mut(4) {
+                        let v = u32::from_le_bytes(px.try_into().unwrap());
+                        px.copy_from_slice(&[
+                            (v >> 22) as u8,
+                            (v >> 12) as u8,
+                            (v >> 2) as u8,
+                            ((v >> 30) * 85) as u8,
+                        ]);
+                    }
+                }
+                pixels
             } else {
                 // Tiled: hand back the raw plane bytes, clipped to the
                 // API's `width * height * 4` length contract.

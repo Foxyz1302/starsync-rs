@@ -3091,6 +3091,16 @@ mod tests {
         assert_eq!(rt.state.settings.shader_preset, ShaderPreset::A, "preset cycles to Mode A");
         tap(&mut rt, "shader-quality-fast");
         assert_eq!(rt.state.settings.shader_quality, ShaderQuality::Fast);
+        #[cfg(target_os = "linux")]
+        {
+            scroll_panel_to(&mut rt, "panel-inverse-tone-mapping");
+            assert!(!rt.state.settings.inverse_tone_mapping);
+            tap(&mut rt, "panel-inverse-tone-mapping");
+            assert!(rt.state.settings.inverse_tone_mapping);
+            assert_eq!(rt.state.settings.shader_preset, ShaderPreset::A);
+            tap(&mut rt, "panel-inverse-tone-mapping");
+            assert!(!rt.state.settings.inverse_tone_mapping);
+        }
         // Sharp video + Hwdec live in the (default-closed) Troubleshooting
         // fold, as in Dart (player_panel.dart:107-110).
         assert!(rt.find("panel-sharp-video").is_none(), "sharp video folded away by default");
@@ -3117,6 +3127,7 @@ mod tests {
         assert!(rt.find("notify-style").is_some() && rt.find("chat-popups").is_some());
         tap(&mut rt, "notify-style");
         assert_eq!(rt.state.settings.notify_style, NotifyStyle::Danmaku);
+        scroll_panel_to(&mut rt, "chat-popups");
         tap(&mut rt, "chat-popups");
         assert_eq!(rt.state.settings.chat_popups, ChatPopups::Paused);
         // Controls: size scales the pill buttons live.

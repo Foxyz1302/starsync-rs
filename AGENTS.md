@@ -153,13 +153,15 @@ as "complete" when handlers/rows/pages of that surface are absent.
   anomalyco/rune#8932 centering, #9275 Wayland HDR10, #8604 Android
   blank render) and only keep an app-side workaround when truly
   blocked, marked with its removal condition.
-- **Wayland HDR10 PQ is an upstream item (owner, 2026-12-17):** the
-  friend's fork pin (PR #23, `poland4000/rune` `wayland-hdr10`, 10-bit
-  AB30 export + SDR inverse tone mapping) is closed — do not adopt a
-  Rune fork. When a future upstream pin bump includes Wayland PQ
-  presentation, port the mpv-session/vendor export changes from
-  `3664ffb` (friend's PR #23 branch) as its own pin-bump commit gated
-  by tests.
+- Wayland HDR10 PQ is in the upstream Rune pin (#10171, `wayland-hdr10`
+  feature): `shared/mpv-session` negotiates linear AB30
+  (`DRM_FORMAT_ABGR2101010`) DMA-BUF export/import, sets mpv
+  BT.2020/PQ targets, marks frames `Transfer::Pq`/`ColorGamut::Bt2020`
+  and retires incompatible pool buffers; HLG stays tone-mapped SDR and
+  `STARSYNC_HDR=0` forces SDR. The inverse-tone-mapping setting appends
+  a temp `glsl-shaders` entry that `glsl_shaders()` strips from the
+  readback (Anime4K list verification depends on that). Do not re-add a
+  Rune fork.
 
 ## Commands
 
@@ -207,7 +209,7 @@ as "complete" when handlers/rows/pages of that surface are absent.
   (it sat 10 days / hundreds of commits behind the pin on
   2026-12-16 and caused a wrong dmabuf claim). Source of truth for
   "how to Rune" at our pin is the **pin checkout itself**:
-  `~/.cargo/git/checkouts/rune-c9b805e9ed8a3730/5618a90/` (match the
+  `~/.cargo/git/checkouts/rune-c9b805e9ed8a3730/c8e713a/` (match the
   `rev` in `[workspace.dependencies]`), its `docs/` + `examples/`,
   then runebooru's dated, pin-labeled findings. Before trusting any
   API claim, verify `git -C ~/sources/rune rev-parse HEAD` against
