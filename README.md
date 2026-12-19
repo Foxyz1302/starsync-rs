@@ -96,4 +96,10 @@ Returning to SDR video or leaving playback restores SDR. This requires
 a 10-bit DMA-BUF export/import path and a Vulkan surface offering BT.2020
 PQ. The compositor handles display mapping. HLG stays on the SDR path.
 
+To expand SDR highlights, turn on **Player settings → Picture → Inverse
+tone mapping**. This preference defaults to off, applies immediately and
+works with Anime4K. The video shader leaves shadows and midtones alone
+and gradually boosts highlights up to 600 nits. Subtitles composited by
+mpv are part of the video. Native PQ and HLG bypass the effect.
+
 Set `STARSYNC_HDR=0` before launch to keep mpv's SDR tone mapping.

@@ -8,3 +8,6 @@ description = "Generic libmpv session facade: exported DMA-BUF (primary) and sof
 [dependencies]
 rune.workspace = true
 mpv-engine = { path = "../../vendor/mpv-engine", features = ["export"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tempfile.workspace = true
