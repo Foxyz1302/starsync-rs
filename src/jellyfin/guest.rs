@@ -168,7 +168,7 @@ fn prepare(input: Input, cache: &Path, cancel: &AtomicBool) -> (GuestBytes, bool
     }
     (
         GuestBytes {
-            source: Box::new(HttpRangeSource::jellyfin(input.url)),
+            source: Box::new(HttpRangeSource::jellyfin(input.url, cancel)),
             _lease: None,
             _dir: None,
         },
