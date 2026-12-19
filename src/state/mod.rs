@@ -6366,9 +6366,9 @@ impl State {
 
     pub(crate) fn update_transport_visibility(&mut self, now: f64) -> bool {
         let show = self.paused
-            || self.queue_preview.visible
             || self.scrub_pos.is_some()
             || self.live_scrub.is_some()
+            || self.queue_preview.visible
             || self.more_menu_open
             || self.track_menu.is_some()
             || self.chapters_menu_open
