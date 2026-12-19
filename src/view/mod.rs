@@ -344,6 +344,9 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         );
     }
+    if s.problem_open {
+        root = root.child(problem_prompt(s, &t, dark, win_w));
+    }
     // Leave-server confirm (Dart `_confirmLeave`): mini Esc asks
     // first. The copy adapts Dart's own-server wording (this port
     // has no embedded server yet).
@@ -714,6 +717,33 @@ fn update_container(alert: bool, dark: bool) -> (rune::Color, rune::Color) {
     } else {
         (argb(0xFFEADDFF), argb(0xFF21005D))
     }
+}
+
+fn problem_prompt(s: &State, t: &Theme, dark: bool, width: f32) -> El {
+    let hint = if s.sync.is_some() {
+        "Your note goes in the server’s session log, even when diagnostic sharing is off."
+    } else {
+        "Mark this moment in the local log."
+    };
+    let field = settings::text_field(
+        "mark-problem-note", "What happened? (optional)", &s.problem_draft, false, t,
+        |s| &mut s.problem_draft, State::submit_problem,
+    ).max_len(starsync_core::constants::MAX_PROBLEM_NOTE_LENGTH as usize).autofocus();
+    let card = col().key("mark-problem-card").role("dialog")
+        .w((width - 32.).clamp(160., 380.)).padding(16.).gap(10.)
+        .radius(16.).fill(t.card).border(0.5, t.separator)
+        .modal(true, State::close_problem)
+        .child(text("Mark a problem").font(rune::TextStyle::new(16., 600.)).color(t.text))
+        .child(settings::muted_text(hint, t))
+        .child(field)
+        .child(row().w_full().gap(8.).items_center()
+            .child(el().grow(1.))
+            .child(text_button("mark-problem-cancel", "Cancel", t.text, |s, _| s.close_problem()))
+            .child(filled_button("mark-problem-go", "Mark", t, dark, State::submit_problem)));
+    el().key("mark-problem-layer").absolute(0., 0.).w_full().h_full().center()
+        .child(el().absolute(0., 0.).w_full().h_full().fill(rune::Color::BLACK.alpha(0.4))
+            .on_press(State::close_problem))
+        .child(card)
 }
 
 fn text_button(key: &str, label: &str, color: rune::Color, press: impl Fn(&mut State, &mut rune::Tx) + 'static) -> El {

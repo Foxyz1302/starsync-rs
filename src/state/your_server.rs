@@ -553,6 +553,8 @@ impl State {
         }
         // Session-log upload: what waits goes now (best effort).
         self.flush_diag_now();
+        self.close_problem();
+        self.diag_uploader.end_session_marks(self.diag_inflight.as_mut());
         self.stop_source();
         self.preload = Default::default();
         self.queue_web_art = None;

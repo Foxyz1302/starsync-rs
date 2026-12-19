@@ -77,6 +77,13 @@ fn fmt_time(secs: f64) -> String {
 /// .dart:340-349). Esc closes the quick-chat box even with its field
 /// focused (the preview runs before the field sees the key).
 pub(crate) fn playback_preview(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.problem_open {
+        if matches!(key.key, Key::Escape) {
+            s.close_problem();
+            return true;
+        }
+        return false;
+    }
     if matches!(key.key, Key::Escape) && s.quick_chat_open {
         s.close_quick_chat();
         return true;
@@ -2829,8 +2836,7 @@ fn more_menu(s: &State) -> Option<El> {
         }
     }
     // Dart `ControlAction.markProblem` sits between the hidden-button
-    // rows and Leave server. The note dialog is not ported yet; the
-    // mark has no note, like the panel button.
+    // rows and Leave server.
     rows.push(menu_row(
         "more-mark-problem",
         "Mark a problem".to_owned(),
@@ -2838,10 +2844,9 @@ fn more_menu(s: &State) -> Option<El> {
         false,
         true,
         false,
-        |s: &mut State, tx: &mut Tx| {
+        |s: &mut State, _tx: &mut Tx| {
             s.more_menu_open = false;
-            let now = tx.clock();
-            s.mark_problem("", now);
+            s.problem_open = true;
         },
     ));
     rows.push(menu_row(
@@ -3659,10 +3664,7 @@ fn player_panel(s: &State, dark: bool) -> El {
                         .cursor(rune::Cursor::Pointer)
                         .hover(ix::HOVER)
                         .pressable()
-                        .on_press(|s: &mut State, tx: &mut Tx| {
-                            let now = tx.clock();
-                            s.mark_problem("", now);
-                        })
+                        .on_press(|s: &mut State| s.problem_open = true)
                         .child(text("Mark a problem").font(type_::LABEL).color(WHITE)),
                 ),
         )
