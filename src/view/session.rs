@@ -521,6 +521,10 @@ pub(crate) fn queue_clock(secs: f64) -> String {
 /// (wide 16:9, cover-fit), else the blank thumb + how icon
 /// (Dart `_blank`/`howIcon`, queue_ui.dart).
 pub(crate) fn blank_thumb(s: &State, item: &QueueItem, width: f32, radius: f32) -> El {
+    queue_thumb(s, item, width, radius, "queue")
+}
+
+fn queue_thumb(s: &State, item: &QueueItem, width: f32, radius: f32, key: &str) -> El {
     let glyph = match item.how {
         QueueHow::Through => glyphs::LINK,
         QueueHow::Server => glyphs::SERVER,
@@ -528,7 +532,7 @@ pub(crate) fn blank_thumb(s: &State, item: &QueueItem, width: f32, radius: f32) 
         QueueHow::Jellyfin => glyphs::LIBRARY,
         QueueHow::File => glyphs::FILE_VIDEO,
     };
-    let mut thumb = el().key(format!("queue-thumb-{}", item.id))
+    let mut thumb = el().key(format!("{key}-thumb-{}", item.id))
         .size(width, width * 9.0 / 16.0)
         .radius(radius)
         .clip_rounded(radius)
@@ -544,7 +548,7 @@ pub(crate) fn blank_thumb(s: &State, item: &QueueItem, width: f32, radius: f32) 
         if let Some(image) = s.art_image(&item.thumb) {
             thumb = thumb.child(fade_in_image(
                 image,
-                format!("queue-thumb-img-{}", item.id),
+                format!("{key}-thumb-img-{}", item.id),
                 SurfaceFit::Fill,
             ));
         }
@@ -812,8 +816,8 @@ fn up_next_chip(s: &State, dark: bool) -> El {
     let up_next_tip = format!("Up next: {}", head.title);
     let label = el().key("up-next-button")
         .role("button")
-        .label(up_next_tip.clone())
-        .help(up_next_tip)
+        .label(up_next_tip)
+        .on_hover_change(|s: &mut State, inside, tx| s.hover_up_next(inside, tx))
         .focusable(true)
         .h(46.0)
         .pl(7.0)
@@ -833,12 +837,7 @@ fn up_next_chip(s: &State, dark: bool) -> El {
         .press_motion(ix::press_down(), ix::press_up())
         .cursor(rune::Cursor::Pointer)
         .items_center()
-        .on_press(|s: &mut State| {
-            s.queue_panel_open = !s.queue_panel_open;
-            s.more_menu_open = false;
-            s.track_menu = None;
-            s.chapters_menu_open = false;
-        })
+        .on_press(toggle_up_next)
         .child(row()
             .items_center()
             .child(blank_thumb(s, head, 56.9, 6.0))
@@ -893,6 +892,73 @@ fn up_next_chip(s: &State, dark: bool) -> El {
         .items_center()
         .child(label)
         .child(play)
+}
+
+fn toggle_up_next(s: &mut State) {
+    s.queue_preview = Default::default();
+    s.queue_panel_open = !s.queue_panel_open;
+    s.more_menu_open = false;
+    s.track_menu = None;
+    s.chapters_menu_open = false;
+}
+
+fn up_next_preview(s: &State, vw: f32, vh: f32) -> Option<El> {
+    use crate::state::preload::Readiness;
+    if !s.queue_preview.visible || s.any_overlay_open() { return None; }
+    let side = s.sync.as_ref()?;
+    let room = side.coord.last_state()?;
+    let head = room.queue.first()?;
+    let self_id = side.coord.own_member_id();
+    let count = room.queue.iter().filter(|q| !q.auto).count();
+    let kicker = match count {
+        0 => "CONTINUES WITH".to_owned(),
+        1 => "UP NEXT".to_owned(),
+        n => format!("UP NEXT  ·  {} MORE AFTER IT", n - 1),
+    };
+    let (status, tint) = match s.queue_preview.readiness {
+        Some(Readiness::Opening) => ("Getting ready…".to_owned(), dim()),
+        Some(Readiness::Ready) => ("Ready to play".to_owned(), Color::srgba(0x69F0AEFF)),
+        Some(Readiness::Failed) => ("Couldn't get it ready".to_owned(), Color::srgba(0xFF8A80FF)),
+        None => {
+            let performer = starsync_core::whats_next::queue_performer(
+                &head.performer_input(), &room.members, &[],
+            );
+            let note = room.members.iter()
+                .find(|m| m.id != self_id && Some(&m.id) == performer.id.as_ref())
+                .map(|m| format!("{} puts it up", m.name))
+                .unwrap_or_default();
+            (note, dim())
+        }
+    };
+    let width = 320_f32.min((vw - 16.).max(96.));
+    let small = TextStyle::new(12., 400.);
+    let mut card = col().key("up-next-preview")
+        .anchored("up-next-chip", rune::Side::Bottom, rune::Align::End, 8.)
+        .w(width).padding(12.).radius(12.)
+        .backdrop_blur(rune::BackdropBlur::new(16.))
+        .fill(Color::srgba(0x18181CED)).border(0.5, border_color())
+        .cursor(rune::Cursor::Pointer)
+        .on_hover_change(|s: &mut State, inside, tx| s.hover_up_next(inside, tx))
+        .on_press(toggle_up_next);
+    if vh >= 440. {
+        card = card.child(queue_thumb(s, head, width - 24., 8., "preview")).child(el().h(10.));
+    }
+    card = card
+        .child(text(kicker).font(TextStyle::new(11., 600.)).color(dim()))
+        .child(el().h(3.))
+        .child(text(head.title.clone()).w_full().wrap().max_lines(2)
+            .font(TextStyle::new(15., 600.)).color(WHITE));
+    if !head.sub.is_empty() {
+        card = card.child(text(head.sub.clone()).font(small).color(dim()).w_full().max_lines(1));
+    }
+    Some(card.child(el().h(6.))
+        .child(meta_line(head, self_id, 12.).w_full().max_lines(2))
+        .child(el().h(10.))
+        .child(row().items_center().gap(6.).w_full()
+            .child(text(status).grow(1.).min_w(0.).max_lines(1).font(small).color(tint))
+            .child(text("Play now").font(small).color(dim()))
+            .child(el().px(5.).py(1.).radius(4.).border(0.5, border_color())
+                .fill(WHITE.alpha(0.08)).child(text(">").font(small).color(WHITE)))))
 }
 
 fn track_count(s: &State, kind: mpv_session::TrackKind) -> i64 {
@@ -4115,6 +4181,10 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                         ),
                 ),
         );
+    }
+
+    if let Some(preview) = up_next_preview(s, vw, vh) {
+        stack = stack.child(preview);
     }
 
     // Menus: scrim + card anchored to their buttons.

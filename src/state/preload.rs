@@ -178,7 +178,25 @@ pub(crate) struct QueuePreload {
     lifetime: Cancellation,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Readiness {
+    Opening,
+    Ready,
+    Failed,
+}
+
 impl QueuePreload {
+    pub(crate) fn readiness(&self, id: &str) -> Option<Readiness> {
+        if self.requested.as_ref()?.id != id {
+            return None;
+        }
+        Some(match &self.prepared {
+            Some(p) if p.player.position().is_some() => Readiness::Ready,
+            None if self.opening.is_none() => Readiness::Failed,
+            _ => Readiness::Opening,
+        })
+    }
+
     fn poll(&mut self, want: Option<Want>, target: (u32, u32), audio: bool, wake: Waker) {
         self.poll_with(want, target, audio, wake, Session::open_exported);
     }

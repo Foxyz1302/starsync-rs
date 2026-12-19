@@ -453,6 +453,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.poll_diag_upload(sync::now_ms()) {
         changed = true;
     }
+    changed |= s.poll_queue_preview(now, tx);
     if s.update_transport_visibility(now) {
         changed = true;
         // Subtitle lift follows the bar (mpv `sub-pos`).
@@ -3443,6 +3444,41 @@ mod tests {
             Some(starsync_core::MediaOrigin::File { path: path_text.clone() })
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn up_next_hover_preview_waits_bridges_and_opens_queue() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let push = |items| rec.push(sync::link::LinkEvent::Frame(
+            starsync_core::ServerMsg::State(queue_state(items))
+        ));
+        push(vec![qdirect("q1", "m2"), qdirect("q2", "m2")]);
+        frames(&mut rt, 4);
+        let (x, y) = rt.find("up-next-button").unwrap();
+        rt.pointer_move(x, y);
+        frames(&mut rt, 25);
+        assert!(rt.find("up-next-preview").is_none());
+        frames(&mut rt, 16);
+        let (cx, cy) = rt.find("up-next-preview").unwrap();
+        assert!(rt.find("preview-thumb-q1").is_some());
+        rt.pointer_move(5., 500.);
+        frames(&mut rt, 5);
+        rt.pointer_move(cx, cy);
+        frames(&mut rt, 20);
+        assert!(rt.find("up-next-preview").is_some());
+        push(vec![qdirect("q2", "m2")]);
+        frames(&mut rt, 3);
+        assert!(rt.find("preview-thumb-q2").is_some());
+        rt.pointer_move(5., 500.);
+        frames(&mut rt, 15);
+        assert!(rt.find("up-next-preview").is_none());
+        let (x, y) = rt.find("up-next-button").unwrap();
+        rt.pointer_move(x, y);
+        frames(&mut rt, 42);
+        tap(&mut rt, "up-next-preview");
+        assert!(rt.find("queue-panel-layer").is_some());
+        assert!(rt.find("up-next-preview").is_none());
     }
 
     #[test]
