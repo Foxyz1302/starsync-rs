@@ -6371,6 +6371,7 @@ impl State {
             || self.chapters_menu_open
             || self.player_panel_open
             || self.queue_panel_open
+            || (self.fullscreen && (self.members_open || self.selected_member.is_some() || self.hover_card.is_some()))
             || self
                 .last_pointer_at
                 .is_none_or(|at| now - at < 3.0);
