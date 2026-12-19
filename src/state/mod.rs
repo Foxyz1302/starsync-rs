@@ -6366,6 +6366,7 @@ impl State {
 
     pub(crate) fn update_transport_visibility(&mut self, now: f64) -> bool {
         let show = self.paused
+            || self.queue_preview.visible
             || self.scrub_pos.is_some()
             || self.live_scrub.is_some()
             || self.more_menu_open
@@ -6373,7 +6374,6 @@ impl State {
             || self.chapters_menu_open
             || self.player_panel_open
             || self.queue_panel_open
-            || self.queue_preview.visible
             || self
                 .last_pointer_at
                 .is_none_or(|at| now - at < 3.0);
