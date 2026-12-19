@@ -1910,7 +1910,13 @@ impl State {
     /// Connected-but-idle browses the Library (Dart shows its
     /// player layer only once media is up).
     pub(crate) fn player_open(&self) -> bool {
-        self.local_clip_mode || (self.in_session() && self.media_opened)
+        // A rejected reconnect keeps the existing player and Retry affordance.
+        // An initial refusal still belongs to the join form.
+        let can_retry = self.sync.as_ref().is_some_and(|side| {
+            matches!(side.conn.state(), crate::sync::ConnState::Refused { .. } | crate::sync::ConnState::Replaced)
+                && side.coord.last_state().is_some_and(|r| r.media.is_some())
+        });
+        self.local_clip_mode || (self.media_opened && (self.in_session() || can_retry))
     }
 
     /// The drawn layer mode (None when no media is up).

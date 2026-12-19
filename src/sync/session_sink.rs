@@ -797,6 +797,9 @@ impl JellyfinPlayback {
 #[derive(Default)]
 pub(crate) struct PageRequest {
     pub(crate) bili: Option<Box<crate::media::bili::Playback>>,
+    // A drain can end before the next report. Keep the local failure visible
+    // until a new attempt, independently of the one-shot server report.
+    pub(crate) fault: Option<String>,
     generation: u64,
     pending: Option<u64>,
     fresh: bool,
@@ -943,6 +946,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
     fn open_url(&mut self, url: &str, fresh: bool) {
         self.page.fresh = fresh;
         self.page.bili = None;
+        self.page.fault = None;
         self.page.generation += 1;
         self.page.pending = None;
         self.resolved = None;
@@ -1063,6 +1067,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
 
     fn stop(&mut self) {
         self.page.bili = None;
+        self.page.fault = None;
         self.page.generation += 1;
         self.page.pending = None;
         self.resolved = None;
@@ -1074,10 +1079,9 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
     }
 
     fn take_error(&mut self) -> Option<String> {
-        if let Some(error) = self.pending_error.take() {
-            return Some(error);
-        }
-        self.backend.take_error()
+        let error = self.pending_error.take().or_else(|| self.backend.take_error())?;
+        self.page.fault = Some(error.clone());
+        Some(error)
     }
 
     fn poll_pending(&mut self) {
@@ -1091,6 +1095,9 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
             if let Some(error) = outcome.error {
                 self.pending_error = Some(error);
             }
+        }
+        if let Some(error) = &self.pending_error {
+            self.page.fault = Some(error.clone());
         }
     }
 
@@ -1110,6 +1117,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         origin_link: Option<&str>,
     ) {
         self.page.bili = None;
+        self.page.fault = None;
         self.page.generation += 1;
         self.page.pending = None;
         self.resolved = None;

@@ -667,6 +667,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             };
             let mut sink = SessionSink::new(backend, &mut **opener, jellyfin.as_mut());
             sink.queue_art = Some(&s.art_bytes);
+            let had_fault = s.page_request.fault.is_some();
             sink.page = std::mem::take(&mut s.page_request);
             // The dialled endpoint feeds the viewer plan (/m/, /j/,
             // /r/ URLs) and the sink's own-server page exclusion; the
@@ -688,6 +689,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let tick_msgs = coord.tick(now, &mut sink);
             out_msgs.extend(tick_msgs);
             let opened = sink.take_opened();
+            changed |= had_fault != sink.page.fault.is_some();
             s.page_request = std::mem::take(&mut sink.page);
             drop(sink);
             changed |= s.room_captions.apply(session_slot.as_mut(), opened);
@@ -10722,6 +10724,42 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.timeline_hover, None, "hover cleared on exit");
         assert!(rt.find("minimal-hover-tip").is_none(), "tip gone after exit");
+    }
+
+    #[test]
+    fn player_status_retry_cancel_and_reload() {
+        use sync::link::LinkEvent;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.state.page_request.fault = Some("Expired URL".into());
+        rt.update(|_, _| {});
+        frames(&mut rt, 2);
+        tap(&mut rt, "player-status-reload");
+        frames(&mut rt, 2);
+        assert!(rt.state.page_request.fault.is_none());
+        rec.push(LinkEvent::Refused { code: "version".into(), message: "Incompatible".into() });
+        frames(&mut rt, 3);
+        tap(&mut rt, "player-status-retry");
+        assert!(rt.state.sync.as_ref().unwrap().conn.state().retrying());
+        tap(&mut rt, "player-status-cancel");
+        assert!(rt.state.sync.is_none());
+        assert!(!rt.state.player_open());
+    }
+
+    #[test]
+    fn player_status_self_brb_and_afk_are_tappable() {
+        use starsync_core::{ClientMsg, Presence, ServerMsg};
+        for presence in ["brb", "afk"] {
+            let rec = RecordingLink::default();
+            let mut rt = online_runtime(&rec);
+            let mut room = rt.state.sync.as_ref().unwrap().coord.last_state().unwrap().clone();
+            room.members[0].presence = presence.into();
+            room.hold.as_mut().unwrap().brb.push("m1".into());
+            rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(room)));
+            frames(&mut rt, 3);
+            tap(&mut rt, "player-status-pill");
+            assert!(rec.sent().iter().any(|m| matches!(m, ClientMsg::Presence(p) if p.state == Presence::In)));
+        }
     }
 
     /// Long URL-shaped strings (relay error, chapter title, toast

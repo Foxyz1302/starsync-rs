@@ -233,6 +233,28 @@ pub(crate) fn name_list(names: &[String]) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatusAction {
+    Cancel,
+    Retry,
+    Reload,
+    Back,
+    Join,
+}
+
+pub(crate) struct PlayerStatus {
+    pub text: String,
+    pub detail: Option<String>,
+    pub action: Option<StatusAction>,
+    pub waiting: bool,
+}
+
+impl PlayerStatus {
+    fn new(text: impl Into<String>, action: Option<StatusAction>) -> Self {
+        Self { text: text.into(), detail: None, action, waiting: false }
+    }
+}
+
 impl State {
     /// What plays now, as the Minimal chrome shows it.
     pub(crate) fn now_playing(&self) -> Option<NowPlaying> {
@@ -719,6 +741,7 @@ impl State {
     /// A room source may need new credentials or a fresh signed URL,
     /// including when the previous attempt never created an mpv session.
     pub(crate) fn reload_current(&mut self) {
+        self.error = None;
         if let Some(side) = &mut self.sync {
             side.coord.request_reload();
         } else if let Some(session) = &mut self.session {
@@ -872,35 +895,60 @@ impl State {
     }
 
     pub(crate) fn status_line(&self) -> Option<String> {
-        self.status_text_detail().map(|(text, _)| text)
+        self.player_status().map(|status| status.text)
     }
 
+    #[cfg(test)]
     pub(crate) fn status_text_detail(&self) -> Option<(String, Option<String>)> {
-        // Local-only: only a player error speaks.
-        if self.sync.is_none() {
-            return self
-                .error
-                .as_ref()
-                .map(|e| (format!("Can't play this: {e}"), None));
+        self.player_status().map(|status| (status.text, status.detail))
+    }
+
+    pub(crate) fn run_status_action(&mut self, action: StatusAction) {
+        use StatusAction::*;
+        if self.player_status().and_then(|p| p.action) != Some(action) { return; }
+        match action {
+            Cancel => {
+                self.teardown_current_session();
+                self.place = super::Place::None;
+                if self.has_own_server_home() { self.go_home(); }
+                super::refresh_status(self);
+            }
+            Retry => self.retry_connect(),
+            Reload => self.reload_current(),
+            Back => self.person_back_self(),
+            Join => self.join_self(),
         }
-        let side = self.sync.as_ref()?;
-        if side.conn.state().retrying() && side.coord.last_state().is_some() {
-            return Some(("Reconnecting…".to_owned(), None));
+    }
+
+    pub(crate) fn player_status(&self) -> Option<PlayerStatus> {
+        use crate::sync::ConnState;
+        use StatusAction::*;
+        let fault = |error: &str| PlayerStatus::new(format!("Can't play this: {error}"), Some(Reload));
+        let Some(side) = self.sync.as_ref() else {
+            return self.error.as_deref().map(fault);
+        };
+        match side.conn.state() {
+            ConnState::Lost | ConnState::Reconnecting { .. } =>
+                return Some(PlayerStatus::new("Reconnecting…", Some(Cancel))),
+            ConnState::Refused { message, .. } =>
+                return Some(PlayerStatus::new(message.clone(), Some(Retry))),
+            ConnState::Replaced =>
+                return Some(PlayerStatus::new("Starsync was opened in another window", Some(Retry))),
+            ConnState::Unstable => return Some(PlayerStatus::new("Connection unstable…", None)),
+            ConnState::Connecting => return Some(PlayerStatus::new("Connecting…", None)),
+            _ => {}
         }
         let state = side.coord.last_state()?;
         let media = state.media.as_ref()?;
         let self_id = side.coord.own_member_id();
         let me = state.members.iter().find(|m| m.id == self_id && !self_id.is_empty());
-        if let Some(me) = me {
-            if me.presence_parsed().is_out() {
-                return Some(("You're out".to_owned(), None));
-            }
-            if me.presence_parsed() == Presence::Afk {
-                return Some(("You're AFK".to_owned(), None));
-            }
+        match me.map(|m| m.presence_parsed()) {
+            Some(Presence::Out) => return Some(PlayerStatus::new("You're out", Some(Join))),
+            Some(Presence::Afk) => return Some(PlayerStatus::new("You're AFK", Some(Back))),
+            _ => {}
         }
-        if let Some(error) = &self.error {
-            return Some((format!("Can't play this: {error}"), None));
+        if let Some(error) = self.page_request.fault.as_deref().or(self.error.as_deref()) {
+            return Some(fault(error));
         }
         // Live (status.dart:285-292): a seek loading the stream
         // there, back at live after a pause nobody could rewind,
@@ -909,10 +957,10 @@ impl State {
         let live = media.live && state.transport != "finished";
         if live {
             if side.coord.live_loading() {
-                return Some(("Loading the stream there…".to_owned(), None));
+                return Some(PlayerStatus::new("Loading the stream there…".to_owned(), None));
             }
             if self.live_back_at_live_cached {
-                return Some(("This stream can't rewind: back at live".to_owned(), None));
+                return Some(PlayerStatus::new("This stream can't rewind: back at live".to_owned(), None));
             }
             if state.transport == "held" && state.position <= 0.0 {
                 return None;
@@ -936,20 +984,20 @@ impl State {
                     .is_some_and(|h| h.source && state.transport == "held");
                 if held_for_source {
                     let name = relay_source_name(state, relay, self_id);
-                    return Some((format!("Waiting for {name}"), None));
+                    return Some(PlayerStatus::new(format!("Waiting for {name}"), None));
                 }
                 if !relay.source.is_empty() && relay.source != self_id {
                     if relay.fetch && !relay.live {
-                        return Some(("The server is getting the video…".to_owned(), None));
+                        return Some(PlayerStatus::new("The server is getting the video…".to_owned(), None));
                     }
                     let source_member = state.members.iter().find(|m| m.id == relay.source);
                     match source_member {
                         None => {
                             let name = relay_source_name(state, relay, self_id);
-                            return Some((format!("{name} left — playing what the server has"), None));
+                            return Some(PlayerStatus::new(format!("{name} left — playing what the server has"), None));
                         }
                         Some(m) if relay.source_gone || m.gone() => {
-                            return Some((
+                            return Some(PlayerStatus::new(
                                 format!(
                                     "{}'s connection dropped — playing what the server has",
                                     m.name
@@ -964,7 +1012,7 @@ impl State {
                             .map(|m| m.name.clone())
                             .filter(|n| !n.is_empty())
                             .unwrap_or_else(|| "the member who put it up".to_owned());
-                        return Some((format!("Waiting for {who} to pass the video on"), None));
+                        return Some(PlayerStatus::new(format!("Waiting for {who} to pass the video on"), None));
                     }
                 }
             }
@@ -973,7 +1021,7 @@ impl State {
             return None;
         }
         if state.transport == "finished" {
-            return Some(("Finished · seek back or pick the next video".to_owned(), None));
+            return Some(PlayerStatus::new("Finished · seek back or pick the next video".to_owned(), None));
         }
         let by_id = |id: &str| state.members.iter().find(|m| m.id == id);
         let hold = state.hold.as_ref();
@@ -997,20 +1045,21 @@ impl State {
                 }
             }
             let joined = name_list(&names);
-            return Some((
-                if wants {
+            let text = if wants {
                     format!("Waiting for {joined}")
                 } else {
                     format!("Paused · waiting for {joined}")
-                },
-                None,
-            ));
+                };
+            return Some(PlayerStatus {
+                waiting: true,
+                ..PlayerStatus::new(text, self_brb.then_some(Back))
+            });
         }
         // The group wants to play and waits for a video.
         let video_ids: Vec<&String> = hold.map(|h| h.video.iter().collect()).unwrap_or_default();
         if wants && !video_ids.is_empty() {
             if video_ids.iter().any(|id| **id == self_id) {
-                return Some(("Loading the video…".to_owned(), None));
+                return Some(PlayerStatus::new("Loading the video…".to_owned(), None));
             }
             let names: Vec<String> = video_ids
                 .iter()
@@ -1021,7 +1070,7 @@ impl State {
                         .unwrap_or_else(|| id.to_string())
                 })
                 .collect();
-            return Some((format!("Waiting for {}", name_list(&names)), None));
+            return Some(PlayerStatus::new(format!("Waiting for {}", name_list(&names)), None));
         }
         // Members whose player cannot open it.
         let failed: Vec<&starsync_core::Member> = state
@@ -1036,7 +1085,7 @@ impl State {
             .collect();
         if let Some(first) = failed.first() {
             let who: Vec<String> = failed.iter().map(|m| m.name.clone()).collect();
-            return Some((
+            return Some(PlayerStatus::new(
                 format!(
                     "{} can't play this: {}",
                     name_list(&who),
@@ -1058,7 +1107,7 @@ impl State {
             // (status.dart:386-387).
             let detail = (live && state.live_from <= 0.0)
                 .then(|| "This stream can't rewind: play goes back to live".to_owned());
-            return Some((text, detail));
+            return Some(PlayerStatus { detail, ..PlayerStatus::new(text, None) });
         }
         None
     }
