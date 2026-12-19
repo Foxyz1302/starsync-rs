@@ -802,6 +802,8 @@ pub(crate) struct State {
     pub(crate) next_prompt_until: f64,
     /// The Up next panel (from the NEXT chip) is open.
     pub(crate) queue_panel_open: bool,
+    /// Target row and whether the insertion line is below it.
+    pub(crate) queue_drop: Option<(String, bool)>,
     /// Queue add-link field open in the panel footer.
     pub(crate) queue_add_typing: bool,
     pub(crate) queue_add_text: TextEdit,
@@ -1478,6 +1480,7 @@ impl Default for State {
             next_prompt_until: 0.,
             skip_announce_active: false,
             queue_panel_open: false,
+            queue_drop: None,
             queue_add_typing: false,
             queue_add_text: TextEdit::new(""),
             jf_queue: Default::default(),

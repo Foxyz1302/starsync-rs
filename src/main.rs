@@ -3266,6 +3266,73 @@ mod tests {
     }
 
     #[test]
+    fn queue_drag_cancel_removed_source_and_keyboard() {
+        use starsync_core::{ClientMsg, ServerMsg};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let set = |ids: &[&str]| {
+            let rows = ids.iter().map(|id| qdirect(id, "m2")).collect();
+            rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(queue_state(rows))));
+        };
+        set(&["a", "b", "c"]);
+        frames(&mut rt, 4);
+        tap(&mut rt, "up-next-button");
+        let (x, y) = rt.find("queue-grip-c").unwrap();
+        let (u, v) = rt.find("queue-row-a").unwrap();
+        let start = |rt: &mut Runtime<State>| {
+            rt.pointer_down(x, y);
+            rt.pointer_move(x + 10., y);
+            rt.pointer_move(u, v);
+            rt.frame(0.);
+            assert!(rt.find("queue-insertion").is_some());
+        };
+        start(&mut rt);
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.pointer_up(u, v);
+        frames(&mut rt, 2);
+        assert!(rt.state.queue_panel_open && rt.state.queue_drop.is_none());
+        start(&mut rt);
+        set(&["a", "b"]);
+        frames(&mut rt, 3);
+        rt.pointer_up(u, v);
+        frames(&mut rt, 3);
+        assert!(rt.state.queue_drop.is_none());
+        assert!(!rec.sent().iter().any(|m| matches!(m, ClientMsg::Queue(q) if q.op == "move")));
+        rt.update(|_, tx| tx.focus("queue-grip-b", false));
+        rt.key(rune::KeyEvent::from(rune::Key::Up));
+        frames(&mut rt, 2);
+        assert!(rec.sent().iter().any(|m| matches!(m,
+            ClientMsg::Queue(q) if q.op == "move" && q.id.as_deref() == Some("b") && q.to == Some(0))));
+    }
+
+    #[test]
+    fn queue_drag_scrolls_past_visible_rows() {
+        use starsync_core::{ClientMsg, ServerMsg};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let mut rows: Vec<_> = (0..18).map(|i| qdirect(&format!("q{i}"), "m2")).collect();
+        let mut auto = qdirect("auto", "m1");
+        auto.auto = true;
+        rows.push(auto);
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(queue_state(rows))));
+        frames(&mut rt, 4);
+        tap(&mut rt, "up-next-button");
+        assert!(rt.find("queue-grip-auto").is_none());
+        let (x, y) = rt.find("queue-grip-q0").unwrap();
+        let ([left, top, w, h], _) = rt.presented("queue-scroll").unwrap();
+        let (u, v) = (left + w / 2., top + h - 4.);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 10., y);
+        rt.pointer_move(u, v);
+        frames(&mut rt, 60);
+        rt.pointer_up(u, v);
+        frames(&mut rt, 2);
+        assert!(rec.sent().iter().any(|m| matches!(m,
+            ClientMsg::Queue(q) if q.op == "move" && q.id.as_deref() == Some("q0")
+                && q.to.is_some_and(|i| i > 8 && i < 18))), "{:?}", rec.sent());
+    }
+
+    #[test]
     fn queue_panel_rows_actions_and_add_field() {
         use starsync_core::{ClientMsg, ServerMsg};
         let rec = RecordingLink::default();
@@ -3293,8 +3360,16 @@ mod tests {
             "remove sent: {:?}",
             rec.sent()
         );
-        // Move up on q2 sends move to 0.
-        tap(&mut rt, "queue-up-q2");
+        // Dragging previews the destination without changing the room.
+        let (x, y) = rt.find("queue-grip-q2").unwrap();
+        let (tx, ty) = rt.find("queue-row-q1").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, y - 10.);
+        rt.pointer_move(tx, ty - 10.);
+        rt.frame(0.);
+        assert!(rt.find("queue-insertion").is_some());
+        assert!(!rec.sent().iter().any(|m| matches!(m, ClientMsg::Queue(q) if q.op == "move")));
+        rt.pointer_up(tx, ty - 10.);
         frames(&mut rt, 3);
         assert!(
             rec.sent().iter().any(|m| matches!(m, ClientMsg::Queue(q) if q.op == "move" && q.id.as_deref() == Some("q2") && q.to == Some(0))),
