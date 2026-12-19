@@ -933,10 +933,19 @@ impl State {
         let Some(wake) = self.waker.clone() else {
             return changed;
         };
-        let env = self.schedule_env();
+        let mut env = self.schedule_env();
         let address = env.address.trim().to_owned();
         let configured = env.configured();
         let accounts_sig = env.accounts_sig();
+        if self.schedule.accounts_sig != accounts_sig {
+            // Series visibility and episode progress belong to the signed-in
+            // user. Leave outstanding workers writing into the old caches.
+            self.schedule.caches = Arc::new(ScheduleCaches {
+                anilist: Arc::clone(&env.caches.anilist),
+                ..Default::default()
+            });
+            env.caches = Arc::clone(&self.schedule.caches);
+        }
         let key = env.key();
         let window_start = data::window(today);
         let mut toasts: Vec<String> = Vec::new();

@@ -532,6 +532,11 @@ pub fn load_deferred(req: LoadRequest) -> Result<Snapshot> {
 
 fn load_core(req: LoadRequest) -> Result<(Snapshot, Option<KeepMeta>)> {
     let caches = Arc::clone(&req.caches);
+    if req.force {
+        // Refresh watch progress for both direct and AnimeFlow matches.
+        // Keep memoizing within this load and subsequent automatic polls.
+        caches.episodes.lock().unwrap_or_else(|e| e.into_inner()).entries.clear();
+    }
     let start = req.start;
     let end = start + Days::new(28);
     let from_dt = local_midnight(start).ok_or("Could not load AniList. Try refreshing.")?;
