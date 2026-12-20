@@ -589,6 +589,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // sync drain can replace its opening or stop its reporter.
         s.sample_watch_timeline();
     }
+    tx.set_keep_awake(s.keep_awake());
     if let Some(line) = player_error_diag {
         s.diag(&line);
     }
@@ -14536,6 +14537,21 @@ mod tests {
         rt.frame(0.2);
         assert!(!rt.state.quick_chat_open, "idle close at 8 s");
         assert_eq!(rt.state.chat_draft.text, "hi", "draft stays after idle close");
+    }
+
+    #[test]
+    fn keep_awake_only_while_playing_in_player() {
+        let mut rt = session_runtime();
+        rt.state.paused = false;
+        rt.frame(0.0);
+        assert!(rt.state.keep_awake(), "playing in the player keeps awake");
+        rt.state.paused = true;
+        rt.frame(0.0);
+        assert!(!rt.state.keep_awake(), "paused releases");
+        rt.state.paused = false;
+        rt.state.local_clip_mode = false;
+        rt.frame(0.0);
+        assert!(!rt.state.keep_awake(), "no player, no keep-awake");
     }
 
     #[test]

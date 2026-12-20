@@ -1945,6 +1945,12 @@ impl State {
         self.player_mode() != PlayerMode::None
     }
 
+    /// Keep the display awake only while media plays in the player
+    /// (Flutter's wakelock via media_kit; never while paused/closed).
+    pub(crate) fn keep_awake(&self) -> bool {
+        self.player_open() && !self.paused
+    }
+
     /// A strip tab press: pressing the already-active Library tab
     /// returns to the library's main page (root Home / closed
     /// details / cleared search); every press then follows
