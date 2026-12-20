@@ -11172,13 +11172,57 @@ mod tests {
         assert!(rt.find(&format!("toast-person-{seq}")).is_some(), "join sender avatar");
         assert!(rt.find(&format!("toast-kind-{seq}")).is_some(), "join kind icon");
         // The join card is click-through, but its sender overlay
-        // still tracks hover (Dart's PersonHover over IgnorePointer).
+        // still tracks hover (Dart's PersonHover over IgnorePointer),
+        // sitting in the card's avatar slot (inset 10,10).
+        let (card, _) = rt.presented(&format!("toast-card-{seq}")).expect("join card presented");
+        let (person, _) = rt.presented(&format!("toast-person-{seq}")).expect("sender overlay presented");
+        assert!(
+            (person[0] - card[0] - 10.0).abs() <= 2.0 && (person[1] - card[1] - 10.0).abs() <= 2.0,
+            "overlay in the avatar slot: card {card:?} person {person:?}"
+        );
+        assert!((person[2] - 38.0).abs() <= 2.0 && (person[3] - 38.0).abs() <= 2.0, "38px avatar: {person:?}");
         let (x, y) = rt.find(&format!("toast-person-{seq}")).expect("join sender avatar");
         rt.pointer_move(x, y);
         rt.frame(0.0);
         assert!(rt.state.hover_card.is_some(), "click-through card's avatar still hovers");
         let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
         assert!(texts.iter().any(|t| t == "joined"), "join body is the rest: {texts:?}");
+    }
+
+    /// A queue-add toast carries its item's thumb at the right of
+    /// the card (ToastCard's trailing _Thumb) under the playlist
+    /// kind icon.
+    #[test]
+    fn queue_add_toast_shows_thumb_at_right() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        let img = cache.load_scaled(solid_png(64, 36, [60, 170, 90, 255]), 68.0, 1.0);
+        img.wait().expect("thumb decodes");
+        rt.update(|s, tx| {
+            s.art_images.insert("qthumb9".to_owned(), img.clone());
+            s.note_image_shown(&img);
+            let now = tx.clock();
+            s.toasts.show_notice(
+                "Bob added Ep 07 to Up next",
+                Some("Bob".to_owned()),
+                "m2".to_owned(),
+                false,
+                "qthumb9".to_owned(),
+                5.0,
+                now,
+            );
+        });
+        frames(&mut rt, 30);
+        let seq = rt.state.toasts.seq();
+        assert!(rt.find(&format!("toast-kind-{seq}")).is_some(), "added shows the playlist icon");
+        let (card, _) = rt.presented(&format!("toast-card-{seq}")).expect("card presented");
+        let (thumb, _) = rt.presented(&format!("toast-thumb-{seq}")).expect("thumb presented");
+        assert!((thumb[2] - 68.0).abs() <= 2.0 && (thumb[3] - 38.0).abs() <= 2.0, "68x38 thumb: {thumb:?}");
+        assert!(
+            thumb[0] > card[0] + card[2] * 0.5 && thumb[0] + thumb[2] <= card[0] + card[2] - 10.0,
+            "thumb rides at the card's right edge: card {card:?} thumb {thumb:?}"
+        );
     }
 
     /// A screenshot's toast shows its picture and a click runs its
