@@ -113,6 +113,16 @@ pub(crate) mod glyphs {
     pub const SPARKLES: &str = "\u{e416}";
     /// Lucide `ellipsis-vertical` (Dart `more_vert`).
     pub const MORE_VERTICAL: &str = "\u{e0bb}";
+    // Toast cards (2026-12-20, subset-lucide.py TOASTS): Dart
+    // `Icons.wifi_rounded` ("is back"), `Icons.crop_rounded` (a
+    // screenshot toast's edit affordance); `bell` was already in the
+    // subset (Dart `notifications_active_outlined`).
+    /// Lucide `wifi` (Dart `wifi_rounded`).
+    pub const WIFI: &str = "\u{e1ad}";
+    /// Lucide `bell` (Dart `notifications_active_outlined`).
+    pub const BELL: &str = "\u{e05d}";
+    /// Lucide `crop` (Dart `crop_rounded`).
+    pub const CROP: &str = "\u{e0af}";
 }
 
 /// One Lucide glyph as a text element in the bundled icon font.

@@ -11009,9 +11009,14 @@ mod tests {
         }];
         rt.state.timeline_hover = Some(0.5);
         rt.state.error = Some(long_url.clone());
-        rt.update(|s, _tx| s.toasts.show_text(long_url.clone(), 0.0));
+        rt.update(|s, _tx| {
+            s.toasts.show_text(long_url.clone(), 0.0);
+        });
         rt.frame(0.0);
         rt.frame(0.0);
+        // Let the toast's slide-in entrance settle (it starts 24 pt
+        // left of its slot, like Dart's).
+        frames(&mut rt, 30);
         let (tip, _) = rt.presented("minimal-hover-tip").expect("hover tip presented");
         assert!(tip[2] <= 360.0, "tip capped at Dart's 360: w={}", tip[2]);
         assert!(tip[0] >= 0.0 && tip[0] + tip[2] <= 960.0, "tip inside the window: {tip:?}");
@@ -11023,7 +11028,270 @@ mod tests {
             .presented(&format!("toast-{seq}"))
             .expect("toast presented");
         assert!(toast[0] >= 0.0 && toast[0] + toast[2] <= 960.0, "toast inside the window: {toast:?}");
-        assert!(toast[2] <= 370.0, "toast pill bounded by its 360 row: w={}", toast[2]);
+        assert!(toast[2] <= 380.0, "toast card bounded by its 380 max width: w={}", toast[2]);
+    }
+
+    /// The toast column stacks (new toasts push older ones up, the
+    /// stack capped at Dart's six), newest at the bottom, and every card
+    /// still expires on its own clock (PartyToasts/ToastColumn).
+    #[test]
+    fn toast_cards_stack_cap_at_six_and_expire() {
+        let mut rt = session_runtime();
+        frames(&mut rt, 2);
+        let mut seqs = Vec::new();
+        rt.update(|s, tx| {
+            let now = tx.clock();
+            for i in 0..8 {
+                seqs.push(s.toasts.show_text(format!("toast number {i}"), now));
+            }
+        });
+        frames(&mut rt, 30);
+        assert!(rt.find("toasts").is_some(), "the toast column mounts");
+        for (i, seq) in seqs.iter().enumerate() {
+            if i < 2 {
+                assert!(rt.find(&format!("toast-{seq}")).is_none(), "toast {i} is beyond the six-card cap");
+            } else {
+                assert!(rt.find(&format!("toast-{seq}")).is_some(), "toast {i} is on screen");
+                assert!(rt.find(&format!("toast-card-{seq}")).is_some(), "toast {i} renders its card");
+            }
+        }
+        // Oldest shown card on top, newest at the bottom.
+        let top = rt.presented(&format!("toast-{}", seqs[2])).expect("third toast presented").0[1];
+        let bottom = rt.presented(&format!("toast-{}", seqs[7])).expect("newest presented").0[1];
+        assert!(top < bottom, "stack order top {top} < bottom {bottom}");
+        // Expiry: 1.8 s plain-toast life plus the exit transition.
+        frames(&mut rt, 150);
+        assert!(rt.state.toasts.current().is_none(), "the stack emptied");
+        assert!(rt.find(&format!("toast-{}", seqs[7])).is_none(), "the newest card unmounted");
+        assert!(rt.find("toasts").is_none(), "the column unmounts with no toasts");
+    }
+
+    /// Over the full player the column sits above the bottom control
+    /// bar while the transport shows and drops to the 16 pt inset
+    /// when it hides (app_shell.dart `_toasts`).
+    #[test]
+    fn toast_column_lifts_above_controls_and_drops_back() {
+        let mut rt = session_runtime();
+        rt.state.paused = false;
+        frames(&mut rt, 2);
+        assert!(rt.state.transport_visible, "chrome up at rest");
+        rt.update(|s, tx| {
+            let now = tx.clock();
+            s.toasts.show_notice("lift me", None, String::new(), false, String::new(), 30.0, now);
+        });
+        let seq = rt.state.toasts.seq();
+        let bar = rt.state.controls_height();
+        // Shown: still inside the 3 s wake window after this move.
+        rt.pointer_move(480.0, 300.0);
+        rt.frame(0.0);
+        frames(&mut rt, 30);
+        assert!(rt.state.transport_visible, "chrome still up");
+        let (rect, _) = rt.presented(&format!("toast-{seq}")).expect("toast presented");
+        let shown_bottom = rect[1] + rect[3];
+        assert!(
+            (shown_bottom - (600.0 - bar - 16.0)).abs() <= 2.0,
+            "lifted above the bar: bottom {shown_bottom}, bar {bar}"
+        );
+        // Hidden: 3.5 s of still pointer while playing.
+        for _ in 0..35 {
+            rt.frame(0.1);
+        }
+        assert!(!rt.state.transport_visible, "chrome auto-hid");
+        let (rect, _) = rt.presented(&format!("toast-{seq}")).expect("toast still presented");
+        let dropped_bottom = rect[1] + rect[3];
+        assert!(
+            (dropped_bottom - (600.0 - 16.0)).abs() <= 2.0,
+            "dropped to the inset: bottom {dropped_bottom}"
+        );
+        assert!(shown_bottom < dropped_bottom - bar + 2.0, "the lift clears the bar");
+    }
+
+    /// An actor toast splits into the sender's avatar + bold name
+    /// over the rest (shellToastFor): a chat toast shows no kind
+    /// icon, a join shows one, and clicking the chat card opens the
+    /// chat panel and takes the toast down.
+    #[test]
+    fn actor_toast_splits_sender_and_chat_click_opens_chat() {
+        use state::notify::NoticeEvent;
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.state.audio_flag = false;
+        rt.state.toasts.clear();
+        let chat = NoticeEvent::Chat(starsync_core::ChatNotice {
+            text: "hello room".to_owned(),
+            from: "Bob".to_owned(),
+            from_id: "m2".to_owned(),
+            ..Default::default()
+        });
+        rt.update(|s, tx| {
+            s.handle_notice(&chat, tx.clock());
+        });
+        frames(&mut rt, 30);
+        let seq = rt.state.toasts.seq();
+        assert!(rt.find(&format!("toast-person-{seq}")).is_some(), "sender avatar mounts");
+        assert!(rt.find(&format!("toast-name-{seq}")).is_some(), "sender name line mounts");
+        assert!(rt.find(&format!("toast-kind-{seq}")).is_none(), "chat toasts carry no kind icon");
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|t| t == "Bob"), "name shown on its own line: {texts:?}");
+        assert!(texts.iter().any(|t| t == "hello room"), "body split from the sender: {texts:?}");
+        assert!(
+            !texts.iter().any(|t| t == "Bob: hello room"),
+            "the whole notice is not one line any more: {texts:?}"
+        );
+        // Resting on the sender's avatar shows their hover card
+        // (PersonHover over the avatar, toasts.dart:195-208).
+        let (x, y) = rt.find(&format!("toast-person-{seq}")).expect("sender avatar");
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.hover_card.is_some(), "avatar hover tracked");
+        frames(&mut rt, 35);
+        assert!(rt.find("person-card-hover").is_some(), "resting shows the sender's card");
+        rt.pointer_move(5.0, 500.0);
+        frames(&mut rt, 20);
+
+        tap(&mut rt, &format!("toast-open-chat-{seq}"));
+        assert!(rt.state.chat_open, "clicking a chat toast opens the chat");
+        assert!(rt.state.toasts.current().is_none(), "the clicked toast comes down");
+
+        // A join: same sender split plus the login kind icon, body
+        // reduced to the rest.
+        rt.state.toasts.clear();
+        rt.update(|s, tx| {
+            let now = tx.clock();
+            s.toasts.show_notice(
+                "Bob joined",
+                Some("Bob".to_owned()),
+                "m2".to_owned(),
+                false,
+                String::new(),
+                5.0,
+                now,
+            );
+        });
+        frames(&mut rt, 30);
+        let seq = rt.state.toasts.seq();
+        assert!(rt.find(&format!("toast-person-{seq}")).is_some(), "join sender avatar");
+        assert!(rt.find(&format!("toast-kind-{seq}")).is_some(), "join kind icon");
+        // The join card is click-through, but its sender overlay
+        // still tracks hover (Dart's PersonHover over IgnorePointer),
+        // sitting in the card's avatar slot (inset 10,10).
+        let (card, _) = rt.presented(&format!("toast-card-{seq}")).expect("join card presented");
+        let (person, _) = rt.presented(&format!("toast-person-{seq}")).expect("sender overlay presented");
+        assert!(
+            (person[0] - card[0] - 10.0).abs() <= 2.0 && (person[1] - card[1] - 10.0).abs() <= 2.0,
+            "overlay in the avatar slot: card {card:?} person {person:?}"
+        );
+        assert!((person[2] - 38.0).abs() <= 2.0 && (person[3] - 38.0).abs() <= 2.0, "38px avatar: {person:?}");
+        let (x, y) = rt.find(&format!("toast-person-{seq}")).expect("join sender avatar");
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.hover_card.is_some(), "click-through card's avatar still hovers");
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|t| t == "joined"), "join body is the rest: {texts:?}");
+    }
+
+    /// A queue-add toast carries its item's thumb at the right of
+    /// the card (ToastCard's trailing _Thumb) under the playlist
+    /// kind icon.
+    #[test]
+    fn queue_add_toast_shows_thumb_at_right() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        let img = cache.load_scaled(solid_png(64, 36, [60, 170, 90, 255]), 68.0, 1.0);
+        img.wait().expect("thumb decodes");
+        rt.update(|s, tx| {
+            s.art_images.insert("qthumb9".to_owned(), img.clone());
+            s.note_image_shown(&img);
+            let now = tx.clock();
+            s.toasts.show_notice(
+                "Bob added Ep 07 to Up next",
+                Some("Bob".to_owned()),
+                "m2".to_owned(),
+                false,
+                "qthumb9".to_owned(),
+                5.0,
+                now,
+            );
+        });
+        frames(&mut rt, 30);
+        let seq = rt.state.toasts.seq();
+        assert!(rt.find(&format!("toast-kind-{seq}")).is_some(), "added shows the playlist icon");
+        let (card, _) = rt.presented(&format!("toast-card-{seq}")).expect("card presented");
+        let (thumb, _) = rt.presented(&format!("toast-thumb-{seq}")).expect("thumb presented");
+        assert!((thumb[2] - 68.0).abs() <= 2.0 && (thumb[3] - 38.0).abs() <= 2.0, "68x38 thumb: {thumb:?}");
+        assert!(
+            thumb[0] > card[0] + card[2] * 0.5 && thumb[0] + thumb[2] <= card[0] + card[2] - 10.0,
+            "thumb rides at the card's right edge: card {card:?} thumb {thumb:?}"
+        );
+    }
+
+    /// A screenshot's toast shows its picture and a click runs its
+    /// action: the same frame reopens in the area selection
+    /// (ToastCard picture + crop, `_editShot`).
+    #[test]
+    fn screenshot_toast_picture_click_reopens_the_frame() {
+        use state::screenshots::{FrameData, Shot};
+        let mut rt = session_runtime();
+        frames(&mut rt, 2);
+        let shot = Shot {
+            clean: FrameData { width: 4, height: 2, rgba: vec![200u8; 4 * 2 * 4] },
+            subs: None,
+            name: "x".to_owned(),
+        };
+        rt.state.show_screenshot_toast(
+            "Saved and copied",
+            rt.state.ui_clock,
+            1.0,
+            solid_png(64, 48, [255, 0, 0, 255]),
+            shot,
+        );
+        let seq = rt.state.toasts.seq();
+        rt.frame(0.0);
+        frames(&mut rt, 30);
+        assert!(rt.find(&format!("toast-picture-{seq}")).is_some(), "the toast shows its picture");
+        assert!(rt.state.shot.is_none(), "no overlay before the click");
+        tap(&mut rt, &format!("toast-tap-{seq}"));
+        assert!(rt.state.shot.is_some(), "clicking reopens the frame to edit");
+        assert!(rt.find("shot-area").is_some(), "the area selection is up");
+        assert!(rt.state.toasts.current().is_none(), "the clicked toast comes down");
+    }
+
+    /// A toast with no action of its own lets pointer events
+    /// through (Flutter's IgnorePointer card): moving over the card
+    /// still reaches the video frame, whose wake clock brings the
+    /// chrome back — the same wake a move over the bare picture
+    /// gives (control first, card second).
+    #[test]
+    fn non_action_toast_lets_pointer_through_to_the_picture() {
+        let mut rt = session_runtime();
+        rt.state.paused = false;
+        frames(&mut rt, 2);
+        rt.update(|s, tx| {
+            let now = tx.clock();
+            s.toasts.show_notice("plain", None, String::new(), false, String::new(), 30.0, now);
+        });
+        let seq = rt.state.toasts.seq();
+        let hide_chrome = |rt: &mut Runtime<State>| {
+            rt.pointer_move(480.0, 300.0);
+            rt.frame(0.0);
+            for _ in 0..35 {
+                rt.frame(0.1);
+            }
+            assert!(!rt.state.transport_visible, "chrome auto-hid");
+        };
+        // Control: a move over the bare picture wakes the chrome.
+        hide_chrome(&mut rt);
+        rt.pointer_move(480.0, 300.0);
+        rt.frame(0.0);
+        assert!(rt.state.transport_visible, "control: picture move wakes the chrome");
+        // The same move over the card (which dropped to the inset
+        // over the picture alone) wakes it too.
+        hide_chrome(&mut rt);
+        let (x, y) = rt.find(&format!("toast-card-{seq}")).expect("card mounted");
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.transport_visible, "the move reached the picture through the card");
     }
 
     /// FPS evidence (windowed findings addendum #2): declarative

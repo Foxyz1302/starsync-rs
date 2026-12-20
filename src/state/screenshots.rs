@@ -335,9 +335,8 @@ impl Shot {
     }
 }
 
-/// Width of the toast's picture (Dart `shotThumbWidth`); the toast
-/// picture itself is not shown by the one-at-a-time leaf-ui pill
-/// (flagged deviation), the small encode is kept for parity.
+/// Width of the toast's picture (Dart `shotThumbWidth`); shown at
+/// the head of the screenshot toast's card.
 pub(crate) const SHOT_THUMB_WIDTH: u32 = 136;
 
 /// `frame` (cropped to `crop`) as PNG bytes, plus the small
@@ -553,7 +552,7 @@ impl State {
     /// file under Pictures/Starsync and copy its PNG; the toast
     /// says what worked (Dart `Screenshots.save`).
     pub(crate) fn save_shot(&mut self, tx: &mut Tx, shot: &Shot, subtitles: bool, crop: Option<PixelRect>) {
-        let (png, _thumb) = match encode_shot(shot.frame(subtitles), crop) {
+        let (png, thumb) = match encode_shot(shot.frame(subtitles), crop) {
             Ok(out) => out,
             Err(_) => {
                 self.show_toast_at(tx.clock(), "Couldn't take the screenshot");
@@ -578,6 +577,7 @@ impl State {
             saved.as_deref().unwrap_or("not saved (copying only)"),
             crop_note
         ));
+        let edit_shot = shot.clone();
         self.pasteboard.copy_png_bytes(
             tx,
             png,
@@ -589,15 +589,30 @@ impl State {
                     (Some(_), true) => "Saved and copied",
                     (Some(_), false) => "Saved (couldn't copy it)",
                 };
-                s.show_toast_for(text, tx.clock(), 8.0);
+                s.show_screenshot_toast(text, tx.clock(), tx.scale(), thumb, edit_shot);
             }),
         );
     }
 
-    /// Show a toast for `dur` seconds (the screenshot toast lives
-    /// 8 s in Dart, long enough to click it).
-    pub(crate) fn show_toast_for(&mut self, text: impl Into<String>, now: f64, dur: f64) {
-        self.toasts.show(text, None, None, dur, now);
+    /// A screenshot's toast (Dart `ScreenshotTaken`): its small
+    /// picture and a click that reopens this frame to crop it
+    /// another way; lives 8 s, long enough to click it.
+    pub(crate) fn show_screenshot_toast(
+        &mut self,
+        text: impl Into<String>,
+        now: f64,
+        scale: f32,
+        thumb_png: Vec<u8>,
+        shot: Shot,
+    ) {
+        let picture = self
+            .image_cache
+            .as_ref()
+            .map(|cache| cache.load_scaled(thumb_png, 68.0, scale));
+        if let Some(picture) = &picture {
+            self.note_image_shown(picture);
+        }
+        self.toasts.show_screenshot(text, now, picture, shot);
     }
 
     // -- overlay gestures (shot_overlay.dart) -------------------------

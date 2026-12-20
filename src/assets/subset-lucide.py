@@ -60,11 +60,18 @@ radio-tower clipboard-paste cloud-download unlink hourglass wifi-off
 folder-git star sparkles ellipsis-vertical
 """.split()
 
+# Toast cards (2026-12-20): Dart `Icons.wifi_rounded` ("is back") and
+# `Icons.crop_rounded` (a screenshot toast's edit affordance). `bell`
+# was already in OLD above (the toast kind icon for nudges).
+TOASTS = """
+wifi crop
+""".split()
+
 
 def main() -> None:
     src = sys.argv[1] if len(sys.argv) > 1 else "/tmp/lucide469/package/font/lucide.ttf"
     out = sys.argv[2] if len(sys.argv) > 2 else "src/assets/lucide.ttf"
-    names = OLD + NEW + PARITY2
+    names = OLD + NEW + PARITY2 + TOASTS
     font = TTFont(src)
     order = set(font.getGlyphOrder())
     missing = [n for n in names if n not in order]
