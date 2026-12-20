@@ -1159,6 +1159,28 @@ mod tests {
     }
 
     #[test]
+    fn notices_carry_the_actors_id_for_the_toast_avatar() {
+        let c = ctx();
+        // Feed and chat notices name their member id; the toast view
+        // resolves the sender's picture by it before falling back to
+        // the display name.
+        let n = notice_for(&feed("join", "Bob"), &c, ME);
+        assert_eq!(n.actor.as_deref(), Some("Bob"));
+        assert_eq!(n.actor_id, "m2");
+        let n = notice_for(&chat_event("m2", "Bob", "hi"), &c, ME);
+        assert_eq!(n.actor_id, "m2");
+        // A toast with no actor carries no id either (queue-skip
+        // names nobody) — the with() normalization.
+        let n = notice_for(&feed_full("queue-skip", "m2", "", "gone", "Ep 07"), &c, ME);
+        assert!(n.toast.is_some() && n.actor.is_none() && n.actor_id.is_empty());
+        // Name-only notices (nudge, member errors) keep the name;
+        // the avatar then resolves by name.
+        let n = notice_for(&NoticeEvent::Nudged("Bob".to_owned()), &c, ME);
+        assert_eq!(n.actor.as_deref(), Some("Bob"));
+        assert!(n.actor_id.is_empty());
+    }
+
+    #[test]
     fn nudge_and_problem_and_refused_wording() {
         let c = ctx();
         let n = notice_for(&NoticeEvent::Nudged("Bob".to_owned()), &c, ME);

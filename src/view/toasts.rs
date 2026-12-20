@@ -192,35 +192,49 @@ fn picture_el(t: &Theme, item: &ToastItem) -> El {
     pic
 }
 
+/// The sender's avatar with its hover card (toasts.dart:195-208):
+/// the sender's picture is theirs, the rest of the card keeps its
+/// own click behaviour.
+fn sender_avatar_el(s: &State, who: &Sender, seq: u64) -> El {
+    let key = format!("toast-person-{seq}");
+    let avatar = avatar_el(
+        key.clone(),
+        &who.name,
+        who.color,
+        who.image.as_ref(),
+        who.presence,
+        false,
+        false,
+        s.settings.badge_style == starsync_core::settings_schema::BadgeStyle::Words,
+        s.settings.avatar_circle,
+        AVATAR_SIZE,
+        false,
+        false,
+        false,
+    );
+    with_person_hover(avatar, &who.id, &who.name, who.wire_color.clone(), &key, true)
+}
+
 fn toast_card(s: &State, t: &Theme, dark: bool, item: &ToastItem, max_w: f32) -> El {
     let seq = item.seq;
     let accent = primary(dark);
     let split = split(s, item);
+    // Clicks: chat toasts open the chat, a toast with its own action
+    // runs it; the rest let clicks through (toasts.dart:180-190).
+    let clickable = item.chat || item.action.is_some();
 
     // The leading visual (toasts.dart:275-286): the sender, else the
     // toast's own picture, else a queue thumb, else the kind icon in
-    // a tinted circle.
+    // a tinted circle. On a click-through card the sender is NOT in
+    // the row (that body is inert, below): a same-size spacer holds
+    // the slot and the avatar overlays it afterwards, exactly like
+    // Dart's Stack + Positioned PersonHover.
     let leading = if let Some(who) = &split.who {
-        let key = format!("toast-person-{seq}");
-        let avatar = avatar_el(
-            key.clone(),
-            &who.name,
-            who.color,
-            who.image.as_ref(),
-            who.presence,
-            false,
-            false,
-            s.settings.badge_style == starsync_core::settings_schema::BadgeStyle::Words,
-            s.settings.avatar_circle,
-            AVATAR_SIZE,
-            false,
-            false,
-            false,
-        );
-        // The sender's picture is theirs: their hover card on it
-        // (toasts.dart:195-208); the rest of the card keeps its own
-        // click behaviour.
-        with_person_hover(avatar, &who.id, &who.name, who.wire_color.clone(), &key, true)
+        if clickable {
+            sender_avatar_el(s, who, seq)
+        } else {
+            el().size(AVATAR_SIZE, AVATAR_SIZE).a11y_hidden()
+        }
     } else if item.picture.is_some() {
         picture_el(t, item)
     } else if !item.thumb.is_empty() {
@@ -290,9 +304,6 @@ fn toast_card(s: &State, t: &Theme, dark: bool, item: &ToastItem, max_w: f32) ->
         content = content.child(icon_text(glyphs::CROP, 18.0, t.text_secondary));
     }
 
-    // Clicks: chat toasts open the chat, a toast with its own action
-    // runs it; the rest let clicks through (toasts.dart:180-190).
-    let clickable = item.chat || item.action.is_some();
     let surface_key = if !clickable {
         format!("toast-card-{seq}")
     } else if item.chat {
@@ -311,16 +322,29 @@ fn toast_card(s: &State, t: &Theme, dark: bool, item: &ToastItem, max_w: f32) ->
         surface = surface
             .cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut State| s.activate_toast(seq));
+    } else {
+        // Dart wraps a non-clickable card in IgnorePointer
+        // (toasts.dart:181-182): inert here, so presses reach
+        // whatever is under the card. The sender overlay below
+        // stays live for its hover card.
+        surface = surface.a11y_hidden();
     }
 
-    el().key(format!("toast-{seq}"))
+    let mut wrapper = el()
+        .key(format!("toast-{seq}"))
         .transition(Transition::asymmetric(
             Transition::identity(),
             Transition::opacity().combined(Transition::offset(-24.0, 0.0)),
         ))
         .transition_motion(ease_tween(0.32), Curve::tween(0.32, Easing::EASE_IN))
         .sequence(toast_in_sequence())
-        .child(surface)
+        .child(surface);
+    if !clickable {
+        if let Some(who) = &split.who {
+            wrapper = wrapper.child(sender_avatar_el(s, who, seq).absolute(10.0, 10.0));
+        }
+    }
+    wrapper
 }
 
 /// The stacked toast column (app_shell.dart `_toasts`): bottom-left,
