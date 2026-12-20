@@ -1,7 +1,7 @@
 //! The notifier policy (Dart `session/notifier.dart` +
 //! `app_events.dart` + `notice_prefs.dart`): one way news reaches
-//! the user. An event becomes a toast (through the one-at-a-time
-//! leaf-ui pill — Dart stacks toasts, ours replaces, flagged), a
+//! the user. An event becomes a toast on the stacked card column
+//! (`state::toasts`, Dart `PartyToasts`), a
 //! sound (through `State::play_sfx`'s own gates), a system
 //! notification while the window is in the background (rune-notify
 //! at the pin rev; paced/merged like Dart's `SystemNotePacer`), and
@@ -254,6 +254,10 @@ pub(crate) struct Notice {
     pub category: NoticeCategory,
     pub toast: Option<String>,
     pub actor: Option<String>,
+    /// The actor's member id when the event carried one (feed/chat);
+    /// '' when only a name is known (nudge, member errors). The toast
+    /// view resolves the sender's avatar by id first, then by name.
+    pub actor_id: String,
     pub chat: bool,
     pub thumb: String,
     pub own: bool,
@@ -274,6 +278,7 @@ impl Default for Notice {
             category: NoticeCategory::App,
             toast: None,
             actor: None,
+            actor_id: String::new(),
             chat: false,
             thumb: String::new(),
             own: false,
@@ -293,6 +298,9 @@ impl Notice {
             self.actor = None;
             self.chat = false;
             self.thumb = String::new();
+        }
+        if self.actor.is_none() {
+            self.actor_id = String::new();
         }
         if !sound {
             self.sound = None;
@@ -348,6 +356,9 @@ fn plain(event: &NoticeEvent, self_id: &str) -> (Notice, bool) {
             let target = feed.target.as_deref().unwrap_or("");
             let mut n = Notice {
                 log: Some(feed.clone()),
+                // Cases that name an actor keep the feed's id; the
+                // rest drop it in `with` (no actor, no avatar).
+                actor_id: feed.actor_id.clone().unwrap_or_default(),
                 ..Notice::default()
             };
             match feed.action.as_str() {
@@ -488,6 +499,7 @@ fn plain(event: &NoticeEvent, self_id: &str) -> (Notice, bool) {
                 category: NoticeCategory::Chat,
                 toast: Some(format!("{}: {}", chat.from, chat.text)),
                 actor: Some(chat.from.clone()),
+                actor_id: chat.from_id.clone(),
                 chat: true,
                 sound: Some("chat"),
                 ..Notice::default()
@@ -665,7 +677,15 @@ impl State {
         if let Some(text) = &n.toast {
             let life = n.life_secs.unwrap_or(5.0);
             if !self.fly_notice(&n, event, text, now) {
-                self.toasts.show(text.clone(), None, None, life, now);
+                self.toasts.show_notice(
+                    text.clone(),
+                    n.actor.clone(),
+                    n.actor_id.clone(),
+                    n.chat,
+                    n.thumb.clone(),
+                    life,
+                    now,
+                );
             }
             showed = true;
         }

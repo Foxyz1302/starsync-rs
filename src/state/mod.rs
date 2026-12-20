@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use leaf_pasteboard::Pasteboard;
-use leaf_ui::{ToastPoll, ToastState};
+use leaf_ui::ToastPoll;
 use mpv_session::Session;
 use rune::{TextEdit, Tx, Waker};
 use starsync_core::{ClientMsg, InviteLink};
@@ -128,6 +128,7 @@ pub(crate) mod image_lab;
 pub(crate) mod diag;
 pub(crate) mod notify;
 pub(crate) mod screenshots;
+pub(crate) mod toasts;
 pub(crate) mod sfx;
 pub(crate) mod identification;
 pub(crate) mod files;
@@ -886,8 +887,9 @@ pub(crate) struct State {
     pub(crate) tab: ShellTab,
     /// The join popover is open over the body.
     pub(crate) join_open: bool,
-    /// Transient toasts (copy/join feedback), from `leaf-ui`.
-    pub(crate) toasts: ToastState<()>,
+    /// The stacked transient toasts (copy/join/chat feedback);
+    /// see `state::toasts`.
+    pub(crate) toasts: toasts::ToastStack,
     /// The app-sound player holding the current cue (replaced per
     /// cue; dropped when the next one plays).
     pub(crate) sfx_player: Option<rune::AudioClipPlayer>,
@@ -1521,7 +1523,7 @@ impl Default for State {
             tab: ShellTab::Library,
             schedule: Default::default(),
             join_open: false,
-            toasts: ToastState::new(),
+            toasts: toasts::ToastStack::new(),
             sfx_player: None,
             pasteboard: Pasteboard::default(),
             join_address: TextEdit::new(""),

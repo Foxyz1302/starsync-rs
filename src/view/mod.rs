@@ -26,8 +26,8 @@ pub(crate) mod session;
 pub(crate) mod shot_overlay;
 pub(crate) mod settings;
 pub(crate) mod settings_party;
+pub(crate) mod toasts;
 
-use leaf_ui::toast_pill;
 use rune::tok::{self, Theme, type_};
 use rune::{Curve, Cx, Easing, El, Transition, col, el, row, text};
 
@@ -687,20 +687,11 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(layer) = profile::picker_layer(s, &t, dark, win_w, win_h) {
         root = root.child(layer);
     }
-    if let Some(toast) = s.toasts.current() {
-        if toast.kind.is_none() {
-            let pill = toast_pill(
-                &t,
-                &toast.text,
-                toast.icon,
-                toast.seq,
-                false,
-                16.0,
-                (win_h - 72.0).max(68.0),
-                360.0,
-            );
-            root = root.child(pill);
-        }
+    // The stacked toast cards, bottom-left (Dart `PartyToasts` in
+    // app_shell's `_toasts`): over the full player they ride above
+    // the bottom control bar while the transport shows.
+    if let Some(column) = toasts::toast_column(s, &t, dark, win_w) {
+        root = root.child(column);
     }
     window_corners(root, cx)
 }
