@@ -33,7 +33,9 @@ fn inline_captions_follow_the_page_lifetime() {
     assert!(is_bili("https://www.bilibili.com/video/example"));
     assert!(is_bili("https://b23.tv/example"));
     assert!(!is_bili("https://bilibili.com.example.org/"));
-    let p = fixture(true);
+    let mut p = fixture(true);
+    p.start_for_room();
+    assert!(!p.busy());
     assert_eq!(p.tracks.len(), 3);
     assert_eq!(p.tracks[0].language, "eng");
     assert_eq!(p.tracks[1].title, "Bilibili");
@@ -87,7 +89,7 @@ fn check_player(native: bool, ollama: bool) {
     assert!(tx.send(Ok((translation(EN).unwrap(), true))).is_err());
     if ollama {
         p.cache_path = None;
-        p.start();
+        p.start_for_room();
     } else {
         let (tx, result) = mpsc::channel();
         p.job = Some(Job {
@@ -150,7 +152,9 @@ fn cached_translation_is_preferred_only_for_matching_chinese_and_model() {
     );
     assert_eq!(p.preferred(), None);
     cache::save(path, EN).unwrap();
-    let cached = fixture_in(false, root);
+    let mut cached = fixture_in(false, root);
+    cached.start_for_room();
+    assert!(!cached.busy());
     assert_eq!(cached.preferred(), Some(ENGLISH));
     assert_eq!(cached.tracks.len(), 3);
     assert_eq!(std::fs::read_to_string(&cached.tracks[2].url).unwrap(), EN);
@@ -208,14 +212,20 @@ fn later_batch_renders_during_playback() {
     assert_eq!(session.external_subtitle_ids().len(), 1);
 }
 
+impl Playback {
+    pub(crate) fn cached_for_test() -> Box<Self> {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        cache::save(&cache::path(root, ZH, &translate::model()), EN).unwrap();
+        fixture_in(false, root)
+    }
+}
+
 #[test]
 fn cached_translation_sends_only_after_opt_in_and_can_be_withdrawn() {
     use crate::sync::{captions::Room, link::LinkEvent};
     use starsync_core::ClientMsg;
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    cache::save(&cache::path(root, ZH, &translate::model()), EN).unwrap();
-    let cached = fixture_in(false, root);
+    let cached = Playback::cached_for_test();
     let mut room = Room::default();
     assert!(room.label(Some(&cached)).is_none());
     room.event(&LinkEvent::Frame(

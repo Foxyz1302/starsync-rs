@@ -806,6 +806,9 @@ impl State {
     /// own-account item's series, when there is one).
     pub(crate) fn pick_track(&mut self, kind: mpv_session::TrackKind, id: Option<i64>) {
         if kind == mpv_session::TrackKind::Sub {
+            if let Some(session) = self.session.as_ref() {
+                self.room_captions.picked_subtitle(session, id);
+            }
             if let Some(bili) = &mut self.page_request.bili {
                 if !self.session.as_ref().is_some_and(|s| bili.picking_translation(s, id)) {
                     bili.cancel();

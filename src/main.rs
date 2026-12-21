@@ -530,9 +530,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         if let Some(bili) = s.page_request.bili.as_mut() {
             changed |= bili.poll(session);
-            if bili.busy() || session.subtitles_pending() {
-                tx.wake_after(Duration::from_millis(100));
-            }
+        }
+        // A relay viewer may be paused and have no local page or translation worker.
+        if session.subtitles_pending() || s.page_request.bili.as_ref().is_some_and(|b| b.busy()) {
+            tx.wake_after(Duration::from_millis(100));
         }
         s.paused = session.is_paused();
         if s.last_sample <= 0.0 || now - s.last_sample >= 0.25 {
@@ -695,6 +696,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             changed |= had_fault != sink.page.fault.is_some();
             s.page_request = std::mem::take(&mut sink.page);
             drop(sink);
+            if opened && coord.own_passed_link().is_some() {
+                if let Some(bili) = s.page_request.bili.as_mut() {
+                    bili.start_for_room();
+                }
+            }
             changed |= s.room_captions.apply(session_slot.as_mut(), opened);
             if let Some(msg) = s.room_captions.outgoing(s.page_request.bili.as_deref()) {
                 out_msgs.push(msg);
