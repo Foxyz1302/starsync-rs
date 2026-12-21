@@ -28,7 +28,9 @@ pub(crate) struct Room {
     incoming: Option<Captions>,
     dirty: bool,
     file: Option<TempPath>,
-    requested: bool,
+    // A viewer's explicit Off or other track wins even if the first
+    // snapshot arrives late or is replayed after a reconnect.
+    prefer_local: bool,
     error: Option<&'static str>,
 }
 
@@ -52,8 +54,10 @@ impl Room {
                     && w.instance == self.instance
                     && media == self.media;
                 let sharing = resume && self.sharing;
+                let prefer_local = resume && self.prefer_local;
                 self.reset(media);
                 self.sharing = sharing;
+                self.prefer_local = prefer_local;
                 self.instance.clone_from(&w.instance);
                 self.member.clone_from(&w.member_id);
             }
@@ -71,9 +75,6 @@ impl Room {
                 self.sent = None;
                 self.dirty = true;
                 self.error = None;
-                if self.incoming.is_none() {
-                    self.requested = false;
-                }
             }
             _ => {}
         }
@@ -83,7 +84,7 @@ impl Room {
         self.incoming = None;
         self.sharing = false;
         self.sent = None;
-        self.requested = false;
+        self.prefer_local = false;
         self.error = None;
         self.dirty = true;
     }
@@ -103,7 +104,8 @@ impl Room {
             return Some(e);
         }
         if self.incoming.is_some() {
-            return (!self.requested).then_some("English · Room translation");
+            return (self.prefer_local && self.file.is_none())
+                .then_some("English · Room translation");
         }
         if self.sharing {
             return Some("Stop sharing translation");
@@ -115,13 +117,24 @@ impl Room {
         self.incoming.is_some()
     }
 
+    fn is_room_track(session: &Session, id: Option<i64>) -> bool {
+        session
+            .external_subtitle_ids()
+            .iter()
+            .any(|&(sid, index)| index == ROOM && Some(sid) == id)
+    }
+
+    pub fn picked_subtitle(&mut self, session: &Session, id: Option<i64>) {
+        self.prefer_local = !Self::is_room_track(session, id);
+    }
+
     pub fn toggle(&mut self) {
         if !self.enabled() {
             return;
         }
         self.error = None;
         if self.incoming.is_some() {
-            self.requested = true;
+            self.prefer_local = false;
             self.dirty = true;
         } else {
             self.sharing = !self.sharing;
@@ -157,34 +170,28 @@ impl Room {
     pub fn apply(&mut self, session: Option<&mut Session>, opened: bool) -> bool {
         if opened || session.is_none() {
             self.file = None;
-            self.dirty = self.requested;
+            self.dirty = self.incoming.is_some();
         }
         let Some(session) = session else { return false };
         if !self.dirty || session.subtitles_pending() {
             return false;
         }
-        // mpv can select an inactive track on sub-reload. Hold the latest
-        // snapshot until the viewer selects the room track again.
-        if self.requested && self.file.is_some() {
-            let selected = session.current_track_ids().1;
-            if !session
-                .external_subtitle_ids()
-                .iter()
-                .any(|&(id, index)| index == ROOM && Some(id) == selected)
+        if let Some(c) = &self.incoming {
+            // mpv can select an inactive track on sub-reload. Hold updates
+            // until the viewer explicitly returns to the shared track.
+            if self.prefer_local
+                || (self.file.is_some()
+                    && !Self::is_room_track(session, session.current_track_ids().1))
             {
                 return false;
             }
-        }
-        self.dirty = false;
-        if !self.requested {
-            if self.file.take().is_some() {
-                session.remove_local_subtitle(ROOM);
-            }
-        } else if let Some(c) = &self.incoming {
             if update(session, &mut self.file, c).is_err() {
                 self.error = Some("Cannot load · Retry");
             }
+        } else if self.file.take().is_some() {
+            session.remove_local_subtitle(ROOM);
         }
+        self.dirty = false;
         true
     }
 }
@@ -241,7 +248,7 @@ mod tests {
     };
 
     #[test]
-    fn guest_selects_replay_before_open_and_off_survives_updates() {
+    fn guest_auto_selects_replay_before_open_and_off_survives_updates() {
         let mut room = Room::default();
         let event = |v| LinkEvent::Frame(serde_json::from_value(v).unwrap());
         room.event(&event(serde_json::json!({"t":"welcome","memberId":"m2","liveCaptions":true,"state":{"mediaId":3}})));
@@ -252,8 +259,7 @@ mod tests {
         };
         receive(&mut room, &c);
         room.apply(None, false);
-        assert!(room.label(None).is_some());
-        room.toggle();
+        assert!(room.offered() && room.label(None).is_none());
         let mut s = Session::open_sw(
             "av://lavfi:color=c=black:size=640x360:rate=24:duration=20".into(),
             vec![],
@@ -274,6 +280,7 @@ mod tests {
                 .iter()
                 .any(|t| t.selected && t.title == "Room translation")
         );
+        room.picked_subtitle(&s, None);
         s.select_track(TrackKind::Sub, None);
         c.cues.push((4000, 9000, "Second".into()));
         receive(&mut room, &c);
@@ -281,6 +288,7 @@ mod tests {
         assert_eq!(s.current_track_ids().1, None);
         assert_eq!(s.external_subtitle_ids().len(), 1);
         let id = s.external_subtitle_ids()[0].0;
+        room.picked_subtitle(&s, Some(id));
         s.select_track(TrackKind::Sub, Some(id));
         room.apply(Some(&mut s), false);
         assert_eq!(s.current_track_ids().1, Some(id));
@@ -294,6 +302,51 @@ mod tests {
         room.apply(Some(&mut s), false);
         assert!(room.file.is_none() && !room.offered());
         assert!(s.external_subtitle_ids().is_empty());
+    }
+
+    #[test]
+    fn viewer_choice_before_sharing_survives_replay_but_not_new_media() {
+        let mut room = Room::default();
+        let welcome = |id| {
+            LinkEvent::Frame(
+                serde_json::from_value(serde_json::json!({
+                    "t":"welcome", "memberId":"m2", "instance":"server", "resumed":true,
+                    "liveCaptions":true, "state":{"mediaId":id}
+                }))
+                .unwrap(),
+            )
+        };
+        let mut session = Session::open_sw(
+            "av://lavfi:color=size=320x180:duration=10".into(),
+            vec![],
+            (320, 180),
+            Arc::new(|| {}),
+            SessionOptions::silent(),
+        )
+        .unwrap();
+        for choice in [None, Some(2)] {
+            room.event(&welcome(3));
+            room.picked_subtitle(&session, choice);
+            let mut c = snapshot(3, "1\n00:00:00,000 --> 00:00:04,000\nFirst").unwrap();
+            c.from_id = "m1".into();
+            let receive = |room: &mut Room, c: &Captions| {
+                room.event(&LinkEvent::Frame(ServerMsg::Captions(c.clone())));
+            };
+            receive(&mut room, &c);
+            assert_eq!(room.label(None), Some("English · Room translation"));
+            assert!(!room.apply(Some(&mut session), false));
+            assert!(!session.subtitles_pending());
+            room.event(&welcome(3));
+            receive(&mut room, &c);
+            assert_eq!(room.label(None), Some("English · Room translation"));
+            room.toggle();
+            assert!(room.offered() && room.label(None).is_none());
+            room.picked_subtitle(&session, choice);
+            room.event(&welcome(4));
+            c.media_id = 4;
+            receive(&mut room, &c);
+            assert!(room.offered() && room.label(None).is_none());
+        }
     }
 
     #[test]

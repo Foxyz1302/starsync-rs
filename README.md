@@ -49,8 +49,9 @@ Subtitles**, look for English and Chinese tracks, including Bilibili AI.
 The tracks available to yt-dlp depend on the video and your sign-in.
 Relay guests can also receive a shared translation as described below.
 
-If Chinese captions are available without English, select **English ·
-Translate Chinese locally**. Starsync sends caption text to Ollama at
+If Chinese captions are available without English, the **Through me**
+sender starts translating automatically. In Direct mode or to retry,
+select **English · Translate Chinese locally**. Starsync sends caption text to Ollama at
 `127.0.0.1:11434`. Install `qwen3.8-27b:latest` locally or set
 `STARSYNC_TRANSLATION_MODEL` to another installed local model that
 supports structured JSON output.
@@ -76,10 +77,11 @@ sends the translated text and timing to everyone using a compatible
 client, including people who join later. Sharing starts off for each
 video. The source captions, browser cookies and model stay local.
 
-Guests select **English · Room translation** in Subtitles. They do not
-need Ollama or a Bilibili sign-in to receive the translation. Each
-viewer controls their own subtitle selection. The shared track grows
-as new cues arrive.
+Guests see the translation automatically when the first cues arrive,
+including when they join late. If a viewer already chose Off or a
+different track for this video, that choice sticks. They can select
+the room translation in Subtitles at any time. Guests need neither
+Ollama nor a Bilibili sign-in to receive the translation.
 
 The server keeps the latest track in memory for the current video,
 even if its publisher disconnects. Choose **Stop sharing translation**

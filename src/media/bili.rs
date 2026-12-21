@@ -245,6 +245,14 @@ impl Playback {
         self.job = None;
         self.error = None;
     }
+    /// At page open mpv has not attached the tracks yet. Check the page
+    /// itself for native or cached English before starting the local worker.
+    pub fn start_for_room(&mut self) {
+        if !self.tracks.iter().any(|t| language(&t.language) == Some("eng")) {
+            self.start();
+        }
+    }
+
     pub fn start(&mut self) {
         if self.busy() || self.english {
             return;

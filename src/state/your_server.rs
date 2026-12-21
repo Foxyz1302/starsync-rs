@@ -2965,6 +2965,27 @@ mod tests {
             assert!(Instant::now() < until, "timed out, swapped = {swapped:?}");
             std::thread::sleep(StdDuration::from_millis(15));
         }
+        if how == QueueHow::Through && link == "/next.mkv" {
+            // A cached translation on the source should appear on a paused
+            // relay viewer without ever opening the viewer's subtitle menu.
+            host.update(|s, _| {
+                s.page_request.bili = Some(crate::media::bili::Playback::cached_for_test());
+                s.transport_visible = true;
+                s.track_menu = Some(mpv_session::TrackKind::Sub);
+            });
+            host.frame(1. / 60.);
+            assert!(!guest.state.room_captions.offered());
+            tap(&mut host, "track-room-translation");
+            pump_until(&mut guest, 5000, "automatic room subtitles", |s| {
+                s.session.as_ref().unwrap().tracks().iter()
+                    .any(|t| t.selected && t.title == "Room translation")
+            });
+            assert!(guest.state.track_menu.is_none());
+            tap(&mut host, "track-room-translation");
+            pump_until(&mut guest, 5000, "withdraw room subtitles", |s| {
+                s.session.as_ref().unwrap().external_subtitle_ids().is_empty()
+            });
+        }
         if matches!(link, "/credits" | "/outro") {
             let history = dir.path().join("owner.txt");
             let viewer = dir.path().join("viewer.txt");
