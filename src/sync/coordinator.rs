@@ -2420,6 +2420,17 @@ impl Coordinator {
         size: i64,
         queue_id: Option<&str>,
     ) -> Vec<starsync_core::ClientMsg> {
+        self.server_fetch_swap(Some(url.trim().to_owned()), name, size, queue_id, None)
+    }
+
+    fn server_fetch_swap(
+        &mut self,
+        url: Option<String>,
+        name: &str,
+        size: i64,
+        queue_id: Option<&str>,
+        ref_: Option<serde_json::Value>,
+    ) -> Vec<starsync_core::ClientMsg> {
         use starsync_core::ClientMsg;
         self.supersede_serving();
         vec![ClientMsg::Swap(starsync_core::SwapIntent {
@@ -2427,7 +2438,8 @@ impl Coordinator {
                 name: name.to_owned(),
                 size,
                 duration: 0.0,
-                url: Some(url.trim().to_owned()),
+                url,
+                ref_,
                 relay: Some(starsync_core::MediaRelay {
                     fetch: true,
                     ..starsync_core::MediaRelay::default()
@@ -2960,12 +2972,15 @@ impl Coordinator {
                 };
                 Ok(self.swap_url_q(&url, Some(&item.id)))
             }
-            QueueHow::Server => {
-                let Some(url) = item.media.url.clone().filter(|u| !u.is_empty()) else {
-                    return self.queue_perform_failed(item, "no link");
-                };
-                Ok(self.swap_link_server_fetch(&url, &item.media.name, item.media.size, Some(&item.id)))
-            }
+            // The relay keeps the private URL and restores it by queue ID.
+            // Older servers may still include the URL in the broadcast.
+            QueueHow::Server => Ok(self.server_fetch_swap(
+                item.media.url.as_deref().map(|url| url.trim().to_owned()),
+                &item.media.name,
+                item.media.size,
+                Some(&item.id),
+                item.media.ref_.clone(),
+            )),
             QueueHow::Through | QueueHow::File => {
                 let Some(origin) = self.queue_local_origin(&item.key).cloned() else {
                     return self
@@ -5314,18 +5329,24 @@ mod tests {
         );
         assert_eq!(out.len(), 1, "re-asked after 25 s: {out:?}");
 
-        // Server-fetched: the url goes up with relay fetch (the
-        // server downloads it; Dart swapLink server branch).
-        let mut c = welcomed();
-        let out = c.on_server_msg(
-            &ServerMsg::State(queue_state(vec![qitem("q2", QueueHow::Server, "m1")], Some("q2"))),
-            t0(),
-            &mut sink,
-        );
-        let json = serde_json::to_value(&out[0]).unwrap();
-        assert_eq!(json["queueId"], "q2");
-        assert_eq!(json["media"]["relay"]["fetch"], true);
-        assert_eq!(json["media"]["url"], "https://example.org/next.mkv", "{json}");
+        // Exercise both redacted and legacy queue broadcasts.
+        for url in [None, Some("https://example.org/next.mkv")] {
+            let mut c = welcomed();
+            let mut item = qitem("q2", QueueHow::Server, "m1");
+            item.media.url = url.map(str::to_owned);
+            item.media.ref_ = Some(serde_json::json!({"id": "episode"}));
+            let out = c.on_server_msg(
+                &ServerMsg::State(queue_state(vec![item], Some("q2"))),
+                t0(),
+                &mut sink,
+            );
+            assert!(matches!(out.as_slice(), [starsync_core::ClientMsg::Swap(_)]));
+            let json = serde_json::to_value(&out[0]).unwrap();
+            assert_eq!(json["queueId"], "q2");
+            assert_eq!(json["media"]["relay"]["fetch"], true);
+            assert_eq!(json["media"]["url"].as_str(), url);
+            assert_eq!(json["media"]["ref"]["id"], "episode");
+        }
 
         // Not my item, someone else can put it up: I do nothing.
         let mut c = welcomed();
