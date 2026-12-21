@@ -2178,6 +2178,73 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses ffmpeg, yt-dlp and two mpv sessions"]
+    fn local_late_link_room() {
+        let (dir, mut state, _) = own_state("Sender");
+        let clip = dir.path().join("movie.mkv");
+        assert!(std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=440", "-t", "14", "-c:v", "mpeg4", "-c:a", "aac"])
+            .arg(&clip).status().unwrap().success());
+        let (origin, stop, join) = spawn_origin(std::fs::read(&clip).unwrap(), Arc::default());
+        let page = format!("http://127.0.0.1:{origin}/watch");
+        state.no_player = false;
+        let mut host = own_runtime(state);
+        wait_home_online(&mut host);
+        let port = host.state.your_server.port.unwrap();
+        assert!(host.state.sync.as_ref().unwrap().coord.is_alone());
+        tap(&mut host, "tab-library");
+        tap(&mut host, "source-link");
+        tap(&mut host, "link-mode-me");
+        host.update(|s, _| s.fallthrough_link_swap(&page));
+        pump_until(&mut host, 15000, "solo playback with relay", |s| {
+            s.session.as_ref().is_some_and(|p| p.position().is_some())
+                && s.relay_source.as_ref().is_some_and(|r| r.is_serving())
+        });
+        host.update(|s, _| s.add_link_to_queue(&page, 0.).unwrap());
+        fn room(s: &State) -> &starsync_core::StateBroadcast {
+            s.sync.as_ref().unwrap().coord.last_state().unwrap()
+        }
+        pump_until(&mut host, 12000, "solo queue", |s| !room(s).queue.is_empty());
+        let (_guest_dir, mut state, _) = own_state("Late viewer");
+        state.no_player = false;
+        let mut guest = own_runtime(state);
+        wait_home_online(&mut guest);
+        guest.update(|s, _| {
+            s.join_address = rune::TextEdit::new("127.0.0.1");
+            s.join_port = rune::TextEdit::new(port.to_string());
+            s.join_password = rune::TextEdit::new("");
+            s.join_open = true;
+            s.connect_from_join();
+        });
+        let deadline = Instant::now() + StdDuration::from_secs(12);
+        loop {
+            host.frame(1. / 60.);
+            guest.frame(1. / 60.);
+            if guest.state.session.as_ref().is_some_and(|p| p.has_frame()) { break; }
+            assert!(Instant::now() < deadline, "no frame from the relay");
+            std::thread::sleep(StdDuration::from_millis(15));
+        }
+        let seen = room(&guest.state);
+        assert_eq!(seen.media_id, room(&host.state).media_id);
+        assert!(seen.media.as_ref().unwrap().url.is_none());
+        assert_eq!(seen.queue[0].id, room(&host.state).queue[0].id);
+        assert_eq!(seen.queue[0].how, starsync_core::QueueHow::Through);
+        assert!(seen.queue[0].media.url.is_none());
+        for viewer in [&host, &guest] {
+            let session = viewer.state.session.as_ref().unwrap();
+            assert!(session.tracks().iter().any(|t| t.ty == mpv_session::TrackKind::Audio));
+            assert!((session.position().unwrap() - seen.position).abs() < 0.5);
+        }
+        let viewer = guest.state.session.as_ref().unwrap();
+        assert!(viewer.opened_load().unwrap().0.contains("/r/default/"));
+        guest.state.shutdown_own_server();
+        host.state.shutdown_own_server();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        join.join().unwrap();
+    }
+
+    #[test]
     fn own_server_link_relay_source_channel_feeds_guests() {
         let (_dir, state, _waker) = own_state("Alice");
         let mut rt = own_runtime(state);

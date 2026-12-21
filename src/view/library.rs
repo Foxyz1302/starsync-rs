@@ -1931,7 +1931,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
     let hint: Option<(String, bool)> = if let Some(note) = &s.link_note {
         Some((note.clone(), true))
     } else if alone {
-        Some(("Plays just for you. Invite friends any time; it keeps playing.".to_owned(), false))
+        Some(("You can invite friends after playback starts.".to_owned(), false))
     } else if can_force {
         Some((preview.as_ref().and_then(|p| p.problem.clone()).unwrap_or_default(), true))
     } else {
@@ -2074,11 +2074,8 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                     .child(texts),
             );
     }
-    // How the others get it (Dart library_link.dart:742-807): hidden
-    // when alone (the link plays direct). Through me is the main
-    // card; the other two sit behind "Other ways" (open while one is
-    // picked; closing with one picked returns to Through me).
-    if !alone {
+    // The route also applies to people who join after playback starts.
+    if in_server {
         let mut modes = col().key("link-modes").w_full().gap(6.0)
             .child(el().h(22.0))
             .child(text("How the others get it").key("link-modes-title").font(type_::LABEL).color(t.text))

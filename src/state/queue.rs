@@ -372,7 +372,7 @@ impl State {
     }
 
     /// Add a link to Up next (the panel's field, Dart `_picksFrom`:
-    /// links pass on "through me", alone direct): a Jellyfin link
+    /// links pass on "through me"): a Jellyfin link
     /// to a linked server resolves by item ID; anything else is
     /// probed first (async; `poll_queue_probes` finishes it).
     pub(crate) fn add_link_to_queue(&mut self, url: &str, now_s: f64) -> Result<(), String> {
@@ -596,14 +596,11 @@ impl State {
         mode: starsync_core::LinkRelay,
         thumb: &str,
     ) -> Result<(), String> {
-        use starsync_core::{LinkRelay, QueueHow};
-        // Alone (or live) a link always goes direct (Dart
-        // queue_controller.dart:233); otherwise the picker's mode.
-        let alone = self
-            .sync
-            .as_ref()
-            .is_some_and(|side| side.coord.link_goes_direct(link.is_live));
-        let mode = if alone { LinkRelay::Direct } else { mode };
+        use starsync_core::{LinkRelay, QueueHow, SwapDecision, link_swap_decision};
+        let mode = match link_swap_decision(mode, link.is_live) {
+            SwapDecision::Direct => LinkRelay::Direct,
+            SwapDecision::Relay => mode,
+        };
         // Dart queue add order (:255-265): through-me relayProblem,
         // then the server-password refusal, then the server-mode
         // relayProblem.
@@ -670,8 +667,7 @@ impl State {
                 self.send_msgs(msgs);
             }
         } else if mode == LinkRelay::Direct {
-            // Alone (or live), or Everyone fetches it: a link everyone
-            // opens themselves.
+            // Live streams and Everyone fetches it open on each viewer.
             let item = QueueItem {
                 media: Media {
                     name: title.clone(),

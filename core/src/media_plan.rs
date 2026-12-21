@@ -16,10 +16,7 @@
 //! relayed (this member reads it and serves it) vs direct — a file
 //! always relays (session_coordinator.dart `swapFile` :1756-1780; the
 //! host's own file is the embedded-host's, not this client's), a link
-//! relays "through me" unless the member is alone (`aloneIn`,
-//! party.dart:19-20 over `isAlone`, presence.dart:103), Dart's picker
-//! default being through-me with alone forcing direct
-//! (library_link.dart:518, queue_controller.dart:233), a Jellyfin
+//! follows the selected mode even before others join, and a Jellyfin
 //! item always relayed by the member who put it up
 //! (session_coordinator.dart `swapJellyfin`/`swapLink` jellyfin
 //! branch).
@@ -215,13 +212,10 @@ impl LinkRelay {
     }
 }
 
-/// A link: through me when others are present, direct when alone
-/// (Dart's picker default is through-me — media_picker.dart:31 —
-/// with `alone` forcing direct: library_link.dart:518,
-/// queue_controller.dart:233; a live stream routes direct in every
-/// mode, session_coordinator.dart:1669).
-pub fn link_swap_decision(alone: bool, is_live: bool) -> SwapDecision {
-    if alone || is_live {
+/// Keep the chosen route even if nobody else has joined yet. A later
+/// viewer may lack the sender's site login. Live streams stay direct.
+pub fn link_swap_decision(mode: LinkRelay, is_live: bool) -> SwapDecision {
+    if mode == LinkRelay::Direct || is_live {
         SwapDecision::Direct
     } else {
         SwapDecision::Relay
@@ -941,13 +935,13 @@ mod tests {
 
     #[test]
     fn swap_decision_table_alone_and_others_by_file_and_link() {
-        // The swapper rows: a file always relays; a link relays through
-        // me with others present, direct alone or live.
         assert_eq!(file_swap_decision(), SwapDecision::Relay);
-        assert_eq!(link_swap_decision(true, false), SwapDecision::Direct, "link, alone");
-        assert_eq!(link_swap_decision(false, false), SwapDecision::Relay, "link, others");
-        assert_eq!(link_swap_decision(false, true), SwapDecision::Direct, "live never relays");
-        assert_eq!(link_swap_decision(true, true), SwapDecision::Direct);
+        assert_eq!(link_swap_decision(LinkRelay::Me, false), SwapDecision::Relay);
+        assert_eq!(link_swap_decision(LinkRelay::Server, false), SwapDecision::Relay);
+        assert_eq!(link_swap_decision(LinkRelay::Direct, false), SwapDecision::Direct);
+        for mode in [LinkRelay::Me, LinkRelay::Server, LinkRelay::Direct] {
+            assert_eq!(link_swap_decision(mode, true), SwapDecision::Direct);
+        }
 
         // aloneIn: only self connected (every other gone) — including
         // no state yet (empty list) and a gone-only room.

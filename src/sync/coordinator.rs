@@ -47,7 +47,7 @@ mod resume;
 use starsync_core::constants::MAX_MEMBER_ERROR_LENGTH;
 use starsync_core::media_plan::{
     MediaOrigin, ServerEndpoint, ViewerPlanInput, ViewerSource, alone_in, file_swap_decision,
-    link_swap_decision, plan_viewer_media,
+    plan_viewer_media,
 };
 use starsync_core::state_diff::{local_play_allowed, server_position_at};
 use starsync_core::user_seek::flush_position;
@@ -2224,13 +2224,6 @@ impl Coordinator {
         }
     }
 
-    /// Whether links go up direct here: alone (core's link decision,
-    /// `link_swap_decision`): the through-me probe path is the app's
-    /// (it owns the resolver); this is the decision it reads.
-    pub fn link_goes_direct(&self, is_live: bool) -> bool {
-        link_swap_decision(self.is_alone(), is_live) == starsync_core::SwapDecision::Direct
-    }
-
     fn supersede_serving(&mut self) {
         // A new user pick wins over the automatic offer, even if the
         // restarted server reuses the previous media number.
@@ -2380,9 +2373,8 @@ impl Coordinator {
 
     /// Put a direct-link media up ("Change video": the URL goes up
     /// as-is; each app's sink resolves page URLs through its own
-    /// yt-dlp when the state comes back). The through-me path (when
-    /// not alone) is `swap_link_relayed`; the app routes by
-    /// [`Self::link_goes_direct`].
+    /// yt-dlp when the state comes back). The through-me path is
+    /// [`Self::swap_link_relayed`].
     pub fn swap_url(&mut self, url: &str) -> Vec<starsync_core::ClientMsg> {
         self.swap_url_q(url, None)
     }
@@ -4981,17 +4973,14 @@ mod tests {
     }
 
     #[test]
-    fn alone_tracks_others_present_for_the_link_decision() {
+    fn alone_tracks_others_present() {
         let mut c = welcomed();
         assert!(c.is_alone(), "no state yet is alone");
-        assert!(c.link_goes_direct(false));
         let mut sink = FakePlayer::default();
         let mut st = state(1, "held", 0.0, 1);
         st.media = Some(url_media());
         c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
         assert!(!c.is_alone(), "m2 present in the fixture state");
-        assert!(!c.link_goes_direct(false), "others: through me");
-        assert!(c.link_goes_direct(true), "live always direct");
     }
 
     // -- Up next ----------------------------------------------------
