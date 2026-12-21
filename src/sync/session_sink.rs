@@ -185,7 +185,7 @@ impl SessionBackend for RealBackend<'_> {
         // sync owns transport, so a join into a paused or held room can
         // never start mpv before that sync lands (Dart opens through the
         // sync-driven player too). Live keeps its own start path.
-        let options = SessionOptions { audio: self.audio, live: self.live, start_paused: !self.live };
+        let options = SessionOptions { audio: self.audio, live: self.live, start_paused: !self.live, fixed_export: true };
         let prepared = self.preload.promote(load, headers, self.live);
         let opened = match prepared {
             Some(mut session) => {

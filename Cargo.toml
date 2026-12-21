@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "core", "server", "server-core", "shared/mpv-session", "shared/leaf-ui", "shared/leaf-pasteboard"]
+members = [".", "core", "server", "server-core"]
 
 [workspace.dependencies]
 # `tooling` (devtools+headless, both already default deps): without
@@ -71,9 +71,9 @@ path = "src/main.rs"
 async-trait.workspace = true
 rune.workspace = true
 rune-notify.workspace = true
-mpv-session = { path = "shared/mpv-session" }
-leaf-ui = { path = "shared/leaf-ui" }
-leaf-pasteboard = { path = "shared/leaf-pasteboard" }
+mpv-session = { path = "../leaf-rune-stuff/crates/mpv-session" }
+leaf-ui = { path = "../leaf-rune-stuff/crates/leaf-ui" }
+leaf-pasteboard = { path = "../leaf-rune-stuff/crates/leaf-pasteboard" }
 starsync-core = { path = "core" }
 starsync-server = { path = "server" }
 starsync-server-core = { path = "server-core" }
