@@ -12,10 +12,9 @@ This folder carries:
 The app plays your own media files locally; rooms use a dedicated server
 or a friend's server. Both exes embed the release version.
 
-Requirements: Windows 10/11 x64. No WebView, no .NET, no VC++
-redistributable — the exe is statically linked apart from system
-DLLs and libmpv. Keep `libmpv-2.dll` next to `starsync-rs.exe`
-(Windows finds it in the exe's folder).
+Windows 10/11 x64 is required. Keep `libmpv-2.dll` next to
+`starsync-rs.exe`. If Windows reports a missing VCRUNTIME140.dll,
+install the Microsoft Visual C++ x64 Redistributable for the MSVC build.
 
 Dedicated server: run
   starsync-server.exe --port 8080 --secret <password>

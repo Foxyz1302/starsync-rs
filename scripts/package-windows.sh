@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Package the Windows release: dist/starsync-<version>-windows-x64.zip
-# (or .tar.gz when zip is unavailable) containing one top-level folder
+# containing one top-level folder
 # with starsync-rs.exe, starsync-server.exe, libmpv-2.dll, update.bat,
 # third-party licenses and packaging notes. See scripts/sign-update.py for
 # separate signed release assets.
@@ -118,34 +118,26 @@ install -m 644 "$MPV_DLL_PATH" "$STAGE/libmpv-2.dll"
 install -m 644 "$ROOT/packaging/windows/update.bat" "$STAGE/update.bat"
 install -m 644 "$ROOT/packaging/update.py" "$STAGE/update.py"
 install -m 644 "$ROOT/packaging/windows/README.packaging.txt" "$STAGE/README.packaging.txt"
+PYTHON=python3
+if ! command -v python3 >/dev/null; then PYTHON=python; fi
 if [[ -n "${MPV_LICENSE_PATH:-}" ]]; then
   [[ -f "$MPV_LICENSE_PATH" ]] || { echo "error: MPV_LICENSE_PATH not found: $MPV_LICENSE_PATH" >&2; exit 1; }
   install -m 644 "$MPV_LICENSE_PATH" "$STAGE/libmpv-licenses.txt"
-  python3 "$ROOT/scripts/third-party-licenses.py" windows "$STAGE/THIRD_PARTY_LICENSES.txt" \
+  "$PYTHON" "$ROOT/scripts/third-party-licenses.py" windows "$STAGE/THIRD_PARTY_LICENSES.txt" \
     --root "$ROOT" --target "$TARGET" --libmpv-licenses "$MPV_LICENSE_PATH"
 else
   echo "warning: MPV_LICENSE_PATH not set; THIRD_PARTY_LICENSES.txt has no libmpv license text" >&2
-  python3 "$ROOT/scripts/third-party-licenses.py" windows "$STAGE/THIRD_PARTY_LICENSES.txt" \
+  "$PYTHON" "$ROOT/scripts/third-party-licenses.py" windows "$STAGE/THIRD_PARTY_LICENSES.txt" \
     --root "$ROOT" --target "$TARGET"
 fi
 if [[ -f "$ROOT/LICENSE" ]]; then
   install -m 644 "$ROOT/LICENSE" "$STAGE/LICENSE"
 fi
 
-if command -v zip >/dev/null 2>&1; then
-  ARCHIVE="$DIST/$FOLDER.zip"
-  rm -f "$ARCHIVE"
-  (cd "$STAGE_ROOT" && zip -qr "$ARCHIVE" "$FOLDER")
-else
-  ARCHIVE="$DIST/$FOLDER.tar.gz"
-  rm -f "$ARCHIVE"
-  tar -czf "$ARCHIVE" -C "$STAGE_ROOT" "$FOLDER"
-fi
+ARCHIVE="$DIST/$FOLDER.zip"
+rm -f "$ARCHIVE"
+(cd "$STAGE_ROOT" && "$PYTHON" -m zipfile -c "$ARCHIVE" "$FOLDER")
 rm -rf "$STAGE_ROOT"
 echo "packaged: $ARCHIVE"
-if [[ "$ARCHIVE" == *.zip ]]; then
-  unzip -l "$ARCHIVE" || true
-else
-  tar -tzf "$ARCHIVE"
-fi
+"$PYTHON" -m zipfile -l "$ARCHIVE"
 ls -lh "$ARCHIVE"
