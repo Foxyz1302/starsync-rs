@@ -1,0 +1,92 @@
+name: Desktop builds
+
+on:
+  push:
+    branches: [main, 'build/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: ${{ matrix.platform }} x64
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux
+            runner: ubuntu-24.04
+            archive: dist/starsync-*-linux-x64.tar.gz
+          - platform: Windows
+            runner: windows-2025
+            archive: dist/starsync-*-windows-x64.zip
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TARGET_DIR: target
+      CARGO_BUILD_JOBS: 2
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      PYTHONUTF8: '1'
+    steps:
+      - name: Keep shell scripts in LF format
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set build version
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+          echo "VERSION=${version:?}-dev.${GITHUB_RUN_NUMBER}+g${GITHUB_SHA:0:8}" >> "$GITHUB_ENV"
+          echo "RUST_VERSION=$(rustc --version)" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: desktop-${{ matrix.runner }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build and package Linux
+        if: runner.os == 'Linux'
+        env:
+          CARGO_NO_SCOPE: '1'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libmpv-dev libegl-dev libgbm-dev libwayland-dev libxkbcommon-dev
+          STARSYNC_RELEASE_VERSION="$VERSION" APP_VERSION="$VERSION" \
+            bash scripts/cargo.sh build --locked --release -p starsync -p starsync-server
+          bash scripts/package-linux.sh --skip-build
+
+      - name: Build and package Windows
+        if: runner.os == 'Windows'
+        env:
+          TARGET: x86_64-pc-windows-msvc
+          AWS_LC_SYS_PREBUILT_NASM: '1'
+        run: |
+          bash scripts/prepare-windows-mpv.sh
+          export MPV_LIBRARY_DIR="$(cygpath -m "$PWD/mpv")"
+          export MPV_DLL_PATH=mpv/libmpv-2.dll MPV_LICENSE_PATH=mpv/licenses.txt
+          STARSYNC_RELEASE_VERSION="$VERSION" APP_VERSION="$VERSION" \
+            cargo build --locked --release --target "$TARGET" -p starsync -p starsync-server
+          "target/$TARGET/release/starsync-server.exe" --help
+          bash scripts/package-windows.sh --skip-build
+
+      - name: Upload desktop and server bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ matrix.archive }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
