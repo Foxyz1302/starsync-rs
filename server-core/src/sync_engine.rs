@@ -745,8 +745,10 @@ impl SyncEngine {
                 && left <= secs as f64
                 && (self.transport == Transport::Playing || group.wants_play)
             {
+                // A seek beyond EOF makes the countdown due now. Keep the
+                // clock offset within one countdown even for huge positions.
                 let at = self.now()
-                    + TimeDelta::milliseconds(((left - secs as f64) * 1000.).round() as i64);
+                    + TimeDelta::milliseconds(((left.max(0.0) - secs as f64) * 1000.).round() as i64);
                 if self
                     .advance
                     .as_ref()
@@ -2301,6 +2303,21 @@ mod tests {
             QueueHow::Direct,
             title,
         )
+    }
+
+    #[test]
+    fn overdue_queue_countdown_never_predates_one_countdown_window() {
+        let mut h = Harness::new();
+        h.engine.group = Some(Default::default());
+        h.engine.media = Some(media("ep", 1, 60.0));
+        h.join("a", "Alice");
+        assert!(h.engine.apply_queue_add("a", queue_link("next")).is_none());
+        h.engine.transport = Transport::Playing;
+        h.engine.position = f64::MAX;
+        h.engine.whats_next();
+        let advance = h.engine.advance.as_ref().expect("countdown");
+        assert_eq!(advance.at + TimeDelta::seconds(advance.secs), h.t());
+        h.engine.tick();
     }
 
     #[test]
