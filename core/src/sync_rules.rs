@@ -37,7 +37,7 @@ use crate::time::parse_iso8601_utc_ms;
 /// code is what's ported.
 pub const DRIFT_DEBOUNCE_MS: i64 = 2_000;
 
-/// Inside this |drift| a latched slow-down levels out
+/// Below this signed drift a latched slow-down levels out
 /// (`state_diff.dart:139`).
 const LEVEL_OUT_SECS: f64 = 0.1;
 
@@ -139,8 +139,7 @@ pub enum DriftAction {
 ///
 /// - ahead by more than 1.5 s latches [`crate::constants::SLOW_DOWN_RATE`]
 ///   (0.95) immediately, and stays latched (saying nothing) until
-///   |drift| < 0.1, when it levels out to rate 1.0 — however far
-///   behind it meanwhile drifts;
+///   drift < 0.1, including when a stall skips past the room clock;
 /// - a seek-grade drift (> 5 s either way) starts a timer for the
 ///   current event and only seeks once the same event has deviated
 ///   for [`DRIFT_DEBOUNCE_MS`] (2 s) — a user scrub is not yanked back
@@ -219,7 +218,7 @@ impl DriftTracker {
     ) -> DriftAction {
         let drift = own_position - server_position;
         if self.slowing {
-            if drift.abs() < LEVEL_OUT_SECS {
+            if drift < LEVEL_OUT_SECS {
                 self.slowing = false;
                 return DriftAction::SetRate(1.0);
             }
@@ -297,11 +296,20 @@ mod tests {
         assert!(drift.slowing());
         // Still ahead: latched, silent.
         assert_eq!(drift.evaluate(12.0, 10.0, 1, at), DriftAction::None);
-        // Even far behind: the latch only releases inside 0.1.
-        assert_eq!(drift.evaluate(0.0, 10.0, 1, at), DriftAction::None);
         assert_eq!(drift.evaluate(10.2, 10.0, 1, at), DriftAction::None);
         assert_eq!(drift.evaluate(10.05, 10.0, 1, at), DriftAction::SetRate(1.0));
         assert!(!drift.slowing());
+    }
+
+    #[test]
+    fn stall_past_the_room_clock_restores_rate_then_allows_correction() {
+        let mut drift = DriftTracker::new();
+        let at = t0();
+        assert_eq!(drift.evaluate(13., 10., 1, at), DriftAction::SetRate(0.95));
+        assert_eq!(drift.evaluate(13., 20., 1, at + 10000), DriftAction::SetRate(1.0));
+        assert!(!drift.slowing());
+        assert_eq!(drift.evaluate(14., 21., 1, at + 11000), DriftAction::None);
+        assert_eq!(drift.evaluate(16., 23., 1, at + 13000), DriftAction::Seek(23.));
     }
 
     #[test]
