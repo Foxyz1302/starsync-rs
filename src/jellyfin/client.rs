@@ -106,6 +106,15 @@ impl std::error::Error for JellyfinError {}
 
 type JResult<T> = Result<T, JellyfinError>;
 
+// Room references and server metadata are data, never URL syntax.
+// Dot segments can be normalized even when percent-encoded.
+fn path_id(id: &str) -> JResult<String> {
+    if matches!(id, "" | "." | "..") {
+        return Err(JellyfinError::new("invalid Jellyfin ID", None));
+    }
+    Ok(encode_query_component(id).replace('+', "%20"))
+}
+
 fn agent_with_timeout(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(timeout))
@@ -220,16 +229,13 @@ impl JellyfinClient {
         };
         let mut resp = result.map_err(|e| JellyfinError::new(format!("{method} {path}: {e}"), None))?;
         let status = resp.status().as_u16();
-        let mut bytes = Vec::new();
-        // Capped: a JSON answer is never near this, and an unending
-        // body must not grow without bound (Dart reads it whole;
-        // the cap only changes behaviour for >16 MiB responses,
-        // which would fail JSON parsing anyway).
-        let _ = resp
+        // A failed or oversized read must never look like an empty success.
+        let bytes = resp
             .body_mut()
-            .as_reader()
-            .take(16 * 1024 * 1024)
-            .read_to_end(&mut bytes);
+            .with_config()
+            .limit(16 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(|e| JellyfinError::new(format!("{method} {path}: response body: {e}"), Some(status)))?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
         if !(200..300).contains(&status) {
             let detail: String = text.chars().take(200).collect();
@@ -537,7 +543,7 @@ impl JellyfinClient {
         let uid = self.uid()?.to_owned();
         Ok(JellyfinItem::from_json(&self.get_map(
             "GET",
-            &format!("/Items/{item_id}"),
+            &format!("/Items/{}", path_id(item_id)?),
             &[("userId".into(), uid)],
             None,
             true,
@@ -555,7 +561,7 @@ impl JellyfinClient {
         query.extend(IMAGE_PARAMS.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         Ok(self.page_items(&self.request_json(
             "GET",
-            &format!("/Shows/{series_id}/Seasons"),
+            &format!("/Shows/{}/Seasons", path_id(series_id)?),
             &query,
             None,
             true,
@@ -585,7 +591,7 @@ impl JellyfinClient {
         query.extend(IMAGE_PARAMS.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         Ok(self.page_items(&self.request_json(
             "GET",
-            &format!("/Shows/{series_id}/Episodes"),
+            &format!("/Shows/{}/Episodes", path_id(series_id)?),
             &query,
             None,
             true,
@@ -629,23 +635,7 @@ impl JellyfinClient {
     /// Image URL for caching and display; images need no token
     /// (client.dart:476-484).
     pub fn image_url(&self, image_ref: &ImageRef, max_width: Option<i64>, max_height: Option<i64>, quality: i64) -> String {
-        let idx = if image_ref.image_type == ImageType::Backdrop {
-            format!("/{}", image_ref.index)
-        } else {
-            String::new()
-        };
-        let mut query: Vec<(String, String)> = vec![("tag".into(), image_ref.tag.clone())];
-        if let Some(w) = max_width {
-            query.push(("maxWidth".into(), w.to_string()));
-        }
-        if let Some(h) = max_height {
-            query.push(("maxHeight".into(), h.to_string()));
-        }
-        query.push(("quality".into(), quality.to_string()));
-        self.build_url(
-            &format!("/Items/{}/Images/{}{}", image_ref.item_id, image_ref.image_type.api_name(), idx),
-            &query,
-        )
+        Self::image_url_for(&self.base_url, image_ref, max_width, max_height, quality)
     }
 
     /// Build an image URL without constructing a client/agent (the
@@ -658,6 +648,9 @@ impl JellyfinClient {
         max_height: Option<i64>,
         quality: i64,
     ) -> String {
+        let Ok(item_id) = path_id(&image_ref.item_id) else {
+            return String::new();
+        };
         let base = normalize_server_url(base_url).unwrap_or_else(|| base_url.trim_end_matches('/').to_owned());
         let idx = if image_ref.image_type == ImageType::Backdrop {
             format!("/{}", image_ref.index)
@@ -674,7 +667,7 @@ impl JellyfinClient {
         query.push(("quality".into(), quality.to_string()));
         let mut url = format!(
             "{base}/Items/{}/Images/{}{idx}",
-            image_ref.item_id,
+            item_id,
             image_ref.image_type.api_name()
         );
         let encoded: Vec<String> = query
@@ -691,7 +684,7 @@ impl JellyfinClient {
     pub fn user_image_url(&self, user: &JellyfinUser) -> Option<String> {
         let tag = user.primary_image_tag.as_ref()?;
         Some(self.build_url(
-            &format!("/Users/{}/Images/Primary", user.id),
+            &format!("/Users/{}/Images/Primary", path_id(&user.id).ok()?),
             &[("tag".into(), tag.clone()), ("maxWidth".into(), "96".into())],
         ))
     }
@@ -715,7 +708,7 @@ impl JellyfinClient {
         }
         Ok(PlaybackInfo::from_json(&self.get_map(
             "POST",
-            &format!("/Items/{item_id}/PlaybackInfo"),
+            &format!("/Items/{}/PlaybackInfo", path_id(item_id)?),
             &query,
             Some(&body),
             true,
@@ -727,14 +720,14 @@ impl JellyfinClient {
     /// (client.dart:517-521). Send this to the relay/server; add the
     /// token with [`Self::authorize_url`] (or [`Self::stream_url`])
     /// for our own player. The token must never be logged.
-    pub fn shareable_stream_url(&self, item_id: &str, media_source_id: Option<&str>) -> String {
-        self.build_url(
-            &format!("/Videos/{item_id}/stream"),
+    pub fn shareable_stream_url(&self, item_id: &str, media_source_id: Option<&str>) -> JResult<String> {
+        Ok(self.build_url(
+            &format!("/Videos/{}/stream", path_id(item_id)?),
             &[
                 ("static".into(), "true".into()),
                 ("mediaSourceId".into(), media_source_id.unwrap_or(item_id).to_owned()),
             ],
-        )
+        ))
     }
 
     /// [url] plus this client's token as `api_key` (replacing any
@@ -767,7 +760,7 @@ impl JellyfinClient {
     /// token in the URL like Dart's `streamUrl` does — a documented
     /// divergence; the server sees the same authentication.)
     pub fn stream_url(&self, item_id: &str, media_source_id: Option<&str>) -> JResult<String> {
-        let shareable = self.shareable_stream_url(item_id, media_source_id);
+        let shareable = self.shareable_stream_url(item_id, media_source_id)?;
         self.authorize_url(&shareable)
     }
 
@@ -783,7 +776,7 @@ impl JellyfinClient {
     /// `GET /MediaSegments/{itemId}` (client.dart:538-553): ranges
     /// in start order; empty on servers without the endpoint (404).
     pub fn media_segments(&self, item_id: &str) -> JResult<Vec<MediaSegment>> {
-        let value = match self.request_json("GET", &format!("/MediaSegments/{item_id}"), &[], None, true) {
+        let value = match self.request_json("GET", &format!("/MediaSegments/{}", path_id(item_id)?), &[], None, true) {
             Ok(value) => value,
             Err(e) if e.status == Some(404) => return Ok(Vec::new()),
             Err(e) => return Err(e),
@@ -825,7 +818,7 @@ impl JellyfinClient {
         let uid = self.uid()?.to_owned();
         Ok(UserData::from_json(&self.get_map(
             "GET",
-            &format!("/UserItems/{item_id}/UserData"),
+            &format!("/UserItems/{}/UserData", path_id(item_id)?),
             &[("userId".into(), uid)],
             None,
             true,
@@ -837,7 +830,7 @@ impl JellyfinClient {
         let uid = self.uid()?.to_owned();
         Ok(UserData::from_json(&self.get_map(
             "POST",
-            &format!("/UserPlayedItems/{item_id}"),
+            &format!("/UserPlayedItems/{}", path_id(item_id)?),
             &[("userId".into(), uid)],
             None,
             true,
@@ -849,7 +842,7 @@ impl JellyfinClient {
         let uid = self.uid()?.to_owned();
         Ok(UserData::from_json(&self.get_map(
             "DELETE",
-            &format!("/UserPlayedItems/{item_id}"),
+            &format!("/UserPlayedItems/{}", path_id(item_id)?),
             &[("userId".into(), uid)],
             None,
             true,
@@ -863,7 +856,7 @@ impl JellyfinClient {
         let body = serde_json::json!({"PlaybackPositionTicks": position_ticks});
         self.request_json(
             "POST",
-            &format!("/UserItems/{item_id}/UserData"),
+            &format!("/UserItems/{}/UserData", path_id(item_id)?),
             &[("userId".into(), uid)],
             Some(&body),
             true,
@@ -2627,11 +2620,50 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_json_body_is_not_an_empty_success() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = JellyfinClient::new(&format!("http://{}", listener.local_addr().unwrap()), info());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let result = client.request_json("GET", "/Items", &[], None, false);
+        server.join().unwrap();
+        assert!(result.unwrap_err().to_string().contains("response body"));
+    }
+
+    #[test]
+    fn ids_stay_inside_one_path_segment() {
+        let client = JellyfinClient::with_auth(
+            "https://example.invalid/jf", info(), Some("TOK".into()), Some(UID.into()),
+            Duration::from_secs(5),
+        );
+        for id in ["", ".", ".."] {
+            assert!(client.stream_url(id, None).is_err());
+            assert!(client.image_url(&ImageRef::new(id, ImageType::Logo, "t"), None, None, 90).is_empty());
+            let err = client.playback_info(id, None).err().unwrap();
+            assert!(err.to_string().contains("invalid Jellyfin ID"));
+        }
+        let id = "a b/c?#%+";
+        assert_eq!(path_id(id).unwrap(), "a%20b%2Fc%3F%23%25%2B");
+        assert!(client.stream_url(id, None).unwrap().starts_with(
+            "https://example.invalid/jf/Videos/a%20b%2Fc%3F%23%25%2B/stream?"
+        ));
+        assert!(client.image_url(&ImageRef::new(id, ImageType::Logo, "t"), None, None, 90)
+            .starts_with("https://example.invalid/jf/Items/a%20b%2Fc%3F%23%25%2B/Images/Logo?"));
+    }
+
+    #[test]
     fn stream_url_shapes_and_api_key_replacement() {
         // jellyfin_client_test.dart:383-394.
         let client = JellyfinClient::with_auth("https://example.invalid/", info(), Some("TOK".into()), Some(UID.into()), Duration::from_secs(5));
         assert_eq!(client.base_url, "https://example.invalid");
-        let shared = client.shareable_stream_url("item1", Some("src1"));
+        let shared = client.shareable_stream_url("item1", Some("src1")).unwrap();
         assert_eq!(shared, "https://example.invalid/Videos/item1/stream?static=true&mediaSourceId=src1");
         assert_eq!(
             client.stream_url("item1", Some("src1")).unwrap(),
