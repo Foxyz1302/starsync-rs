@@ -643,7 +643,7 @@ impl Connection {
                         message: message.clone(),
                     })
                 } else {
-                    self.dropped(now_ms)
+                    self.dropped_after_failure(now_ms)
                 }
             }
             LinkEvent::Closed { detail, code } => self.on_closed(*code, detail, now_ms),
@@ -833,6 +833,8 @@ impl Connection {
     /// A reconnect attempt failed non-terminally: stay retrying, arm the
     /// next attempt (Dart `_retryAfterFailure`).
     fn dropped_after_failure(&mut self, now_ms: i64) -> Vec<ConnIntent> {
+        self.awaiting_welcome = false;
+        self.dial_started_at = None;
         if self.closed {
             self.state = ConnState::Closed;
             return Vec::new();
@@ -878,7 +880,7 @@ impl Connection {
             if let Some(last) = self.last_frame_at {
                 let quiet = now_ms - last;
                 if quiet >= SILENCE_LIMIT_MS {
-                    return self.dropped(last);
+                    return self.dropped(now_ms);
                 }
                 if quiet >= UNSTABLE_AFTER_MS && matches!(self.state, ConnState::Online) {
                     self.state = ConnState::Unstable;
@@ -1117,6 +1119,23 @@ mod tests {
         let intents = c.tick(13_500, true);
         assert_eq!(c.state(), &ConnState::Lost);
         assert_eq!(intents, vec![ConnIntent::Drop]);
+        assert!(c.tick(14_299, false).is_empty());
+        assert!(matches!(c.tick(14_700, false).as_slice(), [ConnIntent::Dial(_)]));
+    }
+
+    #[test]
+    fn refused_reconnect_rearms_backoff_without_waiting_for_welcome() {
+        let mut c = conn();
+        c.begin(0);
+        c.on_event(&LinkEvent::Frame(welcome("boot1", false)), 100);
+        c.tick(9_100, true);
+        assert!(matches!(c.tick(10_400, false).as_slice(), [ConnIntent::Dial(_)]));
+        let refused = LinkEvent::Refused { code: String::new(), message: "offline".into() };
+        assert_eq!(c.on_event(&refused, 10_500), vec![ConnIntent::Drop]);
+        assert!(!c.awaiting_welcome);
+        assert_eq!(c.dial_started_at, None);
+        assert!(c.tick(12_099, false).is_empty());
+        assert!(matches!(c.tick(12_900, false).as_slice(), [ConnIntent::Dial(_)]));
     }
 
     #[test]
