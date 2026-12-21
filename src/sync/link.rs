@@ -60,6 +60,8 @@ enum LinkCmd {
         host: String,
         port: u16,
         hello_json: String,
+        events: mpsc::Sender<LinkEvent>,
+        cancelled: tokio::sync::oneshot::Receiver<()>,
     },
     Send(String),
     Disconnect,
@@ -73,6 +75,7 @@ type Socket = WebSocketStream<TcpStream>;
 pub struct WsLink {
     cmd_tx: commands::UnboundedSender<LinkCmd>,
     event_rx: mpsc::Receiver<LinkEvent>,
+    cancel_dial: Option<tokio::sync::oneshot::Sender<()>>,
     open: bool,
     join: Option<JoinHandle<()>>,
 }
@@ -88,9 +91,18 @@ impl WsLink {
         Self {
             cmd_tx,
             event_rx,
+            cancel_dial: None,
             open: false,
             join,
         }
+    }
+
+    // Each dial owns its event queue. Retiring the receiver discards both
+    // buffered events and future writes from the previous socket.
+    fn retire(&mut self) {
+        self.open = false;
+        self.cancel_dial = None;
+        self.event_rx = mpsc::channel().1;
     }
 
     fn note(&mut self, events: &[LinkEvent]) {
@@ -121,9 +133,15 @@ impl Link for WsLink {
     }
 
     fn connect(&mut self, host: &str, port: u16, hello: &ClientMsg) {
-        self.open = false;
+        self.retire();
         if let Ok(hello_json) = serde_json::to_string(hello) {
+            let (events, receiver) = mpsc::channel();
+            let (cancel, cancelled) = tokio::sync::oneshot::channel();
+            self.event_rx = receiver;
+            self.cancel_dial = Some(cancel);
             let _ = self.cmd_tx.send(LinkCmd::Connect {
+                events,
+                cancelled,
                 host: host.to_owned(),
                 port,
                 hello_json,
@@ -132,7 +150,7 @@ impl Link for WsLink {
     }
 
     fn disconnect(&mut self) {
-        self.open = false;
+        self.retire();
         let _ = self.cmd_tx.send(LinkCmd::Disconnect);
     }
 
@@ -181,7 +199,7 @@ const WRITE_LIMIT: Duration = Duration::from_secs(5);
 
 async fn run_link(
     mut commands: commands::UnboundedReceiver<LinkCmd>,
-    events: mpsc::Sender<LinkEvent>,
+    mut events: mpsc::Sender<LinkEvent>,
     waker: Waker,
 ) {
     let mut socket: Option<Socket> = None;
@@ -242,13 +260,23 @@ async fn run_link(
                 host,
                 port,
                 hello_json,
-            }) => match dial(&host, port, hello_json).await {
-                Ok(sock) => {
-                    socket = Some(sock);
-                    emit(&events, &waker, LinkEvent::Open);
+                events: next_events,
+                cancelled,
+            }) => {
+                events = next_events;
+                let result = tokio::select! {
+                    biased;
+                    _ = cancelled => continue,
+                    result = dial(&host, port, hello_json) => result,
+                };
+                match result {
+                    Ok(sock) => {
+                        socket = Some(sock);
+                        emit(&events, &waker, LinkEvent::Open);
+                    }
+                    Err(event) => emit(&events, &waker, event),
                 }
-                Err(event) => emit(&events, &waker, event),
-            },
+            }
             Some(LinkCmd::Disconnect) => {}
             _ => break,
         }
@@ -256,8 +284,12 @@ async fn run_link(
 }
 
 async fn dial(host: &str, port: u16, hello: String) -> Result<Socket, LinkEvent> {
-    // This dedicated thread owns no other sockets during the blocking health gate.
-    probe_health(host, port)
+    // A retired probe can finish on the blocking pool without delaying
+    // the replacement dial or opening a WebSocket for the old room.
+    let probe_host = host.to_owned();
+    tokio::task::spawn_blocking(move || probe_health(&probe_host, port))
+        .await
+        .map_err(|e| failed(format!("health worker: {e}")))?
         .map_err(|HealthFail { code, message }| LinkEvent::Refused { code, message })?;
     let connect = async {
         let tcp = TcpStream::connect((host, port)).await?;
@@ -392,6 +424,37 @@ mod tests {
     }
 
     #[test]
+    fn retired_dial_cannot_reopen_or_close_its_replacement() {
+        let (cmd_tx, mut commands) = commands::unbounded_channel();
+        let mut link = WsLink {
+            cmd_tx,
+            event_rx: mpsc::channel().1,
+            cancel_dial: None,
+            open: false,
+            join: None,
+        };
+        let hello = ClientMsg::Hello(HelloMessage::default());
+        link.connect("localhost", 1, &hello);
+        let LinkCmd::Connect { events, mut cancelled, .. } = commands.try_recv().unwrap() else {
+            panic!("missing first dial");
+        };
+        events.send(LinkEvent::Open).unwrap();
+        link.disconnect();
+        assert!(cancelled.try_recv().is_err_and(|e| e == tokio::sync::oneshot::error::TryRecvError::Closed));
+        assert!(link.poll_events().is_empty());
+        assert!(!link.is_open());
+        assert!(matches!(commands.try_recv(), Ok(LinkCmd::Disconnect)));
+        link.connect("localhost", 2, &hello);
+        let LinkCmd::Connect { events: current, .. } = commands.try_recv().unwrap() else {
+            panic!("missing second dial");
+        };
+        current.send(LinkEvent::Open).unwrap();
+        assert!(events.send(failed("old socket".into())).is_err());
+        assert_eq!(link.poll_events(), vec![LinkEvent::Open]);
+        assert!(link.is_open());
+    }
+
+    #[test]
     fn ws_link_disconnect_is_quiet_without_a_server() {
         // No dial: constructing and dropping must not hang or panic.
         let waker: Waker = Arc::new(|| {});
@@ -399,6 +462,28 @@ mod tests {
         assert!(link.poll_events().is_empty());
         assert!(!link.is_open());
         link.disconnect();
+    }
+
+    #[test]
+    fn replacement_dial_does_not_wait_for_stalled_health_probe() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut link = WsLink::new(Arc::new(|| {}));
+        let hello = ClientMsg::Hello(HelloMessage::default());
+        link.connect("127.0.0.1", port, &hello);
+        let (mut stalled, _) = listener.accept().unwrap();
+        stalled.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert!(stalled.read(&mut [0; 1024]).unwrap() > 0);
+        link.disconnect();
+        link.connect("127.0.0.1", port, &hello);
+        listener.set_nonblocking(true).unwrap();
+        let start = std::time::Instant::now();
+        while listener.accept().is_err() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(link.poll_events().iter().all(|event| !matches!(event, LinkEvent::Open)));
     }
 
     #[test]
