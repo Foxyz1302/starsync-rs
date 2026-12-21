@@ -620,14 +620,11 @@ pub(crate) struct State {
     /// `STARSYNC_PUT_UP_FILE` (spike wiring): a file to put up
     /// relayed as soon as the session is online, then cleared.
     pub(crate) put_up_pending: Option<String>,
-    /// Through-me link probe in flight (its generation + URL);
-    /// the coordinator decision routes link swaps here when not
-    /// alone, and `poll_link_probes` lands the relayed swap.
+    /// Link probe in flight (its generation + URL).
     pub(crate) probe_seq: u64,
     pub(crate) probe_url: Option<String>,
     /// How links go up (Dart `MediaPickerController.linkRelay`,
-    /// media_picker.dart:31; default Through me). Alone forces
-    /// direct at the swap sites, as Dart does.
+    /// media_picker.dart:31; default Through me).
     pub(crate) link_relay: starsync_core::LinkRelay,
     /// The mode an in-flight through-mode probe was started under.
     pub(crate) probe_mode: starsync_core::LinkRelay,
@@ -4131,33 +4128,21 @@ impl State {
             .is_some_and(|p| !p.secret.is_empty())
     }
 
-    /// The plain link routing a non-Jellyfin (or unresolvable
-    /// Jellyfin) swap takes, by the picker's mode (`link_relay`):
-    /// alone always direct; with others present every mode probes
-    /// first (Dart `swapLink` probes before routing), and
-    /// `poll_link_probes` lands the mode's swap shape.
+    /// Only an explicitly direct solo link can skip the probe. Through me
+    /// needs a private source ready before a late viewer joins.
     fn fallthrough_link_swap(&mut self, url: &str) {
-        let alone = self
-            .sync
-            .as_ref()
-            .is_none_or(|side| side.coord.link_goes_direct(false));
-        if alone {
-            if let Some(side) = &mut self.sync {
-                let msgs = side.coord.swap_url(url);
-                self.send_msgs(msgs);
-                self.remember_put_up_link(url);
-                // Send-side art: the resolved thumbnail once the
-                // opener lands it (Dart `_probeFor(link).thumbnail`).
-                self.note_pending_art(crate::state::art::ArtKind::LinkPage(url.to_owned()));
-            }
+        let Some(side) = &mut self.sync else { return };
+        if self.link_relay == starsync_core::LinkRelay::Direct && side.coord.is_alone() {
+            let msgs = side.coord.swap_url(url);
+            self.send_msgs(msgs);
+            self.remember_put_up_link(url);
+            self.note_pending_art(crate::state::art::ArtKind::LinkPage(url.to_owned()));
             return;
         }
         self.probe_mode = self.link_relay;
         self.probe_seq += 1;
         self.probe_url = Some(url.to_owned());
-        if let Some(side) = &mut self.sync {
-            side.opener.start_probe(url, self.probe_seq);
-        }
+        side.opener.start_probe(url, self.probe_seq);
     }
 
     /// Start a Jellyfin-link swap: ServerId from the link when it
@@ -5733,11 +5718,7 @@ impl State {
                         }));
                     }
                     ProbeOutcome::Probed(link) => {
-                        if link.is_live {
-                            // A live stream is never passed on
-                            // (session_coordinator.dart:1666-1672).
-                            landed.push(Landed::Send(side.coord.swap_url(&url), link.thumbnail.clone(), url.clone()));
-                        } else if mode == starsync_core::LinkRelay::Direct {
+                        if starsync_core::link_swap_decision(mode, link.is_live) == starsync_core::SwapDecision::Direct {
                             landed.push(Landed::Send(side.coord.swap_url(&url), link.thumbnail.clone(), url.clone()));
                         } else if mode == starsync_core::LinkRelay::Server {
                             if link.tracks.is_empty() {
