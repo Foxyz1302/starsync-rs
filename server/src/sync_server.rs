@@ -398,8 +398,13 @@ impl Drop for SyncTaskGuard {
     }
 }
 
+#[derive(Clone)]
+struct SharePermit(std::sync::Weak<()>);
+
 /// One spawned axum listener and the pieces needed to shut it down.
 struct ListenerTask {
+    // Only the shared listener issues permits to pending handshakes.
+    permit: Option<Arc<()>>,
     port: u16,
     stop: Option<oneshot::Sender<()>>,
     join: JoinHandle<()>,
@@ -617,6 +622,7 @@ impl SyncServer {
                 .await;
         });
         self.server = Some(ListenerTask {
+            permit: None,
             port,
             stop: Some(stop_tx),
             join,
@@ -722,6 +728,10 @@ impl SyncServer {
         let Some(router) = self.router.clone() else {
             return Err(ServerError::NotRunning);
         };
+        // Publish the policy before the first request can reach the router.
+        self.apply_share_settings(&secret, jellyfin);
+        let permit = Arc::new(());
+        let router = router.layer(axum::Extension(SharePermit(Arc::downgrade(&permit))));
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let join = tokio::spawn(async move {
             // Avoid delaying consecutive small room frames (chat then feed).
@@ -735,11 +745,11 @@ impl SyncServer {
                 .await;
         });
         self.shared = Some(ListenerTask {
+            permit: Some(permit),
             port: bound,
             stop: Some(stop_tx),
             join,
         });
-        self.apply_share_settings(&secret, jellyfin);
         self.resolve_jellyfin_server_id().await;
         if secret.is_empty() {
             self.log.warning(format!(
@@ -758,19 +768,21 @@ impl SyncServer {
     /// 4016), the password goes back to none; the host's member, the media
     /// and Up next stay as they are. No-op while not shared.
     pub async fn unshare(&mut self) {
-        let Some(listener) = self.shared.take() else {
+        let Some(mut listener) = self.shared.take() else {
             return;
         };
         let left = {
             let mut hub = self.hub.lock();
-            let left = hub.close_guests();
-            hub.session_mut().secret.clear();
-            left
+            // Serialize revocation with hello, including sockets upgraded
+            // before unshare that have not yet sent their first frame.
+            listener.permit = None;
+            hub.close_guests()
         };
         // Let the socket tasks write the 4016 close frames before the
         // listener goes away.
         tokio::task::yield_now().await;
         shutdown_listener(listener).await;
+        self.hub.lock().session_mut().secret.clear();
         let tail = if left == 0 {
             String::new()
         } else {
@@ -1213,19 +1225,32 @@ fn sync_router(
 ) -> Router {
     Router::new().route(
         "/sync",
-        get(move |headers: HeaderMap, uri: Uri, ws: WebSocketUpgrade| {
-            let hub = Arc::clone(&hub);
-            let builders = builders.clone();
-            let sync_tasks = sync_tasks.clone();
-            let shutdown = shutdown.clone();
-            async move {
-                let options =
-                    SyncRouteOptions::new(dialled_host(&headers, &uri)).with_urls(builders);
-                ws.on_upgrade(move |socket| {
-                    run_sync_socket(socket, hub, options, ping_interval, sync_tasks, shutdown)
-                })
-            }
-        }),
+        get(
+            move |headers: HeaderMap,
+                  uri: Uri,
+                  permit: Option<axum::Extension<SharePermit>>,
+                  ws: WebSocketUpgrade| {
+                let hub = Arc::clone(&hub);
+                let builders = builders.clone();
+                let sync_tasks = sync_tasks.clone();
+                let shutdown = shutdown.clone();
+                async move {
+                    let options =
+                        SyncRouteOptions::new(dialled_host(&headers, &uri)).with_urls(builders);
+                    ws.on_upgrade(move |socket| {
+                        run_sync_socket(
+                            socket,
+                            hub,
+                            options,
+                            ping_interval,
+                            sync_tasks,
+                            shutdown,
+                            permit.map(|p| p.0),
+                        )
+                    })
+                }
+            },
+        ),
     )
 }
 
@@ -1240,6 +1265,7 @@ async fn run_sync_socket(
     ping_interval: Duration,
     sync_tasks: SyncTasks,
     mut shutdown: watch::Receiver<bool>,
+    permit: Option<SharePermit>,
 ) {
     let _task = sync_tasks.track();
     let channel = ChannelSocket::default();
@@ -1270,6 +1296,9 @@ async fn run_sync_socket(
                         if let Some(state) = &mut state {
                             handlers::handle_sync_text(&mut hub, state, &socket_handle, text.as_str());
                         } else {
+                            if permit.as_ref().is_some_and(|p| p.0.upgrade().is_none()) {
+                                break;
+                            }
                             match handlers::handle_hello(&mut hub, &socket_handle, text.as_str(), &options) {
                                 HandshakeOutcome::Welcomed(result) => state = Some(result.state),
                                 HandshakeOutcome::Refused { .. } => reading = false,
@@ -1654,6 +1683,36 @@ mod tests {
         assert!(!server.is_running());
         assert_eq!(server.bound_port(), port);
         drop(blocker);
+    }
+
+    #[tokio::test]
+    async fn pending_shared_hello_cannot_join_after_unshare() {
+        use tokio_tungstenite::{connect_async, tungstenite::Message};
+        let dir = temp_dir();
+        let mut server = make_server(dir.path(), 0, "", "own", true);
+        server.start().await.unwrap();
+        let port = server.share(0, "pw", None).await.unwrap();
+        let (mut pending, _) = connect_async(format!("ws://127.0.0.1:{port}/sync"))
+            .await
+            .unwrap();
+        server.unshare().await;
+        let hello = serde_json::json!({
+            "t": "hello", "proto": 17, "protoMin": 17, "secret": "",
+            "user": {"name": "guest", "avatar": ""}, "media": {},
+            "app": APP_VERSION, "platform": "linux", "caps": {}
+        });
+        pending
+            .send(Message::Text(hello.to_string().into()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(Ok(frame)) = pending.next().await {
+                assert!(!frame.is_text(), "retired listener processed a hello");
+            }
+        })
+        .await
+        .unwrap();
+        server.stop().await;
     }
 
     #[tokio::test]
