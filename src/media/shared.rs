@@ -47,21 +47,28 @@ impl ByteSource for Upload {
     fn len(&self) -> Option<u64> {
         self.0.block_on(self.1.size()).ok()
     }
-    fn read_range(&self, start: u64, end: u64) -> Result<Vec<u8>, String> {
+    fn stream_range(
+        &self,
+        start: u64,
+        end: u64,
+        emit: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
         let count = end
             .checked_sub(start)
             .and_then(|n| n.checked_add(1))
             .ok_or("invalid range")?;
         self.0.block_on(async {
             let mut stream = self.1.read(start, end);
-            let mut data = Vec::new();
+            let mut remaining = count;
             while let Some(chunk) = stream.next().await {
-                data.extend_from_slice(&chunk.map_err(|_| "shared upstream unavailable")?);
+                let bytes = chunk.map_err(|_| "shared upstream unavailable")?;
+                remaining = remaining.checked_sub(bytes.len() as u64).ok_or("long shared range")?;
+                emit(&bytes)?;
             }
-            if data.len() as u64 != count {
+            if remaining != 0 {
                 return Err("short shared range".into());
             }
-            Ok(data)
+            Ok(())
         })
     }
 }
@@ -178,6 +185,32 @@ mod tests {
     use super::*;
     use starsync_core::LinkTrackSource;
     use std::io::{Read, Write};
+
+    #[test]
+    fn upload_forwards_first_chunk_and_stops_reading_on_cancel() {
+        struct Upstream;
+        #[async_trait::async_trait]
+        impl RelayBytes for Upstream {
+            async fn size(&self) -> Result<u64, RelayError> {
+                Ok(8)
+            }
+            async fn close(&self) -> Result<(), RelayError> {
+                Ok(())
+            }
+            fn read(&self, _: u64, _: u64) -> starsync_server_core::relay::RelayByteStream {
+                Box::pin(futures_util::stream::once(async { Ok(b"head".to_vec().into()) })
+                    .chain(futures_util::stream::once(async {
+                        panic!("read ahead of the upload window")
+                    })))
+            }
+        }
+        let upload = Upload(runtime().unwrap(), Arc::new(Upstream));
+        let result = upload.stream_range(0, 7, &mut |data| {
+            assert_eq!(data, b"head");
+            Err("cancelled".into())
+        });
+        assert_eq!(result.unwrap_err(), "cancelled");
+    }
 
     #[test]
     fn split_tracks_keep_headers_and_reuse_buffered_bytes_across_promotion() {
