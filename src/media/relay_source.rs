@@ -163,7 +163,9 @@ enum SourceCmd {
 
 enum Out {
     Text(String),
-    Binary { id: u32, bytes: Vec<u8> },
+    // Keep cancellation attached even after removal from the pull map.
+    // A new socket can reuse the same numeric pull id.
+    Frame(Arc<PullState>, Message),
 }
 
 /// Dart's per-connection in-flight budget (relay.dart:198-267):
@@ -209,13 +211,23 @@ impl RelayWindow {
         }
     }
 
-    fn sent(&self, n: u64) {
+    // Reserve before publishing a frame. Cancellation must see either
+    // the entire reservation or none of it, including across reconnects.
+    fn reserve(&self, pull: &PullState, n: u64) -> bool {
         let mut st = self.state.lock().unwrap();
+        while st.inflight >= st.window as i64 && !pull.cancelled.load(Ordering::Acquire) {
+            st = self.room.wait(st).unwrap();
+        }
+        if pull.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        pull.sent.fetch_add(n, Ordering::AcqRel);
         st.sent_total += n;
         st.inflight += n as i64;
         let now = st.start.elapsed().as_micros();
         let total = st.sent_total;
         st.send_times.push_back((total, now));
+        true
     }
 
     fn acked(&self, n: u64) {
@@ -269,32 +281,17 @@ impl RelayWindow {
         self.room.notify_all();
     }
 
-    /// Bytes of a cancelled pull that will never be acked.
-    fn write_off(&self, n: u64) {
-        {
-            let mut st = self.state.lock().unwrap();
-            st.inflight -= n as i64;
-            st.written_off += n;
-        }
-        self.room.notify_all();
-    }
-
-    /// Wait for in-flight room (`false` when [cancelled] lands).
-    fn room(&self, cancelled: &AtomicBool) -> bool {
+    fn cancel(&self, pull: &PullState) {
         let mut st = self.state.lock().unwrap();
-        loop {
-            if cancelled.load(Ordering::Acquire) {
-                return false;
-            }
-            if st.inflight < st.window as i64 {
-                return true;
-            }
-            let (guard, _) = self
-                .room
-                .wait_timeout(st, Duration::from_millis(5))
-                .unwrap();
-            st = guard;
+        if pull.cancelled.swap(true, Ordering::AcqRel) {
+            return;
         }
+        let sent = pull.sent.load(Ordering::Acquire);
+        let unacked = sent.saturating_sub(pull.acked.swap(sent, Ordering::AcqRel));
+        st.inflight -= unacked as i64;
+        st.written_off += unacked;
+        drop(st);
+        self.room.notify_all();
     }
 }
 
@@ -430,18 +427,6 @@ fn stop_detail(code: i64) -> String {
     }
 }
 
-fn cancel_pull(pull: &PullState, window: &RelayWindow) {
-    if pull.cancelled.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let unacked = pull
-        .sent
-        .load(Ordering::Acquire)
-        .saturating_sub(pull.acked.load(Ordering::Acquire));
-    window.write_off(unacked);
-    pull.acked.store(pull.sent.load(Ordering::Acquire), Ordering::Release);
-}
-
 fn source_thread(
     cmd_rx: mpsc::Receiver<SourceCmd>,
     event_tx: mpsc::Sender<SourceEvent>,
@@ -450,7 +435,7 @@ fn source_thread(
     ping_interval: Duration,
     silence_window: Duration,
 ) {
-    let (out_tx, out_rx) = mpsc::channel::<Out>();
+    let (mut out_tx, mut out_rx) = mpsc::channel::<Out>();
     let window = Arc::new(RelayWindow::new());
     let mut pulls: HashMap<u32, Arc<PullState>> = HashMap::new();
     let mut active: Option<Active> = None;
@@ -504,6 +489,7 @@ fn source_thread(
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    cancel_all(&mut pulls, &window);
                     return;
                 }
             }
@@ -613,6 +599,8 @@ fn source_thread(
                                 );
                             }
                             act.attempt = 0;
+                            // Never replay queued frames from the previous connection.
+                            (out_tx, out_rx) = mpsc::channel();
                             socket = Some(sock);
                             let now = Instant::now();
                             last_rx = Some(now);
@@ -641,18 +629,10 @@ fn source_thread(
         let mut dropped = false;
         while let Ok(out) = out_rx.try_recv() {
             let sock = socket.as_mut().expect("checked above");
-            let result = match &out {
-                Out::Text(text) => sock.write(Message::Text(text.clone().into())),
-                Out::Binary { id, bytes } => {
-                    let cancelled = pulls
-                        .get(id)
-                        .is_some_and(|p| p.cancelled.load(Ordering::Acquire));
-                    if cancelled {
-                        Ok(())
-                    } else {
-                        sock.write(Message::Binary(bytes.clone().into()))
-                    }
-                }
+            let result = match out {
+                Out::Text(text) => sock.write(Message::Text(text.into())),
+                Out::Frame(pull, _) if pull.cancelled.load(Ordering::Acquire) => continue,
+                Out::Frame(_, message) => sock.write(message),
             };
             match result.and_then(|_| socket.as_mut().expect("checked").flush()) {
                 Ok(()) => {}
@@ -713,11 +693,13 @@ fn source_thread(
                     &out_tx,
                 );
             }
-            Ok(Message::Ping(payload)) => {
-                let _ = socket
-                    .as_mut()
-                    .expect("checked")
-                    .write(Message::Pong(payload));
+            Ok(Message::Ping(_)) => {
+                // tungstenite already queued the matching Pong. A manual
+                // write can leave it buffered until our next 5 s heartbeat,
+                // racing the Dart server's 5 s deadline on idle channels.
+                if socket.as_mut().expect("checked").flush().is_err() {
+                    drop_socket(&mut socket, &mut pulls, &window, &mut active, &mut reconnect_at);
+                }
             }
             Ok(Message::Pong(_)) | Ok(Message::Binary(_)) | Ok(Message::Frame(_)) => {}
             Ok(Message::Close(frame)) => {
@@ -763,13 +745,12 @@ fn source_thread(
         }
         pulls.retain(|_, p| !p.settled());
     }
+    cancel_all(&mut pulls, &window);
 }
 
 fn cancel_all(pulls: &mut HashMap<u32, Arc<PullState>>, window: &RelayWindow) {
-    let all: Vec<Arc<PullState>> = pulls.values().cloned().collect();
-    pulls.clear();
-    for pull in &all {
-        cancel_pull(pull, window);
+    for (_, pull) in pulls.drain() {
+        window.cancel(&pull);
     }
 }
 
@@ -843,7 +824,7 @@ fn handle_text(
                 end = end.min(len - 1);
             }
             if let Some(old) = pulls.remove(&id) {
-                cancel_pull(&old, window);
+                window.cancel(&old);
             }
             let pull = Arc::new(PullState::new());
             pulls.insert(id, Arc::clone(&pull));
@@ -874,7 +855,7 @@ fn handle_text(
         }
         SourceFrame::Cancel { .. } => {
             if let Some(pull) = pulls.remove(&id) {
-                cancel_pull(&pull, window);
+                window.cancel(&pull);
             }
         }
         _ => {}
@@ -895,18 +876,29 @@ fn serve_pull(
     window: Arc<RelayWindow>,
     bytes_sent: Arc<AtomicU64>,
 ) {
-    use std::io::{Cursor, Read};
+    use std::io::Read;
+    let send = |msg| out_tx.send(Out::Frame(Arc::clone(&pull), msg)).map_err(|_| "channel closed");
+    let mut emit = |data: &[u8]| -> Result<(), String> {
+        for chunk in data.chunks(RELAY_FRAME_BYTES as usize) {
+            let n = chunk.len() as u64;
+            if !window.reserve(&pull, n) {
+                return Err("cancelled".into());
+            }
+            send(Message::Binary(encode_binary_frame(id, chunk).into()))?;
+            bytes_sent.fetch_add(n, Ordering::Relaxed);
+        }
+        Ok(())
+    };
     let result = (|| -> Result<(), String> {
-        let (mut reader, mut remaining): (Box<dyn Read>, Option<u64>) = match source {
-            TrackSource::Bytes(src) => (Box::new(Cursor::new(src.read_range(start, end)?)), None),
-            TrackSource::Pieces(src) => src.open(piece.ok_or("missing piece")? as usize)?,
+        let src = match source {
+            TrackSource::Bytes(src) => return src.stream_range(start, end, &mut emit),
+            TrackSource::Pieces(src) => src,
         };
+        let (mut reader, mut remaining) = src.open(piece.ok_or("missing piece")? as usize)?;
         let mut buffer = vec![0; RELAY_FRAME_BYTES as usize];
         while !pull.cancelled.load(Ordering::Acquire) && remaining != Some(0) {
             let limit = remaining.unwrap_or(u64::MAX).min(buffer.len() as u64) as usize;
-            let n = reader
-                .read(&mut buffer[..limit])
-                .map_err(|_| "media read failed")?;
+            let n = reader.read(&mut buffer[..limit]).map_err(|_| "media read failed")?;
             if n == 0 {
                 if remaining.is_some() {
                     return Err("incomplete piece range".into());
@@ -916,42 +908,19 @@ fn serve_pull(
             if let Some(left) = remaining.as_mut() {
                 *left -= n as u64;
             }
-            let chunk = &buffer[..n];
-
-            if !window.room(&pull.cancelled) {
-                break;
-            }
-            if pull.cancelled.load(Ordering::Acquire) {
-                break;
-            }
-
-            let frame = encode_binary_frame(id, chunk);
-            if out_tx.send(Out::Binary { id, bytes: frame }).is_err() {
-                pull.cancelled.store(true, Ordering::Release);
-                break;
-            }
-            pull.sent.fetch_add(chunk.len() as u64, Ordering::AcqRel);
-            bytes_sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-            window.sent(chunk.len() as u64);
+            emit(&buffer[..n])?;
         }
         Ok(())
     })();
-    match result {
-        Ok(()) => {
-            if !pull.cancelled.load(Ordering::Acquire) {
-                let _ = out_tx.send(Out::Text(
-                    source_frame_text(&SourceFrame::End { id }).unwrap_or_default(),
-                ));
+    if !pull.cancelled.load(Ordering::Acquire) {
+        let frame = match result {
+            Ok(()) => SourceFrame::End { id },
+            Err(reason) => {
+                eprintln!("starsync: relay read {id} failed: {reason}");
+                SourceFrame::Fail { id, reason }
             }
-        }
-        Err(e) => {
-            if !pull.cancelled.load(Ordering::Acquire) {
-                eprintln!("starsync: relay read {id} failed: {e}");
-                let _ = out_tx.send(Out::Text(
-                    source_frame_text(&SourceFrame::Fail { id, reason: e }).unwrap_or_default(),
-                ));
-            }
-        }
+        };
+        let _ = send(Message::Text(source_frame_text(&frame).unwrap_or_default().into()));
     }
     pull.finished.store(true, Ordering::Release);
 }
@@ -973,12 +942,17 @@ fn dial(url: &str) -> Result<Socket, String> {
         .ok_or_else(|| "connect failed: no address".to_owned())?;
     let tcp = TcpStream::connect_timeout(addr, Duration::from_secs(10))
         .map_err(|e| format!("connect failed: {e}"))?;
-    let _ = tcp.set_read_timeout(Some(Duration::from_millis(50)));
+    // The polling interval is too short for a remote HTTP upgrade.
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = tcp.set_nodelay(true);
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
     let mid = ClientHandshake::<TcpStream>::start(tcp, request, None)
         .map_err(|e| format!("connect failed: {e}"))?;
     match mid.handshake() {
-        Ok((sock, _response)) => Ok(sock),
+        Ok((sock, _response)) => {
+            let _ = sock.get_ref().set_read_timeout(Some(Duration::from_millis(50)));
+            Ok(sock)
+        }
         Err(e) => Err(format!("connect failed: {e}")),
     }
 }
@@ -1157,6 +1131,85 @@ mod tests {
             assert!(Instant::now() < deadline, "serving never came up");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn idle_source_flushes_server_ping_before_its_own_heartbeat() {
+        let (path, _) = temp_bytes("pong", 100);
+        let relay = fake_relay();
+        let mut handle = RelaySourceHandle::new(waker());
+        handle.start(file_spec(relay.port, &path, "clip.mp4"));
+        let mut ws = next_conn(&relay);
+        read_text(&mut ws, "info");
+        ws.get_mut().set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        ws.send(Message::Ping(vec![42].into())).unwrap();
+        assert_eq!(ws.read().unwrap(), Message::Pong(vec![42].into()));
+        handle.stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn delayed_upgrade_is_not_limited_by_socket_poll_interval() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/source", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            tungstenite::accept(tcp).unwrap()
+        });
+        let _client = dial(&url).unwrap();
+        let _peer = server.join().unwrap();
+    }
+
+    #[test]
+    fn first_frame_reaches_server_while_http_range_is_still_open() {
+        use std::io::{BufRead, BufReader, Write};
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/clip", origin.local_addr().unwrap());
+        let (release, wait) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for probe in [true, false] {
+                let (mut tcp, _) = origin.accept().unwrap();
+                let mut request = BufReader::new(&tcp);
+                let mut line = String::new();
+                while request.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                let size = if probe { 1 } else { 8 };
+                write!(tcp, "HTTP/1.1 206 Partial Content\r\nContent-Length: {size}\r\nContent-Range: bytes 0-{}/8\r\nConnection: close\r\n\r\n", size - 1).unwrap();
+                if probe {
+                    tcp.write_all(b"h").unwrap();
+                } else {
+                    tcp.write_all(b"head").unwrap();
+                    wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                    tcp.write_all(b"tail").unwrap();
+                }
+            }
+        });
+        let relay = fake_relay();
+        let mut handle = RelaySourceHandle::new(waker());
+        let mut spec = file_spec(relay.port, std::path::Path::new("unused"), "clip");
+        let source = super::super::source::HttpRangeSource::new(url, vec![]);
+        spec.tracks[0].source = TrackSource::Bytes(Arc::new(source));
+        handle.start(spec);
+        let mut ws = next_conn(&relay);
+        read_text(&mut ws, "info");
+        send_text(&mut ws, r#"{"t":"pull","id":1,"start":0,"end":7}"#);
+        let mut bytes = Vec::new();
+        loop {
+            let (id, payload, text) = read_frame(&mut ws, "streamed range").unwrap();
+            if !text.is_empty() {
+                assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), json!({"t":"end","id":1}));
+                break;
+            }
+            assert_eq!(id, 1);
+            if bytes.is_empty() {
+                release.send(()).unwrap();
+            }
+            bytes.extend(payload);
+        }
+        assert_eq!(bytes, b"headtail");
+        worker.join().unwrap();
     }
 
     #[test]

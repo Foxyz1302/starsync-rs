@@ -42,8 +42,7 @@ pub(super) fn open(dump: &Value) -> Option<(String, Reader)> {
     let mut bytes = [0u8; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).ok()?;
     let key = u128::from_le_bytes(bytes);
-    let mut streams = Vec::new();
-    for (i, format) in picked.iter().enumerate() {
+    let sources = crate::media::source::probe_tracks(picked, |format| {
         let f = YtDlpFormat::of(format.as_object()?);
         if !matches!(f.protocol.as_str(), "" | "http" | "https")
             || !matches!(url::Url::parse(&f.url).ok()?.scheme(), "http" | "https")
@@ -53,6 +52,11 @@ pub(super) fn open(dump: &Value) -> Option<(String, Reader)> {
         let chunk = f.chunk_size.map(|n| (n as u64).min(10 * 1024 * 1024));
         let source = HttpRangeSource::with_chunk(f.url, f.headers, chunk);
         let len = source.probe_len(true)?;
+        Some((source, len))
+    });
+    let mut streams = Vec::new();
+    for (i, entry) in sources.into_iter().enumerate() {
+        let (source, len) = entry?;
         streams.push(Stream {
             path: format!("/{key:032x}/{i}.mp4"),
             source,
@@ -181,11 +185,12 @@ fn serve(mut socket: TcpStream, streams: &[Stream], stop: &AtomicBool) -> io::Re
     }
     while start <= end && !stop.load(Ordering::Acquire) {
         let last = start.saturating_add(1024 * 1024 - 1).min(end);
-        let bytes = stream
-            .source
-            .read_range(start, last)
-            .map_err(|_| io::Error::other("stream unavailable"))?;
-        socket.write_all(&bytes)?;
+        stream.source.stream_range(start, last, &mut |chunk| {
+            if stop.load(Ordering::Acquire) {
+                return Err("stopped".into());
+            }
+            socket.write_all(chunk).map_err(|_| "player closed".into())
+        }).map_err(|_| io::Error::other("stream unavailable"))?;
         start = last + 1;
     }
     Ok(())
