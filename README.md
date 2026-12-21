@@ -6,6 +6,19 @@ together in sync, each on your own screen. Desktop first; Android later.
 Skeleton stage: one state, one view, one input (see `src/main.rs`).
 Start with `AGENTS.md`.
 
+## Download a desktop build
+
+Open **Actions → Desktop builds**, choose a successful run for the commit
+you want, and download the Linux x64 `.tar.gz` or Windows x64 `.zip` under
+**Artifacts**. Sign in to GitHub to download. Both archives contain the
+desktop client and the dedicated server. Extract the whole folder before
+running the client. Linux needs the [system libmpv library](packaging/linux/README.md#prerequisites).
+Windows includes `libmpv-2.dll` beside the executable.
+
+These unsigned development builds are kept for 14 days. GitHub builds
+pushes to `main` and `build/**` branches. Contributors with write access
+can also select **Run workflow** and choose a branch.
+
 ## Import a Flutter desktop profile
 
 Close both apps. Before launching Starsync RS for the first time, run
