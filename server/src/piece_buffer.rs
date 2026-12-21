@@ -100,6 +100,8 @@ struct Viewer {
     pos: Option<usize>,
     /// That segment, while it is missing.
     waiting: Option<usize>,
+    waiting_count: usize,
+    wait_epoch: u64,
     wait_since: Instant,
     /// Requests in flight.
     open: u32,
@@ -111,6 +113,8 @@ impl Viewer {
         Viewer {
             pos: None,
             waiting: None,
+            waiting_count: 0,
+            wait_epoch: 0,
             wait_since: Instant::now(),
             open: 0,
             last_active: Instant::now(),
@@ -138,10 +142,11 @@ struct Inner {
     known_bytes: u64,
     /// Bytes of cached segments, as of the last eviction pass.
     cached_seg_bytes: u64,
+    shape: u64,
     /// Per-piece waiters, completed by `feed_end` and `dispose`.
     waiters: HashMap<usize, Vec<oneshot::Sender<()>>>,
-    /// Init/key piece a request waits on -> since (Dart `_aux`).
-    aux: HashMap<usize, Instant>,
+    /// Init/key piece a request waits on -> (since, count) (Dart `_aux`).
+    aux: HashMap<usize, (Instant, usize)>,
     viewers: HashMap<String, Viewer>,
     clock: FeedClock,
     pull: Option<PiecePull>,
@@ -302,7 +307,7 @@ impl Inner {
                 }
             }
         }
-        for (&i, &since) in self.aux.iter() {
+        for (&i, &(since, _)) in self.aux.iter() {
             if !self.pieces.contains_key(&i) {
                 blocked.push((i, since));
             }
@@ -478,6 +483,55 @@ pub struct PieceBuffer {
     s: Arc<PieceShared>,
 }
 
+/// A request may be dropped at any await when the HTTP reader seeks away.
+struct PieceRequest<'a> {
+    buffer: &'a PieceBuffer,
+    viewer: &'a str,
+    index: usize,
+    shape: u64,
+    segment: bool,
+    cached: bool,
+    wait_epoch: u64,
+}
+
+impl Drop for PieceRequest<'_> {
+    fn drop(&mut self) {
+        let mut g = self.buffer.s.inner.lock();
+        if g.shape != self.shape {
+            return;
+        }
+        if let Some(v) = g.viewers.get_mut(self.viewer) {
+            v.open -= 1;
+            v.last_active = Instant::now();
+            if self.segment
+                && !self.cached
+                && v.wait_epoch == self.wait_epoch
+                && v.waiting == Some(self.index)
+            {
+                v.waiting_count -= 1;
+                if v.waiting_count == 0 {
+                    v.waiting = None;
+                }
+            }
+        }
+        if !self.segment
+            && !self.cached
+            && let Some((_, count)) = g.aux.get_mut(&self.index)
+        {
+            *count -= 1;
+            if *count == 0 {
+                g.aux.remove(&self.index);
+            }
+        }
+        if let Some(waiters) = g.waiters.get_mut(&self.index) {
+            waiters.retain(|tx| !tx.is_closed());
+            if waiters.is_empty() {
+                g.waiters.remove(&self.index);
+            }
+        }
+    }
+}
+
 /// Builder for [`PieceBuffer`] (the Dart constructor's named parameters).
 pub struct PieceBufferBuilder {
     ahead: u64,
@@ -540,6 +594,7 @@ impl PieceBufferBuilder {
                     known_secs: 0.0,
                     known_bytes: 0,
                     cached_seg_bytes: 0,
+                    shape: 0,
                     waiters: HashMap::new(),
                     aux: HashMap::new(),
                     viewers: HashMap::new(),
@@ -632,6 +687,8 @@ impl PieceBuffer {
                 g.sizes.clear();
                 g.known_secs = 0.0;
                 g.known_bytes = 0;
+                g.shape = g.shape.wrapping_add(1);
+                g.waiters.clear();
                 g.viewers.clear();
                 g.aux.clear();
             }
@@ -820,7 +877,7 @@ impl PieceBuffer {
     /// request makes `index` the viewer's position; a superseded request
     /// still gets its piece but no longer drives the feed.
     pub async fn piece(&self, viewer: &str, index: usize) -> Option<Bytes> {
-        let segment = {
+        let request = {
             let mut g = self.s.inner.lock();
             let list = g.list.clone()?;
             if index >= list.pieces.len() {
@@ -835,12 +892,19 @@ impl PieceBuffer {
                 .or_insert_with(Viewer::new);
             v.open += 1;
             v.last_active = now;
+            let mut wait_epoch = 0;
             if segment {
                 v.pos = Some(index);
-                v.waiting = if cached { None } else { Some(index) };
-                v.wait_since = now;
+                if cached || v.waiting != Some(index) {
+                    v.wait_epoch = v.wait_epoch.wrapping_add(1);
+                    v.waiting_count = 0;
+                    v.wait_since = now;
+                }
+                wait_epoch = v.wait_epoch;
+                v.waiting = (!cached).then_some(index);
+                v.waiting_count += usize::from(!cached);
             } else if !cached {
-                g.aux.entry(index).or_insert(now);
+                g.aux.entry(index).or_insert((now, 0)).1 += 1;
             }
             // A pull nobody waits on gives way to this one at once.
             if !g.pieces.contains_key(&index) {
@@ -855,41 +919,48 @@ impl PieceBuffer {
                     }
                 }
             }
-            segment
+            PieceRequest {
+                buffer: self,
+                viewer,
+                index,
+                shape: g.shape,
+                segment,
+                cached,
+                wait_epoch,
+            }
         };
         self.wake();
 
         let deadline = Instant::now() + self.s.wait_limit;
-        let data = loop {
-            let rx = {
+        let mut pending = None;
+        loop {
+            {
                 let mut g = self.s.inner.lock();
+                if g.shape != request.shape || g.disposed {
+                    return None;
+                }
                 if let Some(b) = g.pieces.get(&index) {
-                    break Some(b.clone());
+                    return Some(b.clone());
                 }
-                if g.disposed || Instant::now() > deadline {
-                    break None;
+                if Instant::now() >= deadline {
+                    return None;
                 }
-                let (tx, rx) = oneshot::channel();
-                g.waiters.entry(index).or_default().push(tx);
-                rx
-            };
-            let _ = tokio::time::timeout(WAIT_POLL, rx).await;
-        };
-
-        {
-            let mut g = self.s.inner.lock();
-            if let Some(v) = g.viewers.get_mut(viewer) {
-                v.open = v.open.saturating_sub(1);
-                v.last_active = Instant::now();
-                if segment && v.waiting == Some(index) {
-                    v.waiting = None;
+                if pending.is_none() {
+                    let (tx, rx) = oneshot::channel();
+                    g.waiters.entry(index).or_default().push(tx);
+                    pending = Some(rx);
                 }
             }
-            if !segment {
-                g.aux.remove(&index);
+            // Keep one registration across polling timeouts. The receiver
+            // drops before the request guard, which prunes its sender.
+            let wait = WAIT_POLL.min(deadline.saturating_duration_since(Instant::now()));
+            if tokio::time::timeout(wait, pending.as_mut().unwrap())
+                .await
+                .is_ok()
+            {
+                pending = None;
             }
         }
-        data
     }
 
     // ----------------------------------------------------------------- status
@@ -1116,6 +1187,51 @@ impl TrackBuffer for PieceBuffer {
 mod offset_tests {
     use super::*;
     use starsync_core::relay_pieces::RelayPiece;
+
+    #[tokio::test]
+    async fn cancelled_piece_requests_release_only_their_own_waits() {
+        let buf = PieceBuffer::new();
+        buf.s.inner.lock().list = Some(Arc::new(RelayPieceList::new(vec![
+            RelayPiece::init(),
+            RelayPiece::segment(2., None, None, None, false),
+        ])));
+        for index in [0, 1] {
+            let mut first = Box::pin(buf.piece("a", index));
+            let mut second = Box::pin(buf.piece("a", index));
+            assert!(futures_util::poll!(&mut first).is_pending());
+            assert!(futures_util::poll!(&mut second).is_pending());
+            drop(first);
+            {
+                let g = buf.s.inner.lock();
+                assert_eq!(g.viewers["a"].open, 1);
+                assert!(g.waited(index));
+                assert_eq!(g.waiters[&index].len(), 1);
+            }
+            drop(second);
+            let g = buf.s.inner.lock();
+            assert_eq!(g.viewers["a"].open, 0);
+            assert!(!g.waited(index));
+            assert!(g.waiters.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_superseded_seek_does_not_clear_the_return_seek() {
+        let buf = PieceBuffer::new();
+        let segment = RelayPiece::segment(2., None, None, None, false);
+        buf.s.inner.lock().list = Some(Arc::new(RelayPieceList::new(vec![segment; 2])));
+        let mut first = Box::pin(buf.piece("a", 0));
+        let mut away = Box::pin(buf.piece("a", 1));
+        let mut back = Box::pin(buf.piece("a", 0));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut away).is_pending());
+        assert!(futures_util::poll!(&mut back).is_pending());
+        drop(first);
+        drop(away);
+        assert!(buf.s.inner.lock().waited(0));
+        drop(back);
+        assert!(!buf.s.inner.lock().waited(0));
+    }
 
     #[test]
     fn distances_use_only_the_active_span_and_next_segment() {
