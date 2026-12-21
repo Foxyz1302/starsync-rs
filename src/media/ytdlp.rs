@@ -489,8 +489,7 @@ fn run_probe(
         .as_object()
         .ok_or_else(|| "unreadable yt-dlp output: not an object".to_owned())?;
     let info = starsync_core::YtDlpInfo::parse(obj)?;
-    let mut tracks = Vec::with_capacity(info.tracks.len());
-    for track in &info.tracks {
+    let tracks = super::source::probe_tracks(&info.tracks, |track| {
         let format = &track.format;
         let chunk = format.chunk_size.filter(|n| *n > 0).map(|n| n as u64);
         // The authoritative size is the range probe's (Dart reads
@@ -513,15 +512,15 @@ fn run_probe(
                     .map(|n| n as u64)
             })
         };
-        tracks.push(ProbedTrack {
+        ProbedTrack {
             kind: track.kind.clone(),
             url: format.url.clone(),
             headers: format.headers.clone(),
             chunk_size: chunk,
             size,
             pieces: format.is_pieces().then(|| super::pieces::probe(format)),
-        });
-    }
+        }
+    });
     Ok(ProbedLink {
         title: info.title.clone(),
         uploader: info.uploader.clone(),

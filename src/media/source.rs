@@ -1,14 +1,9 @@
 //! Where a relay source reads the current media's bytes from: the
 //! `ByteSource` the source channel's pull loop reads ranges from
 //! (Dart `RelayBytes`, relay.dart:78-196: `size()` + `read(start,
-//! end)` streamed). Our read returns the whole requested range —
-//! the source client then frames it in 64 KiB binary frames — so a
-//! pull's bytes sit in memory once; the server's pulls are slices
-//! (256 KiB, possibly a read-ahead run), which bounds this in
-//! practice against the real server. **Accepted divergence**: a
-//! cancel landing mid-fetch waits for that fetch to finish (the
-//! trait has no cancel signal) — wire frames are identical once
-//! serving resumes; only upstream bandwidth is wasted.
+//! end) streamed). Deliver bounded chunks to the pull worker so a
+//! server read-ahead request never delays the first frame or requires
+//! buffering the entire range. A sink error stops the upstream read.
 //!
 //! Implementations are used only off the UI thread (the source
 //! thread and its pull workers; the link-probe worker for a size
@@ -43,14 +38,63 @@ pub const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// ureq's own default is 10 — parity wins).
 pub const MAX_REDIRECTS: u32 = 5;
 
+/// Probe split video/audio concurrently, keeping the original track order.
+/// Only the two-track case needs a second worker.
+pub(super) fn probe_tracks<T: Sync, R: Send>(
+    tracks: &[T],
+    probe: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    if let [video, audio] = tracks {
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| probe(video));
+            let second = probe(audio);
+            vec![first.join().expect("track probe"), second]
+        })
+    } else {
+        tracks.iter().map(probe).collect()
+    }
+}
+
 /// A range-readable byte source for the relay channel.
 pub trait ByteSource: Send + Sync {
     /// Total length in bytes, when known (`None` = cannot tell; the
     /// source then cannot open its `info` and fails in plain words).
     fn len(&self) -> Option<u64>;
-    /// Bytes [start]..=[end_inclusive], in order. `Err` is plain
-    /// words for the pull's `fail` frame.
-    fn read_range(&self, start: u64, end_inclusive: u64) -> Result<Vec<u8>, String>;
+    /// Forward the inclusive range in order, stopping on a sink error.
+    fn stream_range(
+        &self,
+        start: u64,
+        end: u64,
+        emit: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String>;
+
+    #[cfg(test)]
+    fn read_range(&self, start: u64, end: u64) -> Result<Vec<u8>, String> {
+        let mut data = Vec::new();
+        self.stream_range(start, end, &mut |chunk| {
+            data.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(data)
+    }
+}
+
+fn forward(
+    mut reader: impl Read,
+    mut count: u64,
+    emit: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut buf = vec![0; starsync_core::constants::RELAY_FRAME_BYTES as usize];
+    while count > 0 {
+        let limit = count.min(buf.len() as u64) as usize;
+        let n = reader.read(&mut buf[..limit]).map_err(|_| "media read failed")?;
+        if n == 0 {
+            return Err("upstream ended early".into());
+        }
+        emit(&buf[..n])?;
+        count -= n as u64;
+    }
+    Ok(())
 }
 
 /// A file on this computer (Dart `FileRelayBytes`, relay.dart:89-101).
@@ -71,31 +115,16 @@ impl ByteSource for LocalFileSource {
         std::fs::metadata(&self.path).ok().map(|m| m.len())
     }
 
-    fn read_range(&self, start: u64, end_inclusive: u64) -> Result<Vec<u8>, String> {
-        if end_inclusive < start {
-            return Err(format!("bad range {start}..={end_inclusive}"));
-        }
-        let want = usize::try_from(end_inclusive - start + 1)
-            .map_err(|_| "range too large".to_owned())?;
-        let mut file = File::open(&self.path)
-            .map_err(|e| format!("{}: {e}", self.path.display()))?;
-        file.seek(SeekFrom::Start(start))
-            .map_err(|e| format!("{}: {e}", self.path.display()))?;
-        let mut out = vec![0u8; want];
-        let mut got = 0usize;
-        while got < want {
-            match file.read(&mut out[got..]) {
-                Ok(0) => {
-                    return Err(format!(
-                        "{}: ended early at {got} of {want} bytes",
-                        self.path.display()
-                    ))
-                }
-                Ok(n) => got += n,
-                Err(e) => return Err(format!("{}: {e}", self.path.display())),
-            }
-        }
-        Ok(out)
+    fn stream_range(
+        &self,
+        start: u64,
+        end: u64,
+        emit: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let count = end.checked_sub(start).and_then(|n| n.checked_add(1)).ok_or("bad range")?;
+        let mut file = File::open(&self.path).map_err(|_| "cannot open media")?;
+        file.seek(SeekFrom::Start(start)).map_err(|_| "cannot seek media")?;
+        forward(file, count, emit)
     }
 }
 
@@ -115,20 +144,13 @@ pub struct HttpRangeSource {
     size: Mutex<Option<Option<u64>>>,
 }
 
-enum RangeBody {
-    /// A 206 answer: exactly the bytes asked for.
-    Ranged(Vec<u8>),
-    /// A 200 answer: the whole resource (the server ignored Range);
-    /// Dart accepts it only at offset 0 (relay.dart:169-182).
-    Full(Vec<u8>),
-}
-
 fn http_agent(redirects: u32) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(HTTP_TIMEOUT))
         .timeout_send_request(Some(HTTP_TIMEOUT))
         .timeout_recv_response(Some(HTTP_TIMEOUT))
-        .timeout_recv_body(Some(HTTP_TIMEOUT))
+        // Time waiting for relay acknowledgements is not an upstream stall.
+        .timeout_per_read(Some(HTTP_TIMEOUT))
         .max_redirects(redirects)
         .http_status_as_error(false)
         .user_agent("starsync-rune/0.1")
@@ -240,10 +262,10 @@ impl HttpRangeSource {
         range: &str,
     ) -> Result<ureq::http::Response<ureq::Body>, String> {
         if !(self.url.starts_with("http://") || self.url.starts_with("https://")) {
-            return Err(format!("{}: not an http(s) URL", self.url));
+            return Err("not an http(s) URL".into());
         }
         ureq::http::Uri::from_str(&self.url)
-            .map_err(|e| format!("{}: bad URL: {e}", self.url))?;
+            .map_err(|e| format!("bad URL: {e}"))?;
         let mut req = self
             .agent
             .get(&self.url)
@@ -267,8 +289,8 @@ impl HttpRangeSource {
             req = req.header(name.as_str(), value.as_str());
         }
         req.call().map_err(|e| match e {
-            ureq::Error::Timeout(_) => format!("{}: upstream timed out", self.url),
-            other => format!("{}: {other}", self.url),
+            ureq::Error::Timeout(_) => "upstream timed out".into(),
+            _ => "upstream request failed".into(),
         })
     }
 
@@ -279,33 +301,6 @@ impl HttpRangeSource {
             return Err(format!("upstream HTTP {}", resp.status().as_u16()));
         }
         Ok((resp.status().as_u16(), collect_headers(resp.headers())))
-    }
-
-    /// One range GET's body for [start]..=[end]: ranged bytes on a
-    /// 206, the requested prefix on a 200 (any other status fails as
-    /// Dart's `UpstreamHttpException`, relay.dart:139-143).
-    fn get_range(&self, start: u64, end: u64, want: usize) -> Result<RangeBody, String> {
-        let range = format!("bytes={start}-{end}");
-        let mut resp = self.request(&range)?;
-        let status = resp.status().as_u16();
-        if status != 200 && status != 206 {
-            return Err(format!("upstream HTTP {status}"));
-        }
-        // Never buffer a whole movie when an origin ignores Range.
-        if status == 200 && start != 0 {
-            return Err("upstream ignores Range".to_owned());
-        }
-        let limit = if status == 200 { want as u64 } else { end - start + 1 };
-        let mut body = Vec::new();
-        resp.body_mut()
-            .as_reader()
-            .take(limit)
-            .read_to_end(&mut body)
-            .map_err(|e| format!("upstream ended early: {e}"))?;
-        if status == 200 {
-            return Ok(RangeBody::Full(body));
-        }
-        Ok(RangeBody::Ranged(body))
     }
 }
 
@@ -332,41 +327,29 @@ impl ByteSource for HttpRangeSource {
         (*slot).flatten()
     }
 
-    fn read_range(&self, start: u64, end_inclusive: u64) -> Result<Vec<u8>, String> {
-        if end_inclusive < start {
-            return Err(format!("bad range {start}..={end_inclusive}"));
+    fn stream_range(
+        &self,
+        start: u64,
+        end: u64,
+        emit: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if end < start || end == u64::MAX {
+            return Err("bad range".into());
         }
-        let want = (end_inclusive - start + 1) as usize;
-        let mut out: Vec<u8> = Vec::new();
         let mut pos = start;
-        while pos <= end_inclusive {
-            let last = (pos + self.chunk_size - 1).min(end_inclusive);
-            match self.get_range(pos, last, want)? {
-                RangeBody::Full(body) => {
-                    // Dart (relay.dart:169-182): a 200 is the whole
-                    // file from 0 — take what was asked in this one
-                    // answer; at any later offset the upstream is
-                    // ignoring Range and the pull fails.
-                    if body.len() < want {
-                        return Err("upstream ended early".to_owned());
-                    }
-                    out.extend_from_slice(&body[..want]);
-                    return Ok(out);
-                }
-                RangeBody::Ranged(mut bytes) => {
-                    let need = (last - pos + 1) as usize;
-                    if bytes.len() > need {
-                        bytes.truncate(need);
-                    }
-                    if bytes.len() < need {
-                        return Err("upstream ended early".to_owned());
-                    }
-                    out.extend_from_slice(&bytes);
-                    pos = last + 1;
-                }
-            }
+        while pos <= end {
+            let last = pos.saturating_add(self.chunk_size - 1).min(end);
+            let mut resp = self.request(&format!("bytes={pos}-{last}"))?;
+            let through = match resp.status().as_u16() {
+                206 => last,
+                200 if pos == 0 => end,
+                200 => return Err("upstream ignores Range".into()),
+                status => return Err(format!("upstream HTTP {status}")),
+            };
+            forward(resp.body_mut().as_reader(), through - pos + 1, emit)?;
+            pos = through + 1;
         }
-        Ok(out)
+        Ok(())
     }
 }
 
