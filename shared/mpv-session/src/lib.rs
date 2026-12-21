@@ -481,12 +481,19 @@ impl Session {
 
     /// Reopen the current source from the top (Dart `reloadVideo`).
     pub fn reload(&mut self) -> bool {
-        let tracks = self.1.tracks.clone();
-        self.attach_subtitles(tracks, self.1.preferred);
-        match &self.0 {
-            Backend::Exported(session) => session.reload(),
-            Backend::Sw(session) => session.reload(),
+        // Consume any outstanding Loaded notification for the outgoing file.
+        self.poll();
+        let (engine, loaded) = match &mut self.0 {
+            Backend::Exported(s) => (&s.engine, &mut s.loaded),
+            Backend::Sw(s) => (&s.engine, &mut s.loaded),
+        };
+        let Ok(path) = engine.get_property::<String>("path") else { return false };
+        if path.is_empty() || engine.command("loadfile", &[&path]).is_err() {
+            return false;
         }
+        *loaded = false;
+        self.attach_subtitles(self.1.tracks.clone(), self.1.preferred);
+        true
     }
 
     /// Capture the current video frame to [path] (mpv
@@ -601,15 +608,16 @@ impl Session {
     /// [segments] behind its live edge (`demuxer-lavf-o`
     /// `live_start_index=-<segments>`, then a reload of mpv's own
     /// `path`): a live stream seeks only inside its cache, so a
-    /// rewind past it opens it again there. The usual
-    /// [`LIVE_OPEN_SEGMENTS`] option is restored once the reopened
-    /// media reports a position (the app's `reopenLive`). False when
-    /// there is nothing to open again.
+    /// rewind past it opens it again there. Scope the override to this
+    /// playlist entry so the outgoing position cannot reset it early.
     pub fn reopen_live(&self, segments: i64) -> bool {
-        match &self.0 {
-            Backend::Exported(session) => session.reopen_live(segments),
-            Backend::Sw(session) => session.reopen_live(segments),
-        }
+        let engine = match &self.0 {
+            Backend::Exported(s) => &s.engine,
+            Backend::Sw(s) => &s.engine,
+        };
+        let Ok(path) = engine.get_property::<String>("path") else { return false };
+        let options = format!("demuxer-lavf-o={}", live_start_option(segments));
+        !path.is_empty() && engine.command("loadfile", &[&path, "replace", "-1", &options]).is_ok()
     }
 
     /// The decoder mpv actually engaged (`hwdec-current`); empty until
@@ -657,11 +665,14 @@ impl Session {
     /// Drain the newest frame into the backend's paint handle.
     /// True when a frame landed (the picture changed).
     pub fn poll(&mut self) -> bool {
-        self.poll_subtitles();
-        match &mut self.0 {
-            Backend::Exported(session) => session.poll(),
-            Backend::Sw(session) => session.poll(),
+        let (changed, loaded) = match &mut self.0 {
+            Backend::Exported(session) => (session.poll(), session.loaded),
+            Backend::Sw(session) => (session.poll(), session.loaded),
+        };
+        if loaded {
+            self.poll_subtitles();
         }
+        changed
     }
 }
 
@@ -843,8 +854,18 @@ mod tests {
             // The live reopen reloads the same source in-session.
             assert!(session.reopen_live(1), "reopen_live on a loaded playlist");
             let deadline = Instant::now() + reopen_secs;
-            while Instant::now() < deadline && session.stream_start().is_none() {
-                session.poll();
+            let Backend::Sw(sw) = &mut session.0 else { unreachable!() };
+            sw.loaded = false;
+            loop {
+                sw.poll();
+                if sw.loaded {
+                    let options = sw.engine.get_property::<String>("options/demuxer-lavf-o").unwrap();
+                    assert!(options.contains("live_start_index=-1"), "{options}");
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Attempt::Miss("live reopen timed out".into());
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Attempt::Ready
@@ -1106,6 +1127,16 @@ mod tests {
             assert!(Instant::now() < deadline, "external track did not load");
             std::thread::sleep(Duration::from_millis(20));
         }
+        assert!(session.reload());
+        assert!(session.external_subtitle_ids().is_empty());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while session.subtitles_pending() {
+            session.poll();
+            assert!(Instant::now() < deadline, "subtitle reload timed out");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(session.external_subtitle_ids().len(), 1);
+        assert_eq!(session.tracks().iter().filter(|t| t.external && t.ty == TrackKind::Sub).count(), 1);
         drop(session);
         let _ = std::fs::remove_dir_all(dir);
     }
