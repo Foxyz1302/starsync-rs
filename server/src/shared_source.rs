@@ -353,7 +353,6 @@ struct ResumeReadState {
 enum ResumeItem {
     Chunk(Bytes),
     Error(RelayError),
-    End,
 }
 
 #[async_trait]
@@ -417,14 +416,19 @@ impl RelayBytes for ResumingBytes {
                         tokio::time::timeout(ctx.stall, cur.next()).await
                     };
                     let item = match next {
-                        Ok(Some(Ok(chunk))) => ResumeItem::Chunk(chunk),
+                        Ok(Some(Ok(chunk))) if !chunk.is_empty() => ResumeItem::Chunk(chunk),
                         Ok(Some(Err(e))) => {
                             st.current = None;
                             ResumeItem::Error(e)
                         }
-                        Ok(None) => {
+                        Ok(None) | Ok(Some(Ok(_))) => {
+                            // The requested range is still incomplete. A short
+                            // response must use the same retry budget as a reset.
                             st.current = None;
-                            ResumeItem::End
+                            ResumeItem::Error(Box::new(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "upstream ended before the requested range",
+                            )))
                         }
                         Err(_) => {
                             st.current = None;
@@ -443,14 +447,6 @@ impl RelayBytes for ResumingBytes {
                             ctx.bytes_in.fetch_add(n, Ordering::Relaxed);
                             st.last_byte = Some(Instant::now());
                             return Some((Ok(chunk), st));
-                        }
-                        ResumeItem::End => {
-                            if st.pos <= st.end {
-                                // Ended short without an error: go on.
-                                st.got = 0;
-                                continue;
-                            }
-                            return None;
                         }
                         ResumeItem::Error(e) => {
                             if !retryable_upstream(&e)
@@ -1993,6 +1989,21 @@ mod tests {
             out.extend_from_slice(&item?);
         }
         Ok(out)
+    }
+
+    #[tokio::test]
+    async fn resuming_bytes_backs_off_and_stops_on_short_eof() {
+        let mock = MockBytes::new(Bytes::from_static(b"abc"));
+        let resuming = ResumingBytes::new(Arc::clone(&mock))
+            .with_backoff(|_| Duration::from_millis(5))
+            .with_give_up(Duration::from_millis(30));
+        let mut stream = resuming.read(0, 4);
+        assert_eq!(stream.next().await.unwrap().unwrap(), &b"abc"[..]);
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::UnexpectedEof);
+        assert!(stream.next().await.is_none());
+        assert_eq!(mock.reads.lock().as_slice(), &[0, 3]);
+        assert_eq!(resuming.retries(), 1);
     }
 
     #[tokio::test]

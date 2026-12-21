@@ -590,21 +590,11 @@ async fn http_get(config: &HttpConfig, range: &str) -> Result<reqwest::Response,
     let status = res.status();
     if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
         let code = status.as_u16();
-        drain_response(res).await;
         let names: Vec<String> = config.headers.keys().cloned().collect();
         log_upstream_refusal(code, &config.url, range, &names);
         return Err(upstream_error(code, &config.url));
     }
     Ok(res)
-}
-
-async fn drain_response(res: reqwest::Response) {
-    let mut stream = res.bytes_stream();
-    while let Some(item) = stream.next().await {
-        if item.is_err() {
-            break;
-        }
-    }
 }
 
 /// The media type of a `Content-Type` header (`text/html; charset=utf-8`
@@ -680,7 +670,6 @@ async fn http_read_next(
                 };
                 if res.status() == StatusCode::OK {
                     if state.pos > 0 {
-                        drain_response(res).await;
                         state.phase = HttpReadPhase::Done;
                         return Some((
                             Err(http_error("upstream ignores Range", &state.config.url)),
@@ -921,7 +910,9 @@ impl RelayBytes for HttpRelayBytes {
             .get(CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<i64>().ok());
-        drain_response(res).await;
+        // Only headers are needed. A server ignoring Range can send an
+        // entire movie here or leave its body open indefinitely.
+        drop(res);
         // A web page (YouTube and co.) only a player can resolve, not a file.
         if mime.starts_with("text/") {
             return Err(http_error(
@@ -2914,6 +2905,26 @@ mod tests {
             HeaderValue::from_static("text/html; charset=utf-8"),
         );
         assert_eq!(response_mime_type(&h), "text/html");
+    }
+
+    #[tokio::test]
+    async fn http_size_does_not_wait_for_an_ignored_range_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/video", listener.local_addr().unwrap())).unwrap();
+        let bytes = HttpRelayBytes::new(url);
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12345\r\n\r\n").await.unwrap();
+            socket
+        };
+        let (result, _held_open) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(bytes.size(), server)
+        }).await.unwrap();
+        assert_eq!(result.unwrap(), 12345);
     }
 
     #[tokio::test]
