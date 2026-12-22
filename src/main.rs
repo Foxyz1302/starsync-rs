@@ -796,7 +796,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     bili.start_for_room();
                 }
             }
-            changed |= s.room_captions.apply(session_slot.as_mut(), opened);
+            changed |= s.room_captions.apply(session_slot.as_mut(), opened, s.waker.as_ref());
             if let Some(msg) = s.room_captions.outgoing(s.page_request.bili.as_deref()) {
                 out_msgs.push(msg);
             }

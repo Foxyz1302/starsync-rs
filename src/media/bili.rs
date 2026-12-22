@@ -19,6 +19,25 @@ use tempfile::NamedTempFile;
 type Result<T> = std::result::Result<T, &'static str>;
 const ENGLISH: i64 = i64::MIN;
 
+// The current mpv-session pin only supports synchronous reload. The
+// inherent Session methods win once the queued reload API is pinned.
+// Remove this compatibility trait and its import with that pin update.
+pub(crate) trait SubtitleReloadCompat {
+    fn queue_local_subtitle_reload(&mut self, index: i64) -> bool;
+    fn take_subtitle_reload_error(&mut self, index: i64) -> bool;
+}
+
+impl SubtitleReloadCompat for Session {
+    fn queue_local_subtitle_reload(&mut self, index: i64) -> bool {
+        self.reload_local_subtitle(index)
+    }
+
+    fn take_subtitle_reload_error(&mut self, _index: i64) -> bool {
+        // Synchronous failure is already returned by reload_local_subtitle.
+        false
+    }
+}
+
 pub(crate) fn is_bili(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| {
         matches!(u.scheme(), "http" | "https")
@@ -94,6 +113,22 @@ struct TranslationBuilder {
 }
 
 impl TranslationBuilder {
+    // A preview rewrites, reloads and potentially broadcasts the entire
+    // track. For fast models, wait for meaningful growth as the file gets
+    // larger. Slow models publish each early batch, then require at
+    // least 1/64 growth. Even if every request takes seconds, the sum
+    // of full previews after warmup is bounded by 65 final tracks.
+    // Completion bypasses this gate and includes every translated cue.
+    fn preview_due(&self, bytes: usize, elapsed: std::time::Duration) -> bool {
+        let growth = bytes.saturating_sub(self.parsed);
+        self.parsed == 0
+            || (elapsed >= std::time::Duration::from_secs(2)
+                && (self.parsed < 32 * 1024 || growth >= self.parsed.div_ceil(64)))
+            || (elapsed >= std::time::Duration::from_millis(250)
+                && growth >= self.parsed.div_ceil(8))
+    }
+
+
     fn prepare(&mut self, text: &str, done: bool) -> Result<Translation> {
         if self.parsed == 0 {
             self.captions = snapshot(0, text);
@@ -335,16 +370,14 @@ impl Playback {
                 // or cause a backlog of temporary files and subtitle reloads.
                 let mut last_partial: Option<std::time::Instant> = None;
                 let result = translate::translate(&text, &model, &weak, |s| {
-                    if last_partial
-                        .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(250))
+                    if pending.lock().unwrap().is_some()
+                        || !builder.preview_due(s.len(), last_partial.map_or(std::time::Duration::ZERO, |at| at.elapsed()))
                     {
                         return Ok(());
                     }
+                    let update = builder.prepare(s, false)?;
+                    *pending.lock().unwrap() = Some(update);
                     last_partial = Some(std::time::Instant::now());
-                    if pending.lock().unwrap().is_none() {
-                        let update = builder.prepare(s, false)?;
-                        *pending.lock().unwrap() = Some(update);
-                    }
                     Ok(())
                 })
                 .and_then(|s| {
@@ -366,7 +399,7 @@ impl Playback {
         let Translation { file, snapshot } = update;
         if let Some(path) = &self.translated {
             file.persist(path).map_err(|_| "Cannot update subtitles")?;
-            if !session.reload_local_subtitle(ENGLISH) {
+            if !session.queue_local_subtitle_reload(ENGLISH) {
                 return Err("Cannot refresh English");
             }
             self.english = done;
@@ -383,6 +416,12 @@ impl Playback {
     pub fn poll(&mut self, session: &mut Session) -> bool {
         if self.chinese.is_none() {
             return false;
+        }
+        if session.take_subtitle_reload_error(ENGLISH) {
+            self.error = Some("Cannot refresh English");
+            self.job = None;
+            self.complete = false;
+            self.english = false;
         }
         if !session.subtitles_pending() {
             let ids = session.external_subtitle_ids();
