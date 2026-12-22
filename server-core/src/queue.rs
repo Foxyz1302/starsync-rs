@@ -7,10 +7,10 @@
 //! Port of `packages/core/lib/src/queue.dart`.
 
 use chrono::{DateTime, Utc};
-use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 use crate::constants::RelayConstants;
 use crate::errors::ProtocolException;
