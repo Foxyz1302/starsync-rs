@@ -1382,19 +1382,36 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
         let tile_w = ((content_w - 12.0 * (cols.max(1) - 1) as f32) / cols as f32).max(180.0);
         let mut grid = col().key("series-episodes").w_full().gap(8.0);
         let selected_id = s.selected_item_id().map(str::to_owned);
-        for chunk in page.episodes.chunks(cols) {
+        for (r, chunk) in page.episodes.chunks(cols).enumerate() {
             let mut line = row().w_full().gap(12.0).items_start();
-            for episode in chunk {
-                line = line.child(episode_tile(
+            for (c, episode) in chunk.iter().enumerate() {
+                let tile = episode_tile(
                     s, t, dark, &page.server_id, episode, tile_w,
                     selected_id.as_deref() == Some(episode.id.as_str()),
-                ));
+                );
+                line = line.child(observe_episode(tile, &episode.id, r * cols + c, false));
             }
             grid = grid.child(line);
         }
         root = root.child(grid);
     }
     root.child(el().h(lib_vis::LIBRARY_PAD_BOTTOM).a11y_hidden())
+}
+
+pub(super) fn observe_episode(tile: El, id: &str, index: usize, details: bool) -> El {
+    let id = id.to_owned();
+    let unmounted = id.clone();
+    let mut spec = rune::IntersectionSpec::default();
+    spec.root = Some(if details { "details-scroll" } else { "series-page" }.to_owned());
+    spec.root_margin = [lib_vis::V_OVERSCAN, 0.0, lib_vis::V_OVERSCAN, 0.0];
+    tile.on_intersection(spec, move |s: &mut State, entry: rune::IntersectionEntry, tx: &mut Tx| {
+        let viewport = if details { &mut s.details_thumbs } else { &mut s.series_thumbs };
+        viewport.update(&id, index, entry.is_intersecting);
+        tx.live_only();
+    }).on_unmount(move |s: &mut State, _: &mut Tx| {
+        let viewport = if details { &mut s.details_thumbs } else { &mut s.series_thumbs };
+        viewport.update(&unmounted, index, false);
+    })
 }
 
 /// One series-page episode tile (Dart `EpisodeTile`,
