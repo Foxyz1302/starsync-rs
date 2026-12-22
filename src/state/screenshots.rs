@@ -485,23 +485,82 @@ impl SaveRequest {
     }
 }
 
+// mpv owns the capture commands on the session thread. The worker
+// owns the files until it has read and decoded both variants.
+struct Capture {
+    dir: tempfile::TempDir,
+    name: String,
+    subtitles: bool,
+}
+
+impl Capture {
+    fn read(&self, mode: &str) -> Option<FrameData> {
+        const LIMIT: usize = 64 << 20;
+        let path = self.dir.path().join(format!("{mode}.png"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        // Wait for the PNG end chunk before decoding a partially flushed file.
+        let bytes = loop {
+            if let Some(bytes) = read_capped(&path, LIMIT + 1) {
+                if bytes.len() > LIMIT { return None; }
+                if bytes.ends_with(b"IEND\xaeB`\x82") { break bytes; }
+            }
+            if std::time::Instant::now() >= deadline { return None; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let decoded = image::load_from_memory(&bytes).ok()?.into_rgba8();
+        let (width, height) = decoded.dimensions();
+        Some(FrameData { width, height, rgba: decoded.into_raw().into() })
+    }
+
+    fn decode(self) -> Option<Shot> {
+        let clean = self.read("video")?;
+        let subs = if self.subtitles { self.read("subtitles") } else { None };
+        Some(Shot { clean, subs, name: self.name })
+    }
+}
+
+enum ShotJob {
+    Save(SaveRequest),
+    Whole(Capture, Option<PathBuf>),
+    Preview(Capture, u64),
+}
+
+enum ShotResult {
+    Saved(Result<SavedShot, String>),
+    Preview(u64, Option<Shot>),
+}
+
+impl ShotJob {
+    fn run(self) -> ShotResult {
+        match self {
+            Self::Save(request) => ShotResult::Saved(request.write()),
+            Self::Preview(capture, id) => ShotResult::Preview(id, capture.decode()),
+            Self::Whole(capture, folder) => ShotResult::Saved(
+                capture.decode().ok_or_else(|| "capture failed".to_owned()).and_then(|shot| {
+                    SaveRequest { subtitles: shot.has_subs(), shot, crop: None, folder }.write()
+                }),
+            ),
+        }
+    }
+}
+
 /// Serialize file naming and writes. Count both queued and completed
 /// frames against the limit so a stalled UI cannot accumulate 4K images.
 pub(crate) struct ShotWriter {
-    jobs: Option<std::sync::mpsc::Sender<SaveRequest>>,
-    results: std::sync::mpsc::Receiver<Result<SavedShot, String>>,
+    jobs: Option<std::sync::mpsc::Sender<ShotJob>>,
+    results: std::sync::mpsc::Receiver<ShotResult>,
     worker: Option<std::thread::JoinHandle<()>>,
     pub(crate) pending: usize,
 }
 
 impl ShotWriter {
     fn start(waker: Option<rune::Waker>) -> Option<Self> {
-        let (jobs, rx) = std::sync::mpsc::channel::<SaveRequest>();
+        let (jobs, rx) = std::sync::mpsc::channel::<ShotJob>();
         let (tx, results) = std::sync::mpsc::channel();
         let worker = std::thread::Builder::new().name("starsync-screenshot".into())
             .spawn(move || {
                 while let Ok(request) = rx.recv() {
-                    let _ = tx.send(request.write());
+                    let _ = tx.send(request.run());
                     if let Some(wake) = &waker { wake(); }
                 }
             }).ok()?;
@@ -520,111 +579,79 @@ impl Drop for ShotWriter {
 }
 
 impl State {
-    /// Capture the frame on screen now (Dart `Screenshots.capture`):
-    /// clean + with-subs (when a subtitle track is selected),
-    /// back to back. The test seam (`shot_fake`) hands fixed frames.
-    /// `None` when there is no picture (no player / no frame yet /
-    /// the grab failed).
-    pub(crate) fn capture_shot(&mut self) -> Option<Shot> {
-        let now = self.now_playing();
+    fn begin_capture(&self, name: String) -> Option<Capture> {
+        let session = self.session.as_ref()?;
+        if !session.has_frame() { return None; }
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.prefix("starsync-shot-").tempdir().ok()?;
+        session.set_property_str("screenshot-format", "png");
+        let grab = |mode: &str| {
+            let path = dir.path().join(format!("{mode}.png"));
+            session.screenshot_to_file_mode(&path.to_string_lossy(), mode)
+        };
+        let subtitles = session.current_track_ids().1.is_some() && grab("subtitles");
+        if !grab("video") { return None; }
+        Some(Capture { dir, name, subtitles })
+    }
+
+    fn request_shot(&mut self, now: f64, preview: bool) {
+        if self.shot.is_some() || self.shot_preview.is_some() { return; }
+        if !self.can_save_shot(now) { return; }
+        let media = self.now_playing();
         let name = screenshot_name(
-            now.as_ref().map(|n| n.title.as_str()),
-            now.as_ref().and_then(|n| n.episode.as_deref()),
+            media.as_ref().map(|n| n.title.as_str()),
+            media.as_ref().and_then(|n| n.episode.as_deref()),
             self.position,
         );
-        if let Some((clean, subs)) = self.shot_fake.clone() {
-            return Some(Shot { clean, subs, name });
-        }
-        let session = self.session.as_ref()?;
-        if !session.has_frame() {
-            return None;
-        }
-        self.shot_seq += 1;
-        let seq = self.shot_seq;
-        let pid = std::process::id();
-        let subs_on = session.current_track_ids().1.is_some();
-        session.set_property_str("screenshot-format", "png");
-        let grab = |mode: &str| -> Option<FrameData> {
-            let path = std::env::temp_dir().join(format!("starsync-shot-{pid}-{seq}-{mode}.png"));
-            let _ = std::fs::remove_file(&path);
-            if !session.screenshot_to_file_mode(&path.to_string_lossy(), mode) {
-                return None;
-            }
-            // mpv may still be flushing when the command returns
-            // (the thumbnails worker polls the same way); bounded.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
-            let bytes = loop {
-                if let Some(bytes) = read_capped(&path, 64 * 1024 * 1024) {
-                    if !bytes.is_empty() {
-                        break bytes;
-                    }
-                }
-                if std::time::Instant::now() >= deadline {
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            };
-            let _ = std::fs::remove_file(&path);
-            let decoded = image::load_from_memory(&bytes).ok()?.to_rgba8();
-            let (w, h) = decoded.dimensions();
-            if w == 0 || h == 0 {
-                return None;
-            }
-            Some(FrameData { width: w, height: h, rgba: decoded.into_raw().into() })
-        };
-        // Subtitles first, then clean (mpv_frame_grab.dart:42-43).
-        let subs = if subs_on { grab("subtitles") } else { None };
-        let clean = grab("video")?;
-        self.diag(&format!(
-            "screenshot frame at {} ms (subs: {})",
-            (self.position * 1000.0) as i64,
-            if subs.is_some() { "yes" } else { "no" }
-        ));
-        Some(Shot { clean, subs, name })
-    }
-
-    /// S: open the area selection over the frozen frame.
-    pub(crate) fn open_shot_area(&mut self, now: f64) {
-        if self.shot.is_some() {
-            return;
-        }
-        match self.capture_shot() {
-            Some(shot) => {
+        let folder = self.shot_folder_override.clone();
+        let job = if let Some((clean, subs)) = self.shot_fake.clone() {
+            let shot = Shot { clean, subs, name };
+            if preview {
                 self.shot = Some(ShotOverlayState::new(shot));
+                return;
             }
-            None => self.show_toast_at(now, "No picture to take a screenshot of"),
-        }
+            ShotJob::Save(SaveRequest { subtitles: shot.has_subs(), shot, crop: None, folder })
+        } else {
+            let Some(capture) = self.begin_capture(name) else {
+                self.show_toast_at(now, "No picture to take a screenshot of");
+                return;
+            };
+            if preview {
+                self.shot_seq = self.shot_seq.wrapping_add(1);
+                self.shot_preview = Some((self.shot_seq, self.last_seen_media_id));
+                ShotJob::Preview(capture, self.shot_seq)
+            } else {
+                ShotJob::Whole(capture, folder)
+            }
+        };
+        self.queue_shot(now, job);
     }
 
-    /// Shift+S: the whole frame (with subtitles when they are on),
-    /// saved and copied at once.
+    pub(crate) fn open_shot_area(&mut self, now: f64) {
+        self.request_shot(now, true);
+    }
+
     pub(crate) fn shot_whole_frame(&mut self, tx: &mut Tx) {
-        if self.shot.is_some() {
-            return;
-        }
-        if !self.can_save_shot(tx) { return; }
-        match self.capture_shot() {
-            Some(shot) => {
-                let subs = shot.has_subs();
-                self.save_shot(tx, shot, subs, None);
-            }
-            None => self.show_toast_at(tx.clock(), "No picture to take a screenshot of"),
-        }
+        self.request_shot(tx.clock(), false);
     }
 
-    fn can_save_shot(&mut self, tx: &mut Tx) -> bool {
+    fn can_save_shot(&mut self, now: f64) -> bool {
         if self.shot_writer.as_ref().is_some_and(|writer| writer.pending >= 2) {
-            self.show_toast_at(tx.clock(), "Still saving screenshots. Try again shortly.");
+            self.show_toast_at(now, "Still saving screenshots. Try again shortly.");
             return false;
         }
         true
     }
 
-    fn save_shot(&mut self, tx: &mut Tx, shot: Shot, subtitles: bool, crop: Option<PixelRect>) {
+    fn queue_shot(&mut self, now: f64, request: ShotJob) {
         if self.shot_writer.is_none() {
             self.shot_writer = ShotWriter::start(self.waker.clone());
         }
-        let request = SaveRequest { shot, subtitles, crop, folder: self.shot_folder_override.clone() };
         if let Some(writer) = &mut self.shot_writer
             && let Some(jobs) = &writer.jobs
             && jobs.send(request).is_ok()
@@ -633,7 +660,8 @@ impl State {
             return;
         }
         self.shot_writer = None;
-        self.show_toast_at(tx.clock(), "Couldn't take the screenshot");
+        self.shot_preview = None;
+        self.show_toast_at(now, "Couldn't take the screenshot");
     }
 
     pub(crate) fn poll_shot_saves(&mut self, tx: &mut Tx) -> bool {
@@ -645,14 +673,30 @@ impl State {
                 Ok(result) => {
                     writer.pending -= 1;
                     match result {
-                        Ok(saved) => self.copy_saved_shot(tx, saved),
-                        Err(_) => self.show_toast_at(tx.clock(), "Couldn't take the screenshot"),
+                        ShotResult::Saved(Ok(saved)) => self.copy_saved_shot(tx, saved),
+                        ShotResult::Saved(Err(_)) => self.show_toast_at(tx.clock(), "Couldn't take the screenshot"),
+                        ShotResult::Preview(id, shot) => {
+                            if let Some((pending, media)) = self.shot_preview
+                                && pending == id
+                            {
+                                self.shot_preview = None;
+                                if media == self.last_seen_media_id && self.shot.is_none()
+                                    && self.player_mode() == super::PlayerMode::Full
+                                {
+                                    match shot {
+                                        Some(shot) => self.shot = Some(ShotOverlayState::new(shot)),
+                                        None => self.show_toast_at(tx.clock(), "No picture to take a screenshot of"),
+                                    }
+                                }
+                            }
+                        }
                     }
                     changed = true;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.shot_writer = None;
+                    self.shot_preview = None;
                     self.show_toast_at(tx.clock(), "Couldn't take the screenshot");
                     return true;
                 }
@@ -744,14 +788,17 @@ impl State {
 
     /// Pick the selection (or the whole frame): close and save.
     pub(crate) fn shot_pick(&mut self, tx: &mut Tx) {
-        if !self.can_save_shot(tx) { return; }
+        if !self.can_save_shot(tx.clock()) { return; }
         let Some(mut overlay) = self.shot.take() else { return };
         if overlay.done {
             return;
         }
         overlay.done = true;
         let crop = overlay.live_crop();
-        self.save_shot(tx, overlay.shot, overlay.subtitles_on, crop);
+        self.queue_shot(tx.clock(), ShotJob::Save(SaveRequest {
+            shot: overlay.shot, subtitles: overlay.subtitles_on, crop,
+            folder: self.shot_folder_override.clone(),
+        }));
     }
 
     /// An overlay key (Enter/T/Esc), already filtered by
@@ -966,15 +1013,34 @@ mod tests {
     }
 
     #[test]
+    fn preview_worker_decodes_both_variants_and_removes_temporary_files() {
+        let writer = ShotWriter::start(None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        for (mode, red) in [("video", 20u8), ("subtitles", 70)] {
+            image::RgbaImage::from_pixel(3, 2, image::Rgba([red, 0, 0, 255]))
+                .save(path.join(format!("{mode}.png"))).unwrap();
+        }
+        let capture = Capture { dir, name: "test".into(), subtitles: true };
+        writer.jobs.as_ref().unwrap().send(ShotJob::Preview(capture, 7)).unwrap();
+        let ShotResult::Preview(7, Some(shot)) = writer.results.recv().unwrap() else {
+            panic!("missing preview");
+        };
+        assert_eq!(shot.frame(false).rgba[0], 20);
+        assert_eq!(shot.frame(true).rgba[0], 70);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn closing_writer_finishes_both_saves_with_distinct_names() {
         let dir = tempfile::tempdir().unwrap();
         let writer = ShotWriter::start(None).unwrap();
         for value in [10, 20] {
             let clean = FrameData { width: 1, height: 1, rgba: vec![value, 0, 0, 255].into() };
-            writer.jobs.as_ref().unwrap().send(SaveRequest {
+            writer.jobs.as_ref().unwrap().send(ShotJob::Save(SaveRequest {
                 shot: Shot { clean, subs: None, name: "frame".into() },
                 subtitles: false, crop: None, folder: Some(dir.path().to_owned()),
-            }).unwrap();
+            })).unwrap();
         }
         drop(writer);
         let mut values: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| {

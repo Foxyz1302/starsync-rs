@@ -914,6 +914,7 @@ impl State {
         self.space_cancel();
         self.quick_chat_open = false;
         self.radial = None;
+        self.shot_preview = None;
         self.shot = None;
         self.mini_dragging = false;
         self.mini_pos = None;

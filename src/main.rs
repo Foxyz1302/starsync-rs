@@ -965,6 +965,9 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if matches!(key.key, rune::Key::Escape) && s.shot_preview.take().is_some() {
+        return true;
+    }
     // The screenshot selection claims every key while it is up
     // (Dart `ShotOverlay`'s KeyboardClaim): Esc drops/cancels,
     // Enter picks, T switches the subtitles.
@@ -12880,6 +12883,45 @@ mod tests {
             rt.frame(0.0);
         }
         frames(rt, 2);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and software mpv"]
+    fn screenshot_worker_handles_real_mpv_preview_cancel_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.mkv");
+        assert!(std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "color=red:size=96x64:duration=10", "-c:v", "ffv1"])
+            .arg(&clip).status().unwrap().success());
+        let mut rt = session_runtime();
+        let mut player = mpv_session::Session::open_sw(
+            clip.to_string_lossy().into_owned(), Vec::new(), (96, 64),
+            std::sync::Arc::new(|| {}), mpv_session::SessionOptions::silent(),
+        ).unwrap();
+        player.play();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while !player.has_frame() {
+            player.poll();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        rt.state.session = Some(player);
+        rt.state.shot_folder_override = Some(dir.path().join("shots"));
+        rt.state.open_shot_area(0.);
+        assert!(rt.state.shot_preview.is_some());
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        wait_for_shot_copy(&mut rt);
+        assert!(rt.state.shot.is_none());
+        rt.state.open_shot_area(0.);
+        wait_for_shot_copy(&mut rt);
+        let frame = rt.state.shot.as_ref().expect("preview").shown_frame();
+        assert_eq!((frame.width, frame.height), (96, 64));
+        assert!(frame.rgba[0] > 200);
+        rt.state.shot_cancel();
+        rt.update(|s, tx| s.shot_whole_frame(tx));
+        wait_for_shot_copy(&mut rt);
+        assert!(rt.take_copy_request().is_some());
+        assert_eq!(std::fs::read_dir(dir.path().join("shots")).unwrap().count(), 1);
     }
 
     #[test]

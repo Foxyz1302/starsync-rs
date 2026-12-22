@@ -1248,10 +1248,11 @@ pub(crate) struct State {
     /// The area-selection overlay over its frozen frame, if up.
     pub(crate) shot: Option<screenshots::ShotOverlayState>,
     pub(crate) shot_writer: Option<screenshots::ShotWriter>,
-    /// Test seam: fixed frames `capture_shot` hands out instead of
+    /// Test seam: fixed frames the editor uses instead of
     /// grabbing from mpv.
     pub(crate) shot_fake: Option<(screenshots::FrameData, Option<screenshots::FrameData>)>,
-    /// Counter for grab temp files.
+    /// Pending editor request and media id.
+    pub(crate) shot_preview: Option<(u64, i64)>,
     pub(crate) shot_seq: u64,
     /// Test seam: screenshot folder override (else Pictures/Starsync).
     pub(crate) shot_folder_override: Option<std::path::PathBuf>,
@@ -1705,6 +1706,7 @@ impl Default for State {
             shot_writer: None,
             shot_fake: None,
             shot_seq: 0,
+            shot_preview: None,
             shot_folder_override: None,
             afk: starsync_core::AfkWatch::new(0),
             afk_started: false,
