@@ -310,7 +310,7 @@ fn read_capped_string(path: &std::path::Path, cap: usize) -> Option<String> {
 pub(crate) struct FrameData {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: std::sync::Arc<[u8]>,
 }
 
 /// One press's catch (Dart `Shot`): the clean frame, the
@@ -382,8 +382,7 @@ pub(crate) fn encode_shot(frame: &FrameData, crop: Option<PixelRect>) -> Result<
 #[derive(Debug, Clone)]
 pub(crate) struct ShotOverlayState {
     pub shot: Shot,
-    /// Paintable copies of the frames, built once at open (the
-    /// view must not clone the RGBA every frame).
+    /// Rune shares each frozen frame with the editor and toast.
     pub clean_pixels: rune::Pixels,
     pub subs_pixels: Option<rune::Pixels>,
     pub subtitles_on: bool,
@@ -400,11 +399,11 @@ pub(crate) struct ShotOverlayState {
 impl ShotOverlayState {
     pub fn new(shot: Shot) -> Self {
         let subtitles_on = shot.has_subs();
-        let clean_pixels = rune::Pixels::from_rgba(shot.clean.width, shot.clean.height, shot.clean.rgba.clone());
+        let clean_pixels = rune::Pixels::from_shared(shot.clean.width, shot.clean.height, shot.clean.rgba.clone());
         let subs_pixels = shot
             .subs
             .as_ref()
-            .map(|f| rune::Pixels::from_rgba(f.width, f.height, f.rgba.clone()));
+            .map(|f| rune::Pixels::from_shared(f.width, f.height, f.rgba.clone()));
         Self {
             shot,
             clean_pixels,
@@ -507,7 +506,7 @@ impl State {
             if w == 0 || h == 0 {
                 return None;
             }
-            Some(FrameData { width: w, height: h, rgba: decoded.into_raw() })
+            Some(FrameData { width: w, height: h, rgba: decoded.into_raw().into() })
         };
         // Subtitles first, then clean (mpv_frame_grab.dart:42-43).
         let subs = if subs_on { grab("subtitles") } else { None };
@@ -542,7 +541,7 @@ impl State {
         match self.capture_shot() {
             Some(shot) => {
                 let subs = shot.has_subs();
-                self.save_shot(tx, &shot, subs, None);
+                self.save_shot(tx, shot, subs, None);
             }
             None => self.show_toast_at(tx.clock(), "No picture to take a screenshot of"),
         }
@@ -551,7 +550,7 @@ impl State {
     /// Save `shot` (subtitles on/off, cropped or whole) as a new
     /// file under Pictures/Starsync and copy its PNG; the toast
     /// says what worked (Dart `Screenshots.save`).
-    pub(crate) fn save_shot(&mut self, tx: &mut Tx, shot: &Shot, subtitles: bool, crop: Option<PixelRect>) {
+    pub(crate) fn save_shot(&mut self, tx: &mut Tx, shot: Shot, subtitles: bool, crop: Option<PixelRect>) {
         let (png, thumb) = match encode_shot(shot.frame(subtitles), crop) {
             Ok(out) => out,
             Err(_) => {
@@ -577,7 +576,6 @@ impl State {
             saved.as_deref().unwrap_or("not saved (copying only)"),
             crop_note
         ));
-        let edit_shot = shot.clone();
         self.pasteboard.copy_png_bytes(
             tx,
             png,
@@ -589,7 +587,7 @@ impl State {
                     (Some(_), true) => "Saved and copied",
                     (Some(_), false) => "Saved (couldn't copy it)",
                 };
-                s.show_screenshot_toast(text, tx.clock(), tx.scale(), thumb, edit_shot);
+                s.show_screenshot_toast(text, tx.clock(), tx.scale(), thumb, shot);
             }),
         );
     }
@@ -659,7 +657,7 @@ impl State {
         }
         overlay.done = true;
         let crop = overlay.live_crop();
-        self.save_shot(tx, &overlay.shot.clone(), overlay.subtitles_on, crop);
+        self.save_shot(tx, overlay.shot, overlay.subtitles_on, crop);
     }
 
     /// An overlay key (Enter/T/Esc), already filtered by
@@ -856,7 +854,7 @@ mod tests {
                 rgba.extend_from_slice(&[(x * 40 + y) as u8, 0, 0, 255]);
             }
         }
-        let frame = FrameData { width: 4, height: 2, rgba };
+        let frame = FrameData { width: 4, height: 2, rgba: rgba.into() };
         let (png, thumb) = encode_shot(&frame, Some(PixelRect { x: 1, y: 0, width: 2, height: 2 })).unwrap();
         let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
         assert_eq!(decoded.dimensions(), (2, 2));
@@ -875,13 +873,21 @@ mod tests {
 
     #[test]
     fn overlay_state_machine_pick_drop_cancel_toggle() {
-        let frame = FrameData { width: 100, height: 100, rgba: vec![7u8; 100 * 100 * 4] };
-        let subs = FrameData { width: 100, height: 100, rgba: vec![9u8; 100 * 100 * 4] };
+        let frame = FrameData { width: 100, height: 100, rgba: vec![7u8; 100 * 100 * 4].into() };
+        let subs = FrameData { width: 100, height: 100, rgba: vec![9u8; 100 * 100 * 4].into() };
         let mut overlay = ShotOverlayState::new(Shot {
             clean: frame.clone(),
             subs: Some(subs),
             name: "x".to_owned(),
         });
+        let reopened = ShotOverlayState::new(overlay.shot.clone());
+        for subtitles in [false, true] {
+            let original = overlay.shot.frame(subtitles);
+            let saved = reopened.shot.frame(subtitles);
+            assert!(std::sync::Arc::ptr_eq(&original.rgba, &saved.rgba));
+            let pixels = if subtitles { reopened.subs_pixels.as_ref().unwrap() } else { &reopened.clean_pixels };
+            assert_eq!(pixels.with_rgba(|_, _, rgba| rgba.as_ptr()), Some(original.rgba.as_ptr()));
+        }
         assert!(overlay.subtitles_on, "starts as they were on screen (subs on)");
         overlay.picture = Some(rect(0.0, 0.0, 100.0, 100.0));
         overlay.anchor = Some((10.0, 10.0));
