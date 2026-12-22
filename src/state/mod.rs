@@ -1062,7 +1062,9 @@ pub(crate) struct State {
     /// Device watch history for local files (persisted after setup).
     room_watch: room_watch::RoomWatch,
     pub(crate) watch_store: crate::files::WatchStore,
-    /// The thumbnail worker (created in `setup`; tests inject fakes).
+    /// Armed in setup. The first visible tile or room-art request starts
+    /// the grabbers. Tests can instead inject an existing service.
+    pub(crate) thumb_factory: Option<Box<dyn FnOnce() -> crate::files::ThumbService + Send>>,
     pub(crate) thumb_service: Option<crate::files::ThumbService>,
     /// Landed posters by file path.
     pub(crate) thumbs: std::collections::HashMap<String, files::ThumbEntry>,
@@ -1614,6 +1616,7 @@ impl Default for State {
             files_metadata: Default::default(),
             room_watch: Default::default(),
             watch_store: crate::files::WatchStore::ephemeral(),
+            thumb_factory: None,
             thumb_service: None,
             thumbs: std::collections::HashMap::new(),
             thumb_order: Default::default(),

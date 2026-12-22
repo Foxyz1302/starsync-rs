@@ -254,7 +254,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.prefill_from_settings();
     s.identity = Some(IdentityStore::load_default());
     // Jellyfin (spike wiring like the env auto-join): load linked
-    // accounts + track prefs, start the worker, validate stored
+    // accounts + track prefs, validate stored
     // tokens and authenticate any STARSYNC_JELLYFIN env entries.
     // The sign-in UI lands with the library-shell slice.
     s.jellyfin_accounts = Some(std::sync::Arc::new(std::sync::Mutex::new(
@@ -265,14 +265,17 @@ fn setup(s: &mut State, waker: Waker) {
     )));
     let jellyfin_service = jellyfin::JellyfinService::new(waker.clone());
     s.jellyfin_service = Some(jellyfin_service.clone());
-    s.thumb_service = Some(files::ThumbService::new_with_grabbers(
-        files::thumbnails::default_cache_dir(),
-        vec![
-            Box::new(files::thumbnails::MpvGrabber),
-            Box::new(files::thumbnails::MpvGrabber),
-        ],
-        waker.clone(),
-    ));
+    let thumb_waker = waker.clone();
+    s.thumb_factory = Some(Box::new(move || {
+        files::ThumbService::new_with_grabbers(
+            files::thumbnails::default_cache_dir(),
+            vec![
+                Box::new(files::thumbnails::MpvGrabber),
+                Box::new(files::thumbnails::MpvGrabber),
+            ],
+            thumb_waker,
+        )
+    }));
     s.seed_jellyfin_env(&jellyfin_service);
     // Restore the saved route stack only when no snap scene seeded one.
     if s.browse_stack.len() == 1 && matches!(s.browse_stack[0], state::library::BrowseRoute::Home) {
