@@ -65,7 +65,7 @@ use crate::relay::{
 };
 use crate::relay_pieces::{
     DashFragment, LIVE_STREAM_TEXT, RelayPieceList, RelayPiecesException, UpstreamPieces,
-    dash_pieces, fetch_hls_playlist, read_piece,
+    PieceHeaders, dash_pieces, fetch_hls_playlist, read_prepared_piece,
 };
 use crate::yt_dlp::{YtDlp, YtDlpException, YtDlpFormat, YtDlpInfo, YtDlpTrack};
 
@@ -801,10 +801,17 @@ struct PageCore {
     refresh_slot: parking_lot::Mutex<Option<RefreshShared>>,
 }
 
+/// Pair the playlist with its own credentials even when a URL refresh
+/// replaces the track between choosing a piece and beginning its GET.
+struct TrackPlaylist {
+    upstream: UpstreamPieces,
+    headers: Arc<PieceHeaders>,
+}
+
 struct PageState {
     picked: Option<Vec<YtDlpTrack>>,
     inner: Vec<Option<Arc<HttpRelayBytes>>>,
-    pieces: Vec<Option<Arc<UpstreamPieces>>>,
+    pieces: Vec<Option<Arc<TrackPlaylist>>>,
     tracks: Option<Vec<RelayTrack>>,
     sizes: HashMap<usize, i64>,
     generation: usize,
@@ -982,8 +989,9 @@ impl PageCore {
 
     /// Reads track [`format`]'s playlist (or DASH fragments) into pieces
     /// (Dart `_loadPieces`).
-    async fn load_pieces(&self, format: &YtDlpFormat) -> Result<UpstreamPieces, RelayError> {
-        if format.protocol == "http_dash_segments" {
+    async fn load_pieces(&self, format: &YtDlpFormat) -> Result<TrackPlaylist, RelayError> {
+        let headers = format.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let upstream = if format.protocol == "http_dash_segments" {
             let Some(fragments) = &format.fragments else {
                 return Err(RelayPiecesException::new("no DASH fragments").into());
             };
@@ -994,15 +1002,11 @@ impl PageCore {
                     duration: f.duration,
                 })
                 .collect();
-            Ok(dash_pieces(&fragments)?)
+            dash_pieces(&fragments)?
         } else {
-            let headers: HashMap<String, String> = format
-                .headers
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            Ok(fetch_hls_playlist(&self.http, format.url.clone(), &headers).await?)
-        }
+            fetch_hls_playlist(&self.http, format.url.clone(), &headers).await?
+        };
+        Ok(TrackPlaylist { upstream, headers: Arc::new(PieceHeaders::new(headers)) })
     }
 
     async fn size(self: &Arc<Self>, index: usize) -> Result<i64, RelayError> {
@@ -1035,7 +1039,7 @@ impl PageCore {
         }
     }
 
-    async fn pieces_of(self: &Arc<Self>, index: usize) -> Result<Arc<UpstreamPieces>, RelayError> {
+    async fn pieces_of(self: &Arc<Self>, index: usize) -> Result<Arc<TrackPlaylist>, RelayError> {
         if let Some(known) = self.state.lock().await.pieces[index].clone() {
             return Ok(known);
         }
@@ -1160,30 +1164,21 @@ impl PageCore {
                                     Ok(p) => p,
                                     Err(e) => return Some((Err(e), PieceState::Done)),
                                 };
-                                if piece >= pieces.sources.len() {
+                                if piece >= pieces.upstream.sources.len() {
                                     let e: RelayError = format!(
                                         "RangeError (piece): Invalid value: Not in inclusive range 0..{}: {}",
-                                        pieces.sources.len(),
+                                        pieces.upstream.sources.len(),
                                         piece
                                     )
                                     .into();
                                     return Some((Err(e), PieceState::Done));
                                 }
-                                let headers: HashMap<String, String> = {
-                                    let st = media.state.lock().await;
-                                    st.picked.as_ref().expect("open first")[index]
-                                        .format
-                                        .headers
-                                        .iter()
-                                        .map(|(k, v)| (k.clone(), v.clone()))
-                                        .collect()
-                                };
                                 // Cold, like Dart's `async*`: the refusal
                                 // surfaces as the stream's first item.
-                                let inner = Box::pin(read_piece(
+                                let inner = Box::pin(read_prepared_piece(
                                     media.http.clone(),
-                                    pieces.sources[piece].clone(),
-                                    headers,
+                                    pieces.upstream.sources[piece].clone(),
+                                    pieces.headers.clone(),
                                 ));
                                 PieceState::Reading {
                                     inner,
@@ -1308,7 +1303,7 @@ impl PageCore {
         }
         // The playlists of the tracks that were read: same shape, else the
         // video changed.
-        let had: Vec<(usize, Arc<UpstreamPieces>)> = {
+        let had: Vec<(usize, Arc<TrackPlaylist>)> = {
             let st = self.state.lock().await;
             st.pieces
                 .iter()
@@ -1316,10 +1311,10 @@ impl PageCore {
                 .filter_map(|(i, p)| p.as_ref().map(|p| (i, p.clone())))
                 .collect()
         };
-        let mut pieces: Vec<Option<Arc<UpstreamPieces>>> = (0..next.len()).map(|_| None).collect();
+        let mut pieces: Vec<Option<Arc<TrackPlaylist>>> = (0..next.len()).map(|_| None).collect();
         for (i, old) in &had {
             let p = self.load_pieces(&next[*i].format).await?;
-            if !p.list.same_shape(&old.list) {
+            if !p.upstream.list.same_shape(&old.upstream.list) {
                 return Err(video_changed().into());
             }
             pieces[*i] = Some(Arc::new(p));
@@ -1403,7 +1398,7 @@ struct PagePieces {
 #[async_trait]
 impl RelayPieces for PagePieces {
     async fn list(&self) -> Result<RelayPieceList, RelayError> {
-        Ok(self.media.pieces_of(self.index).await?.list.clone())
+        Ok(self.media.pieces_of(self.index).await?.upstream.list.clone())
     }
 
     fn read(&self, piece: u64) -> RelayByteStream {
@@ -1562,15 +1557,16 @@ mod tests {
             None,
             Duration::ZERO,
         );
-        let playlist = Arc::new(crate::relay_pieces::parse_hls_playlist(
+        let upstream = crate::relay_pieces::parse_hls_playlist(
             "#EXTM3U\n#EXTINF:2,\na.ts\n#EXTINF:2,\nb.ts\n#EXT-X-ENDLIST\n",
             media.page(),
-        ).unwrap());
+        ).unwrap();
+        let playlist = Arc::new(TrackPlaylist { upstream, headers: Arc::default() });
         media.core.state.lock().await.pieces.push(Some(playlist.clone()));
         let cached = media.core.pieces_of(0).await.unwrap();
         assert!(Arc::ptr_eq(&playlist, &cached));
         let track = PagePieces { media: media.core.clone(), index: 0 };
-        assert_eq!(track.list().await.unwrap(), playlist.list);
+        assert_eq!(track.list().await.unwrap(), playlist.upstream.list);
     }
 
     #[tokio::test]
