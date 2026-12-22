@@ -629,7 +629,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let mut out_msgs: Vec<starsync_core::ClientMsg> = std::mem::take(&mut s.pending_out);
         let sub_pos_now = s.current_sub_pos();
         let mut notice_events: Vec<state::notify::NoticeEvent> = Vec::new();
-        let drain_changed;
+        let mut wake_ms = 250;
         let mut viewer_unloaded = false;
         {
             // Disjoint field borrows: the sink holds the opener while
@@ -653,7 +653,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             coord.set_auto_advance(s.settings.auto_advance);
             let events = link.poll_events();
-            drain_changed = !events.is_empty();
+            let before = conn.state().clone();
+            changed |= events.iter().any(|event| {
+                !matches!(event, sync::link::LinkEvent::Frame(starsync_core::ServerMsg::Pong(_)))
+            });
             for event in &events {
                 if let sync::link::LinkEvent::Frame(starsync_core::ServerMsg::Welcome(welcome)) = event {
                     if let Some(url) = &welcome.anime_flow {
@@ -696,6 +699,15 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let tick_intents = conn.tick(now, link.is_open());
             let tick_msgs = coord.tick(now, &mut sink);
             out_msgs.extend(tick_msgs);
+            // Clock traffic still flows, including the pong that can
+            // restore an unstable connection. Only visible changes commit.
+            changed |= conn.state() != &before;
+            if conn.state().online() && s.local_play.is_none() {
+                if let Some(delay) = coord.idle_wake_ms(now) {
+                    wake_ms = delay;
+                }
+            }
+            changed |= out_msgs.iter().any(|msg| !matches!(msg, starsync_core::ClientMsg::Ping(_)));
             let opened = sink.take_opened();
             changed |= had_fault != sink.page.fault.is_some();
             s.page_request = std::mem::take(&mut sink.page);
@@ -789,10 +801,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // Promote the old head before preparing the next guest feed.
         s.poll_warm_guest();
         s.poll_source_events();
-        tx.wake_after(Duration::from_millis(250));
-        if drain_changed || !out_msgs.is_empty() {
-            changed = true;
-        }
+        tx.wake_after(Duration::from_millis(wake_ms));
         let _ = status_dirty;
     }
     // Navigation arrival: a friend's server welcomed this client (seeded
