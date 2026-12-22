@@ -8,7 +8,8 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
+        mpsc::{SyncSender, TrySendError, sync_channel},
     },
     time::Duration,
 };
@@ -83,31 +84,62 @@ pub(super) fn open(dump: &Value) -> Option<(String, Reader)> {
         .name("bili-reader".into())
         .spawn(move || {
             let streams = Arc::new(streams);
-            let workers = Arc::new(AtomicUsize::new(0));
+            let mut workers = Vec::new();
             for socket in listener.incoming() {
                 if stopped.load(Ordering::Acquire) {
                     break;
                 }
                 let Ok(socket) = socket else { break };
-                if workers.load(Ordering::Relaxed) >= 8 {
-                    continue;
-                }
-                let (streams, stop, count) = (streams.clone(), stopped.clone(), workers.clone());
-                workers.fetch_add(1, Ordering::Relaxed);
-                if std::thread::Builder::new()
-                    .name("bili-range".into())
-                    .spawn(move || {
-                        let _ = serve(socket, &streams, &stop);
-                        count.fetch_sub(1, Ordering::Relaxed);
-                    })
-                    .is_err()
-                {
-                    workers.fetch_sub(1, Ordering::Relaxed);
-                }
+                dispatch(&mut workers, socket, &streams, &stopped);
             }
         })
         .ok()?;
     Some((load, reader))
+}
+
+/// Grow only when all existing workers are busy. A rendezvous channel
+/// has no backlog, so a seek never queues behind an old network read.
+/// Closing the listener drops all senders and wakes idle workers.
+fn dispatch(
+    workers: &mut Vec<SyncSender<TcpStream>>,
+    mut socket: TcpStream,
+    streams: &Arc<Vec<Stream>>,
+    stopped: &Arc<AtomicBool>,
+) {
+    let mut i = 0;
+    while i < workers.len() {
+        match workers[i].try_send(socket) {
+            Ok(()) => return,
+            Err(TrySendError::Full(returned)) => {
+                socket = returned;
+                i += 1;
+            }
+            Err(TrySendError::Disconnected(returned)) => {
+                socket = returned;
+                workers.swap_remove(i);
+            }
+        }
+    }
+    if workers.len() >= 8 {
+        return;
+    }
+    let (tx, rx) = sync_channel(0);
+    let streams = streams.clone();
+    let stop = stopped.clone();
+    if std::thread::Builder::new()
+        .name("bili-range".into())
+        .spawn(move || {
+            for socket in std::iter::once(socket).chain(rx) {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = serve(socket, &streams, &stop);
+            }
+        })
+        .is_ok()
+    {
+        workers.push(tx);
+    }
 }
 
 fn bounds(value: &str, len: u64) -> Option<(u64, u64)> {
@@ -130,29 +162,52 @@ fn serve(mut socket: TcpStream, streams: &[Stream], stop: &AtomicBool) -> io::Re
     socket.set_read_timeout(Some(Duration::from_secs(3)))?;
     socket.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut buf = [0; 16384];
-    let mut used = 0;
-    loop {
-        let n = socket.read(&mut buf[used..])?;
-        if n == 0 || stop.load(Ordering::Acquire) {
+    let mut used: usize = 0;
+    // A bounded number of bodyless requests can share one socket and worker.
+    // Keep bytes following the head for pipelined requests.
+    for turn in 0..64 {
+        let mut scan = 0;
+        while !buf[scan..used].windows(4).any(|w| w == b"\r\n\r\n") {
+            scan = used.saturating_sub(3);
+            let n = socket.read(&mut buf[used..])?;
+            if n == 0 { return Ok(()); }
+            used += n;
+        }
+        if stop.load(Ordering::Acquire) { return Ok(()); }
+        let mut headers = [httparse::EMPTY_HEADER; 64];
+        let mut req = httparse::Request::new(&mut headers);
+        let Ok(httparse::Status::Complete(consumed)) = req.parse(&buf[..used]) else {
+            return Ok(());
+        };
+        if !matches!(req.method, Some("GET" | "HEAD")) { return Ok(()); }
+        let keep = turn < 63 && req.version == Some(1) && !req.headers.iter().any(|h| {
+            h.name.eq_ignore_ascii_case("Transfer-Encoding")
+                || h.name.eq_ignore_ascii_case("Content-Length") && h.value != b"0"
+                || h.name.eq_ignore_ascii_case("Connection")
+                    && h.value.split(|&b| b == b',').any(|v| v.trim_ascii().eq_ignore_ascii_case(b"close"))
+        });
+        if !reply(&mut socket, streams, stop, &req, keep)? || !keep {
             return Ok(());
         }
-        used += n;
-        if buf[..used].windows(4).any(|s| s == b"\r\n\r\n") {
-            break;
-        }
+        buf.copy_within(consumed..used, 0);
+        used -= consumed;
     }
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut req = httparse::Request::new(&mut headers);
-    if !matches!(req.parse(&buf[..used]), Ok(httparse::Status::Complete(_)))
-        || !matches!(req.method, Some("GET" | "HEAD"))
-    {
-        return Ok(());
-    }
+    Ok(())
+}
+
+fn reply(
+    socket: &mut TcpStream,
+    streams: &[Stream],
+    stop: &AtomicBool,
+    req: &httparse::Request<'_, '_>,
+    keep: bool,
+) -> io::Result<bool> {
     let Some(stream) = streams.iter().find(|s| Some(s.path.as_str()) == req.path) else {
-        return socket.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        socket.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")?;
+        return Ok(false);
     };
     let len = stream.len;
-    let (mut start, end) = if let Some(range) = req
+    let (start, end) = if let Some(range) = req
         .headers
         .iter()
         .find(|h| h.name.eq_ignore_ascii_case("Range"))
@@ -161,10 +216,11 @@ fn serve(mut socket: TcpStream, streams: &[Stream], stop: &AtomicBool) -> io::Re
             .ok()
             .and_then(|v| bounds(v, len))
         else {
-            return write!(
+            write!(
                 socket,
                 "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{len}\r\nConnection: close\r\n\r\n"
-            );
+            )?;
+            return Ok(false);
         };
         write!(
             socket,
@@ -177,23 +233,19 @@ fn serve(mut socket: TcpStream, streams: &[Stream], stop: &AtomicBool) -> io::Re
     };
     write!(
         socket,
-        "Content-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
-        end - start + 1
+        "Content-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: {}\r\n\r\n",
+        end - start + 1, if keep { "keep-alive" } else { "close" }
     )?;
-    if req.method == Some("HEAD") {
-        return Ok(());
-    }
-    while start <= end && !stop.load(Ordering::Acquire) {
-        let last = start.saturating_add(1024 * 1024 - 1).min(end);
-        stream.source.stream_range(start, last, &mut |chunk| {
+    if req.method != Some("HEAD") && !stop.load(Ordering::Acquire) {
+        // HttpRangeSource already splits at the configured CDN limit.
+        stream.source.stream_range(start, end, &mut |chunk| {
             if stop.load(Ordering::Acquire) {
                 return Err("stopped".into());
             }
             socket.write_all(chunk).map_err(|_| "player closed".into())
         }).map_err(|_| io::Error::other("stream unavailable"))?;
-        start = last + 1;
     }
-    Ok(())
+    Ok(true)
 }
 
 #[test]
@@ -203,5 +255,29 @@ fn seek_ranges() {
     assert_eq!(bounds("bytes=1-90", 10), Some((1, 9)));
     for bad in ["bytes=10-", "bytes=3-1", "bytes=0-1,3-4", "bytes=-0"] {
         assert_eq!(bounds(bad, 10), None);
+    }
+}
+
+#[test]
+fn range_workers_reuse_threads_and_release_on_shutdown() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let streams = Arc::new(Vec::new());
+    let stopped = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    for _ in 0..16 {
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        client.write_all(b"HEAD /missing HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
+        dispatch(&mut workers, listener.accept().unwrap().0, &streams, &stopped);
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 404"));
+    }
+    assert!(workers.len() <= 8);
+    drop(workers);
+    let start = std::time::Instant::now();
+    while Arc::strong_count(&streams) > 1 {
+        assert!(start.elapsed() < Duration::from_secs(3), "idle workers retained stream URLs");
+        std::thread::yield_now();
     }
 }

@@ -198,8 +198,8 @@ impl ByteSource for LocalFileSource {
 /// to this URL). `chunk_size` bounds each upstream GET (a format's
 /// yt-dlp `http_chunk_size`, else [`RELAY_UPSTREAM_CHUNK_BYTES`]).
 pub struct HttpRangeSource {
-    url: String,
-    headers: Vec<(String, String)>,
+    url: Result<ureq::http::Uri, String>,
+    headers: Result<Vec<(ureq::http::HeaderName, ureq::http::HeaderValue)>, String>,
     chunk_size: u64,
     agent: ureq::Agent,
     /// Probed total length: `Once`-filled by [`Self::len`]. The
@@ -263,8 +263,23 @@ impl HttpRangeSource {
         headers: Vec<(String, String)>,
         chunk_size: Option<u64>,
     ) -> Self {
+        use ureq::http::{HeaderName, HeaderValue, Uri};
+        let url = url.into();
+        let url = if url.starts_with("http://") || url.starts_with("https://") {
+            Uri::from_str(&url).map_err(|e| format!("bad URL: {e}"))
+        } else {
+            Err("not an http(s) URL".into())
+        };
+        let headers = headers.into_iter().filter(|(name, _)| !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "range" | "host" | "content-length" | "accept-encoding" | "connection"
+        )).map(|(name, value)| {
+            let parsed = HeaderName::from_str(&name).map_err(|_| format!("bad header {name}"))?;
+            let value = HeaderValue::from_str(&value).map_err(|_| format!("bad header {name}"))?;
+            Ok((parsed, value))
+        }).collect();
         Self {
-            url: url.into(),
+            url,
             headers,
             chunk_size: chunk_size
                 .filter(|n| *n > 0)
@@ -325,32 +340,15 @@ impl HttpRangeSource {
         &self,
         range: &str,
     ) -> Result<ureq::http::Response<ureq::Body>, String> {
-        if !(self.url.starts_with("http://") || self.url.starts_with("https://")) {
-            return Err("not an http(s) URL".into());
-        }
-        ureq::http::Uri::from_str(&self.url)
-            .map_err(|e| format!("bad URL: {e}"))?;
         let mut req = self
             .agent
-            .get(&self.url)
+            .get(self.url.clone()?)
             .header("Range", range)
             // Dart sends Accept-Encoding: identity (relay.dart:137):
             // a gzip body would not be the file's bytes.
             .header("Accept-Encoding", "identity");
-        for (name, value) in &self.headers {
-            let lower = name.to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "range" | "host" | "content-length" | "accept-encoding" | "connection"
-            ) {
-                continue;
-            }
-            if ureq::http::HeaderName::from_str(name).is_err()
-                || ureq::http::HeaderValue::from_str(value).is_err()
-            {
-                return Err(format!("bad header {name}"));
-            }
-            req = req.header(name.as_str(), value.as_str());
+        for (name, value) in self.headers.as_ref().map_err(Clone::clone)? {
+            req = req.header(name.clone(), value.clone());
         }
         req.call().map_err(|e| match e {
             ureq::Error::Timeout(_) => "upstream timed out".into(),
@@ -615,6 +613,34 @@ mod tests {
             assert_eq!(resp.status(), 206);
             assert_eq!(resp.body_mut().read_to_string().unwrap(), "2345");
         }
+    }
+
+    #[test]
+    fn bili_reuses_socket_and_respects_cdn_chunk_limit() {
+        let origin = stub(|head| {
+            let range = header_value(head, "range").unwrap();
+            let n = match range {
+                "bytes=0-0" => 1,
+                "bytes=0-1048576" => 1048577,
+                _ => panic!("unexpected range {range}"),
+            };
+            let mut out = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/1048577\r\nContent-Length: {n}\r\n\r\n", n - 1).into_bytes();
+            out.resize(out.len() + n, b'x');
+            out
+        });
+        let dump = serde_json::json!({"url":origin.url("/video"),"protocol":"http"});
+        let mut media = starsync_core::ResolvedMedia::from_dump(&dump).unwrap();
+        let _playback = crate::media::bili::Playback::prepare(&dump, &mut media);
+        let url = url::Url::parse(&media.load).unwrap();
+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", url.port().unwrap())).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let path = url.path();
+        write!(socket, "HEAD {path} HTTP/1.1\r\nHost: localhost\r\n\r\nGET {path} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n").unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK"));
+        assert!(reply.contains("Connection: keep-alive\r\n\r\nHTTP/1.1 206"));
+        assert_eq!(reply.rsplit("\r\n\r\n").next().unwrap().len(), 1048577);
     }
 
     #[test]
