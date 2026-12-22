@@ -23,7 +23,7 @@ struct Pictures {
 }
 
 pub(crate) struct Job {
-    id: i64,
+    pub(super) id: i64,
     receive: mpsc::Receiver<Pictures>,
     fallback: Option<PendingArt>,
 }
@@ -41,7 +41,7 @@ enum Source {
 // Resolution is chosen adaptively as high as the wire byte cap allows:
 // try the largest edge first, easing JPEG quality before stepping the
 // edge down (a small source is never upscaled).
-fn picture(bytes: &[u8], banner: bool) -> Option<Vec<u8>> {
+pub(super) fn picture(bytes: &[u8], banner: bool) -> Option<Vec<u8>> {
     use image::ImageEncoder as _;
     if bytes.len() > 4 << 20 {
         return None;
@@ -242,6 +242,9 @@ impl State {
                 .cloned(),
             _ => None,
         });
+        if let Some(side) = &self.sync {
+            self.jf_art_handled = Some((side.coord.own_member_id().to_owned(), job.id));
+        }
         self.send_art_pair(job.id, poster, pictures.banner);
         true
     }

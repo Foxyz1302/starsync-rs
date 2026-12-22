@@ -454,15 +454,10 @@ fn write_bounded(path: &Path, bytes: &[u8]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let written = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let Some(dir) = path.parent() else { return };
+    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) else { return };
+    if tmp.write_all(bytes).is_ok() && tmp.as_file().sync_all().is_ok() {
+        let _ = tmp.persist(path);
     }
 }
 
@@ -730,6 +725,22 @@ mod tests {
             self.active.fetch_sub(1, Ordering::SeqCst);
             Some(red_frame())
         }
+    }
+
+    #[test]
+    fn parallel_thumbnail_writes_leave_one_complete_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.jpg");
+        std::thread::scope(|scope| {
+            for byte in 1..=8 {
+                let path = &path;
+                scope.spawn(move || write_bounded(path, &vec![byte; 65536]));
+            }
+        });
+        let data = std::fs::read(path).unwrap();
+        assert_eq!(data.len(), 65536);
+        assert!(data.iter().all(|b| *b == data[0]));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

@@ -17,8 +17,10 @@ use rune::Waker;
 /// changes behaviour for bodies no honest avatar reaches).
 pub const MAX_AVATAR_FETCH_BYTES: usize = starsync_core::constants::MAX_AVATAR_BYTES as usize;
 
+type FetchJob = (u64, String, Option<super::art::ArtSlot>);
+
 struct Inner {
-    tx: Mutex<Option<mpsc::Sender<(u64, String)>>>,
+    tx: Mutex<Option<mpsc::Sender<FetchJob>>>,
     rx: Mutex<mpsc::Receiver<(u64, Result<Vec<u8>, String>)>>,
 }
 
@@ -30,7 +32,7 @@ pub struct AvatarFetcher {
 
 impl AvatarFetcher {
     pub fn start(waker: Waker) -> Self {
-        let (job_tx, job_rx) = mpsc::channel::<(u64, String)>();
+        let (job_tx, job_rx) = mpsc::channel::<FetchJob>();
         let (res_tx, res_rx) = mpsc::channel::<(u64, Result<Vec<u8>, String>)>();
         let spawned = std::thread::Builder::new()
             .name("starsync-avatars".to_owned())
@@ -43,8 +45,12 @@ impl AvatarFetcher {
                     .user_agent("Starsync/0.1")
                     .build()
                     .new_agent();
-                while let Ok((generation, url)) = job_rx.recv() {
-                    let result = fetch(&agent, &url);
+                while let Ok((generation, url, slot)) = job_rx.recv() {
+                    let result = fetch(&agent, &url).and_then(|bytes| match slot {
+                        Some(slot) => super::art::fit_upload(bytes, slot)
+                            .ok_or_else(|| "art exceeds upload limit".to_owned()),
+                        None => Ok(bytes),
+                    });
                     let _ = res_tx.send((generation, result));
                     waker();
                 }
@@ -59,9 +65,17 @@ impl AvatarFetcher {
     }
 
     pub fn fetch(&self, generation: u64, url: &str) {
+        self.queue(generation, url, None);
+    }
+
+    pub(super) fn fetch_art(&self, generation: u64, url: &str, slot: super::art::ArtSlot) {
+        self.queue(generation, url, Some(slot));
+    }
+
+    fn queue(&self, generation: u64, url: &str, slot: Option<super::art::ArtSlot>) {
         let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = &*guard {
-            let _ = tx.send((generation, url.to_owned()));
+            let _ = tx.send((generation, url.to_owned(), slot));
         }
     }
 

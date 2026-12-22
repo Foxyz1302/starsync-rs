@@ -147,6 +147,21 @@ pub(crate) struct JfArtFetch {
     pub own_id: String,
 }
 
+/// Enforce the per-slot wire limits on the fetch worker.
+pub(super) fn fit_upload(bytes: Vec<u8>, slot: ArtSlot) -> Option<Vec<u8>> {
+    let banner = slot == ArtSlot::Banner;
+    let cap = if banner {
+        starsync_core::constants::MAX_BANNER_BYTES
+    } else {
+        starsync_core::constants::MAX_POSTER_BYTES
+    };
+    if bytes.len() <= cap as usize {
+        Some(bytes)
+    } else {
+        series::picture(&bytes, banner)
+    }
+}
+
 /// Dart `_shrinkThumbnail`: shrink to a JPEG under the poster cap
 /// (widths 1280/960/640, quality 82); None when undecodable. Runs
 /// on the poll thread once per link thumb (bounded 1 MiB input).
@@ -240,14 +255,12 @@ impl State {
         if self.art_images.len() > ART_KEEP {
             let live = self.live_art_hashes();
             while self.art_images.len() > ART_KEEP {
-                match self.art_order.front() {
-                    Some(old) if !live.contains(old) => {
-                        let old = self.art_order.pop_front().expect("front checked");
-                        self.art_images.remove(&old);
-                        self.art_bytes.remove(&old);
-                    }
-                    _ => break,
-                }
+                let Some(index) = self.art_order.iter().position(|key| !live.contains(key)) else {
+                    break; // All remaining entries are visible or queued.
+                };
+                let old = self.art_order.remove(index).expect("position in art order");
+                self.art_images.remove(&old);
+                self.art_bytes.remove(&old);
             }
         }
     }
@@ -311,6 +324,9 @@ impl State {
             (own_id, media_id, ref_.server_id.clone(), ref_.item_id.clone(), has_art)
         };
         let (own_id, media_id, server_id, item_id, has_art) = current;
+        if self.series_art.as_ref().is_some_and(|job| job.id == media_id) {
+            return;
+        }
         if self
             .jf_art_handled
             .as_ref()
@@ -441,7 +457,7 @@ impl State {
         self.art_gen += 1;
         let generation = self.art_gen;
         self.art_send_jobs.insert(generation, (media_id, slot));
-        fetcher.fetch(generation, url);
+        fetcher.fetch_art(generation, url, slot);
     }
 
     /// The send side (Dart `_maybeSendArt` + `_sendArt`): when our
@@ -515,14 +531,10 @@ impl State {
                 false
             }
             ArtKind::LinkPage(page_url) => {
-                let thumb = self
-                    .sync
-                    .as_ref()
-                    .and_then(|side| side.opener.resolved())
-                    .and_then(|r| r.thumbnail.clone());
+                let thumb = self.page_request.thumbnail_for(page_url);
                 match thumb {
                     Some(thumb_url) if !thumb_url.is_empty() => {
-                        pending.kind = ArtKind::ThumbUrl(thumb_url);
+                        pending.kind = ArtKind::ThumbUrl(thumb_url.to_owned());
                         self.pending_art = Some(pending);
                         true
                     }
@@ -532,7 +544,6 @@ impl State {
                         // media-change guard; drop once the open
                         // resolved without one is indistinguishable,
                         // so keep the job until superseded.
-                        let _ = page_url;
                         self.pending_art = Some(pending);
                         false
                     }
@@ -596,9 +607,13 @@ impl State {
         self.land_send_bytes(media_id, slot, bytes);
     }
 
+    pub(super) fn needs_art_thumb(&self, path: &str) -> bool {
+        matches!(self.pending_art.as_ref().map(|a| &a.kind), Some(ArtKind::FilePath(p)) if p == path)
+    }
+
     /// Ask the thumbnail service for [path]'s frame (once), so a
     /// file swap's art lands via `poll_thumbs` → `thumb_bytes`.
-    fn request_file_thumb(&mut self, path: &str) {
+    pub(super) fn request_file_thumb(&mut self, path: &str) {
         if self.thumbs_inflight.contains(path) || self.thumbs.get(path).is_some_and(|t| t.failed) {
             return;
         }
@@ -748,6 +763,32 @@ mod tests {
         s.video_size = video_size;
         s.image_cache = Some(crate::state::library::new_image_cache());
         s
+    }
+
+    #[test]
+    fn oversized_uploads_are_reencoded_for_each_slot() {
+        let mut bytes = solid_png(64, 64);
+        bytes.resize(starsync_core::constants::MAX_BANNER_BYTES as usize + 1, 0);
+        for slot in [ArtSlot::Poster, ArtSlot::Banner, ArtSlot::Both] {
+            let result = fit_upload(bytes.clone(), slot).unwrap();
+            assert!(result.len() <= starsync_core::constants::MAX_POSTER_BYTES as usize);
+            assert_eq!(image::guess_format(&result).unwrap(), image::ImageFormat::Jpeg);
+        }
+    }
+
+    #[test]
+    fn live_front_does_not_pin_stale_covers() {
+        let mut s = room_state("live", "", (64., 64.));
+        let bytes = solid_png(4, 4);
+        s.insert_art("live".into(), bytes.clone(), 1.);
+        for i in 0..ART_KEEP * 3 {
+            s.insert_art(i.to_string(), bytes.clone(), 1.);
+        }
+        assert_eq!(s.art_images.len(), ART_KEEP);
+        assert_eq!(s.art_bytes.len(), ART_KEEP);
+        assert_eq!(s.art_order.len(), ART_KEEP);
+        assert!(s.art_images.contains_key("live"));
+        assert!(!s.art_bytes.contains_key("0"));
     }
 
     #[test]
