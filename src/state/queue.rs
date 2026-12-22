@@ -188,7 +188,7 @@ impl State {
             return String::new();
         };
         let jpg = crate::files::thumbnails::default_cache_dir()
-            .join(&entry.key)
+            .join(crate::files::thumbnails::thumbnail_key(path, entry.version.0, entry.version.1))
             .with_extension("jpg");
         match crate::files::store::read_bounded_bytes(
             &jpg,

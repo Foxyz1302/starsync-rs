@@ -218,23 +218,31 @@ impl State {
             })
     }
 
+    fn live_art_refs(&self) -> impl Iterator<Item = &str> {
+        let queued = self.sync.as_ref().and_then(|side| side.coord.last_state())
+            .into_iter().flat_map(|state| &state.queue).map(|item| item.thumb.as_str());
+        self.start_art().flat_map(|(poster, banner)| [poster, banner])
+            .chain(queued).filter(|hash| !hash.is_empty())
+    }
+
     fn live_art_hashes(&self) -> HashSet<String> {
-        let mut out = HashSet::new();
-        let Some(side) = &self.sync else { return out };
-        let Some(state) = side.coord.last_state() else { return out };
-        for (poster, banner) in self.start_art() {
-            for hash in [poster, banner] {
-                if !hash.is_empty() {
-                    out.insert(hash.to_owned());
-                }
+        self.live_art_refs().map(str::to_owned).collect()
+    }
+
+    fn missing_art(&self, now_ms: i64) -> HashSet<String> {
+        // A fully cached poll borrows every hash and allocates nothing.
+        let mut missing = HashSet::new();
+        for hash in self.live_art_refs() {
+            if self.art_images.contains_key(hash)
+                || self.art_failed_at.get(hash).is_some_and(|t| now_ms - *t < ART_RETRY_MS)
+                || self.art_recv_hashes.contains(hash)
+                || missing.contains(hash)
+            {
+                continue;
             }
+            missing.insert(hash.to_owned());
         }
-        for item in &state.queue {
-            if !item.thumb.is_empty() {
-                out.insert(item.thumb.clone());
-            }
-        }
-        out
+        missing
     }
 
     /// Insert landed art bytes: decode scaled (bounded memory),
@@ -279,6 +287,7 @@ impl State {
         if let Some(fetcher) = &self.art_fetcher {
             for (generation, result) in fetcher.drain() {
                 if let Some(hash) = self.art_recv_inflight.remove(&generation) {
+                    self.art_recv_hashes.remove(&hash);
                     match result {
                         Ok(bytes) if !bytes.is_empty() => {
                             self.art_failed_at.remove(&hash);
@@ -391,29 +400,18 @@ impl State {
     fn request_art(&mut self, now_ms: i64) -> bool {
         let Some(fetcher) = &self.art_fetcher else { return false };
         let Some(side) = &self.sync else { return false };
-        let (Some(params), token) = (side.conn.params(), side.coord.own_token().to_owned()) else {
-            return false;
-        };
+        let Some(params) = side.conn.params() else { return false };
+        let token = side.coord.own_token();
         if token.is_empty() {
             return false;
         }
-        let host = params.host.clone();
-        let port = params.port;
-        let inflight: HashSet<String> = self.art_recv_inflight.values().cloned().collect();
         let mut changed = false;
-        for hash in self.live_art_hashes() {
-            if self.art_images.contains_key(&hash) || inflight.contains(&hash) {
-                continue;
-            }
-            if let Some(failed) = self.art_failed_at.get(&hash) {
-                if now_ms - *failed < ART_RETRY_MS {
-                    continue;
-                }
-            }
+        for hash in self.missing_art(now_ms) {
             self.art_gen += 1;
             let generation = self.art_gen;
             self.art_recv_inflight.insert(generation, hash.clone());
-            fetcher.fetch(generation, &art_url(&host, port, &token, &hash));
+            self.art_recv_hashes.insert(hash.clone());
+            fetcher.fetch(generation, &art_url(&params.host, params.port, token, &hash));
             changed = true;
         }
         changed
@@ -807,6 +805,18 @@ mod tests {
         edit(&mut st);
         side.coord.on_server_msg(&starsync_core::ServerMsg::State(st), crate::sync::now_ms(),
             &mut crate::sync::coordinator::FakePlayer::default());
+    }
+
+    #[test]
+    fn art_requests_deduplicate_and_respect_failures_and_inflight() {
+        let mut s = room_state("p", "p", (640., 360.));
+        assert_eq!(s.missing_art(0), HashSet::from(["p".into()]));
+        s.art_recv_hashes.insert("p".into());
+        assert!(s.missing_art(0).is_empty());
+        s.art_recv_hashes.clear();
+        s.art_failed_at.insert("p".into(), 10);
+        assert!(s.missing_art(11).is_empty());
+        assert_eq!(s.missing_art(10 + ART_RETRY_MS).len(), 1);
     }
 
     #[test]

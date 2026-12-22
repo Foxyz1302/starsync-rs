@@ -54,7 +54,12 @@ const MAX_JPEG_BYTES: u64 = 4 << 20;
 /// frame (Dart `thumbnailKey`: SHA1 hex of `path|size|mtime_ms`).
 pub fn thumbnail_key(path: &str, size: u64, modified_ms: i64) -> String {
     let digest = Sha1::digest(format!("{path}|{size}|{modified_ms}").as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write as _;
+    let mut key = String::with_capacity(40);
+    for byte in digest.iter() {
+        write!(&mut key, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    key
 }
 
 /// The cache directory, via the one platform resolver
@@ -126,20 +131,27 @@ fn grab_with_session(
     let deadline = Instant::now() + GRAB_TIMEOUT;
     let mut sought_at: Option<Instant> = None;
     let mut saw_frame = false;
+    let mut target = 0.0;
     while Instant::now() < deadline {
-        session.poll();
-        if session.size().0 > 0 {
+        if session.poll() && session.has_frame() {
             saw_frame = true;
         }
         if sought_at.is_none() {
             if let Some(duration) = session.duration() {
-                session.seek(duration * 0.25);
+                // Do not let the startup frame satisfy the post-seek check.
+                target = duration * 0.25;
                 session.pause();
+                session.seek(target);
+                saw_frame = false;
                 sought_at = Some(Instant::now());
             } else if session.take_error().is_some() {
                 return None;
             }
-        } else if !session.seeking() && saw_frame {
+        } else if saw_frame && !session.seeking()
+            && (session.position().is_some_and(|p| (p - target).abs() <= 0.25)
+                // Keep a fallback for sparse keyframes and imprecise seeks.
+                || sought_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(2)))
+        {
             // The seeked frame is presented: screenshot it (mpv
             // syncs the capture internally). The write may flush
             // asynchronously — poll for the file like Dart does.
@@ -181,9 +193,8 @@ pub struct ThumbOutcome {
     pub path: String,
     /// The request generation (stale outcomes are dropped).
     pub generation: u64,
-    /// Cache key (SHA1 hex) the job was filed under (lets the caller
-    /// remember failures against the same path+size+mtime version).
-    pub key: String,
+    /// File version for UI checks without rebuilding a disk key.
+    pub version: (u64, i64),
     /// `Some` = poster made/read from cache; `None` = no poster
     /// (failure remembered, or cancelled — see `cancelled`).
     pub result: Option<ThumbResult>,
@@ -374,7 +385,7 @@ fn process_job(
         ThumbOutcome {
             path: job.path.clone(),
             generation: job.generation,
-            key: key.clone(),
+            version: (job.size, job.modified_ms),
             result,
             cancelled: is_cancelled,
         }
@@ -624,7 +635,7 @@ mod tests {
     fn key_is_stable_and_content_sensitive() {
         let a = thumbnail_key("/lib/a.mkv", 100, 42);
         assert_eq!(a, thumbnail_key("/lib/a.mkv", 100, 42));
-        assert_eq!(a.len(), 40, "sha1 hex");
+        assert_eq!(a, "d97888b91650e98f4a0599d4bfb5876a732a4602");
         assert_ne!(a, thumbnail_key("/lib/a.mkv", 101, 42));
         assert_ne!(a, thumbnail_key("/lib/a.mkv", 100, 43));
         assert_ne!(a, thumbnail_key("/lib/b.mkv", 100, 42));

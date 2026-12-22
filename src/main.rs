@@ -16610,7 +16610,7 @@ mod tests {
             state.thumbs.insert(
                 video.path.clone(),
                 state::files::ThumbEntry {
-                    key: format!("k:{}", video.path),
+                    version: (video.size, video.modified_ms),
                     duration_ms: 60_000,
                     image: Some(thumb.clone()),
                     failed: false,

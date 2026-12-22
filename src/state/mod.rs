@@ -742,6 +742,7 @@ pub(crate) struct State {
     pub(crate) art_bytes: std::collections::HashMap<String, Vec<u8>>,
     pub(crate) art_order: std::collections::VecDeque<String>,
     /// In-flight receive fetches: generation -> hash.
+    pub(crate) art_recv_hashes: std::collections::HashSet<String>,
     pub(crate) art_recv_inflight: std::collections::HashMap<u64, String>,
     /// Failed receive fetches by hash (10 s retry, Dart `_retryAfter`).
     pub(crate) art_failed_at: std::collections::HashMap<String, i64>,
@@ -1463,6 +1464,7 @@ impl Default for State {
             art_images: std::collections::HashMap::new(),
             art_bytes: std::collections::HashMap::new(),
             art_order: std::collections::VecDeque::new(),
+            art_recv_hashes: Default::default(),
             art_recv_inflight: std::collections::HashMap::new(),
             art_failed_at: std::collections::HashMap::new(),
             art_gen: 0,

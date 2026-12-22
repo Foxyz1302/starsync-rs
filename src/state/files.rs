@@ -58,7 +58,7 @@ pub(crate) type ScanLanding = (u64, String, FolderScan);
 /// no image, so the poll loop does not re-enqueue them forever.
 #[derive(Debug, Clone)]
 pub(crate) struct ThumbEntry {
-    pub key: String,
+    pub version: (u64, i64),
     pub duration_ms: i64,
     pub image: Option<rune::Image>,
     pub failed: bool,
@@ -514,6 +514,12 @@ impl State {
         }
     }
 
+    fn thumb_current(&self, path: &str, version: (u64, i64), observed: bool) -> bool {
+        self.thumbs.get(path).is_some_and(|t| {
+            t.version == version && (t.failed || !observed || self.thumb_bytes.contains_key(path))
+        })
+    }
+
     /// Queue posters for the current place's tiles: each show's
     /// first-episode frame and each standalone movie/other video
     /// (Dart's card frames), every file of the open show, recent rows
@@ -556,6 +562,11 @@ impl State {
             // before hashing cache keys or traversing any show/episode lists.
             for path in &self.thumb_visible {
                 if let Some(&(size, modified)) = self.files_metadata.get(path) {
+                    if self.thumbs_inflight.contains(path)
+                        || self.thumb_current(path, (size, modified), true)
+                    {
+                        continue;
+                    }
                     candidates.push((path.clone(), size, modified));
                 }
             }
@@ -586,16 +597,11 @@ impl State {
         } else {
             return;
         }
-        let mut wanted: Vec<(String, u64, i64, String)> = Vec::new();
+        let mut wanted = Vec::new();
         for (path, size, modified_ms) in candidates {
-            if self.thumbs_inflight.contains(&path) {
-                continue;
-            }
-            let key = crate::files::thumbnails::thumbnail_key(&path, size, modified_ms);
-            // Reload an evicted poster only on a real visibility report.
-            if self.thumbs.get(&path).is_some_and(|t| {
-                t.key == key && (t.failed || !observer_mode || self.thumb_bytes.contains_key(&path))
-            }) {
+            if !observer_mode && (self.thumbs_inflight.contains(&path)
+                || self.thumb_current(&path, (size, modified_ms), false))
+            {
                 continue;
             }
             if observer_mode {
@@ -606,7 +612,7 @@ impl State {
                     continue;
                 }
             }
-            wanted.push((path, size, modified_ms, key));
+            wanted.push((path, size, modified_ms));
         }
         if wanted.is_empty() {
             return;
@@ -621,8 +627,8 @@ impl State {
         }
         let Some(svc) = &self.thumb_service else { return };
         let generation = svc.generation();
-        for (path, size, modified_ms, key) in wanted {
-            if self.thumbs.get(&path).is_some_and(|t| t.key != key) {
+        for (path, size, modified_ms) in wanted {
+            if self.thumbs.get(&path).is_some_and(|t| t.version != (size, modified_ms)) {
                 self.thumbs.remove(&path);
             }
             if self.thumb_bytes.remove(&path).is_some() {
@@ -666,7 +672,7 @@ impl State {
                     self.thumbs.insert(
                         path,
                         ThumbEntry {
-                            key: result.key,
+                            version: outcome.version,
                             duration_ms: result.duration_ms,
                             image,
                             failed: false,
@@ -680,7 +686,7 @@ impl State {
                     self.thumbs.insert(
                         path,
                         ThumbEntry {
-                            key: outcome.key,
+                            version: outcome.version,
                             duration_ms: 0,
                             image: None,
                             failed: true,
@@ -751,9 +757,13 @@ impl State {
 
     /// Totals over [place]'s scans (Dart `_Library`'s getters).
     pub(crate) fn files_totals(&self, place: &FilesPlace) -> (usize, usize, usize, bool) {
-        let folders = self.files_folders_of(place);
+        let folders: &[String] = match place {
+            FilesPlace::Recent => &[],
+            FilesPlace::Library => &self.settings.folders,
+            FilesPlace::Folder(dir) => std::slice::from_ref(dir),
+        };
         let (mut videos, mut hidden, mut subs, mut truncated) = (0, 0, 0, false);
-        for f in &folders {
+        for f in folders {
             if let Some(scan) = self.files_scans.get(f) {
                 videos += scan.videos.len();
                 hidden += scan.hidden_count;
@@ -1575,6 +1585,23 @@ mod tests {
         );
         assert!(names.iter().all(|p| s.thumb_image(p).is_some()), "all thumbs stay decoded");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poster_version_check_tracks_eviction_failures_and_file_changes() {
+        let mut s = State::default();
+        let path = "/lib/show.mkv";
+        s.thumbs.insert(path.into(), ThumbEntry {
+            version: (100, 7), duration_ms: 0, image: None, failed: false,
+        });
+        assert!(!s.thumb_current(path, (100, 7), true));
+        s.thumb_bytes.insert(path.into(), vec![1]);
+        assert!(s.thumb_current(path, (100, 7), true));
+        assert!(!s.thumb_current(path, (101, 7), true));
+        s.thumb_bytes.clear();
+        s.thumbs.get_mut(path).unwrap().failed = true;
+        assert!(s.thumb_current(path, (100, 7), true));
+        assert!(!s.thumb_current(path, (100, 8), true));
     }
 
     #[test]
