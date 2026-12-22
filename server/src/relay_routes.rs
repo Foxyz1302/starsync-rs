@@ -1886,7 +1886,7 @@ async fn source_channel(
         out: out_tx,
         closed: closed_tx.clone(),
     };
-    let mut attached = false;
+    let mut attached = None;
     let mut other_media = false;
     loop {
         if relay.is_disposed() {
@@ -1923,7 +1923,7 @@ async fn source_channel(
                 };
                 match json.get("t").and_then(Value::as_str) {
                     Some("info") => {
-                        if attached {
+                        if attached.is_some() {
                             continue;
                         }
                         let infos = info_tracks(json);
@@ -1962,7 +1962,6 @@ async fn source_channel(
                             break;
                         };
                         relay.set_first_info_if_absent(source_info(json, infos.clone()));
-                        attached = true;
                         log_info(&format!(
                             "relay channel up ({}{}, from {}, {})",
                             relay.name,
@@ -1971,6 +1970,8 @@ async fn source_channel(
                             describe_channel_infos(&infos)
                         ));
                         relay.attach_channel(handle.clone(), infos);
+                        // Track shape is fixed after info, including warm promotion.
+                        attached = Some(relay.buffers());
                     }
                     Some("end") => {
                         if let Some(id) = json
@@ -2003,12 +2004,15 @@ async fn source_channel(
                 }
             }
             Message::Binary(data) => {
-                if !attached {
+                let Some(buffers) = &attached else {
                     continue;
-                }
+                };
                 if let Ok((id, payload)) = decode_relay_frame(&data) {
-                    for buffer in relay.buffers() {
-                        buffer.feed_bytes(id as u64, payload);
+                    // Share the validated payload. Only the track with this
+                    // active pull accepts it, even after a source reconnect.
+                    let payload = data.slice(data.len() - payload.len()..);
+                    for buffer in buffers {
+                        buffer.feed_bytes_owned(u64::from(id), payload.clone());
                     }
                 }
             }
