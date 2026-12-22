@@ -97,6 +97,9 @@ pub trait MediaOpener {
     /// blocks the caller on the subprocess.
     fn start(&mut self, url: &str, generation: u64);
 
+    /// Supersede playback only. Queue and library probes have independent owners.
+    fn cancel_playback(&mut self) {}
+
     /// Drain finished resolutions (generation, outcome), oldest
     /// first. Empty when nothing finished yet.
     fn poll(&mut self) -> Vec<(u64, ResolveOutcome)>;
