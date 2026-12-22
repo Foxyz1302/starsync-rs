@@ -1,10 +1,10 @@
 //! The server link: a `Link` trait (so every consumer above it is
 //! testable without sockets) and its real implementation, an async
-//! tungstenite socket on a dedicated thread.
+//! tungstenite socket on the client runtime.
 //!
-//! Events flow thread -> UI over an mpsc queue; the UI side drains them
+//! Events flow task -> UI over an mpsc queue; the UI side drains them
 //! in `poll_events` and is woken via the Rune `Waker`. Commands (connect,
-//! frames to send, disconnect) flow UI -> thread over a second mpsc.
+//! frames to send, disconnect) flow UI -> task over a second mpsc.
 //! The worker waits for commands and network readiness together.
 //! Its connect sequence is: `/health`
 //! probe (version gate, see `connection::probe_health`) -> TCP/WebSocket
@@ -17,7 +17,6 @@
 use futures_util::{SinkExt, StreamExt};
 use std::collections::VecDeque;
 use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::{net::TcpStream, sync::mpsc as commands, time::timeout};
 
@@ -50,7 +49,7 @@ pub trait Link {
     fn send(&mut self, msg: &ClientMsg);
     /// (Re)dial `host:port` and send `hello` once the socket is open.
     fn connect(&mut self, host: &str, port: u16, hello: &ClientMsg);
-    /// Close the socket now (the thread survives for a later `connect`).
+    /// Close the socket now (the task survives for a later `connect`).
     fn disconnect(&mut self);
     fn is_open(&self) -> bool;
 }
@@ -71,29 +70,28 @@ enum LinkCmd {
 
 type Socket = WebSocketStream<TcpStream>;
 
-/// Real transport: one async tungstenite socket on its own thread.
+/// Real transport: one task per async tungstenite socket.
 pub struct WsLink {
     cmd_tx: commands::UnboundedSender<LinkCmd>,
     event_rx: mpsc::Receiver<LinkEvent>,
     cancel_dial: Option<tokio::sync::oneshot::Sender<()>>,
     open: bool,
-    join: Option<JoinHandle<()>>,
 }
 
 impl WsLink {
     pub fn new(waker: Waker) -> Self {
         let (cmd_tx, cmd_rx) = commands::unbounded_channel::<LinkCmd>();
         let (event_tx, event_rx) = mpsc::channel::<LinkEvent>();
-        let join = std::thread::Builder::new()
-            .name("starsync-link".to_owned())
-            .spawn(move || link_thread(cmd_rx, event_tx, waker))
-            .ok();
+        if let Some(runtime) = crate::client_runtime::runtime() {
+            runtime.spawn(run_link(cmd_rx, event_tx, waker));
+        } else {
+            emit(&event_tx, &waker, failed("connection worker unavailable".into()));
+        }
         Self {
             cmd_tx,
             event_rx,
             cancel_dial: None,
             open: false,
-            join,
         }
     }
 
@@ -139,13 +137,12 @@ impl Link for WsLink {
             let (cancel, cancelled) = tokio::sync::oneshot::channel();
             self.event_rx = receiver;
             self.cancel_dial = Some(cancel);
-            let _ = self.cmd_tx.send(LinkCmd::Connect {
-                events,
-                cancelled,
-                host: host.to_owned(),
-                port,
-                hello_json,
-            });
+            let dial = LinkCmd::Connect { events, cancelled, host: host.to_owned(), port, hello_json };
+            if let Err(error) = self.cmd_tx.send(dial)
+                && let LinkCmd::Connect { events, .. } = error.0
+            {
+                let _ = events.send(failed("connection worker unavailable".into()));
+            }
         }
     }
 
@@ -161,33 +158,14 @@ impl Link for WsLink {
 
 impl Drop for WsLink {
     fn drop(&mut self) {
-        // Finish queued frames (a `bye` sent just before leaving) and let
-        // the thread exit on its own; don't block the UI thread joining a
-        // thread that may still be writing or dialing.
+        // Drain queued frames (including bye) before the task exits.
         let _ = self.cmd_tx.send(LinkCmd::Shutdown);
-        if let Some(join) = self.join.take() {
-            drop(join);
-        }
     }
 }
 
 fn emit(tx: &mpsc::Sender<LinkEvent>, waker: &Waker, event: LinkEvent) {
     if tx.send(event).is_ok() {
         waker();
-    }
-}
-
-fn link_thread(
-    cmd_rx: commands::UnboundedReceiver<LinkCmd>,
-    event_tx: mpsc::Sender<LinkEvent>,
-    waker: Waker,
-) {
-    match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime.block_on(run_link(cmd_rx, event_tx, waker)),
-        Err(e) => emit(&event_tx, &waker, failed(format!("connection worker: {e}"))),
     }
 }
 
@@ -431,7 +409,6 @@ mod tests {
             event_rx: mpsc::channel().1,
             cancel_dial: None,
             open: false,
-            join: None,
         };
         let hello = ClientMsg::Hello(HelloMessage::default());
         link.connect("localhost", 1, &hello);
