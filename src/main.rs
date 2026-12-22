@@ -9612,7 +9612,7 @@ mod tests {
         frames(&mut rt, 2);
         let image = rune::ClipboardImage::from_png(png.clone()).unwrap();
         answer_clipboard(&mut rt, rune::ClipboardContent::new("").with_image(image));
-        frames(&mut rt, 3);
+        wait_picture_preview(&mut rt);
         assert!(rt.state.picker_preview.is_some(), "preview texture built");
         assert!(rt.find("picture-editor").is_some(), "editor replaces the drop square");
         assert!(rt.find("picture-drop").is_none());
@@ -9669,7 +9669,7 @@ mod tests {
         let file = dir.join("me.png");
         std::fs::write(&file, &png).unwrap();
         rt.resolve_file_dialog(Some(file.clone())).unwrap();
-        frames(&mut rt, 4);
+        wait_picture_preview(&mut rt);
         assert!(rt.find("picture-editor").is_some(), "picked file loads into the editor");
         // Drop behaviour (Dart `_drop`): a picture path loads, anything
         // else says what it takes.
@@ -9678,7 +9678,7 @@ mod tests {
         rt.update(|s, _tx| {
             s.picker_drop_paths(&[file.clone()]);
         });
-        frames(&mut rt, 3);
+        wait_picture_preview(&mut rt);
         assert!(rt.find("picture-editor").is_some(), "dropped picture loads");
         rt.update(|s, _tx| {
             s.picker_drop_paths(&[std::path::PathBuf::from("/tmp/notes.txt")]);
@@ -9689,6 +9689,38 @@ mod tests {
             "That is not a picture (PNG, JPG, WebP, GIF or BMP)"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn wait_picture_preview(rt: &mut Runtime<State>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        frames(rt, 2);
+        while rt.state.picker_use_busy {
+            assert!(std::time::Instant::now() < deadline, "preview timed out");
+            std::thread::sleep(Duration::from_millis(2));
+            rt.frame(0.016);
+        }
+        frames(rt, 2);
+    }
+
+    #[test]
+    fn picture_preview_replacement_and_close_discard_old_work() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.png");
+        std::fs::write(&file, sample_png()).unwrap();
+        rt.state.open_picture_picker();
+        rt.state.picker_load_file(&dir.path().join("missing.png"));
+        rt.state.picker_load_file(&file);
+        assert!(rt.state.picker_use_busy);
+        wait_picture_preview(&mut rt);
+        assert_eq!(rt.state.picker_dims, (8, 8));
+        assert!(rt.state.picker_error.is_none());
+        rt.state.picker_load_file(&file);
+        rt.state.close_picture_picker();
+        rt.state.open_picture_picker();
+        frames(&mut rt, 3);
+        assert!(!rt.state.picker_use_busy);
+        assert!(rt.state.picker_preview.is_none());
     }
 
     fn s_picker_error(rt: &mut Runtime<State>) -> String {
@@ -14083,7 +14115,7 @@ mod tests {
             let (_, options) = rt.file_dialog().expect("Browse asked for a dialog");
             assert_eq!(options.title, "Pick a picture");
             rt.resolve_file_dialog(Some(pic)).unwrap();
-            frames(&mut rt, 4);
+            wait_picture_preview(&mut rt);
             assert!(rt.find("picture-editor").is_some(), "picked picture loads into the crop editor");
             tap(&mut rt, "picture-use");
             finish_picture_crop(&mut rt);

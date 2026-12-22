@@ -662,6 +662,7 @@ pub(crate) struct State {
     pub(crate) picker_zoom: f32,
     pub(crate) picker_pan: (f32, f32),
     pub(crate) picker_browsing: bool,
+    picker_preview_job: Option<avatar_image::PreviewJob>,
     pub(crate) picker_dropping: bool,
     /// The picked picture is an animated GIF/WebP/APNG (crop applies
     /// zoom/pan to every frame).
@@ -1406,6 +1407,7 @@ impl Default for State {
             picker_zoom: 1.0,
             picker_pan: (0.0, 0.0),
             picker_browsing: false,
+            picker_preview_job: None,
             picker_dropping: false,
             picker_animated: None,
             picker_use_busy: false,
@@ -3768,6 +3770,7 @@ impl State {
         self.picker_job_gen = self.picker_job_gen.wrapping_add(1);
         self.picker_job_rx = None;
         self.picker_open = true;
+        self.picker_preview_job = None;
         self.picker_raw = None;
         self.picker_dims = (0, 0);
         self.picker_preview = None;
@@ -3785,6 +3788,7 @@ impl State {
         self.picker_job_gen = self.picker_job_gen.wrapping_add(1);
         self.picker_job_rx = None;
         self.picker_open = false;
+        self.picker_preview_job = None;
         self.picker_raw = None;
         self.picker_dims = (0, 0);
         self.picker_preview = None;
@@ -3809,7 +3813,9 @@ impl State {
             ..Default::default()
         }
         .filter("Pictures", &settings::PICTURE_EXTENSIONS);
-        tx.open_file(options, |s: &mut State, result, _tx| {
+        let generation = self.picker_job_gen;
+        tx.open_file(options, move |s: &mut State, result, _tx| {
+            if !s.picker_open || generation != s.picker_job_gen { return; }
             s.picker_browsing = false;
             match result {
                 Ok(Some(path)) => s.picker_load_file(&path),
@@ -3826,10 +3832,11 @@ impl State {
 
     /// "Paste": read the clipboard's picture (`ClipboardImage` PNG).
     pub(crate) fn picker_paste(&mut self, tx: &mut Tx) {
-        tx.read_clipboard(|s: &mut State, content, _tx| {
+        let generation = self.picker_job_gen;
+        tx.read_clipboard(move |s: &mut State, content, _tx| {
+            if !s.picker_open || generation != s.picker_job_gen { return; }
             if let Some(image) = content.image() {
-                let png = image.png().to_vec();
-                s.picker_load_bytes(png);
+                s.start_preview(avatar_image::PreviewSource::Bytes(image.png().to_vec()));
             } else {
                 s.picker_error = Some("No picture on the clipboard. Copy one first".to_owned());
             }
@@ -3837,29 +3844,65 @@ impl State {
     }
 
     pub(crate) fn picker_load_file(&mut self, path: &std::path::Path) {
-        use std::io::Read as _;
-        let read = std::fs::File::open(path).and_then(|file| {
-            let mut raw = Vec::new();
-            file.take(settings::MAX_PICTURE_BYTES as u64 + 1)
-                .read_to_end(&mut raw)?;
-            Ok(raw)
-        });
-        match read {
-            Ok(raw) if raw.len() <= settings::MAX_PICTURE_BYTES => self.picker_load_bytes(raw),
-            _ => self.picker_error = Some("Couldn't read that file".to_owned()),
+        self.start_preview(avatar_image::PreviewSource::File(path.to_owned()));
+    }
+
+    fn start_preview(&mut self, source: avatar_image::PreviewSource) {
+        if !self.picker_open { return; }
+        // A replacement cancels any submitted crop. Keep only the newest
+        // selection behind a running decode, even during repeated drops.
+        self.picker_job_gen = self.picker_job_gen.wrapping_add(1);
+        self.picker_job_rx = None;
+        self.picker_browsing = false;
+        self.picker_use_busy = true;
+        self.picker_error = None;
+        if let Some(job) = &mut self.picker_preview_job {
+            job.next = Some(source);
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = self.waker.clone();
+        let spawned = std::thread::Builder::new().name("starsync-avatar-preview".into())
+            .spawn(move || {
+                if tx.send(source.decode()).is_ok() {
+                    if let Some(wake) = wake { wake(); }
+                }
+            });
+        if spawned.is_ok() {
+            self.picker_preview_job = Some(avatar_image::PreviewJob { rx, next: None });
+        } else {
+            self.picker_use_busy = false;
+            self.picker_error = Some("Couldn't read that picture".into());
         }
     }
 
-    /// Decode picked/dropped/pasted bytes for the crop editor. Errors
-    /// are Dart's "Couldn't read that picture".
+    fn poll_picture_preview(&mut self) -> bool {
+        let Some(job) = &mut self.picker_preview_job else { return false };
+        let result = match job.rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(_) => Err("Couldn't read that picture".into()),
+        };
+        let next = job.next.take();
+        self.picker_preview_job = None;
+        if let Some(source) = next {
+            self.start_preview(source);
+        } else {
+            self.apply_picture_preview(result);
+        }
+        true
+    }
+
+    /// Synchronous seed for scripted scenes and tests.
     pub(crate) fn picker_load_bytes(&mut self, raw: Vec<u8>) {
-        match settings::picture_preview_rgba(&raw) {
-            Ok((w, h, pw, ph, rgba)) => {
-                self.picker_job_gen = self.picker_job_gen.wrapping_add(1);
-                self.picker_job_rx = None;
-                self.picker_use_busy = false;
-                let raw: Arc<[u8]> = raw.into();
-                self.picker_animated = avatar_image::animated_upload_kind(&raw);
+        self.apply_picture_preview(avatar_image::PreviewSource::Bytes(raw).decode());
+    }
+
+    fn apply_picture_preview(&mut self, result: Result<avatar_image::Preview, String>) {
+        self.picker_use_busy = false;
+        match result {
+            Ok(avatar_image::Preview { raw, pixels: (w, h, pw, ph, rgba), animated }) => {
+                self.picker_animated = animated;
                 self.picker_dims = (w, h);
                 self.picker_preview = self
                     .image_cache
@@ -6796,7 +6839,8 @@ impl State {
     /// picture. Bounded cache (32, Dart `keep`); failures retry
     /// after 10 s. Returns true on a visible change.
     pub(crate) fn poll_avatars(&mut self, tx: &mut Tx) -> bool {
-        let mut changed = self.poll_avatar_jobs();
+        let mut changed = self.poll_picture_preview();
+        changed |= self.poll_avatar_jobs();
         let scale = tx.scale();
         self.refresh_own_avatar_image(scale);
         let mut results: Vec<(u64, Result<Vec<u8>, String>)> = Vec::new();

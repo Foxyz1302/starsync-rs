@@ -11,6 +11,45 @@ use image::{AnimationDecoder, ImageDecoder, RgbaImage};
 
 use super::settings::base64_encode;
 
+pub(super) enum PreviewSource {
+    File(std::path::PathBuf),
+    Bytes(Vec<u8>),
+}
+
+pub(super) struct Preview {
+    pub raw: std::sync::Arc<[u8]>,
+    pub pixels: (u32, u32, u32, u32, Vec<u8>),
+    pub animated: Option<PictureAnimation>,
+}
+
+impl PreviewSource {
+    pub fn decode(self) -> Result<Preview, String> {
+        use std::io::Read as _;
+        use super::settings::{MAX_PICTURE_BYTES, picture_preview_rgba};
+        let raw = match self {
+            Self::Bytes(raw) => raw,
+            Self::File(path) => {
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)
+                    .and_then(|file| file.take(MAX_PICTURE_BYTES as u64 + 1).read_to_end(&mut bytes))
+                    .map_err(|_| "Couldn't read that file".to_owned())?;
+                bytes
+            }
+        };
+        if raw.len() > MAX_PICTURE_BYTES {
+            return Err("Couldn't read that file".into());
+        }
+        let pixels = picture_preview_rgba(&raw)?;
+        let animated = animated_upload_kind(&raw);
+        Ok(Preview { raw: raw.into(), pixels, animated })
+    }
+}
+
+pub(super) struct PreviewJob {
+    pub rx: std::sync::mpsc::Receiver<Result<Preview, String>>,
+    pub next: Option<PreviewSource>,
+}
+
 /// Avatar crop/animated target long side, matching the crop picker's
 /// 256 px static output (Dart `CropPicker`). The larger wire cap lets
 /// animated GIF/WebP keep this resolution.
