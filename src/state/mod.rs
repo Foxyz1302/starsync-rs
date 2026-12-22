@@ -2256,9 +2256,7 @@ impl State {
 
     /// Drain single-instance handoffs (a second start's invite or
     /// bare focus request): raise the window and offer the link
-    /// (Dart `InstanceLock.handoffs` → `focus` + `fromArgs`). Keeps
-    /// a 250 ms wake while listening so the next line lands promptly
-    /// even from an idle shell.
+    /// (Dart `InstanceLock.handoffs` → `focus` + `fromArgs`).
     pub(crate) fn poll_instance(&mut self, tx: &mut Tx) -> bool {
         let Some(guard) = &mut self.instance_guard else {
             return false;
@@ -2266,8 +2264,10 @@ impl State {
         if !guard.listening() {
             return false;
         }
-        tx.wake_after(std::time::Duration::from_millis(250));
         let handoffs = guard.poll_handoffs();
+        if guard.needs_timer() {
+            tx.wake_after(std::time::Duration::from_millis(250));
+        }
         let mut changed = false;
         for handoff in handoffs {
             // Bring the window up with the other start's activation token
