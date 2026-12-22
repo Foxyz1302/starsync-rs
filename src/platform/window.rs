@@ -56,13 +56,10 @@ fn apply_startup_restore(handle: &WindowHandle) {
     let Some(saved) = saved else {
         return;
     };
-    if !can_place {
-        // Wayland: Rune already restored size/maximized; the compositor
-        // owns placement (Dart also never places on Wayland).
-        return;
-    }
+    // Wayland still exposes the current monitor even though only the
+    // compositor can position the window. Prefer it for size fallback.
     let mut displays = Vec::new();
-    for display in rune::displays() {
+    for display in handle.display().into_iter().chain(rune::displays()) {
         let scale = if display.scale.is_finite() && display.scale > 0.0 {
             display.scale
         } else {
@@ -83,6 +80,13 @@ fn apply_startup_restore(handle: &WindowHandle) {
         return;
     }
     let plan = window_memory::restore_plan(Some(&saved), &displays, can_place);
+    let saved_size = window_memory::size_from_saved(Some(&saved));
+    if plan.size != saved_size {
+        handle.resize_instant(plan.size);
+    }
+    if !can_place {
+        return;
+    }
     let current = handle.placement();
     let had_position = window_memory::has_position_from_saved(Some(&saved), can_place);
     if let Some((x, y)) = plan.position {
@@ -100,10 +104,6 @@ fn apply_startup_restore(handle: &WindowHandle) {
         // The saved position no longer lands on a connected display:
         // Dart centres it.
         handle.center();
-    }
-    let saved_size = window_memory::size_from_saved(Some(&saved));
-    if plan.size != saved_size {
-        handle.resize_instant(plan.size);
     }
 }
 

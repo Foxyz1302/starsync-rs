@@ -146,6 +146,8 @@ pub fn size_from_saved(saved: Option<&SavedBounds>) -> (f32, f32) {
         (Some(w), Some(h))
             if finite(w)
                 && finite(h)
+                && w <= f64::from(f32::MAX)
+                && h <= f64::from(f32::MAX)
                 && w >= MIN_SIZE.0 as f64
                 && h >= MIN_SIZE.1 as f64 =>
         {
@@ -215,6 +217,11 @@ pub fn restore_plan(
             }
             position = Some((x, y));
         }
+    }
+    if position.is_none() {
+        // The caller puts the current monitor first. Use its work area
+        // even when the compositor owns positioning.
+        size = clamp_size_to_work_area(size, displays.first().map(|display| display.visible));
     }
     RestorePlan {
         size,
@@ -702,6 +709,25 @@ mod tests {
         assert!(p.center);
         assert_eq!(p.size, (800.0, 600.0));
         assert!(p.maximize);
+    }
+
+    #[test]
+    fn oversize_restore_is_bounded_without_a_usable_position() {
+        let displays = [
+            DisplayArea::visible(0., 0., 960., 540.),
+            DisplayArea::visible(960., 0., 1920., 1080.),
+        ];
+        let saved = bounds(3200., 1800., 5000., 0., true);
+        for can_place in [false, true] {
+            let plan = restore_plan(Some(&saved), &displays, can_place);
+            assert_eq!(plan.size, (960., 540.));
+            assert!(plan.position.is_none() && plan.maximize);
+        }
+        let second = bounds(3200., 1800., 1200., 10., false);
+        assert_eq!(restore_plan(Some(&second), &displays, true).size, (1920., 1080.));
+        for (w, h) in [(f64::MAX, 720.), (1280., f64::MAX)] {
+            assert_eq!(size_from_saved(Some(&bounds(w, h, 0., 0., false))), DEFAULT_SIZE);
+        }
     }
 
     #[test]
