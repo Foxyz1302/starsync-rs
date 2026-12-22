@@ -21,6 +21,7 @@ pub(super) struct Subtitles {
     ids: Vec<(i64, i64)>,
     started: usize,
     reloaded: Vec<i64>,
+    deferred: Vec<i64>,
     lifetime: std::sync::Arc<()>,
 }
 
@@ -59,6 +60,7 @@ impl Session {
         self.1.ids.retain(|(_, i)| *i != index);
         self.1.tracks.retain(|t| t.index != index);
         self.1.started = self.1.tracks.len();
+        self.1.deferred.retain(|i| *i != index);
         self.1.reloaded.retain(|i| *i != index);
         if self.1.preferred == Some(index) {
             self.1.preferred = None;
@@ -70,6 +72,26 @@ impl Session {
         let Some(&(id, _)) = self.1.ids.iter().find(|(_, i)| *i == index) else {
             return false;
         };
+        // mpv selects the track on sub-reload, even with subtitles off.
+        // Coalesce inactive updates until the viewer returns to this track.
+        if self.current_track_ids().1 != Some(id) {
+            if !self.1.deferred.contains(&index) {
+                self.1.deferred.push(index);
+            }
+            return true;
+        }
+        self.reload_attached(id, index)
+    }
+
+    pub(super) fn refresh_deferred(&mut self, id: i64) {
+        if let Some(&(_, index)) = self.1.ids.iter().find(|(sid, _)| *sid == id) {
+            if self.1.deferred.contains(&index) {
+                self.reload_attached(id, index);
+            }
+        }
+    }
+
+    fn reload_attached(&mut self, id: i64, index: i64) -> bool {
         let engine = match &self.0 {
             super::Backend::Exported(s) => &s.engine,
             super::Backend::Sw(s) => &s.engine,
@@ -80,7 +102,7 @@ impl Session {
         if !self.1.reloaded.contains(&index) {
             self.1.reloaded.push(index);
         }
-        self.set_subtitle_track(Some(id));
+        self.1.deferred.retain(|i| *i != index);
         true
     }
 
