@@ -597,7 +597,7 @@ impl State {
         }
         self.reset_playback_surface();
         self.pending_out.clear();
-        self.session = None;
+        self.preload.retire_player(&mut self.session);
         self.chat_count = 0;
         self.chat_open = false;
         self.chat_seen = 0;

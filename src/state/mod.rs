@@ -2313,7 +2313,7 @@ impl State {
             self.local_play = None;
             self.pending_local_open = None;
             self.local_clip_mode = false;
-            self.session = None;
+            self.preload.retire_player(&mut self.session);
         }
         let identity = self
             .identity

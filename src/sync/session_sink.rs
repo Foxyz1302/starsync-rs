@@ -178,9 +178,8 @@ impl SessionBackend for RealBackend<'_> {
             let _ = (load, headers);
             return Ok(());
         }
-        // Drop first: one source per Session, and the drop joins the old
-        // backend's render thread before the new engine starts.
-        *self.session = None;
+        // Silence and detach the previous slot before promoting or opening.
+        self.preload.retire_player(self.session);
         // Raw destination: the session fits its render size itself
         // (capped, or screen-size when sharp video is on).
         let target = self.target;
@@ -211,7 +210,7 @@ impl SessionBackend for RealBackend<'_> {
     }
 
     fn stop(&mut self) {
-        *self.session = None;
+        self.preload.retire_player(self.session);
     }
 
     fn take_error(&mut self) -> Option<String> {

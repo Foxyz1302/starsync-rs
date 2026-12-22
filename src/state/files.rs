@@ -890,7 +890,7 @@ impl State {
                 self.local_play = None;
                 self.pending_local_open = None;
                 self.local_clip_mode = false;
-                self.session = None;
+                self.preload.retire_player(&mut self.session);
             }
             self.now_playing_file = Some(path.to_owned());
             self.swap_file_path(std::path::Path::new(path));
@@ -947,7 +947,7 @@ impl State {
             },
             at_end: false,
         });
-        self.session = None;
+        self.preload.retire_player(&mut self.session);
         self.now_playing_file = None;
         self.local_clip_mode = true;
         self.pending_local_open = Some(path.to_owned());
@@ -985,7 +985,7 @@ impl State {
             fixed_export: true,
             ..Default::default()
         };
-        self.session = None;
+        self.preload.retire_player(&mut self.session);
         match mpv_session::Session::open_exported(path, Vec::new(), target, waker, options) {
             Ok(mut session) => {
                 self.shader_open_problem = super::configure_video(&mut session, &self.settings);
@@ -1058,7 +1058,7 @@ impl State {
     pub(crate) fn leave_local_playback(&mut self) {
         self.checkpoint_local();
         self.reset_playback_surface();
-        self.session = None;
+        self.preload.retire_player(&mut self.session);
         self.local_play = None;
         self.pending_local_open = None;
         self.local_clip_mode = false;
