@@ -12651,6 +12651,8 @@ mod tests {
         rt.key(rune::KeyEvent::from(rune::Key::Text("m".to_owned())));
         rt.frame(0.0);
         assert!(rt.state.muted, "M mutes");
+        assert!(rt.state.volume > 0.);
+        assert_eq!(element_text(&rt, "volume-readout-percent").as_deref(), Some("0 %"));
         rt.frame(0.36);
         rt.key(rune::KeyEvent::from(rune::Key::Text("c".to_owned())));
         rt.frame(0.0);
@@ -13557,6 +13559,37 @@ mod tests {
         frames(&mut rt, 30);
         assert!(opacity(&rt, "mini-thin-bar") > 0.98, "thin line returns at rest");
         assert!(opacity(&rt, "mini-seek") < 0.02, "hover seek bar hides again");
+    }
+
+    #[test]
+    fn mini_drag_tracks_banner_and_expansion_clears_drag() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        tap(&mut rt, "tab-settings");
+        rt.update(|s, _| {
+            s.updater.status = demo_available_status(false);
+            s.chat_open = true;
+        });
+        frames(&mut rt, 30);
+        assert!(rt.find("settings-nav-chips").is_some());
+        let ([x, y, _, _], _) = rt.presented("mini-player").unwrap();
+        let ([_, top, _, _], _) = rt.presented("shell-body").unwrap();
+        assert!(top > 60.);
+        rt.pointer_down(x + 50., y + 60.);
+        rt.frame(0.);
+        rt.pointer_move(125., top + 100.);
+        rt.frame(0.);
+        let (_, drag_y) = rt.state.mini_pos.unwrap();
+        assert!((drag_y - 40.).abs() < 1., "body-relative y {drag_y}");
+        rt.pointer_up(125., top + 100.);
+        frames(&mut rt, 30);
+        let ([x, y, _, _], _) = rt.presented("mini-player").unwrap();
+        for _ in 0..2 {
+            rt.pointer_down(x + 50., y + 60.);
+            rt.pointer_up(x + 50., y + 60.);
+            rt.frame(0.);
+        }
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Full);
+        assert!(!rt.state.mini_dragging && rt.state.mini_pos.is_none());
     }
 
     #[test]
