@@ -6,19 +6,8 @@
 //! `starsync://…` URL, or an empty line for "just come to the
 //! front". Linux transport: a Unix socket at
 //! `$XDG_RUNTIME_DIR/starsync.sock` (data-dir fallback). Windows
-//! transport (this slice): loopback TCP on an ephemeral port,
-//! published alongside the lock at `<data dir>/starsync.port`
-//! (one decimal port per line of text) — std has no named pipes on
-//! this toolchain (probed: `std::os::windows::net` has no
-//! NamedPipe* types), and the port file inherits the lock's
-//! ownership rules: only the lock holder writes it, a dead
-//! primary's stale port is refused like a stale socket, and the
-//! next primary overwrites it. Intentional divergences from Dart,
-//! recorded in the slice report: no random token or JSON envelope
-//! (the endpoint locations are per-user), no activation token (the
-//! primary raises via `Tx::focus_window("main")` instead of
-//! `AppHandle::activate(token)`), bounded 2 s forward retry instead
-//! of Dart's 5 s/20 s closing waits, no closing state.
+//! transport uses an ephemeral loopback port and a fresh capability
+//! in the per-user port file. Only the lock holder publishes it.
 //!
 //! All per-user paths come from [`paths`], the one resolver.
 
@@ -35,6 +24,8 @@ use std::time::Duration;
 
 /// Cap on one handoff line (Dart rejects lines over 64 KiB).
 const MAX_LINE: usize = 64 * 1024;
+const MAX_CONNECTIONS: usize = 16;
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a second start retries the primary before giving up
 /// (Dart retries 5 s; ours is a startup-race bound, not a wait-out).
 const FORWARD_RETRY: Duration = Duration::from_millis(2000);
@@ -47,13 +38,13 @@ pub fn data_dir() -> PathBuf {
 
 /// `$XDG_RUNTIME_DIR/starsync.sock` when the variable names an
 /// absolute path (per the XDG spec a relative one is ignored), else
-/// `<data dir>/starsync.sock`. (Windows never calls this: its IPC
+/// `<data dir>/ipc/starsync.sock`. (Windows never calls this: its IPC
 /// endpoint is the port file, [`paths::port_path`].)
 pub fn socket_path(data_dir: &Path) -> PathBuf {
     if let Some(runtime) = paths::runtime_dir(paths::current(), paths::env()) {
         return runtime.join("starsync.sock");
     }
-    data_dir.join("starsync.sock")
+    data_dir.join("ipc").join("starsync.sock")
 }
 
 /// What a second start sends: its `starsync://…` argument when it
@@ -140,11 +131,14 @@ pub struct InstanceGuard {
     listener: Option<IpcListener>,
     #[cfg(any(target_family = "unix", windows))]
     conns: Vec<Conn>,
+    #[cfg(windows)]
+    token: String,
 }
 
 #[cfg(any(target_family = "unix", windows))]
 struct Conn {
     stream: IpcStream,
+    opened: std::time::Instant,
     buf: Vec<u8>,
 }
 
@@ -186,10 +180,19 @@ fn bind_listener(path: &Path) -> Option<std::os::unix::net::UnixListener> {
             return None;
         }
     }
+    use std::os::unix::fs::PermissionsExt;
+    let parent = path.parent()?;
+    if parent.file_name().is_some_and(|name| name == "ipc") {
+        if !std::fs::symlink_metadata(parent).ok()?.is_dir() {
+            return None;
+        }
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).ok()?;
+    }
     let _ = std::fs::remove_file(path);
     match std::os::unix::net::UnixListener::bind(path) {
         Ok(listener) => {
-            let _ = listener.set_nonblocking(true);
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).ok()?;
+            listener.set_nonblocking(true).ok()?;
             Some(listener)
         }
         Err(error) => {
@@ -229,30 +232,27 @@ fn forward_once(path: &Path, line: &str) -> bool {
     )
 }
 
-/// Format the Windows port file content: the decimal loopback
-/// port and a newline.
-fn format_port_file(port: u16) -> String {
-    format!("{port}\n")
-}
-
-/// Parse a Windows port file: strictly decimal digits (after
-/// trimming), port >= 1024. Anything else (garbage, huge, a
-/// stranger's file) is no port.
-fn parse_port_file(text: &str) -> Option<u16> {
-    let text = text.trim();
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+#[cfg(any(windows, test))]
+fn parse_port_file(text: &str) -> Option<(u16, String)> {
+    let (port, token) = text.trim_end().split_once(' ')?;
+    if !port.bytes().all(|b| b.is_ascii_digit()) || token.len() != 64
+        || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    text.parse::<u16>().ok().filter(|port| *port >= 1024)
+    let port = port.parse::<u16>().ok()?;
+    (port >= 1024).then(|| (port, token.to_owned()))
 }
 
-/// Read the port file capped (it is a few bytes by construction;
-/// never unbounded).
+#[cfg(any(windows, test))]
+fn authenticated_line<'a>(line: &'a str, token: &str) -> Option<&'a str> {
+    line.strip_prefix(token)?.strip_prefix(' ')
+}
+
 #[cfg(windows)]
-fn read_port_file(path: &Path) -> Option<u16> {
+fn read_port_file(path: &Path) -> Option<(u16, String)> {
     let file = std::fs::File::open(path).ok()?;
     let mut text = String::new();
-    std::io::Read::take(file, 64).read_to_string(&mut text).ok()?;
+    file.take(128).read_to_string(&mut text).ok()?;
     parse_port_file(&text)
 }
 
@@ -262,7 +262,11 @@ fn read_port_file(path: &Path) -> Option<u16> {
 /// overwritten like the stale Unix socket. `None` (logged) on any
 /// failure: the app runs anyway, like Dart.
 #[cfg(windows)]
-fn bind_listener(path: &Path) -> Option<std::net::TcpListener> {
+fn bind_listener(path: &Path) -> Option<(std::net::TcpListener, String)> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 32];
+    SystemRandom::new().fill(&mut bytes).ok()?;
+    let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     if let Some(parent) = path.parent() {
         if std::fs::create_dir_all(parent).is_err() {
             eprintln!("starsync: single-instance: cannot create {}", parent.display());
@@ -276,16 +280,16 @@ fn bind_listener(path: &Path) -> Option<std::net::TcpListener> {
             return None;
         }
     };
-    let _ = listener.set_nonblocking(true);
+    listener.set_nonblocking(true).ok()?;
     let port = listener.local_addr().ok()?.port();
-    if let Err(error) = std::fs::write(path, format_port_file(port)) {
+    if let Err(error) = std::fs::write(path, format!("{port} {token}\n")) {
         eprintln!(
             "starsync: single-instance: cannot write port file {}: {error}",
             path.display()
         );
         return None;
     }
-    Some(listener)
+    Some((listener, token))
 }
 
 /// One Windows forward attempt: read the primary's port file,
@@ -293,7 +297,7 @@ fn bind_listener(path: &Path) -> Option<std::net::TcpListener> {
 #[cfg(windows)]
 fn forward_handoff_once(path: &Path, handoff: &Handoff) -> bool {
     use std::io::Write as _;
-    let Some(port) = read_port_file(path) else {
+    let Some((port, token)) = read_port_file(path) else {
         return false;
     };
     let mut stream = match std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)) {
@@ -301,7 +305,7 @@ fn forward_handoff_once(path: &Path, handoff: &Handoff) -> bool {
         Err(_) => return false,
     };
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    let line = encode_handoff(handoff);
+    let line = format!("{token} {}", encode_handoff(handoff));
     let ok = stream.write_all(line.as_bytes()).is_ok()
         && stream.write_all(b"\n").is_ok()
         && stream.flush().is_ok();
@@ -462,13 +466,18 @@ fn extract_lines(buf: &mut Vec<u8>, eof: bool) -> Vec<String> {
 
 impl InstanceGuard {
     fn new(lock: Option<std::fs::File>, socket_path: PathBuf) -> Self {
-        #[cfg(any(target_family = "unix", windows))]
+        #[cfg(unix)]
         let listener = bind_listener(&socket_path);
+        #[cfg(windows)]
+        let (listener, token) = bind_listener(&socket_path)
+            .map(|(listener, token)| (Some(listener), token)).unwrap_or_default();
         Self {
             _lock: lock,
             socket_path,
             #[cfg(any(target_family = "unix", windows))]
             listener,
+            #[cfg(windows)]
+            token,
             #[cfg(any(target_family = "unix", windows))]
             conns: Vec::new(),
         }
@@ -481,6 +490,8 @@ impl InstanceGuard {
             socket_path,
             #[cfg(any(target_family = "unix", windows))]
             listener: None,
+            #[cfg(windows)]
+            token: String::new(),
             #[cfg(any(target_family = "unix", windows))]
             conns: Vec::new(),
         }
@@ -515,11 +526,13 @@ impl InstanceGuard {
         {
             let mut lines: Vec<String> = Vec::new();
             if let Some(listener) = &self.listener {
-                loop {
+                while self.conns.len() < MAX_CONNECTIONS {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let _ = stream.set_nonblocking(true);
-                            self.conns.push(Conn { stream, buf: Vec::new() });
+                            if stream.set_nonblocking(true).is_err() { break; }
+                            self.conns.push(Conn {
+                                stream, buf: Vec::new(), opened: std::time::Instant::now(),
+                            });
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(_) => break,
@@ -528,6 +541,9 @@ impl InstanceGuard {
             }
             let mut live = Vec::with_capacity(self.conns.len());
             for mut conn in std::mem::take(&mut self.conns) {
+                if conn.opened.elapsed() >= HANDOFF_TIMEOUT {
+                    continue;
+                }
                 let mut eof = false;
                 let mut dead = false;
                 loop {
@@ -539,9 +555,12 @@ impl InstanceGuard {
                         }
                         Ok(n) => {
                             conn.buf.extend_from_slice(&chunk[..n]);
+                            if let Some(end) = conn.buf.iter().position(|b| *b == b'\n') {
+                                conn.buf.truncate(end + 1);
+                                eof = true;
+                                break;
+                            }
                             if conn.buf.len() > MAX_LINE {
-                                let mut pending = extract_lines(&mut conn.buf, false);
-                                lines.append(&mut pending);
                                 dead = true;
                                 break;
                             }
@@ -553,13 +572,19 @@ impl InstanceGuard {
                         }
                     }
                 }
-                lines.extend(extract_lines(&mut conn.buf, eof));
+                if eof && !dead && conn.buf.len() <= MAX_LINE {
+                    lines.extend(extract_lines(&mut conn.buf, true));
+                }
                 if !dead && !eof {
                     live.push(conn);
                 }
             }
             self.conns = live;
-            lines.into_iter().map(|line| parse_handoff(&line)).collect()
+            lines.iter().filter_map(|line| {
+                #[cfg(windows)]
+                let line = authenticated_line(line, &self.token)?;
+                Some(parse_handoff(line))
+            }).collect()
         }
     }
 }
@@ -672,6 +697,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn private_socket_limits_and_expires_idle_connections() {
+        use std::os::unix::{fs::PermissionsExt, net::UnixStream};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ipc/starsync.sock");
+        let mut guard = InstanceGuard::new(None, path.clone());
+        for entry in [&path as &Path, path.parent().unwrap()] {
+            assert_eq!(std::fs::metadata(entry).unwrap().permissions().mode() & 0o077, 0);
+        }
+        let _clients: Vec<_> = (0..MAX_CONNECTIONS + 1)
+            .map(|_| UnixStream::connect(&path).unwrap()).collect();
+        assert!(guard.poll_lines().is_empty());
+        assert_eq!(guard.conns.len(), MAX_CONNECTIONS);
+        for conn in &mut guard.conns { conn.opened -= HANDOFF_TIMEOUT; }
+        assert!(guard.poll_lines().is_empty());
+        assert!(guard.conns.is_empty());
+    }
+
     #[test]
     fn framing_multiple_partial_and_eof() {
         // Multiple lines in one chunk, CRLF stripped.
@@ -781,15 +825,15 @@ mod tests {
 
     #[test]
     fn port_file_roundtrip_and_strict_parse() {
-        assert_eq!(format_port_file(49152), "49152\n");
-        assert_eq!(parse_port_file("49152\n"), Some(49152));
-        assert_eq!(parse_port_file(" 8080 "), Some(8080));
-        assert_eq!(parse_port_file(""), None);
-        assert_eq!(parse_port_file("80\n"), None, "well-known ports are not ephemeral IPC");
-        assert_eq!(parse_port_file("99999\n"), None, "overflow");
-        assert_eq!(parse_port_file("49x52\n"), None, "digits only");
-        assert_eq!(parse_port_file("49152\n49153\n"), None, "exactly one port");
-        assert_eq!(parse_port_file("-1\n"), None);
+        let token = "ab".repeat(32);
+        assert_eq!(parse_port_file(&format!("49152 {token}\n")), Some((49152, token.clone())));
+        for bad in ["49152", "49152 missing", "49152\n49153", "80", "-1"] {
+            assert!(parse_port_file(bad).is_none());
+        }
+        assert!(authenticated_line("untrusted", &token).is_none());
+        assert!(authenticated_line(&format!("{token}extra msg"), &token).is_none());
+        assert_eq!(authenticated_line(&format!("{token} "), &token), Some(""));
+
     }
 
     #[cfg(windows)]
@@ -801,7 +845,13 @@ mod tests {
             panic!("expected primary");
         };
         assert!(guard.listening(), "loopback listener bound + port file written");
-        assert!(read_port_file(&port_file).is_some(), "port file parses");
+        let (port, _) = read_port_file(&port_file).unwrap();
+        {
+            use std::io::Write;
+            let mut stranger = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+            stranger.write_all(b"untrusted\n").unwrap();
+        }
+        assert!(guard.poll_lines().is_empty());
         let url = "starsync://127.0.0.1:18099/?name=Probe&pw=s3cret";
         assert!(forward_once(&port_file, url), "forward connect+write");
         let mut got = Vec::new();
@@ -830,14 +880,14 @@ mod tests {
             .local_addr()
             .expect("probe addr")
             .port();
-        std::fs::write(&port_file, format_port_file(stale_port)).expect("stale port file");
+        std::fs::write(&port_file, format!("{stale_port} {}\n", "ab".repeat(32))).expect("stale port file");
         assert!(!forward_once(&port_file, "x"), "dead port refuses");
         let Claim::Primary(mut guard) = claim_at(&dir, &port_file, "") else {
             panic!("expected takeover primary");
         };
         assert!(guard.listening(), "rebound on a fresh ephemeral port");
         assert_ne!(
-            read_port_file(&port_file),
+            read_port_file(&port_file).map(|v| v.0),
             Some(stale_port),
             "port file overwritten with our port"
         );
