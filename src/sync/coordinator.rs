@@ -1332,7 +1332,8 @@ impl Coordinator {
         // The diff, with Dart _applyState's allowance/gate stripping
         // (:850-876). Recovery must respect the local scrub gate.
         let allowed = local_play_allowed(state, &self.own_member_id);
-        let mut actions = self.diff.diff(state, sink.position(), server_now);
+        let position = sink.position();
+        let mut actions = self.diff.diff(state, position, server_now);
         if state.transport == "playing" && !allowed {
             actions.retain(|a| !matches!(a, PlayerAction::Transport { .. }));
             actions.push(PlayerAction::Transport { playing: false });
@@ -1355,11 +1356,11 @@ impl Coordinator {
             if local_seek {
                 recovery.user_sought();
             }
-            recovery.filter(&mut actions, sink.position(), sink.buffered_secs());
+            recovery.filter(&mut actions, position, sink.buffered_secs());
         } else if let Some(done) = self.recovery.take()
             && !local_seek && state.transport != "finished"
         {
-            done.restore(&mut actions, sink.position(), sink.buffered_secs(), server_pos);
+            done.restore(&mut actions, position, sink.buffered_secs(), server_pos);
         }
 
         if actions.iter().any(|a| matches!(a, PlayerAction::Seek(_))) {
@@ -1715,14 +1716,13 @@ impl Coordinator {
                     sink.pause();
                 }
             }
-            let own = sink.position();
             let gate_holds = self.seek_gate.holds_player(now_ms);
-            if let Some(retry_to) = self.seek_retry.check(
+            if let Some(retry_to) = self.seek_retry.check_with_position(
                 now_ms,
                 state.event_id,
                 gate_holds,
                 self.recovery.is_some(),
-                own,
+                || sink.position(),
                 target,
             ) {
                 if holds && !live {
@@ -1740,9 +1740,12 @@ impl Coordinator {
                         .take(MAX_MEMBER_ERROR_LENGTH as usize)
                         .collect::<String>()
                 });
-                let duration = sink.duration();
+                // A retry above may have moved the player. Sample afresh for
+                // this report and use that same position to check recovery.
+                let position = if holds { sink.position() } else { 0.0 };
+                let duration = if holds { sink.duration() } else { 0.0 };
                 let starved = self.recovery.as_ref().is_some_and(|r| {
-                    r.starved(sink.position(), server_position_at(&state, self.clock.server_now(now_ms)))
+                    r.starved(position, server_position_at(&state, self.clock.server_now(now_ms)))
                 });
                 let buffered = if holds && !starved {
                     sink.buffered_secs().max(0.0)
@@ -1776,7 +1779,7 @@ impl Coordinator {
                         self.live_start = sink.stream_start();
                     }
                     if let Some(start) = self.live_start {
-                        let own = sink.position() + start;
+                        let own = position + start;
                         let ended = sink.completed();
                         let edge = if !ended && duration > 0.0 && duration.is_finite() {
                             duration + start
@@ -1811,7 +1814,7 @@ impl Coordinator {
                 }
                 if !live_reported {
                     out.push(ClientMsg::Report(ReportMessage {
-                        position: if holds { sink.position() } else { 0.0 },
+                        position,
                         buffered,
                         event_id: state.event_id,
                         // A live stream's growing length is no end.
@@ -3099,6 +3102,8 @@ impl Coordinator {
 #[derive(Default)]
 pub struct FakePlayer {
         pub position_v: f64,
+        #[cfg(test)]
+        position_reads: std::cell::Cell<usize>,
         pub duration_v: f64,
         pub buffered_v: f64,
         playing: bool,
@@ -3142,6 +3147,8 @@ pub struct FakePlayer {
 
 impl PlayerSink for FakePlayer {
         fn position(&self) -> f64 {
+            #[cfg(test)]
+            self.position_reads.set(self.position_reads.get() + 1);
             self.position_v
         }
         fn duration(&self) -> f64 {
@@ -3401,8 +3408,10 @@ mod tests {
         sink.position_v = 42.0;
         sink.error = Some("boom".to_owned());
 
+        sink.position_reads.set(0);
         let early = c.tick(t0() + 999, &mut sink);
         assert!(early.is_empty(), "nothing before 1 s: {early:?}");
+        assert_eq!(sink.position_reads.get(), 0, "no heartbeat or seek check due");
 
         let out = c.tick(t0() + 1_000, &mut sink);
         let ping = out.iter().find_map(|m| match m {
@@ -3415,6 +3424,7 @@ mod tests {
             _ => None,
         });
         let report: ReportMessage = report.expect("report emitted");
+        assert_eq!(sink.position_reads.get(), 1, "one sample for the report");
         assert_eq!(report.position, 42.0);
         assert_eq!(report.buffered, 6.0);
         assert_eq!(report.event_id, 7);

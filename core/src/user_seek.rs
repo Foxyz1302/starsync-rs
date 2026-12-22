@@ -267,6 +267,22 @@ impl SeekRetry {
         own_position: f64,
         server_position_now: f64,
     ) -> Option<f64> {
+        self.check_with_position(
+            now_ms, current_event_id, holds_player, source_down, || own_position, server_position_now,
+        )
+    }
+
+    /// Sample the player only when a pending seek is due for verification.
+    /// The coordinator can tick on every frame, and reading mpv is synchronous.
+    pub fn check_with_position(
+        &mut self,
+        now_ms: i64,
+        current_event_id: i64,
+        holds_player: bool,
+        source_down: bool,
+        own_position: impl FnOnce() -> f64,
+        server_position_now: f64,
+    ) -> Option<f64> {
         let (Some(event), Some(at)) = (self.pending_event, self.pending_at_ms) else {
             return None;
         };
@@ -277,7 +293,7 @@ impl SeekRetry {
         if now_ms - at < SEEK_RETRY_AFTER_MS {
             return None;
         }
-        if seek_landed(own_position, server_position_now) {
+        if seek_landed(own_position(), server_position_now) {
             self.clear();
             return None;
         }
@@ -406,6 +422,18 @@ mod tests {
         assert_eq!(flush_position(50.0, 52.0, true), 50.0);
         assert_eq!(flush_position(50.0, 51.0, false), 50.0);
         assert_eq!(flush_position(50.0, 90.0, true), 50.0);
+    }
+
+    #[test]
+    fn seek_retry_samples_only_when_due_and_still_valid() {
+        let mut retry = SeekRetry::new();
+        let unused = || panic!("unnecessary player read");
+        assert_eq!(retry.check_with_position(0, 1, false, false, unused, 20.0), None);
+        retry.note_applied_seek(1, 0);
+        assert_eq!(retry.check_with_position(1499, 1, false, false, unused, 20.0), None);
+        assert_eq!(retry.check_with_position(1500, 1, false, false, || 0.0, 20.0), Some(20.0));
+        assert_eq!(retry.check_with_position(3000, 1, true, false, unused, 20.0), None);
+        assert_eq!(retry.pending_event(), None);
     }
 
     #[test]
