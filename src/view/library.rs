@@ -23,9 +23,16 @@ use crate::view::{PopTransition, primary, theme};
 /// [key] (the callback cannot mutate State directly).
 pub(crate) fn scroll_writer(s: &State, key: &str) -> impl Fn(rune::ScrollPos) + 'static {
     let cell = s.scroll_cell(key);
+    let moved = s.home.as_ref().map(|h| h.poster_scan.moved.clone());
     move |pos: rune::ScrollPos| {
-        *cell.lock().unwrap_or_else(|e| e.into_inner()) =
-            [pos.offset[0], pos.offset[1], pos.viewport[0], pos.viewport[1]];
+        let next = [pos.offset[0], pos.offset[1], pos.viewport[0], pos.viewport[1]];
+        let mut current = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if *current != next {
+            *current = next;
+            if let Some(flag) = &moved {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 }
 
