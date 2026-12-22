@@ -272,44 +272,49 @@ impl RelayPieceList {
         if raw.is_empty() || raw.len() > Self::MAX_PIECES || seq < 0 {
             return None;
         }
-        let mut roles = Vec::with_capacity(raw.len());
-        for e in raw {
-            let e = e.as_object()?;
-            roles.push(if e.get("init").and_then(Value::as_bool) == Some(true) {
-                RelayPieceRole::Init
+        let mut pieces = Vec::with_capacity(raw.len());
+        for entry in raw {
+            let e = entry.as_object()?;
+            pieces.push(if e.get("init").and_then(Value::as_bool) == Some(true) {
+                RelayPiece::init()
             } else if e.get("key").and_then(Value::as_bool) == Some(true) {
-                RelayPieceRole::Key
+                RelayPiece::key()
             } else {
-                RelayPieceRole::Segment
+                let d = e.get("d")?.as_f64()?;
+                let iv = match e.get("iv") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if is_iv(s) => Some(s.clone()),
+                    _ => return None,
+                };
+                let map = ref_piece(e.get("map"))?;
+                let key = ref_piece(e.get("key"))?;
+                let disc = e.get("disc").and_then(Value::as_bool) == Some(true);
+                RelayPiece::segment(d, map, key, iv, disc)
             });
         }
-        let mut out = Vec::with_capacity(raw.len());
-        for (i, e) in raw.iter().enumerate() {
-            let e = e.as_object()?;
-            match roles[i] {
-                RelayPieceRole::Init => out.push(RelayPiece::init()),
-                RelayPieceRole::Key => out.push(RelayPiece::key()),
-                RelayPieceRole::Segment => {
-                    let d = e.get("d").and_then(Value::as_f64)?;
-                    if !d.is_finite() || d < 0.0 || d > 3600.0 {
-                        return None;
-                    }
-                    let iv = match e.get("iv") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::String(s)) if is_iv(s) => Some(s.clone()),
-                        _ => return None,
-                    };
-                    let map = ref_piece(e.get("map"), RelayPieceRole::Init, &roles)?;
-                    let key = ref_piece(e.get("key"), RelayPieceRole::Key, &roles)?;
-                    let disc = e.get("disc").and_then(Value::as_bool) == Some(true);
-                    out.push(RelayPiece::segment(d, map, key, iv, disc));
-                }
+        let list = Self { pieces, seq };
+        list.valid_for_wire().then_some(list)
+    }
+
+    /// Check both locally constructed and parsed tracks without allocating a
+    /// JSON tree or a separate role table. References may point forward.
+    pub(crate) fn valid_for_wire(&self) -> bool {
+        if self.seq < 0 || self.pieces.len() > Self::MAX_PIECES {
+            return false;
+        }
+        let mut has_segment = false;
+        for piece in &self.pieces {
+            let RelayPiece::Segment(s) = piece else { continue };
+            has_segment = true;
+            if !(0.0..=3600.0).contains(&s.d)
+                || s.iv.as_deref().is_some_and(|iv| !is_iv(iv))
+                || s.map.is_some_and(|i| !matches!(self.pieces.get(i), Some(RelayPiece::Init)))
+                || s.key.is_some_and(|i| !matches!(self.pieces.get(i), Some(RelayPiece::Key)))
+            {
+                return false;
             }
         }
-        if !out.iter().any(RelayPiece::is_segment) {
-            return None;
-        }
-        Some(Self { pieces: out, seq })
+        has_segment
     }
 
     /// The VOD media playlist viewers open: every entry is `p/<i>`
@@ -366,22 +371,11 @@ impl RelayPieceList {
 /// A segment's `map` / `key` reference: absent stays absent; present, it
 /// must name an existing piece of the wanted role (else the whole list is
 /// malformed).
-fn ref_piece(
-    v: Option<&Value>,
-    want: RelayPieceRole,
-    roles: &[RelayPieceRole],
-) -> Option<Option<usize>> {
-    let Some(v) = v else {
-        return Some(None);
-    };
-    if v.is_null() {
-        return Some(None);
+fn ref_piece(v: Option<&Value>) -> Option<Option<usize>> {
+    match v {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => Some(Some(usize::try_from(value.as_u64()?).ok()?)),
     }
-    let at = v.as_u64()? as usize;
-    if at >= roles.len() || roles[at] != want {
-        return None;
-    }
-    Some(Some(at))
 }
 
 /// Where a fetcher reads piece `i`: one GET of [`PieceSource::url`], of

@@ -270,7 +270,7 @@ impl SourceInfo {
         }
         for track in &self.tracks {
             if let Some(list) = &track.pieces {
-                if track.size != 0 || crate::relay_pieces::RelayPieceList::from_json(&list.to_json()).is_none() {
+                if track.size != 0 || !list.valid_for_wire() {
                     return Err("invalid piece list".into());
                 }
             }
@@ -389,7 +389,7 @@ impl SourceInfo {
                 .filter(|d| *d > 0.0 && d.is_finite())
                 .unwrap_or(0.0),
         };
-        info.validate().ok()?;
+        // The parser above already checked sizes, kinds, counts and piece lists.
         Some(info)
     }
 
@@ -697,6 +697,29 @@ mod tests {
             relay_url(HOST, PORT, SID, TOK, "7", "My Page/Ep 1.mkv", &[]),
             "http://srv.example:8080/r/default/tok1/7/My%20Page_Ep%201.mkv"
         );
+    }
+
+    #[test]
+    fn source_info_checks_local_piece_fields_without_round_tripping() {
+        use crate::relay_pieces::{RelayPiece, RelayPieceList};
+        let check = |d, map, key, iv: Option<&str>, seq| {
+            let mut list = RelayPieceList::new(vec![
+                RelayPiece::segment(d, map, key, iv.map(str::to_owned), false),
+                RelayPiece::init(),
+                RelayPiece::key(),
+            ]);
+            list.seq = seq;
+            let track = SourceTrackInfo { kind: "video".into(), size: 0, pieces: Some(list) };
+            SourceInfo::tracks(vec![track], "test", 0.0).validate().is_ok()
+        };
+        assert!(check(3600., Some(1), Some(2), Some("0x01"), 1));
+        for d in [f64::NAN, f64::INFINITY, -0.1, 3600.1] {
+            assert!(!check(d, None, None, None, 0));
+        }
+        assert!(!check(1., Some(2), None, None, 0));
+        assert!(!check(1., None, Some(3), None, 0));
+        assert!(!check(1., None, None, Some("bad"), 0));
+        assert!(!check(1., None, None, None, -1));
     }
 
     #[test]
