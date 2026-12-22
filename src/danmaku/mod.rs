@@ -185,7 +185,6 @@ impl State {
         };
         let tint = readable_on_min(
             member
-                .as_ref()
                 .map(member_color)
                 .unwrap_or_else(|| name_color(name)),
             Color::BLACK,
