@@ -7083,20 +7083,6 @@ mod tests {
     }
 
     #[test]
-    fn details_large_season_mounts_the_tail_on_scroll() {
-        let mut fake = fake_library();
-        fake.episodes.extend((0..200).map(|i| jf_item(&format!("tail-{i}"), "Episode", "Episode")));
-        let mut rt = library_runtime(fake);
-        tap(&mut rt, "jf-card-ep9");
-        frames(&mut rt, 12);
-        assert!(rt.find("details-episode-tail-199").is_none());
-        rt.update(|_, tx| tx.scroll_to_instant("details-scroll", 0.0, 100_000.0));
-        frames(&mut rt, 8);
-        assert!(rt.find("details-episode-tail-199").is_some());
-        assert!(rt.find("details-episode-ep9").is_none());
-    }
-
-    #[test]
     fn details_panel_docked_episodes_watched_tick_and_mark_played() {
         let mut rt = library_runtime(fake_library());
         tap(&mut rt, "jf-card-ep9");
@@ -7111,6 +7097,20 @@ mod tests {
         assert_eq!(rt.state.jf_marks, vec![("ep9".to_owned(), true)], "an opened episode's mark is its own");
         assert!(rt.state.details.as_ref().unwrap().item.user_data.played, "mark shows at once");
         assert!(rt.find("details-mark-unplayed").is_some(), "button flips to unwatched");
+    }
+
+    #[test]
+    fn details_large_season_mounts_the_tail_on_scroll() {
+        let mut fake = fake_library();
+        fake.episodes.extend((0..200).map(|i| jf_item(&format!("tail-{i}"), "Episode", "Episode")));
+        let mut rt = library_runtime(fake);
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 12);
+        assert!(rt.find("details-episode-tail-199").is_none());
+        rt.update(|_, tx| tx.scroll_to_instant("details-scroll", 0.0, 100_000.0));
+        frames(&mut rt, 8);
+        assert!(rt.find("details-episode-tail-199").is_some());
+        assert!(rt.find("details-episode-ep9").is_none());
     }
 
     #[test]
