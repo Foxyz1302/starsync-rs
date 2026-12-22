@@ -4177,6 +4177,7 @@ impl State {
     }
 
     fn reset_room_requests(&mut self) {
+        self.page_request.reset_room();
         self.error = None;
         self.cancel_jellyfin_link_swap();
         self.jf_queue = Default::default();

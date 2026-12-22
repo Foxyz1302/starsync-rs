@@ -545,7 +545,6 @@ impl State {
         self.reset_room_requests();
         self.close_room_watch();
         self.room_captions = Default::default();
-        self.page_request = Default::default();
         // Session-log upload: what waits goes now (best effort).
         self.flush_diag_now();
         self.close_problem();
@@ -1013,6 +1012,10 @@ impl State {
     /// App close: sends a bye to whichever server the client is in, then
     /// stops the own server (sockets closed, port freed).
     pub(crate) fn shutdown_own_server(&mut self) {
+        // Drain paused opens before closing their local HTTP readers and
+        // before Rune tears down the renderer that owns imported surfaces.
+        self.page_request = Default::default();
+        self.local_opening = Default::default();
         if let Some(mut side) = self.sync.take() {
             self.stop_source();
             for msg in side.coord.leave() {

@@ -913,6 +913,16 @@ pub(crate) struct PageRequest {
 }
 
 impl PageRequest {
+    // Keep the same worker across dials. A late player from another room
+    // must never land in the new sink or block navigation during teardown.
+    pub(crate) fn reset_room(&mut self) {
+        self.supersede();
+        self.bili = None;
+        self.fault = None;
+        self.fresh = false;
+        self.just_opened = false;
+    }
+
     fn supersede(&mut self) {
         self.generation += 1;
         self.cold.cancel();
@@ -1694,7 +1704,7 @@ mod tests {
 
     #[test]
     fn cold_open_failure_persists_until_report_and_is_cancelled_by_stop_or_swap() {
-        for action in ["report", "stop", "swap"] {
+        for action in ["report", "stop", "swap", "redial"] {
             let mut opener = FakeOpener::new();
             let mut first = SessionSink::new(FakeBackend::new(), &mut opener, None);
             let (wake, ready) = std::sync::mpsc::channel();
@@ -1708,6 +1718,7 @@ mod tests {
             second.page = page;
             match action {
                 "stop" => second.stop(),
+                "redial" => second.page.reset_room(),
                 "swap" => second.open("https://cdn.example/new.mkv"),
                 _ => {}
             }

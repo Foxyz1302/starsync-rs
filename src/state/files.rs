@@ -1023,14 +1023,14 @@ impl State {
                 self.session = Some(session);
             }
             Err(error) => {
-                self.error = Some(error.clone());
                 self.local_clip_mode = false;
                 if self.local_play.take().is_some() {
-                    self.files_error = Some(error);
+                    self.files_error = Some(error.clone());
                 } else if self.has_own_server_home() {
                     // A failed standalone startup clip no longer blocks home.
                     self.go_home();
                 }
+                self.error = Some(error);
                 super::refresh_status(self);
             }
         }

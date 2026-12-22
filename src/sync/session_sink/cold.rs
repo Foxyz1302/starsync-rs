@@ -18,6 +18,7 @@ type Shared<T> = Arc<(Mutex<Slot<T>>, Condvar)>;
 
 pub struct Opening<T> {
     shared: Option<Shared<T>>,
+    worker: Option<std::thread::JoinHandle<()>>,
     pending: bool,
 }
 
@@ -25,6 +26,7 @@ impl<T> Default for Opening<T> {
     fn default() -> Self {
         Self {
             shared: None,
+            worker: None,
             pending: false,
         }
     }
@@ -84,10 +86,11 @@ impl<T: Send + 'static> Opening<T> {
         let mut slot = lock(&shared.0);
         if !slot.running {
             let worker = shared.clone();
-            std::thread::Builder::new()
+            let handle = std::thread::Builder::new()
                 .name("player-open".into())
                 .spawn(move || run(worker))
                 .map_err(|error| format!("Could not start player worker: {error}"))?;
+            self.worker = Some(handle);
             slot.running = true;
         }
         slot.next = Some((Box::new(job), wake));
@@ -100,7 +103,12 @@ impl<T: Send + 'static> Opening<T> {
 
 impl<T> Drop for Opening<T> {
     fn drop(&mut self) {
+        // The owner survives ordinary swaps and room changes. Only
+        // application shutdown drains a still-running initialization.
         self.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -172,6 +180,31 @@ mod tests {
         assert_eq!(opening.poll(), Some(Ok(worker)));
         assert!(opening.poll().is_none());
         assert!(unexpected.try_recv().is_err());
+    }
+
+    #[test]
+    fn cold_open_shutdown_waits_for_worker_disposal_even_after_cancellation() {
+        let mut opening = Opening::default();
+        let (started, busy) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        opening
+            .start(
+                Arc::new(|| panic!("cancelled open woke the UI")),
+                move || {
+                    started.send(()).unwrap();
+                    blocked.recv_timeout(LIMIT).unwrap();
+                    done.send(()).unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        busy.recv_timeout(LIMIT).unwrap();
+        opening.cancel();
+        assert!(!opening.pending());
+        release.send(()).unwrap();
+        drop(opening);
+        assert_eq!(finished.try_recv(), Ok(()));
     }
 
     #[test]
