@@ -35,6 +35,7 @@ use rune::Waker;
 use starsync_core::{JellyfinRef, ResolvedMedia};
 
 use super::coordinator::PlayerSink;
+use crate::jellyfin::client::ResolvedOwn;
 use crate::jellyfin::{
     AccountSnap, AccountsStore, JellyfinService, PlayerSnapshot, ReportEvent, Reporter, ResolveEvent,
     TrackPrefsStore, choose_tracks,
@@ -65,14 +66,11 @@ pub trait SessionBackend {
     fn set_rate(&mut self, rate: f64);
     /// Open [load] (a file, stream URL or mpv EDL) with [headers],
     /// replacing whatever plays. `Err` is shown as-is.
-    fn open(&mut self, load: &str, headers: &[(String, String)]) -> Result<(), String>;
-    /// Cold room VOD can open paused in the background. Live playback
-    /// and account-based Jellyfin reporting require synchronous acceptance.
-    fn open_with(
-        &mut self, load: &str, headers: &[(String, String)], _stage: Option<&mut Opening<Session>>,
-    ) -> Result<(), String> {
-        self.open(load, headers)
-    }
+    /// A pending stage must land before attaching tracks or reporting
+    /// progress. A matching warm player can still be installed at once.
+    fn open(
+        &mut self, load: &str, headers: &[(String, String)], stage: &mut Opening<Session>,
+    ) -> Result<(), String>;
     fn install(&mut self, _session: Session) {
         unreachable!("only staging backends produce a session")
     }
@@ -185,12 +183,8 @@ impl SessionBackend for RealBackend<'_> {
         }
     }
 
-    fn open(&mut self, load: &str, headers: &[(String, String)]) -> Result<(), String> {
-        self.open_with(load, headers, None)
-    }
-
-    fn open_with(
-        &mut self, load: &str, headers: &[(String, String)], stage: Option<&mut Opening<Session>>,
+    fn open(
+        &mut self, load: &str, headers: &[(String, String)], stage: &mut Opening<Session>,
     ) -> Result<(), String> {
         #[cfg(test)]
         if self.no_player {
@@ -208,13 +202,13 @@ impl SessionBackend for RealBackend<'_> {
         // sync-driven player too). Live keeps its own start path.
         let options = SessionOptions { audio: self.audio, live: self.live, start_paused: !self.live, fixed_export: true };
         let prepared = self.preload.promote(load, headers, self.live);
-        let opened = match (prepared, stage) {
-            (Some(mut session), _) => {
+        let opened = match prepared {
+            Some(mut session) => {
                 session.set_fixed_export(true);
                 session.set_target(target);
                 Ok(session)
             }
-            (None, Some(stage)) if !self.live => {
+            None if !self.live => {
                 let load = load.to_owned();
                 let headers = headers.to_vec();
                 let wake = self.waker.clone();
@@ -222,7 +216,7 @@ impl SessionBackend for RealBackend<'_> {
                     Session::open_exported(load, headers, target, wake, options)
                 });
             }
-            (None, _) => Session::open_exported(
+            None => Session::open_exported(
                 load.to_owned(), headers.to_vec(), target, self.waker.clone(), options,
             ),
         };
@@ -327,6 +321,11 @@ enum JfPlan {
         fallback: Option<String>,
         via_member: bool,
     },
+    OpeningOwn {
+        ref_: JellyfinRef,
+        account: AccountSnap,
+        resolved: Box<ResolvedOwn>,
+    },
     WaitingRelay {
         ref_: JellyfinRef,
         fallback: String,
@@ -340,6 +339,7 @@ enum JfPlan {
     Relay {
         ref_: JellyfinRef,
         via_member: bool,
+        problem: Option<&'static str>,
     },
     Blocked {
         message: String,
@@ -431,7 +431,9 @@ impl JellyfinPlayback {
             && r.item_id() == item).map(|r| r.verdict().watched())
     }
 
-    pub(crate) fn resolving_own(&self) -> bool { self.pending.is_some() }
+    pub(crate) fn resolving_own(&self) -> bool {
+        self.pending.is_some() || matches!(self.plan, JfPlan::OpeningOwn { .. })
+    }
 
     pub fn new(
         service: JellyfinService,
@@ -466,7 +468,8 @@ impl JellyfinPlayback {
         let matches = |r: &JellyfinRef| r.server_id == item.server_id
             && r.item_id == item.item_id && r.media_source_id == item.media_source_id;
         match &self.plan {
-            JfPlan::Resolving { ref_, .. } if matches(ref_) => Resolution::Waiting,
+            JfPlan::Resolving { ref_, .. } | JfPlan::OpeningOwn { ref_, .. }
+                if matches(ref_) => Resolution::Waiting,
             JfPlan::Own { ref_, guest } if matches(ref_) => Resolution::Ready(guest.clone()),
             _ => Resolution::Unavailable,
         }
@@ -551,6 +554,7 @@ impl JellyfinPlayback {
     pub fn start<B: SessionBackend>(
         &mut self,
         backend: &mut B,
+        stage: &mut Opening<Session>,
         ref_: &JellyfinRef,
         server_login: Option<&str>,
         member_relay: Option<&str>,
@@ -610,9 +614,9 @@ impl JellyfinPlayback {
                 };
                 return JfStart::RelayWaiting;
             }
-            return match backend.open(&url, &[]) {
+            return match backend.open(&url, &[], stage) {
                 Ok(()) => {
-                    self.plan = JfPlan::Relay { ref_: ref_.clone(), via_member };
+                    self.plan = JfPlan::Relay { ref_: ref_.clone(), via_member, problem: None };
                     JfStart::RelayOpened
                 }
                 Err(e) => {
@@ -633,7 +637,7 @@ impl JellyfinPlayback {
     /// Drain finished resolves/reports: open a landed own stream
     /// (and start its reporter + track carry-over), fall back or
     /// block on a failed resolve, advance the reporter's chain.
-    pub fn poll<B: SessionBackend>(&mut self, backend: &mut B) -> JfPoll {
+    pub fn poll<B: SessionBackend>(&mut self, backend: &mut B, stage: &mut Opening<Session>) -> JfPoll {
         let mut outcome = JfPoll {
             opened_now: false,
             error: None,
@@ -644,10 +648,10 @@ impl JellyfinPlayback {
             else {
                 unreachable!()
             };
-            match backend.open(&fallback, &[]) {
+            match backend.open(&fallback, &[], stage) {
                 Ok(()) => {
-                    self.plan = JfPlan::Relay { ref_, via_member };
-                    outcome.opened_now = true;
+                    self.plan = JfPlan::Relay { ref_, via_member, problem };
+                    outcome.opened_now = !stage.pending();
                 }
                 Err(e) => {
                     outcome.error = Some(e);
@@ -697,42 +701,17 @@ impl JellyfinPlayback {
                 continue;
             };
             match result {
-                Ok(resolved) => match backend.open(&resolved.stream_url, &[]) {
+                Ok(resolved) => match backend.open(&resolved.stream_url, &[], stage) {
                     Ok(()) => {
-                        let (played, resume_ticks) = resolved.user_data.as_ref().map_or((false, 0), |u| {
-                            (u.played, u.playback_position_ticks)
-                        });
-                        // The viewer's audio/subtitle carry-over,
-                        // applied at open (Dart `_applyTrackChoice`).
-                        let series_id = resolved.item.as_ref().and_then(|i| i.series_id.clone());
-                        self.current_series = series_id.clone();
-                        let choice = lock(&self.track_prefs).choice_for(series_id.as_deref());
-                        let (tracks, preferred) = crate::jellyfin::subtitles::external_tracks(
-                            &snap_account, &ref_.item_id, &resolved.source, choice.as_ref(),
-                        );
-                        let guest = crate::jellyfin::guest::Input::new(
-                            &resolved.stream_url, &resolved.source, &tracks,
-                        );
-                        backend.attach_subtitles(tracks, preferred);
-                        let mut reporter = Reporter::new(
-                            snap_account,
-                            ref_.item_id.clone(),
-                            resolved.source.clone(),
-                            resolved.play_session_id.clone(),
-                            played,
-                            resume_ticks,
-                        );
-                        let snapshot = self.snapshot(backend);
-                        reporter.start(snapshot, self.now_ms());
-                        self.reporter = Some(reporter);
-                        self.plan = JfPlan::Own { ref_: ref_.clone(), guest };
-                        self.pump_reporter();
-                        if let Some(choice) = choice {
-                            let (aid, sid, off) = choose_tracks(&choice, Some(&resolved.source));
-                            backend.set_track_ids(aid, sid, off);
-                            self.pending_tracks = Some((aid, sid, off));
+                        self.plan = JfPlan::OpeningOwn {
+                            ref_,
+                            account: snap_account,
+                            resolved: Box::new(resolved),
+                        };
+                        if !stage.pending() {
+                            self.finish_own(backend);
                         }
-                        outcome.opened_now = true;
+                        outcome.opened_now = !stage.pending();
                     }
                     Err(e) => {
                         outcome.error = Some(e);
@@ -757,10 +736,10 @@ impl JellyfinPlayback {
                         Some(url) if via_member && !self.member_relay_live => {
                             self.plan = JfPlan::WaitingRelay { ref_, fallback: url, via_member, problem: Some(problem) };
                         }
-                        Some(url) => match backend.open(&url, &[]) {
+                        Some(url) => match backend.open(&url, &[], stage) {
                             Ok(()) => {
-                                self.plan = JfPlan::Relay { ref_, via_member };
-                                outcome.opened_now = true;
+                                self.plan = JfPlan::Relay { ref_, via_member, problem: Some(problem) };
+                                outcome.opened_now = !stage.pending();
                             }
                             Err(open_err) => {
                                 outcome.error = Some(open_err);
@@ -779,6 +758,64 @@ impl JellyfinPlayback {
             }
         }
         outcome
+    }
+
+    // Only a session installed in the active room may start a progress
+    // reporter. Superseding the plan discards the account and stream.
+    fn finish_own<B: SessionBackend>(&mut self, backend: &mut B) {
+        if !matches!(self.plan, JfPlan::OpeningOwn { .. }) {
+            return;
+        }
+        let JfPlan::OpeningOwn { ref_, account: snap_account, resolved } =
+            std::mem::replace(&mut self.plan, JfPlan::None)
+        else {
+            unreachable!()
+        };
+        let (played, resume_ticks) = resolved.user_data.as_ref().map_or((false, 0), |u| {
+            (u.played, u.playback_position_ticks)
+        });
+        // The viewer's audio/subtitle carry-over,
+        // applied at open (Dart `_applyTrackChoice`).
+        let series_id = resolved.item.as_ref().and_then(|i| i.series_id.clone());
+        self.current_series = series_id.clone();
+        let choice = lock(&self.track_prefs).choice_for(series_id.as_deref());
+        let (tracks, preferred) = crate::jellyfin::subtitles::external_tracks(
+            &snap_account, &ref_.item_id, &resolved.source, choice.as_ref(),
+        );
+        let guest = crate::jellyfin::guest::Input::new(
+            &resolved.stream_url, &resolved.source, &tracks,
+        );
+        backend.attach_subtitles(tracks, preferred);
+        let mut reporter = Reporter::new(
+            snap_account,
+            ref_.item_id.clone(),
+            resolved.source.clone(),
+            resolved.play_session_id.clone(),
+            played,
+            resume_ticks,
+        );
+        let snapshot = self.snapshot(backend);
+        reporter.start(snapshot, self.now_ms());
+        self.reporter = Some(reporter);
+        self.plan = JfPlan::Own { ref_: ref_.clone(), guest };
+        self.pump_reporter();
+        if let Some(choice) = choice {
+            let (aid, sid, off) = choose_tracks(&choice, Some(&resolved.source));
+            backend.set_track_ids(aid, sid, off);
+            self.pending_tracks = Some((aid, sid, off));
+        }
+    }
+
+    fn open_failed(&mut self) {
+        let message = match &self.plan {
+            JfPlan::OpeningOwn { .. } => blocked_message(None, None),
+            JfPlan::Relay { ref_, problem, .. } => {
+                let display = self.display_name_for(&ref_.server_id);
+                blocked_message(display.as_deref(), *problem)
+            }
+            _ => return,
+        };
+        self.plan = JfPlan::Blocked { message };
     }
 
     pub(crate) fn watch_timeline(&mut self, duration: f64, ending: Option<f64>) {
@@ -1010,7 +1047,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
             _ => (media.load.clone(), media.headers.clone()),
         };
         self.backend.set_live(self.live_hint || media.is_live);
-        match self.backend.open_with(&load, &headers, Some(&mut self.page.cold)) {
+        match self.backend.open(&load, &headers, &mut self.page.cold) {
             Ok(()) if self.page.cold.pending() => self.page.cold_page = Some((media, bili)),
             Ok(()) => self.finish_page((media, bili)),
             Err(error) => self.page.pending_error = Some(error),
@@ -1038,6 +1075,9 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
         match result {
             Ok(player) => {
                 self.backend.install(player);
+                if let Some(jf) = self.jellyfin.as_deref_mut() {
+                    jf.finish_own(&mut self.backend);
+                }
                 if let Some(page) = page {
                     self.finish_page(page);
                 } else {
@@ -1047,7 +1087,12 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
                     self.page.just_opened = true;
                 }
             }
-            Err(error) => self.page.pending_error = Some(error),
+            Err(error) => {
+                if let Some(jf) = self.jellyfin.as_deref_mut() {
+                    jf.open_failed();
+                }
+                self.page.pending_error = Some(error);
+            }
         }
     }
 
@@ -1077,7 +1122,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
             OpenPlan::Direct => {
                 self.backend.set_live(self.live_hint);
                 let shared = if fresh { None } else { self.backend.shared_load() };
-                match self.backend.open_with(shared.as_deref().unwrap_or(url), &[], Some(&mut self.page.cold)) {
+                match self.backend.open(shared.as_deref().unwrap_or(url), &[], &mut self.page.cold) {
                     Ok(()) if self.page.cold.pending() => {}
                     Ok(()) => {
                         self.opened = true;
@@ -1197,7 +1242,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         self.apply_pending();
         self.poll_cold();
         if let Some(jf) = self.jellyfin.as_deref_mut() {
-            let outcome = jf.poll(&mut self.backend);
+            let outcome = jf.poll(&mut self.backend, &mut self.page.cold);
             if outcome.opened_now {
                 self.opened = true;
                 self.page.just_opened = true;
@@ -1235,12 +1280,13 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         // A Jellyfin item is never a live stream.
         self.backend.set_live(false);
         if let Some(jf) = self.jellyfin.as_deref_mut() {
-            match jf.start(&mut self.backend, ref_, server_login, member_relay, origin_link) {
+            match jf.start(&mut self.backend, &mut self.page.cold, ref_, server_login, member_relay, origin_link) {
                 JfStart::ResolvingOwn => {
                     // Nothing plays while the own stream resolves
                     // (Dart pauses/stops the previous media first).
                     self.backend.stop();
                 }
+                JfStart::RelayOpened if self.page.cold.pending() => {}
                 JfStart::RelayOpened => {
                     self.opened = true;
                     self.page.just_opened = !self.backend.ready_to_seek();
@@ -1254,7 +1300,8 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
                 }
             }
         } else if let Some(url) = origin_link.or(server_login).or(member_relay) {
-            match self.backend.open(url, &[]) {
+            match self.backend.open(url, &[], &mut self.page.cold) {
+                Ok(()) if self.page.cold.pending() => {}
                 Ok(()) => {
                     self.opened = true;
                     self.page.just_opened = !self.backend.ready_to_seek();
@@ -1455,6 +1502,7 @@ pub struct FakeBackend {
     pub subtitles: Vec<ExternalSubtitle>,
     pub preferred: Option<i64>,
     pub fail_with: Option<String>,
+    fail_cold: bool,
     pub tracks: (Option<i64>, Option<i64>),
     pub set_track_calls: Vec<(Option<i64>, Option<i64>, bool)>,
     position: f64,
@@ -1481,6 +1529,7 @@ impl FakeBackend {
             subtitles: Vec::new(),
             preferred: None,
             fail_with: None,
+            fail_cold: false,
             tracks: (None, None),
             set_track_calls: Vec::new(),
             position: 0.0,
@@ -1521,7 +1570,12 @@ impl SessionBackend for FakeBackend {
         self.position = secs;
     }
     fn set_rate(&mut self, _rate: f64) {}
-    fn open(&mut self, load: &str, headers: &[(String, String)]) -> Result<(), String> {
+    fn open(
+        &mut self, load: &str, headers: &[(String, String)], stage: &mut Opening<Session>,
+    ) -> Result<(), String> {
+        if self.fail_cold {
+            return stage.start(Arc::new(|| {}), || Err("cold failure".into()));
+        }
         if let Some(error) = &self.fail_with {
             return Err(error.clone());
         }
@@ -1998,6 +2052,46 @@ mod tests {
             item_id: "ep1".to_owned(),
             title: "Pilot".to_owned(),
             ..JellyfinRef::default()
+        }
+    }
+
+    #[test]
+    fn cold_jellyfin_open_failure_never_starts_a_reporter_or_applies_tracks() {
+        let stub = jf_stub(|head| {
+            if head.contains("/Items/ep1/PlaybackInfo") {
+                (200, PLAYBACK_INFO_BODY)
+            } else {
+                (200, "{}")
+            }
+        });
+        for own in [true, false] {
+            let accounts = Arc::new(Mutex::new(AccountsStore::ephemeral()));
+            if own {
+                lock(&accounts).upsert(jf_account(&stub.base, false));
+            }
+            let mut playback = jf_playback(JellyfinService::new(Arc::new(|| {})), accounts);
+            let mut opener = FakeOpener::new();
+            let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, Some(&mut playback));
+            sink.backend.fail_cold = true;
+            sink.open_jellyfin(&jf_ref(), None, Some("http://relay/ep"), None);
+            if own {
+                poll_until(|| {
+                    sink.poll_pending();
+                    sink.page.cold.pending()
+                });
+                let jf = sink.jellyfin.as_ref().unwrap();
+                assert!(jf.resolving_own());
+                assert!(matches!(jf.guest_input(&jf_ref()), crate::jellyfin::guest::Resolution::Waiting));
+            }
+            assert!(!sink.take_opened());
+            poll_until(|| {
+                sink.poll_pending();
+                sink.jellyfin_blocked_message().is_some()
+            });
+            assert_eq!(sink.take_error().as_deref(), Some("cold failure"));
+            assert!(sink.jellyfin.as_ref().unwrap().reporter.is_none());
+            assert!(sink.backend.subtitles.is_empty() && sink.backend.set_track_calls.is_empty());
+            assert!(!sink.take_opened() && !sink.take_just_opened());
         }
     }
 
