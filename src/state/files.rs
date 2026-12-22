@@ -917,7 +917,7 @@ impl State {
         if self.local_play.is_some() {
             self.checkpoint_local();
         }
-        self.chapters.clear();
+        self.reset_playback_surface();
         let entry = self.watch_store.entry_for_path(path).cloned();
         let (played_before, resume_before) = match &entry {
             Some(e) => (e.played, e.resume_at),
@@ -948,10 +948,6 @@ impl State {
             at_end: false,
         });
         self.session = None;
-        self.position = 0.0;
-        self.duration = 0.0;
-        self.buffered = 0.0;
-        self.paused = false;
         self.now_playing_file = None;
         self.local_clip_mode = true;
         self.pending_local_open = Some(path.to_owned());
@@ -1053,14 +1049,11 @@ impl State {
     /// the Files library.
     pub(crate) fn leave_local_playback(&mut self) {
         self.checkpoint_local();
+        self.reset_playback_surface();
         self.session = None;
         self.local_play = None;
         self.pending_local_open = None;
         self.local_clip_mode = false;
-        self.position = 0.0;
-        self.duration = 0.0;
-        self.buffered = 0.0;
-        self.paused = false;
         self.tab = ShellTab::Library;
         self.library_source = LibrarySource::Files;
     }

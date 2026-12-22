@@ -2929,16 +2929,12 @@ impl State {
             }
             changed = true;
         }
-        // Land a finished preview probe (other consumers' outcomes
-        // go back to the stash for their polls).
-        if self.link_preview_inflight {
-            let mut outcomes = std::mem::take(&mut self.probe_stash);
-            if let Some(opener) = &mut self.preview_opener {
-                outcomes.extend(opener.poll_probes());
-            }
+        // This opener belongs only to the preview. Drain stale answers
+        // even after clearing the field, without forwarding them to swaps.
+        if let Some(opener) = &mut self.preview_opener {
+            let outcomes = opener.poll_probes();
             for (generation, outcome) in outcomes {
-                if generation != self.link_preview_seq {
-                    self.probe_stash.push((generation, outcome));
+                if !self.link_preview_inflight || generation != self.link_preview_seq {
                     continue;
                 }
                 self.link_preview_inflight = false;

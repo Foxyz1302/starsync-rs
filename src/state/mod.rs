@@ -620,7 +620,7 @@ pub(crate) struct State {
     /// `STARSYNC_PUT_UP_FILE` (spike wiring): a file to put up
     /// relayed as soon as the session is online, then cleared.
     pub(crate) put_up_pending: Option<String>,
-    /// Link probe in flight (its generation + URL).
+    /// Swap probe in flight (its generation + URL).
     pub(crate) probe_seq: u64,
     pub(crate) probe_url: Option<String>,
     /// How links go up (Dart `MediaPickerController.linkRelay`,
@@ -808,14 +808,12 @@ pub(crate) struct State {
     pub(crate) queue_add_text: TextEdit,
     /// Queue add-link probe in flight (generation counter + url).
     pub(crate) jf_queue: queue::jellyfin::Pending,
-    pub(crate) queue_add_seq: u64,
+    /// Shared by swap and queue probes on the same opener.
+    next_probe_id: u64,
     queue_web_art: Option<queue::web_art::WebArt>,
     pub(crate) queue_add_pending: Option<(u64, String, bool, starsync_core::LinkRelay)>,
     /// Plain-words note from the last queue add attempt.
     pub(crate) queue_add_note: Option<String>,
-    /// Probe outcomes drained by the queue-add poll that belong to
-    /// a swap probe (and vice versa): one drain, two consumers.
-    pub(crate) probe_stash: Vec<(u64, crate::media::ProbeOutcome)>,
     /// Link tab preview (Dart `LibraryLinkSource` state): the URL
     /// being shown, its preview, debounce/probe bookkeeping, and a
     /// dedicated opener (the swap probes keep theirs in SyncSide).
@@ -1490,14 +1488,13 @@ impl Default for State {
             queue_add_typing: false,
             queue_add_text: TextEdit::new(""),
             jf_queue: Default::default(),
-            queue_add_seq: 1_000_000, // disjoint from swap-probe generations
+            next_probe_id: 0,
             queue_web_art: None,
             queue_add_pending: None,
             queue_add_note: None,
-            probe_stash: Vec::new(),
             link_preview_seen_url: String::new(),
             link_preview_changed_at: -10.0,
-            link_preview_seq: 2_000_000, // disjoint from swap/queue generations
+            link_preview_seq: 0,
             link_preview_url: String::new(),
             link_preview: None,
             link_preview_at_ms: 0,
@@ -2323,10 +2320,11 @@ impl State {
         link: Box<dyn Link>,
         waker: Waker,
     ) {
-        self.cancel_jellyfin_link_swap();
+        self.reset_room_requests();
         // Joining a room ends any local-only playback (checkpointed).
         if self.local_play.is_some() {
             self.checkpoint_local();
+            self.reset_playback_surface();
             self.local_play = None;
             self.pending_local_open = None;
             self.local_clip_mode = false;
@@ -2402,10 +2400,6 @@ impl State {
         // re-stamped lazily by the first input/tick.
         self.afk_started = false;
         self.afk_last_tick_ms = 0;
-        self.series_art = None;
-        self.pending_art = None;
-        self.art_send_jobs.clear();
-        self.art_send_accum.clear();
         self.last_seen_media_id = 0;
         self.auto_full = true;
         self.player_mode_field = PlayerMode::Full;
@@ -2414,9 +2408,6 @@ impl State {
         self.notice_seen_held.clear();
         self.notice_started.clear();
         self.notice_member_errors.clear();
-        self.jf_art_fetch = None;
-        self.jf_art_handled = None;
-        self.jf_playable.clear();
         self.sync = Some(side);
         self.refresh_resolve_capability();
         self.offer = None;
@@ -2471,10 +2462,9 @@ impl State {
     /// Cancel while connecting: drop the socket and the sync side; when
     /// the own server is running, go back home; else a clean home form.
     pub(crate) fn cancel_connect(&mut self) {
-        self.cancel_jellyfin_link_swap();
+        self.reset_room_requests();
         let had_side = self.sync.is_some();
         self.stop_source();
-        self.jf_playable.clear();
         if let Some(mut side) = self.sync.take() {
             for intent in side.conn.cancel() {
                 apply_conn_intent(&mut side, intent);
@@ -4147,9 +4137,32 @@ impl State {
             return;
         }
         self.probe_mode = self.link_relay;
-        self.probe_seq += 1;
+        self.next_probe_id += 1;
+        self.probe_seq = self.next_probe_id;
         self.probe_url = Some(url.to_owned());
         side.opener.start_probe(url, self.probe_seq);
+    }
+
+    fn reset_room_requests(&mut self) {
+        self.error = None;
+        self.cancel_jellyfin_link_swap();
+        self.jf_queue = Default::default();
+        self.jf_playable.clear();
+        self.queue_web_art = None;
+        self.queue_add_pending = None;
+        self.queue_add_note = None;
+        self.probe_url = None;
+        self.probe_from_library = false;
+        self.link_queue_pending = false;
+        self.link_open_pending = None;
+        self.link_busy = false;
+        self.series_art = None;
+        self.pending_art = None;
+        self.art_send_jobs.clear();
+        self.art_send_accum.clear();
+        self.jf_art_fetch = None;
+        self.jf_art_handled = None;
+        self.system_pacer = Default::default();
     }
 
     fn cancel_jellyfin_link_swap(&mut self) {
@@ -5700,20 +5713,21 @@ impl State {
     /// when nothing relayable came back). Failures ride the status note and no
     /// swap goes up (Dart returns the error text instead,
     /// session_coordinator.dart:1709-1711).
-    pub(crate) fn poll_link_probes(&mut self) {
+    /// Drain the shared opener once and pass the current queue result
+    /// directly to the queue poll. Superseded generations can be dropped.
+    pub(crate) fn poll_link_probes(&mut self) -> Option<(u64, crate::media::ProbeOutcome)> {
+        let mut queue = None;
         enum Landed {
             Send(Vec<ClientMsg>, Option<String>, String),
             Note(String),
         }
         let mut landed: Vec<Landed> = Vec::new();
         if let Some(side) = &mut self.sync {
-            let mut outcomes = std::mem::take(&mut self.probe_stash);
-            outcomes.extend(side.opener.poll_probes());
-            for (generation, outcome) in outcomes {
+            for (generation, outcome) in side.opener.poll_probes() {
                 if generation != self.probe_seq {
-                    // Another consumer's probe (queue add): keep it
-                    // for that poll (it runs first next frame).
-                    self.probe_stash.push((generation, outcome));
+                    if self.queue_add_pending.as_ref().is_some_and(|pending| pending.0 == generation) {
+                        queue = Some((generation, outcome));
+                    }
                     continue;
                 }
                 let Some(url) = self.probe_url.take() else {
@@ -5828,6 +5842,7 @@ impl State {
                 }
             }
         }
+        queue
     }
 
     /// Stop the relay source (leave/cancel/session end) and forget
