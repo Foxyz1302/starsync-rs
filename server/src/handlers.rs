@@ -107,25 +107,38 @@ pub fn handle_hello(
     raw: &str,
     options: &SyncRouteOptions,
 ) -> HandshakeOutcome {
+    match parse_hello(ws, raw) {
+        Ok(parsed) => accept_parsed_hello(hub, ws, parsed, options),
+        Err(outcome) => outcome,
+    }
+}
+
+pub(crate) struct ParsedHello {
+    hello: HelloMessage,
+    proto: i64,
+    captions: bool,
+}
+
+pub(crate) fn parse_hello(ws: &SocketHandle, raw: &str) -> Result<ParsedHello, HandshakeOutcome> {
     let value: Value = match serde_json::from_str::<Value>(raw) {
         Ok(value @ Value::Object(_)) => value,
         Ok(_) => {
             let message = "bad hello: hello must be an object".to_string();
-            return refuse(
+            return Err(refuse(
                 ws,
                 ErrorFrame::bad(Some("hello"), message.as_str()),
                 CloseCodes::REFUSED,
                 message,
-            );
+            ));
         }
         Err(error) => {
             let message = format!("bad hello: {error}");
-            return refuse(
+            return Err(refuse(
                 ws,
                 ErrorFrame::bad(Some("hello"), message.as_str()),
                 CloseCodes::REFUSED,
                 message,
-            );
+            ));
         }
     };
 
@@ -149,27 +162,36 @@ pub fn handle_hello(
                 RelayConstants::PROTO_MAX
             ),
         };
-        return refuse(
+        return Err(refuse(
             ws,
             ErrorFrame::version(got, APP_VERSION),
             CloseCodes::VERSION,
             log,
-        );
+        ));
     };
 
     let hello = match HelloMessage::from_json(&value) {
         Ok(hello) => hello,
         Err(error) => {
             let message = format!("bad hello: {}", error.message);
-            return refuse(
+            return Err(refuse(
                 ws,
                 ErrorFrame::bad(Some("hello"), message.as_str()),
                 CloseCodes::REFUSED,
                 message,
-            );
+            ));
         }
     };
 
+    Ok(ParsedHello { hello, proto, captions: value["liveCaptions"] == true })
+}
+
+pub(crate) fn accept_parsed_hello(
+    hub: &mut ServerHub,
+    ws: &SocketHandle,
+    ParsedHello { hello, proto, captions }: ParsedHello,
+    options: &SyncRouteOptions,
+) -> HandshakeOutcome {
     let session_secret = hub.session().secret.clone();
     if !session_secret.is_empty()
         && hello.secret != session_secret
@@ -325,7 +347,7 @@ pub fn handle_hello(
     let is_host = hub.is_host_key(&hello.host_key);
     if let Some(viewer) = hub.session_mut().tokens.get_mut(&active_token) {
         viewer.is_host = is_host;
-        viewer.captions = value["liveCaptions"] == true;
+        viewer.captions = captions;
     }
     if let Some(member) = hub.engine.members.get_mut(&active_token) {
         member.host = is_host;
@@ -343,7 +365,6 @@ pub fn handle_hello(
         options,
     );
     let mut wire = welcome.to_json();
-    let captions = value["liveCaptions"] == true;
     if captions {
         wire["liveCaptions"] = true.into();
     }

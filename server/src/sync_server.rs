@@ -1237,22 +1237,27 @@ fn sync_router(
                 async move {
                     let options =
                         SyncRouteOptions::new(dialled_host(&headers, &uri)).with_urls(builders);
-                    ws.on_upgrade(move |socket| {
-                        run_sync_socket(
-                            socket,
-                            hub,
-                            options,
-                            ping_interval,
-                            sync_tasks,
-                            shutdown,
-                            permit.map(|p| p.0),
-                        )
-                    })
+                    // A hello can include a base64-encoded 4 MiB avatar.
+                    ws.max_frame_size(MAX_SYNC_BYTES)
+                        .max_message_size(MAX_SYNC_BYTES)
+                        .on_upgrade(move |socket| {
+                            run_sync_socket(
+                                socket,
+                                hub,
+                                options,
+                                ping_interval,
+                                sync_tasks,
+                                shutdown,
+                                permit.map(|p| p.0),
+                            )
+                        })
                 }
             },
         ),
     )
 }
+
+const MAX_SYNC_BYTES: usize = 8 << 20;
 
 /// One upgraded `/sync` socket dispatches text directly to the hub,
 /// drains the bounded outbox into the WebSocket sink,
@@ -1292,14 +1297,22 @@ async fn run_sync_socket(
             frame = stream.next(), if reading => {
                 match frame {
                     Some(Ok(WsMessage::Text(text))) => {
-                        let mut hub = hub.lock();
                         if let Some(state) = &mut state {
+                            let mut hub = hub.lock();
                             handlers::handle_sync_text(&mut hub, state, &socket_handle, text.as_str());
                         } else {
+                            // Decode before taking the shared room lock. Recheck the
+                            // listener permit under the lock before admitting anyone.
+                            let parsed = handlers::parse_hello(&socket_handle, text.as_str());
+                            let mut hub = hub.lock();
                             if permit.as_ref().is_some_and(|p| p.0.upgrade().is_none()) {
                                 break;
                             }
-                            match handlers::handle_hello(&mut hub, &socket_handle, text.as_str(), &options) {
+                            let outcome = match parsed {
+                                Ok(hello) => handlers::accept_parsed_hello(&mut hub, &socket_handle, hello, &options),
+                                Err(outcome) => outcome,
+                            };
+                            match outcome {
                                 HandshakeOutcome::Welcomed(result) => state = Some(result.state),
                                 HandshakeOutcome::Refused { .. } => reading = false,
                                 HandshakeOutcome::Closed => break,
@@ -1683,6 +1696,20 @@ mod tests {
         assert!(!server.is_running());
         assert_eq!(server.bound_port(), port);
         drop(blocker);
+    }
+
+    #[tokio::test]
+    async fn oversized_sync_message_closes_before_hello() {
+        use tokio_tungstenite::{connect_async, tungstenite::Message};
+        let dir = temp_dir();
+        let mut server = make_server(dir.path(), 0, "", "own", true);
+        server.start().await.unwrap();
+        let url = format!("ws://127.0.0.1:{}/sync", server.bound_port());
+        let (mut socket, _) = connect_async(url).await.unwrap();
+        let _ = socket.send(Message::Text(" ".repeat(MAX_SYNC_BYTES + 1).into())).await;
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next()).await.unwrap();
+        assert!(!matches!(frame, Some(Ok(Message::Text(_)))));
+        server.stop().await;
     }
 
     #[tokio::test]

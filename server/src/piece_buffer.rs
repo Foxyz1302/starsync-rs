@@ -742,12 +742,28 @@ impl PieceBuffer {
 
     /// Chunk of the pull `id`, in order (Dart `feedBytes`).
     pub fn feed_bytes(&self, id: u64, data: &[u8]) {
+        // Retained-piece eviction cannot bound a pull that never ends.
+        self.feed_bounded(id, data, 64 << 20);
+    }
+
+    fn feed_bounded(&self, id: u64, data: &[u8], limit: usize) {
         let mut g = self.s.inner.lock();
         if g.disposed {
             return;
         }
-        let matches = g.pull.as_ref().is_some_and(|pl| pl.id == id);
-        if !matches {
+        let Some(pull) = g.pull.as_ref().filter(|pull| pull.id == id) else {
+            return;
+        };
+        if data.len() > limit.saturating_sub(pull.buf.len()) {
+            let feed = g.feed.clone();
+            g.take_pull();
+            g.failures += 1;
+            g.retry_at = Some(Instant::now() + relay_retry_delay(i64::from(g.failures)));
+            drop(g);
+            if let Some(feed) = feed {
+                feed.cancel(id);
+            }
+            self.wake();
             return;
         }
         let n = data.len() as u64;
@@ -1187,6 +1203,18 @@ impl TrackBuffer for PieceBuffer {
 mod offset_tests {
     use super::*;
     use starsync_core::relay_pieces::RelayPiece;
+
+    #[test]
+    fn oversized_piece_discards_partial_bytes_and_ignores_late_end() {
+        let buf = PieceBuffer::new();
+        buf.s.inner.lock().set_pull(Some(PiecePull { id: 9, piece: 0, buf: BytesMut::new() }));
+        buf.feed_bounded(9, b"data", 4);
+        assert!(buf.s.inner.lock().pull.is_some());
+        buf.feed_bounded(9, b"x", 4);
+        buf.feed_end(9);
+        let g = buf.s.inner.lock();
+        assert!(g.pull.is_none() && g.pieces.is_empty() && g.retry_at.is_some());
+    }
 
     #[tokio::test]
     async fn cancelled_piece_requests_release_only_their_own_waits() {
