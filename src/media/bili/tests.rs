@@ -293,3 +293,14 @@ fn invalid_later_cue_keeps_the_whole_track_private() {
     let final_text = format!("{bad}{EN}");
     assert!(builder.prepare(&final_text, true).unwrap().snapshot.is_none());
 }
+
+#[test]
+fn translation_previews_require_growth_or_a_slow_batch() {
+    let mut builder = TranslationBuilder::default();
+    assert!(builder.preview_due(800, Duration::ZERO));
+    builder.parsed = 800;
+    assert!(!builder.preview_due(1600, Duration::from_millis(200)));
+    assert!(builder.preview_due(900, Duration::from_millis(250)));
+    assert!(!builder.preview_due(899, Duration::from_secs(1)));
+    assert!(builder.preview_due(801, Duration::from_secs(2)));
+}

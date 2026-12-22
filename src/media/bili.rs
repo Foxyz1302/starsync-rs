@@ -94,6 +94,17 @@ struct TranslationBuilder {
 }
 
 impl TranslationBuilder {
+    // A preview rewrites, reloads and potentially broadcasts the entire
+    // track. For fast models, wait for meaningful growth as the file gets
+    // larger. Slow models keep publishing each batch. Completion bypasses
+    // this gate and always includes every translated cue.
+    fn preview_due(&self, bytes: usize, elapsed: std::time::Duration) -> bool {
+        self.parsed == 0 || elapsed >= std::time::Duration::from_secs(2)
+            || (elapsed >= std::time::Duration::from_millis(250)
+                && bytes.saturating_sub(self.parsed) >= self.parsed.div_ceil(8))
+    }
+
+
     fn prepare(&mut self, text: &str, done: bool) -> Result<Translation> {
         if self.parsed == 0 {
             self.captions = snapshot(0, text);
@@ -318,16 +329,14 @@ impl Playback {
                 // or cause a backlog of temporary files and subtitle reloads.
                 let mut last_partial: Option<std::time::Instant> = None;
                 let result = translate::translate(&text, &model, &weak, |s| {
-                    if last_partial
-                        .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(250))
+                    if pending.lock().unwrap().is_some()
+                        || !builder.preview_due(s.len(), last_partial.map_or(std::time::Duration::ZERO, |at| at.elapsed()))
                     {
                         return Ok(());
                     }
+                    let update = builder.prepare(s, false)?;
+                    *pending.lock().unwrap() = Some(update);
                     last_partial = Some(std::time::Instant::now());
-                    if pending.lock().unwrap().is_none() {
-                        let update = builder.prepare(s, false)?;
-                        *pending.lock().unwrap() = Some(update);
-                    }
                     Ok(())
                 })
                 .and_then(|s| {
