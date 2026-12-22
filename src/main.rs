@@ -7283,6 +7283,32 @@ mod tests {
     }
 
     #[test]
+    fn large_season_tracks_only_nearby_episode_thumbnails() {
+        let mut fake = series_fake_library();
+        let episodes = (0..600).map(|i| jf_item(&format!("long-{i}"), "Episode", "Episode")).collect();
+        fake.series_episodes.insert("season2".to_owned(), episodes);
+        let mut rt = library_runtime(fake);
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 8);
+        tap(&mut rt, "details-open-show");
+        frames(&mut rt, 5);
+        rt.set_wheel_glide(false);
+        let visible = |rt: &Runtime<State>| {
+            let page = rt.state.series_page().unwrap();
+            assert_eq!(page.episodes.len(), 600);
+            rt.state.series_thumbs.items(&page.episodes).map(|e| e.id.clone()).collect::<Vec<_>>()
+        };
+        let first = visible(&rt);
+        assert!((1..50).contains(&first.len()), "initial count {}", first.len());
+        let [x, y, w, h] = key_rect(&rt, "series-page");
+        rt.wheel(x + w * 0.5, y + h * 0.9, -4500.0);
+        frames(&mut rt, 6);
+        let next = visible(&rt);
+        assert!((1..50).contains(&next.len()), "scrolled count {}", next.len());
+        assert!(first.iter().all(|id| !next.contains(id)));
+    }
+
+    #[test]
     fn series_page_opens_from_details_and_renders_dart_elements() {
         let fake = series_fake_library();
         let mut rt = library_runtime(fake);

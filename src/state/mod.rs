@@ -987,6 +987,8 @@ pub(crate) struct State {
     pub(crate) image_bytes: std::collections::HashMap<String, Vec<u8>>,
     pub(crate) image_bytes_order: std::collections::VecDeque<String>,
     /// In-flight image jobs: generation -> (URL, display box pt).
+    pub(crate) series_thumbs: library::EpisodeViewport,
+    pub(crate) details_thumbs: library::EpisodeViewport,
     pub(crate) image_inflight: std::collections::HashMap<u64, (String, library::ImageBox)>,
     /// Failed image URLs with bounded-attempt exponential backoff
     /// (negative cache so a missing/403 poster is not re-queued every
@@ -1572,6 +1574,8 @@ impl Default for State {
             image_order: std::collections::VecDeque::new(),
             image_bytes: std::collections::HashMap::new(),
             image_bytes_order: std::collections::VecDeque::new(),
+            series_thumbs: Default::default(),
+            details_thumbs: Default::default(),
             image_inflight: std::collections::HashMap::new(),
             image_failed_at: std::collections::HashMap::new(),
             render_scale: 1.0,

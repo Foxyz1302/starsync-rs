@@ -483,8 +483,9 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         if d.episodes.is_empty() && !d.loading {
             section = section.child(text("No episodes").font(type_::BODY).color(t.text_secondary));
         }
-        for episode in &d.episodes {
-            section = section.child(episode_row(s, t, dark, d, episode));
+        for (index, episode) in d.episodes.iter().enumerate() {
+            let tile = episode_row(s, t, dark, d, episode);
+            section = section.child(super::library::observe_episode(tile, &episode.id, index, true));
         }
         content = content.child(section);
     }
