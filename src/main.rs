@@ -10682,6 +10682,38 @@ mod tests {
     }
 
     #[test]
+    fn focus_loss_cancels_space_and_radial_before_release() {
+        use starsync_core::ClientMsg;
+        for away in [false, true] {
+            let rec = RecordingLink::default();
+            let mut rt = online_runtime_brb(&rec, away);
+            let space = || rune::KeyEvent::from(rune::Key::Text(" ".into()));
+            rec.clear_sent();
+            rt.key(space());
+            rt.frame(0.0);
+            assert!(rt.state.space.down());
+            rt.update(|s, tx| s.on_focus_clock(false, tx.clock()));
+            assert!(!rt.state.space.down());
+            for _ in 0..23 {
+                rt.frame(0.1);
+            }
+            rt.key_up(space());
+            frames(&mut rt, 3);
+            assert!(!rec.sent().iter().any(|m| matches!(m, ClientMsg::Presence(_) | ClientMsg::Play | ClientMsg::Pause)));
+        }
+        let mut rt = online_runtime(&RecordingLink::default());
+        let (x, y) = rt.find("video-area").unwrap();
+        rt.secondary_down(x, y);
+        frames(&mut rt, 12);
+        assert!(rt.state.radial.is_some());
+        rt.update(|s, tx| s.on_focus_clock(false, tx.clock()));
+        rt.secondary_up(x, y - 80.);
+        frames(&mut rt, 3);
+        assert!(rt.state.radial.is_none());
+        assert_eq!(rt.state.sync.as_ref().unwrap().coord.own_presence(), starsync_core::Presence::In);
+    }
+
+    #[test]
     fn space_tap_plays_and_hold_goes_brb() {
         use starsync_core::{ClientMsg, Presence};
         let rec = RecordingLink::default();
@@ -10952,6 +10984,36 @@ mod tests {
         rt.wheel_event(rune::WheelEvent::new(0.0, -100.0).at(wx, wy));
         rt.frame(0.0);
         assert_eq!(rt.state.volume, 85.0, "wheel over the volume bar steps volume down");
+    }
+
+    #[test]
+    fn minimal_clock_and_chapter_presses_do_not_start_scrubs() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        let duration = rt.state.effective_duration();
+        assert!(duration > 0.);
+        rt.state.chapters = vec![mpv_session::Chapter { title: "OP".into(), time: duration / 2. }];
+        let ([x, y, w, h], _) = rt.presented("seek-bar").unwrap();
+        let before = rt.state.settings.time_remaining;
+        rec.clear_sent();
+        rt.pointer_down(x + w - 5., y + h / 2.);
+        rt.pointer_move(x + w - 25., y + h / 2.);
+        rt.pointer_up(x + w - 25., y + h / 2.);
+        frames(&mut rt, 4);
+        assert_eq!(rt.state.settings.time_remaining, !before);
+        let seeks = || rec.sent().into_iter().filter_map(|m| match m {
+            starsync_core::ClientMsg::Seek(s) => Some(s.position),
+            _ => None,
+        }).collect::<Vec<_>>();
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        rt.frame(0.0);
+        assert!(seeks().is_empty());
+        rt.pointer_down(x + w / 2. + 4., y + 3.);
+        rt.pointer_up(x + w / 2. + 4., y + 3.);
+        frames(&mut rt, 4);
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        rt.frame(0.0);
+        assert_eq!(seeks(), vec![duration / 2.]);
     }
 
     /// Dart timeline.dart:351-357: the hover tip follows the pointer

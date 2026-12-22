@@ -1607,6 +1607,13 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             }
             let duration = s.effective_duration().max(0.0);
             let to_time = |x: f32| f64::from((x / w).clamp(0.0, 1.0)) * duration;
+            // Only a press that started a scrub owns the move and release.
+            if matches!(drag.phase, Phase::Down) {
+                s.scrub_pos = None;
+                s.scrub_last_seek = None;
+            } else if s.scrub_pos.is_none() {
+                return;
+            }
             // A press on a hovered chapter dot jumps to that chapter;
             // on the right-hand time it switches elapsed/remaining
             // (Dart's two press targets, timeline.dart:360-380).
@@ -1645,7 +1652,6 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
             };
             match drag.phase {
                 Phase::Down => {
-                    s.scrub_last_seek = None;
                     let target = to_time(drag.x);
                     s.scrub_pos = Some(target);
                     // Dart Standard ChapterSeekBar seeks on move/up;

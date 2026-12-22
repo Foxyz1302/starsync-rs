@@ -6204,6 +6204,13 @@ impl State {
     /// the minimised clock (Dart `window(Focused)`); unfocused
     /// clears the minimised clock too (Dart's quirk, preserved).
     pub(crate) fn on_focus_clock(&mut self, focused: bool, secs: f64) {
+        if !focused {
+            // The window may never receive the matching key or button release.
+            self.space_cancel();
+            self.radial = None;
+            self.scrub_pos = None;
+            self.scrub_last_seek = None;
+        }
         let activity = if focused {
             starsync_core::WindowActivity::Focused
         } else {
