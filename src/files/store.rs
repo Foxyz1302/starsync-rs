@@ -210,6 +210,7 @@ impl WatchStore {
     }
 
     /// Every entry, newest first (Dart `WatchHistory.entries`).
+    #[cfg(test)]
     pub fn entries_newest_first(&self) -> Vec<(String, WatchEntry)> {
         let mut out: Vec<(String, WatchEntry)> =
             self.entries.iter().map(|(k, v)| (k.clone(), v.clone())).collect();

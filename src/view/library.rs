@@ -2973,18 +2973,18 @@ fn files_library_content(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibra
     let videos = if scan_videos > 0 {
         scan_videos
     } else {
-        lib.movies.len() + lib.other.len() + lib.shows.iter().map(|show| {
+        lib.movies().len() + lib.other().len() + lib.shows().iter().map(|show| {
             show.extras.len() + show.movies.len()
                 + show.seasons.iter().map(|season| season.episodes.len()).sum::<usize>()
         }).sum::<usize>()
     };
     let mut parts: Vec<String> = Vec::new();
     let mut first = format!("{} {}", videos, if videos == 1 { "video" } else { "videos" });
-    if !lib.shows.is_empty() {
+    if !lib.shows().is_empty() {
         first.push_str(&format!(
             " in {} {}",
-            lib.shows.len(),
-            if lib.shows.len() == 1 { "show" } else { "shows" }
+            lib.shows().len(),
+            if lib.shows().len() == 1 { "show" } else { "shows" }
         ));
     }
     parts.push(first);
@@ -3121,20 +3121,20 @@ fn files_library_content(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibra
         return body;
     }
 
-    if !lib.shows.is_empty() || !lib.movies.is_empty() {
+    if !lib.shows().is_empty() || !lib.movies().is_empty() {
         body = body.child(super::identification::batch(s, t, dark));
     }
     // Shows (poster grid ~170 px cards).
-    if !lib.shows.is_empty() {
-        body = body.child(section_header(t, "Shows", Some(lib.shows.len()), "files-section-shows"));
+    if !lib.shows().is_empty() {
+        body = body.child(section_header(t, "Shows", Some(lib.shows().len()), "files-section-shows"));
         body = body.child(poster_grid(s, t, dark, lib, inner_w, PosterKind::Shows));
     }
-    if !lib.movies.is_empty() {
-        body = body.child(section_header(t, "Movies", Some(lib.movies.len()), "files-section-movies"));
+    if !lib.movies().is_empty() {
+        body = body.child(section_header(t, "Movies", Some(lib.movies().len()), "files-section-movies"));
         body = body.child(poster_grid(s, t, dark, lib, inner_w, PosterKind::Movies));
     }
-    if !lib.other.is_empty() {
-        let title = if lib.shows.is_empty() && lib.movies.is_empty() {
+    if !lib.other().is_empty() {
+        let title = if lib.shows().is_empty() && lib.movies().is_empty() {
             "Videos"
         } else {
             "Other videos"
@@ -3209,10 +3209,10 @@ fn poster_grid(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, inner_
     let cols = poster_cols(inner_w);
     let w = (inner_w - lib_vis::CARD_GAP * (cols - 1) as f32) / cols as f32;
     match kind {
-        PosterKind::Shows => files_grid(s, "files-shows-grid", "show-grid-row", lib.shows.len(), cols, w * 1.5,
-            |i| show_card(s, t, dark, lib, &lib.shows[i], w)),
-        PosterKind::Movies => files_grid(s, "files-movies-grid", "movie-grid-row", lib.movies.len(), cols, w * 1.5,
-            |i| movie_card(s, t, dark, &lib.movies[i], w)),
+        PosterKind::Shows => files_grid(s, "files-shows-grid", "show-grid-row", lib.shows().len(), cols, w * 1.5,
+            |i| show_card(s, t, dark, lib, &lib.shows()[i], w)),
+        PosterKind::Movies => files_grid(s, "files-movies-grid", "movie-grid-row", lib.movies().len(), cols, w * 1.5,
+            |i| movie_card(s, t, dark, &lib.movies()[i], w)),
     }
 }
 
@@ -3416,8 +3416,8 @@ fn movie_card(s: &State, t: &tok::Theme, dark: bool, movie: &LocalEpisode, card_
 fn other_grid(s: &State, t: &tok::Theme, dark: bool, lib: &LocalLibrary, inner_w: f32) -> El {
     let cols = ((inner_w / 240.0).floor() as i64).clamp(2, 8) as usize;
     let card_w = (inner_w - 12.0 * (cols - 1) as f32) / cols as f32;
-    files_grid(s, "files-other-grid", "other-row", lib.other.len(), cols, card_w * 9.0 / 16.0,
-        |i| video_card(s, t, dark, &lib.other[i], card_w, i))
+    files_grid(s, "files-other-grid", "other-row", lib.other().len(), cols, card_w * 9.0 / 16.0,
+        |i| video_card(s, t, dark, &lib.other()[i], card_w, i))
 }
 
 fn video_card(s: &State, t: &tok::Theme, dark: bool, video: &LocalEpisode, card_w: f32, index: usize) -> El {

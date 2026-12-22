@@ -964,19 +964,40 @@ fn parse_episode_key(key: &str) -> Option<(Option<i32>, i32)> {
     Some((season, parse_i32(caps.get(2)?.as_str())?))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FileLocation {
+    Episode(usize, usize, usize),
+    Extra(usize, usize),
+    ShowMovie(usize, usize),
+    Movie(usize),
+    Other(usize),
+}
+
 /// The folders' videos, grouped (Dart `LocalLibrary`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LocalLibrary {
-    pub shows: Vec<LocalShow>,
+    shows: Vec<LocalShow>,
     /// Movies of no show found here.
-    pub movies: Vec<LocalEpisode>,
+    movies: Vec<LocalEpisode>,
     /// Videos that are not episodes, extras of a show or movies.
-    pub other: Vec<LocalEpisode>,
+    other: Vec<LocalEpisode>,
+    // The grouped lists are read-only so these positions stay valid until rescan.
+    paths: HashMap<String, FileLocation>,
     /// Files left out: not videos (`.lnk`, `.nfo`, pictures).
     pub ignored: usize,
 }
 
 impl LocalLibrary {
+    pub fn shows(&self) -> &[LocalShow] {
+        &self.shows
+    }
+    pub fn movies(&self) -> &[LocalEpisode] {
+        &self.movies
+    }
+    pub fn other(&self) -> &[LocalEpisode] {
+        &self.other
+    }
+
     pub fn empty() -> Self {
         Self::default()
     }
@@ -994,7 +1015,53 @@ impl LocalLibrary {
         out
     }
     pub fn by_path(&self, path: &str) -> Option<&LocalEpisode> {
-        self.files().into_iter().find(|e| e.path() == path)
+        Some(match *self.paths.get(path)? {
+            FileLocation::Episode(i, j, k) => &self.shows[i].seasons[j].episodes[k],
+            FileLocation::Extra(i, j) => &self.shows[i].extras[j],
+            FileLocation::ShowMovie(i, j) => &self.shows[i].movies[j],
+            FileLocation::Movie(i) => &self.movies[i],
+            FileLocation::Other(i) => &self.other[i],
+        })
+    }
+
+    /// Navigation needs only paths. Episodes are sorted with copies adjacent,
+    /// and each grouped season contains at least one episode.
+    pub fn next_episode_path(&self, path: &str) -> Option<&str> {
+        let FileLocation::Episode(i, j, k) = *self.paths.get(path)? else { return None };
+        let seasons = &self.shows[i].seasons;
+        let episodes = &seasons[j].episodes;
+        episodes[k + 1..].iter()
+            .find(|e| e.episode != episodes[k].episode)
+            .or_else(|| seasons.get(j + 1)?.episodes.first())
+            .map(LocalEpisode::path)
+    }
+
+    /// Only the first copy participates in the player's previous order.
+    pub fn previous_episode_path(&self, path: &str) -> Option<&str> {
+        let FileLocation::Episode(i, j, k) = *self.paths.get(path)? else { return None };
+        let seasons = &self.shows[i].seasons;
+        let episodes = &seasons[j].episodes;
+        if k > 0 && episodes[k - 1].episode == episodes[k].episode {
+            return None;
+        }
+        let before = if k == 0 {
+            &seasons.get(j.checked_sub(1)?)?.episodes[..]
+        } else {
+            &episodes[..k]
+        };
+        let number = before.last()?.episode;
+        let first = before.partition_point(|e| e.episode < number);
+        Some(before[first].path())
+    }
+
+    /// Includes extras and movies belonging to a show.
+    pub fn show_for_path(&self, path: &str) -> Option<&LocalShow> {
+        match *self.paths.get(path)? {
+            FileLocation::Episode(i, ..) | FileLocation::Extra(i, _) | FileLocation::ShowMovie(i, _) => {
+                Some(&self.shows[i])
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1003,11 +1070,8 @@ impl LocalLibrary {
 /// file this run): None for the last episode, a non-episode, or a
 /// file the library does not know.
 pub fn next_after_path(library: &LocalLibrary, path: &str) -> Option<LocalNext> {
-    let show = library
-        .shows
-        .iter()
-        .find(|s| s.files().iter().any(|e| e.path() == path))?;
-    let at = show.files().into_iter().find(|e| e.path() == path)?;
+    let show = library.show_for_path(path)?;
+    let at = library.by_path(path)?;
     if at.kind != LocalKind::Episode {
         return None;
     }
@@ -1223,7 +1287,32 @@ pub fn group_local(files: &[LocalFile], roots: &[String]) -> LocalLibrary {
         }
     });
     other.sort_by(by_name);
+    // Follow files() order and keep the first match for overlapping roots.
+    let mut paths = HashMap::with_capacity(read.len());
+    let mut index = |file: &LocalEpisode, location| {
+        paths.entry(file.path().to_owned()).or_insert(location);
+    };
+    for (i, show) in shows.iter().enumerate() {
+        for (j, season) in show.seasons.iter().enumerate() {
+            for (k, episode) in season.episodes.iter().enumerate() {
+                index(episode, FileLocation::Episode(i, j, k));
+            }
+        }
+        for (j, extra) in show.extras.iter().enumerate() {
+            index(extra, FileLocation::Extra(i, j));
+        }
+        for (j, movie) in show.movies.iter().enumerate() {
+            index(movie, FileLocation::ShowMovie(i, j));
+        }
+    }
+    for (i, movie) in standalone.iter().enumerate() {
+        index(movie, FileLocation::Movie(i));
+    }
+    for (i, file) in other.iter().enumerate() {
+        index(file, FileLocation::Other(i));
+    }
     LocalLibrary {
+        paths,
         shows,
         movies: standalone,
         other,
@@ -1810,6 +1899,25 @@ mod tests {
     }
 
     #[test]
+    fn indexed_paths_match_first_file_in_grouped_order() {
+        let mut paths = binux();
+        paths.extend(["Show - 01.mkv", "Show - 01.mkv", "Show - Movie 2.mkv", "notes.mkv"]
+            .map(|name| format!("{ROOT}/{name}")));
+        let lib = group(&paths);
+        let files = lib.files();
+        for file in &files {
+            let first = files.iter().copied().find(|e| e.path() == file.path()).unwrap();
+            assert!(std::ptr::eq(lib.by_path(file.path()).unwrap(), first));
+            let owner = lib.shows().iter().find(|s| s.files().contains(file));
+            assert_eq!(lib.show_for_path(file.path()), owner);
+            let next = next_after_path(&lib, file.path());
+            assert_eq!(lib.next_episode_path(file.path()), next.as_ref().map(|n| n.episode.path()));
+        }
+        assert!(lib.by_path("missing").is_none());
+        assert!(LocalLibrary::empty().by_path(files[0].path()).is_none());
+    }
+
+    #[test]
     fn binux_grouping() {
         let lib = group(&binux());
         let titles: Vec<&str> = lib.shows.iter().map(|s| s.title.as_str()).collect();
@@ -1965,6 +2073,12 @@ mod tests {
         let distinct: Vec<&str> = s.distinct().iter().map(|e| e.name()).collect();
         assert_eq!(distinct, ["[A] Show - 01v2.mkv", "[A] Show - 02.mkv"]);
         assert_eq!(s.episodes[0].key(), s.episodes[1].key());
+        let path = |i: usize| s.episodes[i].path();
+        assert_eq!(lib.next_episode_path(path(0)), Some(path(2)));
+        assert_eq!(lib.next_episode_path(path(1)), Some(path(2)));
+        assert_eq!(lib.previous_episode_path(path(2)), Some(path(0)));
+        assert_eq!(lib.previous_episode_path(path(0)), None);
+        assert_eq!(lib.next_episode_path(path(2)), None);
     }
 
     // queue_logic_test.dart LocalNextFinder cases (pure core)

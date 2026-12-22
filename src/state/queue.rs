@@ -218,18 +218,10 @@ impl State {
         let name = file_name_of(path);
         let parsed = parse_release_name(&name);
         // The grouped library's reading, when it has seen the file.
-        let mut found: Option<(String, starsync_core::LocalEpisode)> = None;
-        for lib in self.files_libs.values() {
-            for show in &lib.shows {
-                if let Some(ep) = show.files().into_iter().find(|e| e.path() == path) {
-                    found = Some((show.title.clone(), ep.clone()));
-                    break;
-                }
-            }
-            if found.is_some() {
-                break;
-            }
-        }
+        let found = self.files_libs.values().find_map(|lib| {
+            let show = lib.show_for_path(path)?;
+            Some((show.title.clone(), lib.by_path(path)?.clone()))
+        });
         let (title, sub, ref_value) = match &found {
             Some((show_title, ep)) => {
                 let ep_line = match (ep.season, ep.episode) {

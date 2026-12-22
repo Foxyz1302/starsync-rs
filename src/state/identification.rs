@@ -662,14 +662,14 @@ impl Identification {
 fn library_targets(
     lib: &starsync_core::library::LocalLibrary,
 ) -> impl Iterator<Item = Target> + '_ {
-    lib.shows
+    lib.shows()
         .iter()
         .flat_map(|s| {
             s.seasons
                 .iter()
                 .filter_map(|season| season.episodes.first())
         })
-        .chain(lib.movies.iter())
+        .chain(lib.movies().iter())
         .filter_map(Target::for_file)
 }
 
@@ -687,15 +687,13 @@ impl State {
             for target in library_targets(lib) {
                 self.identification.queue_art(&target.key);
             }
-            let lib = lib.clone();
-            for show in &lib.shows {
+            for show in lib.shows() {
                 if let Some(m) = self.identification.show_match(show) {
                     let entry = m.entry.clone();
                     self.identification.queue_entry_art(&entry);
                 }
             }
-            let movies = lib.movies.clone();
-            for movie in &movies {
+            for movie in lib.movies() {
                 if let Some(m) = self.identification.effective_match(movie) {
                     let entry = m.entry.clone();
                     self.identification.queue_entry_art(&entry);
@@ -801,15 +799,15 @@ impl State {
             cards.sort_unstable();
             for card in cards {
                 match card {
-                    VisibleCard::Show(i) => self.identification.want_show(&lib.shows[i]),
-                    VisibleCard::Movie(i) => self.identification.want_movie(&lib.movies[i]),
+                    VisibleCard::Show(i) => self.identification.want_show(&lib.shows()[i]),
+                    VisibleCard::Movie(i) => self.identification.want_movie(&lib.movies()[i]),
                 }
             }
         } else if self.waker.is_none() {
-            for show in &lib.shows {
+            for show in lib.shows() {
                 self.identification.want_show(show);
             }
-            for movie in &lib.movies {
+            for movie in lib.movies() {
                 self.identification.want_movie(movie);
             }
         }

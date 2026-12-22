@@ -2375,7 +2375,7 @@ mod tests {
         let folder = dir.to_str().unwrap();
         let scan = Arc::new(crate::files::scan_folder_sync(folder));
         s.install_files_library(crate::state::files::group_scans(&[scan], &[folder.to_owned()]));
-        let key = s.files_library().unwrap().shows[0].key.clone();
+        let key = s.files_library().unwrap().shows()[0].key.clone();
         let poster = "https://s4.anilist.co/file/test/poster";
         let banner = "https://s4.anilist.co/file/test/banner";
         s.anilist_cache = dir.join("art");
