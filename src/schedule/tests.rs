@@ -2606,6 +2606,43 @@ fn drag_left(
 }
 
 #[test]
+fn schedule_long_day_mounts_only_nearby_cards_and_reaches_the_last_row() {
+    let mut rt = schedule_runtime();
+    let today = Local::now().date_naive();
+    let key = day_cards_key(today);
+    rt.update(|s, _| {
+        let mut snap = s.schedule.snapshot.clone().unwrap();
+        let first = snap.entries[0].clone();
+        snap.entries = (0..100).map(|i| {
+            let mut entry = first.clone();
+            entry.airing.anilist_id = 900 + i;
+            entry.airing.episode = 1;
+            entry.airing.time = at_local_day(today, 12);
+            entry
+        }).collect();
+        s.schedule.replace_snapshot(Some(snap));
+    });
+    for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    assert!(rt.find("card-900-1").is_some());
+    assert!(rt.find("card-950-1").is_none());
+    assert!(rt.find("card-999-1").is_none());
+    let normal = rt.scroll_max_f64(&key).unwrap().1;
+    assert!(normal > 17000.0);
+    rt.update(|_, tx| tx.scroll_to_instant(&key, 0.0, 50000.0));
+    for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    assert!(rt.find("card-999-1").is_some());
+    assert!(rt.find("card-900-1").is_none());
+    tap_key(&mut rt, "schedule-compact");
+    for _ in 0..20 { rt.frame(1.0 / 60.0); }
+    let compact = rt.scroll_max_f64(&key).unwrap().1;
+    assert!(compact > 5000.0 && compact < normal / 2.0);
+    rt.update(|_, tx| tx.scroll_to_instant(&key, 0.0, 50000.0));
+    for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    assert!(rt.find("card-999-1").is_some());
+    assert!(rt.find("card-950-1").is_none());
+}
+
+#[test]
 fn schedule_page_mounts_controls_cards_and_toggles_views() {
     let mut rt = schedule_runtime();
     for key in [
