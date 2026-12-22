@@ -1336,6 +1336,7 @@ impl ConnectSettings {
 }
 
 enum PersistJob {
+    Browse(crate::jellyfin::accounts::BrowseWrite),
     WindowBounds(PathBuf, crate::platform::window_memory::SavedBounds),
     Save { settings: Box<ConnectSettings>, debounce: bool },
     Flush(std::sync::mpsc::Sender<()>),
@@ -1374,6 +1375,7 @@ fn persist_loop(
                     eprintln!("starsync: window memory: cannot write {}: {error}", path.display());
                 }
             }
+            Some(PersistJob::Browse(job)) => job.run(),
             Some(PersistJob::Flush(ack)) => { let _ = ack.send(()); }
             None if !waiting_for_drag => break,
             None => {}
@@ -1401,6 +1403,14 @@ fn persist_sender() -> std::sync::mpsc::Sender<PersistJob> {
 /// final close snapshot ordered with earlier writes and the exit barrier.
 pub(crate) fn persist_bounds(path: PathBuf, bounds: crate::platform::window_memory::SavedBounds) -> bool {
     persist_sender().send(PersistJob::WindowBounds(path, bounds)).is_ok()
+}
+
+pub(crate) fn persist_browse(job: crate::jellyfin::accounts::BrowseWrite) {
+    if let Err(err) = persist_sender().send(PersistJob::Browse(job))
+        && let PersistJob::Browse(job) = err.0
+    {
+        job.run();
+    }
 }
 
 /// Drain every queued write (FIFO barrier): called at exit so the
