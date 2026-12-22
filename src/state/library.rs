@@ -4594,7 +4594,7 @@ mod continue_tests {
         let mut home = HomeData::default();
         assert!(!s.continue_subtitle(&item).contains("after"));
         home.series_remaining.insert("show".into(), 8);
-        s.home = Some(home);
+        s.home = Some(home.into());
         assert!(s.continue_subtitle(&item).ends_with("7 eps after"));
         item.user_data.played = true;
         assert!(s.continue_subtitle(&item).ends_with("8 eps after"));
@@ -4611,7 +4611,7 @@ mod continue_tests {
         home.resume.push(first.clone());
         home.next_up.push(ep("two", "show", NOW));
         home.latest.push(("tv".into(), "TV".into(), vec![first]));
-        s.home = Some(home.clone());
+        s.home = Some(home.clone().into());
         s.home_server = Some("srv".into());
         let stop = |server: &str, ticks| LibraryStop { server: server.into(), item: "one".into(), ticks };
         s.apply_library_stop(stop("other", None));
