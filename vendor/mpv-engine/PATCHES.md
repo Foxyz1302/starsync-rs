@@ -154,3 +154,10 @@ uses Rgb10a2Unorm. The Rune desktop uses its separate native surface path.
 reuse. This lets the session cache imports without querying procfs or
 depending on recycled fd numbers. Retire this patch when upstream exposes
 a stable DMA-BUF allocation ID.
+
+## Export pool locking
+
+Reserve slots under the pool lock and perform GPU allocation and deletion
+on the render thread after unlocking. Return a presented frame before
+notifying waiters, with the swap and retry flags set in the same critical
+section. Retire when the upstream pool uses equivalent synchronization.
