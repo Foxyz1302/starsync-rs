@@ -541,7 +541,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.render_target_settle = Default::default();
         None
     };
-    let smooth = s.transport_visible || s.player_mode() == state::PlayerMode::Mini || s.is_live();
+    let (smooth, progress_line) = position_ui(s);
     if let Some(session) = &mut s.session {
         // Resize settle (Dart `VideoOutputSizer`): the first valid
         // target goes straight to mpv; a drag only retargets once the
@@ -599,7 +599,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let buffered = session.buffered_secs();
             let cached = session.cached_ranges();
             let ranges = starsync_core::CachedRanges { ranges: cached.ranges, to_end: cached.to_end };
-            changed |= (smooth || s.settings.progress_line)
+            changed |= (smooth || progress_line)
                 && (buffered != s.buffered || ranges != s.cached_ranges);
             s.buffered = buffered;
             s.cached_ranges = ranges;
@@ -641,8 +641,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let previous = s.position;
         let old_duration = s.duration;
         if s.note_position_sample(position, duration) {
-            changed |= smooth || s.duration != old_duration
-                || (s.settings.progress_line && progress_pixel_changed(previous, s.position, s.duration, target.0));
+            changed |= smooth || (progress_line && (s.duration != old_duration
+                || progress_pixel_changed(previous, s.position, s.duration, target.0)));
         }
     }
     if sampled_marks {
@@ -934,6 +934,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed
+}
+
+// A hidden live band is blank in both skins. Keep the meter sampling
+// for room and live-edge calculations without scheduling a UI animation.
+fn position_ui(s: &State) -> (bool, bool) {
+    let smooth = s.transport_visible || s.player_mode() == state::PlayerMode::Mini;
+    (smooth, s.settings.progress_line && !s.is_live())
 }
 
 /// Rune delivers native primary shortcuts as Command, but a modified
@@ -11898,6 +11905,26 @@ mod tests {
         assert!(progress_pixel_changed(10.0, 12.0, 3600.0, 1920));
         assert!(progress_pixel_changed(12.0, 10.0, 3600.0, 1920));
         assert!(!progress_pixel_changed(0.0, 1.0, 0.0, 1920));
+    }
+
+    #[test]
+    fn hidden_live_band_does_not_schedule_position_frames() {
+        let mut rt = live_runtime(&RecordingLink::default(), 150., 42172.);
+        for skin in [starsync_core::settings_schema::ControlsSkin::Minimal,
+            starsync_core::settings_schema::ControlsSkin::Standard] {
+            rt.update(|s, _| {
+                s.settings.controls_skin = skin;
+                s.settings.progress_line = true;
+                s.transport_visible = false;
+                assert_eq!(position_ui(s), (false, false));
+                s.transport_visible = true;
+                assert!(position_ui(s).0);
+                s.transport_visible = false;
+                s.player_mode_field = state::PlayerMode::Mini;
+                assert!(position_ui(s).0);
+                s.player_mode_field = state::PlayerMode::Full;
+            });
+        }
     }
 
     #[test]
