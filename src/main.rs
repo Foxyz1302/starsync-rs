@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+mod client_runtime;
 mod danmaku;
 mod files;
 mod schedule;
@@ -150,7 +151,7 @@ fn setup(s: &mut State, waker: Waker) {
     // The guard claimed pre-run in `main()` (lock held since before
     // the window existed) moves into the state here.
     s.instance_guard = platform::take_stashed();
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some(guard) = &mut s.instance_guard {
         guard.watch(waker.clone());
     }
@@ -337,6 +338,22 @@ fn progress_pixel_changed(before: f64, after: f64, duration: f64, width: u32) ->
     }
     let pixel = |pos: f64| ((pos / duration).clamp(0.0, 1.0) * f64::from(width)).floor();
     pixel(before) != pixel(after)
+}
+
+/// Keep heartbeat comparisons off the playback and queue paths. Only
+/// compare compact room snapshots without extension payloads, countdowns
+/// or elapsed-time presence labels. The full comparison includes member
+/// identity, order, profile, capabilities, errors and relay status.
+fn quiet_room(room: &starsync_core::StateBroadcast) -> bool {
+    room.media.is_none() && room.transport == "held"
+        && room.queue.is_empty() && room.queue_play.is_none() && room.queue_pass.is_empty()
+        && room.hold.is_none() && room.advance.is_none() && room.extra.is_empty()
+        && room.members.len() <= 16
+        && room.members.iter().all(|m| {
+            m.presence == "in" && m.since.is_none() && m.gone_since.is_none()
+                && !m.loading && m.extra.is_empty()
+                && m.jf.as_ref().is_none_or(|access| access.len() <= 8)
+        })
 }
 
 /// Per-frame: take new frames, resize the render target to the video area,
@@ -669,8 +686,18 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             coord.set_auto_advance(s.settings.auto_advance);
             let events = link.poll_events();
             let before = conn.state().clone();
-            changed |= events.iter().any(|event| {
-                !matches!(event, sync::link::LinkEvent::Frame(starsync_core::ServerMsg::Pong(_)))
+            // Only suppress view commits. Still deliver every frame to
+            // both state machines, including duplicate states for liveness.
+            let idle = before.online() && session_slot.is_none() && s.local_play.is_none()
+                && s.relay_source.is_none() && s.source_note.is_none()
+                && s.probe_url.is_none() && s.jf_link_pending.is_none()
+                && coord.idle_wake_ms(now).is_some();
+            changed |= events.iter().any(|event| match event {
+                sync::link::LinkEvent::Frame(starsync_core::ServerMsg::Pong(_)) => false,
+                sync::link::LinkEvent::Frame(starsync_core::ServerMsg::State(room)) if idle => {
+                    !quiet_room(room) || coord.last_state() != Some(room)
+                }
+                _ => true,
             });
             for event in &events {
                 if let sync::link::LinkEvent::Frame(starsync_core::ServerMsg::Welcome(welcome)) = event {
@@ -722,7 +749,19 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     wake_ms = delay;
                 }
             }
-            changed |= out_msgs.iter().any(|msg| !matches!(msg, starsync_core::ClientMsg::Ping(_)));
+            // Empty reports still carry the client's Jellyfin access to
+            // peers. Any resulting membership update arrives via State.
+            changed |= out_msgs.iter().any(|msg| match msg {
+                starsync_core::ClientMsg::Ping(_) => false,
+                starsync_core::ClientMsg::Report(report) if idle
+                    && report.media_id == Some(0) && report.error.is_none()
+                    && report.position == 0.0 && report.buffered == 0.0
+                    && report.duration.is_none() && report.edge.is_none()
+                    && report.from.is_none() && report.extra.is_empty() => {
+                        !coord.last_state().is_some_and(quiet_room)
+                    }
+                _ => true,
+            });
             let opened = sink.take_opened();
             changed |= had_fault != sink.page.fault.is_some();
             s.page_request = std::mem::take(&mut sink.page);
@@ -7018,6 +7057,51 @@ mod tests {
             rt.frame(1.0 / 60.0);
         }
         rt
+    }
+
+    #[test]
+    fn idle_heartbeat_keeps_wire_traffic_without_rebuilding_the_room() {
+        use starsync_core::{ClientMsg, Member, ServerMsg, StateBroadcast, WelcomeMessage};
+        use sync::link::LinkEvent::Frame;
+        let rec = RecordingLink::default();
+        let mut room = StateBroadcast {
+            members: vec![Member { id: "m1".into(), name: "Rune".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let welcome = ServerMsg::Welcome(WelcomeMessage {
+            token: "tok".into(), member_id: "m1".into(), instance: "boot".into(),
+            state: Some(Box::new(room.clone())), ..Default::default()
+        });
+        rec.push(Frame(welcome.clone()));
+        let mut rt = online_idle_runtime(&rec);
+        frames(&mut rt, 60);
+        // Backdate the coordinator heartbeat without sleeping or aging
+        // the socket. Ping and the empty report are both due on this poll.
+        let side = rt.state.sync.as_mut().unwrap();
+        side.coord.on_server_msg(&welcome, sync::now_ms() - 1100, &mut sync::coordinator::FakePlayer::default());
+        rec.clear_sent();
+        let commits = rt.stats.commits;
+        rec.push(Frame(ServerMsg::State(room.clone())));
+        rt.frame(1.0 / 60.0);
+        assert!(rec.sent().iter().any(|m| matches!(m, ClientMsg::Ping(_))));
+        assert!(rec.sent().iter().any(|m| matches!(m, ClientMsg::Report(r) if r.media_id == Some(0))));
+        assert_eq!(rt.stats.commits, commits);
+
+        // A late guest joins without changing eventId. A duplicate in
+        // the same drain must not mask the update.
+        room.members.push(Member { id: "m2".into(), name: "Guest".into(), ..Default::default() });
+        rec.push(Frame(ServerMsg::State(room.clone())));
+        rec.push(Frame(ServerMsg::State(room.clone())));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.stats.commits > commits);
+        assert_eq!(rt.state.sync.as_ref().unwrap().coord.member_count(), 2);
+        let commits = rt.stats.commits;
+        room.members[1].name = "Renamed".into();
+        rec.push(Frame(ServerMsg::State(room.clone())));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.stats.commits > commits);
+        room.members[1].gone_since = Some("2026-01-01T00:00:00Z".into());
+        assert!(!quiet_room(&room), "reconnect labels show elapsed time");
     }
 
     #[test]

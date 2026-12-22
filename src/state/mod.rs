@@ -336,7 +336,7 @@ pub(crate) struct SyncSide {
 /// A Jellyfin-link swap in flight (`mediaForLink`): probed for its
 /// ServerId and/or fetching its item title before the ref goes up.
 #[derive(Clone)]
-struct JfLinkPending {
+pub(crate) struct JfLinkPending {
     generation: u64,
     url: String,
     link: starsync_core::JellyfinLink,
