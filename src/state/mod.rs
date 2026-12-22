@@ -5507,7 +5507,7 @@ impl State {
             return None;
         }
         Some(diag::DiagTarget {
-            base: format!("http://{}:{}", params.host, params.port),
+            base: format!("http://{}", starsync_core::relay::authority(&params.host, params.port)),
             token: token.to_owned(),
             offset_ms: side.coord.server_now_ms(now_ms) - now_ms,
         })

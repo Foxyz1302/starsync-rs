@@ -257,3 +257,11 @@ fn cached_translation_sends_only_after_opt_in_and_can_be_withdrawn() {
     room.toggle();
     assert!(matches!(room.outgoing(None), Some(ClientMsg::Captions(c)) if c.cues.is_empty()));
 }
+
+#[test]
+fn snapshot_accepts_spaced_and_dotted_srt_times() {
+    let srt = "1\r\n  00:00:01.100\t-->  00:00:02,200   \r\nHello\r\n\r\n2\r\n00:00:03,000-->00:00:04.000\r\nBye";
+    let captions = snapshot(1, srt).unwrap();
+    assert_eq!(captions.cues, vec![(1100, 2200, "Hello".into()), (3000, 4000, "Bye".into())]);
+    assert!(snapshot(1, "1\n00:00:01,000.5 --> 00:00:02,000\nBad").is_none());
+}

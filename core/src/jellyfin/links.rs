@@ -102,8 +102,9 @@ fn split_url(text: &str) -> Option<SplitUrl> {
     let (host_raw, port) = match authority.strip_prefix('[') {
         Some(v6) => {
             let (inside, after) = v6.split_once(']')?;
+            inside.parse::<std::net::Ipv6Addr>().ok()?;
             let port = match after.strip_prefix(':') {
-                Some(digits) if !digits.is_empty() => {
+                Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
                     Some(digits.parse::<u16>().ok()?)
                 }
                 Some(_) => return None, // "[]:" with no digits
@@ -113,14 +114,14 @@ fn split_url(text: &str) -> Option<SplitUrl> {
             (format!("[{inside}]"), port)
         }
         None => match authority.rsplit_once(':') {
-            Some((host, digits)) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+            Some((host, digits)) if !host.contains(':') && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
                 (host.to_owned(), Some(digits.parse::<u16>().ok()?))
             }
-            Some((_, digits)) if !digits.is_empty() => return None,
-            _ => (authority.to_owned(), None),
+            Some(_) => return None,
+            None => (authority.to_owned(), None),
         },
     };
-    if host_raw.is_empty() {
+    if host_raw.is_empty() || host_raw.contains(char::is_whitespace) {
         return None;
     }
     let host = host_raw.to_ascii_lowercase();
@@ -188,7 +189,7 @@ pub fn normalize_server_url(input: &str) -> Option<String> {
     let owned;
     if !text.contains("://") {
         let host = text.split(['/', ':', '#', '?']).next().unwrap_or("");
-        let local = host == "localhost"
+        let local = host.eq_ignore_ascii_case("localhost")
             || is_ipv4_shape(host)
             || text.starts_with('[');
         owned = format!("{}://{}", if local { "http" } else { "https" }, text);
@@ -287,14 +288,10 @@ fn split_query(query: &str) -> Vec<(String, String)> {
 /// itemId) (links.dart:83-125): web UI routes (`/web/#/details?id=X&serverId=S`,
 /// any `#/...?id=X` under a `web` segment) and API paths
 /// (`<base>/(Users/<u>/)?(Items|Videos|Audio|UserItems)/<id>/...`).
-/// `None` for anything else, including non-Jellyfin URLs. Dart only
-/// recognises a lowercase `http://`/`https://` prefix here
-/// (links.dart:85) — mirrored exactly.
+/// `None` for anything else, including non-Jellyfin URLs. Scheme
+/// matching is case insensitive, as for server addresses.
 pub fn parse_jellyfin_link(input: &str) -> Option<JellyfinLink> {
     let text = input.trim();
-    if !text.starts_with("http://") && !text.starts_with("https://") {
-        return None;
-    }
     let uri = split_url(text)?;
 
     // Web UI: the route lives in the fragment, e.g. "/details?id=...".
@@ -389,6 +386,17 @@ mod tests {
         // Rejects junk (jellyfin_links_test.dart:26-29).
         assert_eq!(normalize_server_url(""), None);
         assert_eq!(normalize_server_url("ftp://x.com"), None);
+    }
+
+    #[test]
+    fn invalid_authorities_and_mixed_case_item_links() {
+        for bad in ["host:", "https://host:/path", "http://[]", "[bad]:80", "http://[::1]:", "a:b:80"] {
+            assert_eq!(normalize_server_url(bad), None, "{bad}");
+        }
+        assert_eq!(normalize_server_url("LOCALHOST:8096").as_deref(), Some("http://localhost:8096"));
+        let link = format!("HTTPS://EXAMPLE.ORG/base/Items/{ID}/Download");
+        assert_eq!(normalize_server_url(&link).as_deref(), Some("https://example.org/base"));
+        assert_eq!(parse_jellyfin_link(&link).unwrap().item_id, ID);
     }
 
     #[test]
