@@ -1368,6 +1368,7 @@ impl JellyfinService {
                 worker_loop(
                     cmd_rx,
                     JobOut {
+                        item_lookup: ItemLookup::default(),
                         auth_tx,
                         signin_tx,
                         probe_tx,
@@ -2025,6 +2026,7 @@ fn drain<T>(rx: &Mutex<mpsc::Receiver<T>>) -> Vec<T> {
 }
 
 struct JobOut {
+    item_lookup: ItemLookup,
     auth_tx: mpsc::Sender<AuthEvent>,
     signin_tx: mpsc::Sender<SignInEvent>,
     probe_tx: mpsc::Sender<(u64, Result<ServerInfo, JellyfinError>)>,
@@ -2099,7 +2101,7 @@ fn run_job(job: Job, out: &JobOut) {
             item_id,
             media_source_id,
         } => {
-            let result = run_resolve(&account, &item_id, media_source_id.as_deref());
+            let result = run_resolve(&account, &item_id, media_source_id.as_deref(), &out.item_lookup);
             let _ = out.resolve_tx.send(ResolveEvent::Resolved { generation, result });
         }
         Job::FetchItem {
@@ -2282,6 +2284,7 @@ fn run_job(job: Job, out: &JobOut) {
             let _ = out.signin_tx.send(SignInEvent::QcAuthenticated { generation, result });
         }
         Job::Logout { account } => {
+            out.item_lookup.finish();
             let mut client = JellyfinClient::with_auth(
                 &account.base_url,
                 account.client_info.clone(),
@@ -2354,7 +2357,46 @@ fn run_validate(
     Err(last_error.unwrap_or_else(|| JellyfinError::new("no address to validate", None)))
 }
 
-fn run_resolve(account: &AccountSnap, item_id: &str, media_source_id: Option<&str>) -> JResult<ResolvedOwn> {
+// At most one speculative item read per service. A PlaybackInfo error can
+// return immediately even while its best-effort GET is still in flight.
+// Only the playback worker starts lookups. Logout and shutdown join them.
+#[derive(Default)]
+struct ItemLookup(Mutex<Option<JoinHandle<()>>>);
+
+impl ItemLookup {
+    fn start(&self, client: Arc<JellyfinClient>, id: &str)
+        -> Option<mpsc::Receiver<Option<JsonMap<String, Value>>>>
+    {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            return None;
+        }
+        let id = id.to_owned();
+        let (tx, rx) = mpsc::channel();
+        *slot = Some(std::thread::Builder::new()
+            .name("starsync-jellyfin-item".into())
+            .spawn(move || { let _ = tx.send(client.item_map(&id).ok()); }).ok()?);
+        Some(rx)
+    }
+
+    fn finish(&self) {
+        let worker = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for ItemLookup {
+    fn drop(&mut self) { self.finish(); }
+}
+
+fn run_resolve(
+    account: &AccountSnap,
+    item_id: &str,
+    media_source_id: Option<&str>,
+    lookup: &ItemLookup,
+) -> JResult<ResolvedOwn> {
     let client = JellyfinClient::with_auth(
         &account.base_url,
         account.client_info.clone(),
@@ -2364,6 +2406,8 @@ fn run_resolve(account: &AccountSnap, item_id: &str, media_source_id: Option<&st
     );
     // PlaybackInfo + item in Dart run concurrently; the item is
     // best-effort either way (session_media.dart:264-268).
+    let client = Arc::new(client);
+    let pending = lookup.start(client.clone(), item_id);
     let info = client.playback_info(item_id, media_source_id)?;
     let source = media_source_id
         .and_then(|want| info.media_sources.iter().find(|s| s.id == want))
@@ -2373,7 +2417,10 @@ fn run_resolve(account: &AccountSnap, item_id: &str, media_source_id: Option<&st
     let stream_url = client.stream_url(item_id, Some(&source.id))?;
     // The authenticated item often already includes both resume fields.
     // Check the wire values before parsing can default missing fields to zero.
-    let map = client.item_map(item_id).ok();
+    let map = match pending {
+        Some(rx) => rx.recv().ok().flatten(),
+        None => client.item_map(item_id).ok(),
+    };
     let item = map.as_ref().map(JellyfinItem::from_json);
     let user_data = map.as_ref()
         .and_then(|map| map.get("UserData"))
@@ -2856,6 +2903,66 @@ mod tests {
     }
 
     #[test]
+    fn resolve_overlaps_requests_and_does_not_wait_on_item_after_playback_error() {
+        for fail in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let account = home_account(&format!("http://{}", listener.local_addr().unwrap()));
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let lookup = ItemLookup::default();
+                tx.send(run_resolve(&account, "ep1", None, &lookup)).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut playback = None;
+            let mut item = None;
+            // Neither endpoint replies until both requests arrive.
+            while playback.is_none() || item.is_none() {
+                assert!(Instant::now() < deadline, "requests did not overlap");
+                let Ok((stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut head = String::new();
+                reader.read_line(&mut head).unwrap();
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse::<usize>().unwrap();
+                    }
+                }
+                std::io::Read::read_exact(&mut reader, &mut vec![0; len]).unwrap();
+                if head.starts_with("POST /Items/ep1/PlaybackInfo") {
+                    playback = Some(stream);
+                } else {
+                    assert!(head.starts_with("GET /Items/ep1?"));
+                    item = Some(stream);
+                }
+            }
+            let respond = |mut socket: std::net::TcpStream, status: &str, body: &str| {
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            };
+            if fail {
+                respond(playback.unwrap(), "401 Unauthorized", "{}");
+                assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap().is_err());
+                drop(item);
+            } else {
+                respond(playback.unwrap(), "200 OK", r#"{"MediaSources":[{"Id":"ep1","SupportsDirectPlay":true}]}"#);
+                respond(item.unwrap(), "200 OK", r#"{"Id":"ep1","UserData":{"Played":false,"PlaybackPositionTicks":42}}"#);
+                let resolved = rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+                assert_eq!(resolved.user_data.unwrap().playback_position_ticks, 42);
+            }
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
     fn resolve_reuses_complete_resume_data_and_fetches_missing_fields() {
         for (data, requests, ticks) in [
             (r#"{"Played":false,"PlaybackPositionTicks":0}"#, 2, 0),
@@ -2871,7 +2978,7 @@ mod tests {
                 ("GET /UserItems/ep1/UserData", 200,
                     r#"{"Played":true,"PlaybackPositionTicks":99}"#),
             ]));
-            let resolved = run_resolve(&home_account(&stub.base), "ep1", None).unwrap();
+            let resolved = run_resolve(&home_account(&stub.base), "ep1", None, &ItemLookup::default()).unwrap();
             let user = resolved.user_data.unwrap();
             assert_eq!(user.playback_position_ticks, ticks);
             assert_eq!(user.played, requests == 3);
