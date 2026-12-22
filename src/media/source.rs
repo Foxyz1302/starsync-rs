@@ -534,28 +534,6 @@ mod tests {
     }
 
     #[test]
-    fn http_range_probe_releases_connection_for_first_read() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            for offset in [0, 1] {
-                let mut lines = BufReader::new(&stream).lines();
-                assert!(lines.next().unwrap().unwrap().starts_with("GET /v "));
-                for line in lines {
-                    if line.unwrap().is_empty() { break; }
-                }
-                write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {offset}-{offset}/2\r\nContent-Length: 1\r\n\r\n{offset}").unwrap();
-            }
-        });
-        let src = HttpRangeSource::new(url, vec![]);
-        assert_eq!(src.len(), Some(2));
-        assert_eq!(src.read_range(1, 1).unwrap(), b"1");
-        server.join().unwrap();
-    }
-
-    #[test]
     fn http_206_slicing_sends_range_and_headers() {
         let body = b"0123456789abcdef";
         let stub = stub(move |head| {
@@ -587,6 +565,28 @@ mod tests {
         assert_eq!(header_value(&head, "accept-encoding"), Some("identity"));
         assert_eq!(src.read_range(0, 15).unwrap(), b"0123456789abcdef");
         let _ = stub.next_request();
+    }
+
+    #[test]
+    fn http_range_probe_releases_connection_for_first_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            for offset in [0, 1] {
+                let mut lines = BufReader::new(&stream).lines();
+                assert!(lines.next().unwrap().unwrap().starts_with("GET /v "));
+                for line in lines {
+                    if line.unwrap().is_empty() { break; }
+                }
+                write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {offset}-{offset}/2\r\nContent-Length: 1\r\n\r\n{offset}").unwrap();
+            }
+        });
+        let src = HttpRangeSource::new(url, vec![]);
+        assert_eq!(src.len(), Some(2));
+        assert_eq!(src.read_range(1, 1).unwrap(), b"1");
+        server.join().unwrap();
     }
 
     #[test]
