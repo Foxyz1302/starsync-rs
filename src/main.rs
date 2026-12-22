@@ -4238,6 +4238,32 @@ mod tests {
     }
 
     #[test]
+    fn chat_virtual_rows_follow_the_tail_and_remount_old_lines() {
+        use starsync_core::{ChatNotice, ServerMsg};
+        let mut rt = online_runtime(&RecordingLink::default());
+        let mut sink = sync::coordinator::FakePlayer::default();
+        let coord = &mut rt.state.sync.as_mut().unwrap().coord;
+        for i in 0..105 {
+            coord.on_server_msg(&ServerMsg::Chat(ChatNotice {
+                text: format!("message {i} {}", "wrapped text ".repeat(i % 7)),
+                from: "Bob".to_owned(),
+                from_id: "m2".to_owned(),
+                ..Default::default()
+            }), 1_700_000_000_000 + i as i64, &mut sink);
+        }
+        tap(&mut rt, "strip-chat");
+        frames(&mut rt, 10);
+        assert!(rt.find("feed-text-99").is_some());
+        assert!(rt.find("feed-text-0").is_none());
+        rt.update(|_, tx| tx.scroll_to_instant("chat-list", 0.0, 0.0));
+        frames(&mut rt, 6);
+        assert!(rt.find("feed-text-0").is_some());
+        assert!(rt.find("feed-text-99").is_none());
+        tap(&mut rt, "feed-avatar-0");
+        assert_eq!(rt.state.person_chat_row, Some(0));
+    }
+
+    #[test]
     fn chat_panel_merges_activity_behind_the_toggle_at_340() {
         use starsync_core::{ChatNotice, FeedMessage, ServerMsg};
         let mut rt = online_runtime(&RecordingLink::default());

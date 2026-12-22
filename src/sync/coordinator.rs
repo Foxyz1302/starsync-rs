@@ -264,6 +264,7 @@ pub struct Coordinator {
     /// chat lines synthesized from chat frames, oldest first, last
     /// [`FEED_CAP`] kept.
     feed_log: Vec<FeedMessage>,
+    feed_base: u64,
     /// The server boot instance of the last welcome (Dart's
     /// `sameServer` check for replaying `welcome.feed`).
     server_instance: String,
@@ -417,6 +418,7 @@ impl Coordinator {
             notice_events: Vec::new(),
             notices: Vec::new(),
             feed_log: Vec::new(),
+            feed_base: 0,
             server_instance: String::new(),
             restart: None,
             restart_online: false,
@@ -611,6 +613,12 @@ impl Coordinator {
         &self.feed_log
     }
 
+    /// Arrival ordinal of the first retained line. Chat and activity
+    /// messages do not share a unique wire sequence.
+    pub(crate) fn feed_base(&self) -> u64 {
+        self.feed_base
+    }
+
     /// Append one line to the activity log, keeping the last
     /// [`FEED_CAP`] (Dart `Notifier.notify`'s log append).
     fn push_feed_line(&mut self, line: FeedMessage) {
@@ -618,6 +626,7 @@ impl Coordinator {
         if self.feed_log.len() > FEED_CAP {
             let excess = self.feed_log.len() - FEED_CAP;
             self.feed_log.drain(..excess);
+            self.feed_base += excess as u64;
         }
     }
 
@@ -3628,6 +3637,7 @@ mod tests {
             );
         }
         assert_eq!(c.feed_log().len(), FEED_CAP);
+        assert_eq!(c.feed_base(), 5);
         assert_eq!(c.feed_log()[0].seq, 6, "oldest dropped");
         assert_eq!(c.feed_log()[99].seq, 105);
     }
