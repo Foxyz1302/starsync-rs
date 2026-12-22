@@ -269,6 +269,7 @@ impl QueuePreload {
                             audio,
                             live: false,
                             start_paused: true,
+                            ..Default::default()
                         },
                     )
                     .ok()?;

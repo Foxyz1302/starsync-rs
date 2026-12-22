@@ -981,6 +981,7 @@ impl State {
         // Raw destination: the session fits its render size itself.
         let options = mpv_session::SessionOptions {
             audio: self.audio_flag,
+            fixed_export: true,
             ..Default::default()
         };
         self.session = None;
