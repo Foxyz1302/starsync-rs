@@ -836,6 +836,24 @@ struct RelayState {
     known: bool,
 }
 
+// Pull IDs are opaque to the source. Give each track its own sequence
+// (1, 3, 5, ... and 2, 4, 6, ... for two tracks). Keep the counter on the
+// buffer across reconnects and promotion. Each sequence stays within the
+// positive u32 range carried by the binary header, even at rollover.
+fn track_pull_ids(index: usize, count: usize) -> impl Fn() -> u64 + Send + Sync {
+    let first = index as u64 + 1;
+    let stride = count as u64;
+    let period = (u64::from(u32::MAX) - first) / stride + 1;
+    let sequence = AtomicU64::new(0);
+    move || first + (sequence.fetch_add(1, Ordering::Relaxed) % period) * stride
+}
+
+// The selected buffer still validates the active pull, rejecting late frames.
+fn pull_track(id: u64, count: usize) -> Option<usize> {
+    let id = u32::try_from(id).ok()?.checked_sub(1)?;
+    (id as usize).checked_rem(count)
+}
+
 /// A relayed media on the server: one buffer per track and where the bytes
 /// come from. The relay of the current media (one per relayed swap;
 /// [`dispose`](ActiveRelay::dispose) on the next swap or server stop), or the
@@ -856,7 +874,6 @@ pub struct ActiveRelay {
     media: Mutex<Option<Arc<dyn RelayMedia>>>,
     clock: FeedClock,
     rate: Mutex<SourceRate>,
-    ids: Arc<AtomicU64>,
     known_tx: watch::Sender<bool>,
 }
 
@@ -900,7 +917,6 @@ impl ActiveRelay {
             media: Mutex::new(None),
             clock: FeedClock::new(),
             rate: Mutex::new(SourceRate::new()),
-            ids: Arc::new(AtomicU64::new(0)),
             known_tx,
         })
     }
@@ -1205,37 +1221,24 @@ impl ActiveRelay {
             Vec::new()
         };
         let mut buffers: Vec<RelayTrackBuffer> = Vec::new();
-        if tracks.is_empty() {
-            let ids = Arc::clone(&self.ids);
-            let options = RelayBufferOptions {
-                next_id: Some(Box::new(move || ids.fetch_add(1, Ordering::Relaxed) + 1)),
-                ..RelayBufferOptions::default()
-            };
-            let buffer = RelayBuffer::with_options(options);
-            buffer.set_clock(self.clock.clone());
-            buffers.push(RelayTrackBuffer::Bytes(buffer));
-        } else {
-            for track in &tracks {
-                if track.pieces {
-                    let ids = Arc::clone(&self.ids);
-                    let next_id: Arc<dyn Fn() -> u64 + Send + Sync> =
-                        Arc::new(move || ids.fetch_add(1, Ordering::Relaxed) + 1);
-                    let buffer = PieceBuffer::builder()
-                        .rate(pieces_rate(&track.kind))
-                        .next_id(next_id)
-                        .build();
-                    buffer.set_clock(self.clock.clone());
-                    buffers.push(RelayTrackBuffer::Pieces(buffer));
-                } else {
-                    let ids = Arc::clone(&self.ids);
-                    let options = RelayBufferOptions {
-                        next_id: Some(Box::new(move || ids.fetch_add(1, Ordering::Relaxed) + 1)),
-                        ..RelayBufferOptions::default()
-                    };
-                    let buffer = RelayBuffer::with_options(options);
-                    buffer.set_clock(self.clock.clone());
-                    buffers.push(RelayTrackBuffer::Bytes(buffer));
-                }
+        let count = tracks.len().max(1); // An unnamed file has one byte track.
+        for index in 0..count {
+            let next_id = track_pull_ids(index, count);
+            if let Some(track) = tracks.get(index).filter(|track| track.pieces) {
+                let buffer = PieceBuffer::builder()
+                    .rate(pieces_rate(&track.kind))
+                    .next_id(Arc::new(next_id))
+                    .build();
+                buffer.set_clock(self.clock.clone());
+                buffers.push(RelayTrackBuffer::Pieces(buffer));
+            } else {
+                let options = RelayBufferOptions {
+                    next_id: Some(Box::new(next_id)),
+                    ..RelayBufferOptions::default()
+                };
+                let buffer = RelayBuffer::with_options(options);
+                buffer.set_clock(self.clock.clone());
+                buffers.push(RelayTrackBuffer::Bytes(buffer));
             }
         }
         state.tracks = tracks;
@@ -1386,12 +1389,10 @@ impl ActiveRelay {
     /// A member relay whose source has not described its tracks yet takes
     /// `tracks` from the swap that puts it up.
     pub fn ensure_tracks(&self, tracks: &[RelayTrackSpec]) {
-        let should_set = {
-            let state = self.inner.lock();
-            !self.fetch && !state.known && !state.disposed
-        };
-        if should_set {
-            self.set_tracks(tracks.to_vec());
+        // A concurrent info must not have its buffers and ID sequences reset.
+        let mut state = self.inner.lock();
+        if !self.fetch && !state.known && !state.disposed {
+            self.set_tracks_locked(&mut state, tracks.to_vec());
         }
     }
 
@@ -1890,7 +1891,7 @@ async fn source_channel(
         out: out_tx,
         closed: closed_tx.clone(),
     };
-    let mut attached = None;
+    let mut attached: Option<Vec<RelayTrackBuffer>> = None;
     let mut other_media = false;
     loop {
         if relay.is_disposed() {
@@ -1977,31 +1978,19 @@ async fn source_channel(
                         // Track shape is fixed after info, including warm promotion.
                         attached = Some(relay.buffers());
                     }
-                    Some("end") => {
-                        if let Some(id) = json
-                            .get("id")
-                            .and_then(Value::as_i64)
-                            .and_then(|id| u64::try_from(id).ok())
-                        {
-                            for buffer in relay.buffers() {
-                                buffer.feed_end(id);
-                            }
-                        }
-                    }
-                    Some("fail") => {
-                        if let Some(id) = json
-                            .get("id")
-                            .and_then(Value::as_i64)
-                            .and_then(|id| u64::try_from(id).ok())
-                        {
+                    Some(kind @ ("end" | "fail")) => {
+                        let Some(buffers) = &attached else { continue };
+                        let Some(id) = json.get("id").and_then(Value::as_u64) else { continue };
+                        let Some(track) = pull_track(id, buffers.len()) else { continue };
+                        if kind == "end" {
+                            buffers[track].feed_end(id);
+                        } else {
                             let reason = match json.get("reason") {
                                 Some(Value::String(reason)) => reason.clone(),
                                 Some(Value::Null) | None => "null".to_string(),
                                 Some(other) => other.to_string(),
                             };
-                            for buffer in relay.buffers() {
-                                buffer.feed_fail(id, &reason);
-                            }
+                            buffers[track].feed_fail(id, &reason);
                         }
                     }
                     _ => {}
@@ -2012,12 +2001,10 @@ async fn source_channel(
                     continue;
                 };
                 if let Ok((id, payload)) = decode_relay_frame(&data) {
-                    // Share the validated payload. Only the track with this
-                    // active pull accepts it, even after a source reconnect.
+                    let id = u64::from(id);
+                    let Some(track) = pull_track(id, buffers.len()) else { continue };
                     let payload = data.slice(data.len() - payload.len()..);
-                    for buffer in buffers {
-                        buffer.feed_bytes_owned(u64::from(id), payload.clone());
-                    }
+                    buffers[track].feed_bytes_owned(id, payload);
                 }
             }
             Message::Close(frame) => {
@@ -2920,6 +2907,78 @@ mod tests {
         relay.dispose();
         assert!(!relay.try_set_local(vec![feed]));
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn pull_ids_route_to_one_track_at_every_supported_width() {
+        for count in 1..=MediaRelay::MAX_TRACKS {
+            let mut seen = std::collections::HashSet::new();
+            for index in (0..count).rev() {
+                let next_id = track_pull_ids(index, count);
+                for _ in 0..64 {
+                    let id = next_id();
+                    assert!(seen.insert(id));
+                    assert_eq!(pull_track(id, count), Some(index));
+                }
+            }
+        }
+        assert_eq!(pull_track(1, 0), None);
+        assert_eq!(pull_track(0, 1), None);
+        assert_eq!(pull_track(u64::from(u32::MAX) + 1, 2), None);
+    }
+
+    #[tokio::test]
+    async fn mixed_pull_ids_survive_warm_promotion_and_reconnect() {
+        let relay = ActiveRelay::warm_from_member("q", "x", Some("t".into()), "m", |_| {});
+        let infos = info_tracks(&map_of(json!({
+            "tracks": [
+                {"kind": "video", "size": 1024},
+                {"kind": "audio", "as": "pieces", "pieces": [{"d": 1.0}]}
+            ]
+        }))).unwrap();
+        assert!(relay.channel_info(&infos));
+        let buffers = relay.buffers();
+        let mut previous = [0; 2];
+        for id in 1..=2 {
+            let (out, mut rx) = mpsc::unbounded_channel();
+            let handle = ChannelHandle { id, out, closed: watch::channel(false).0 };
+            relay.attach_channel(handle, infos.clone());
+            let RelayTrackBuffer::Bytes(video) = &buffers[0] else { panic!() };
+            let RelayTrackBuffer::Pieces(audio) = &buffers[1] else { panic!() };
+            let mut reader = video.read("viewer", 0, 1024, None);
+            let mut piece = Box::pin(audio.piece("viewer", 0));
+            assert!(futures_util::poll!(reader.next()).is_pending());
+            assert!(futures_util::poll!(piece.as_mut()).is_pending());
+            let mut current = [0; 2];
+            for _ in 0..2 {
+                let frame = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await.unwrap().unwrap();
+                let OutFrame::Text(text) = frame else { panic!("closed") };
+                let pull: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(pull["t"], "pull");
+                let track = pull["track"].as_u64().unwrap() as usize;
+                let pull_id = pull["id"].as_u64().unwrap();
+                assert_eq!(pull_track(pull_id, buffers.len()), Some(track));
+                assert_ne!(pull_id, previous[track]);
+                current[track] = pull_id;
+            }
+            assert!(current.iter().all(|&id| id != 0));
+            if id == 1 {
+                relay.promote(1);
+            } else {
+                for (index, buffer) in buffers.iter().enumerate() {
+                    buffer.feed_bytes_owned(previous[index], Bytes::from_static(b"old"));
+                    buffer.feed_end(previous[index]);
+                    buffer.feed_fail(previous[index], "late");
+                    assert_eq!(buffer.bytes_from_feed(), 0);
+                    buffer.feed_bytes_owned(current[index], Bytes::from_static(b"new"));
+                    assert_eq!(buffer.bytes_from_feed(), 3);
+                }
+            }
+            previous = current;
+            relay.detach_channel(id);
+        }
+        relay.dispose();
     }
 
     #[test]
