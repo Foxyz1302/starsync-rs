@@ -11831,6 +11831,28 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_stripe_run_tracks_buffer_and_hides_when_expanded() {
+        let mut rt = session_runtime();
+        rt.update(|s, _| {
+            s.settings.controls_skin = starsync_core::settings_schema::ControlsSkin::Minimal;
+            s.settings.progress_line = true;
+            s.transport_visible = false;
+            s.paused = false;
+            s.duration = 100.0;
+            s.buffered = 5.0;
+        });
+        frames(&mut rt, 15);
+        rt.update(|s, _| s.buffered = 10.0);
+        rt.frame(0.0);
+        let ([left, _, width, _], _) = rt.presented("minimal-stripe-run").expect("tiled stripe run");
+        assert!((96.0..103.0).contains(&left));
+        assert!(left + width <= 960.0);
+        rt.update(|s, _| s.transport_visible = true);
+        rt.frame(0.0);
+        assert!(rt.find("minimal-stripe-run").is_none());
+    }
+
+    #[test]
     fn standard_auto_hide_honours_progress_setting() {
         let mut rt = session_runtime();
         rt.update(|s, _| {
