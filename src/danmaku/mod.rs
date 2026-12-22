@@ -190,7 +190,7 @@ impl State {
             Color::BLACK,
             3.0,
         );
-        let avatar = member.and_then(|m| m.avatar_hash);
+        let avatar = member.and_then(|m| m.avatar_hash.clone());
         self.danmaku.lanes.add(
             Line {
                 prefix: plain(&prefix),
