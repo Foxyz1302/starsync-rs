@@ -1415,6 +1415,7 @@ fn write_profile(settings: &ConnectSettings, mut write: impl FnMut(&Path, &str) 
 }
 
 enum PersistJob {
+    Corrections(PathBuf, super::identification::PendingCorrections),
     Browse(crate::jellyfin::accounts::BrowseWrite),
     WindowBounds(PathBuf, crate::platform::window_memory::SavedBounds),
     Save { settings: Box<ConnectSettings>, debounce: bool },
@@ -1446,6 +1447,7 @@ fn persist_loop(
             }
         }
         match job {
+            Some(PersistJob::Corrections(path, pending)) => pending.write_latest(path),
             Some(PersistJob::History(path, pending)) => pending.write_latest(path),
             Some(PersistJob::Save { settings, debounce: true }) => pending = Some(settings),
             Some(PersistJob::Save { settings, debounce: false }) => save(settings),
@@ -1459,6 +1461,14 @@ fn persist_loop(
             None if !waiting_for_drag => break,
             None => {}
         }
+    }
+}
+
+pub(super) fn persist_corrections(path: PathBuf, pending: super::identification::PendingCorrections) {
+    if let Err(err) = persist_sender().send(PersistJob::Corrections(path, pending))
+        && let PersistJob::Corrections(path, pending) = err.0
+    {
+        pending.write_latest(path);
     }
 }
 
