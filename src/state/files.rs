@@ -281,6 +281,10 @@ impl State {
         }
         self.poll_recent_meta();
         self.process_pending_local_open(scale);
+        if let Some(result) = self.local_opening.poll() {
+            self.finish_local_open(result);
+            changed = true;
+        }
         self.ensure_files_scans();
         if let Some(rx) = &self.files_scan_rx {
             let mut landings: Vec<ScanLanding> = Vec::new();
@@ -886,11 +890,12 @@ impl State {
         self.settings.add_recent_file(path);
         if self.sync.is_some() {
             if self.local_play.is_some() {
+                self.local_opening.cancel();
                 self.checkpoint_local();
                 self.local_play = None;
                 self.pending_local_open = None;
                 self.local_clip_mode = false;
-                self.session = None;
+                self.preload.retire_player(&mut self.session);
             }
             self.now_playing_file = Some(path.to_owned());
             self.swap_file_path(std::path::Path::new(path));
@@ -947,7 +952,7 @@ impl State {
             },
             at_end: false,
         });
-        self.session = None;
+        self.preload.retire_player(&mut self.session);
         self.now_playing_file = None;
         self.local_clip_mode = true;
         self.pending_local_open = Some(path.to_owned());
@@ -985,20 +990,49 @@ impl State {
             fixed_export: true,
             ..Default::default()
         };
-        self.session = None;
-        match mpv_session::Session::open_exported(path, Vec::new(), target, waker, options) {
+        self.preload.retire_player(&mut self.session);
+        self.stage_local_open(path, target, waker, options);
+    }
+
+    pub(crate) fn stage_local_open(
+        &mut self,
+        path: String,
+        target: (u32, u32),
+        waker: rune::Waker,
+        mut options: mpv_session::SessionOptions,
+    ) {
+        // Never let a cancelled open play sound before the UI adopts it.
+        options.start_paused = true;
+        if let Err(error) = self.local_opening.start(waker.clone(), move || {
+            mpv_session::Session::open_exported(path, Vec::new(), target, waker, options)
+        }) {
+            self.finish_local_open(Err(error));
+        }
+    }
+
+    fn finish_local_open(&mut self, result: Result<mpv_session::Session, String>) {
+        match result {
             Ok(mut session) => {
                 self.shader_open_problem = super::configure_video(&mut session, &self.settings);
                 session.set_volume(self.volume);
                 session.set_muted(self.muted);
                 session.set_rate(self.rate);
+                if !self.paused {
+                    session.play();
+                }
+                self.local_meter_deadline = Some(self.ui_clock + 0.25);
                 self.session = Some(session);
             }
             Err(error) => {
-                self.error = Some(error.clone());
-                self.files_error = Some(error);
-                self.local_play = None;
                 self.local_clip_mode = false;
+                if self.local_play.take().is_some() {
+                    self.files_error = Some(error.clone());
+                } else if self.has_own_server_home() {
+                    // A failed standalone startup clip no longer blocks home.
+                    self.go_home();
+                }
+                self.error = Some(error);
+                super::refresh_status(self);
             }
         }
     }
@@ -1045,6 +1079,7 @@ impl State {
     /// Record the local watch as it stands (pause/stop/close —
     /// Dart `WatchTracker.checkpoint`).
     pub(crate) fn checkpoint_local(&mut self) {
+        if self.local_opening.pending() { return; }
         let Some(lp) = &self.local_play else { return };
         let runtime = if lp.runtime > 0.0 { lp.runtime } else { self.duration };
         let ending = starsync_core::ending_range(&[], &self.marked_chapters());
@@ -1058,7 +1093,7 @@ impl State {
     pub(crate) fn leave_local_playback(&mut self) {
         self.checkpoint_local();
         self.reset_playback_surface();
-        self.session = None;
+        self.preload.retire_player(&mut self.session);
         self.local_play = None;
         self.pending_local_open = None;
         self.local_clip_mode = false;
@@ -1663,6 +1698,32 @@ mod tests {
         assert_eq!(scan.videos[0].path, "/lib/new.mkv");
         assert!(s.files_scan_inflight.is_empty());
         assert!(s.files_library().is_some(), "library rebuilt from landed scan");
+    }
+
+    #[test]
+    fn cold_local_open_keeps_user_seek_and_discards_failed_open_on_replacement_or_leave() {
+        for action in ["error", "swap", "leave"] {
+            let mut s = State::default();
+            s.start_local_play("first.mkv");
+            s.pending_local_open = None;
+            let (wake, ready) = std::sync::mpsc::channel();
+            s.local_opening.start(Arc::new(move || wake.send(()).unwrap()), || {
+                Err("test failure".into())
+            }).unwrap();
+            ready.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            s.scrub_to(12., 1.);
+            assert_eq!(s.local_play.as_ref().unwrap().resume_pending, Some(12.));
+            s.local_open_fake = Some(Default::default());
+            match action {
+                "swap" => s.start_local_play("second.mkv"),
+                "leave" => s.leave_local_playback(),
+                _ => {}
+            }
+            s.poll_files(1.);
+            assert_eq!(s.files_error.as_deref(), (action == "error").then_some("test failure"));
+            assert_eq!(s.local_clip_mode, action == "swap");
+            assert!(!s.local_opening.pending());
+        }
     }
 
     #[test]

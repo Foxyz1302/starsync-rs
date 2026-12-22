@@ -284,21 +284,29 @@ fn setup(s: &mut State, waker: Waker) {
             "starsync: audio={audio} (headless_tooling={headless}, STARSYNC_NO_AUDIO={no_audio_env})"
         );
         let options = SessionOptions { audio, ..Default::default() };
-        match Session::open_exported(source, Vec::new(), target, waker.clone(), options) {
-            Ok(mut session) => {
-                s.shader_open_problem = state::configure_video(&mut session, &s.settings);
-                session.set_volume(s.volume);
-                session.set_muted(s.muted);
-                session.set_rate(s.rate);
-                if s.paused {
-                    session.pause();
+        // Deterministic tooling and mixed clip + invite launches need
+        // their initial session before the first frame or room dial.
+        if !headless && plan.auto_join.is_none() && plan.offer.is_none() {
+            s.local_clip_mode = true;
+            s.status = "opening…".to_owned();
+            s.stage_local_open(source, target, waker.clone(), options);
+        } else {
+            match Session::open_exported(source, Vec::new(), target, waker.clone(), options) {
+                Ok(mut session) => {
+                    s.shader_open_problem = state::configure_video(&mut session, &s.settings);
+                    session.set_volume(s.volume);
+                    session.set_muted(s.muted);
+                    session.set_rate(s.rate);
+                    if s.paused {
+                        session.pause();
+                    }
+                    s.session = Some(session);
+                    s.status = "opening…".to_owned();
                 }
-                s.session = Some(session);
-                s.status = "opening…".to_owned();
-            }
-            Err(error) => {
-                s.error = Some(error);
-                refresh_status(s);
+                Err(error) => {
+                    s.error = Some(error);
+                    refresh_status(s);
+                }
             }
         }
         if s.session.is_some() && plan.auto_join.is_none() && plan.offer.is_none() {
@@ -330,6 +338,14 @@ fn setup(s: &mut State, waker: Waker) {
     // clipboard reads and would hang the run (A/B vs main).
     s.clip_checks_enabled = !headless;
     s.request_clipboard_offer_check();
+}
+
+// mpv_get_property can block behind the first video decoder initialization.
+// Keep pumping frames and errors, but defer sampling at most one meter tick
+// so audio-only media and paused sessions never wait for a nonexistent frame.
+fn local_meter_wait(deadline: f64, now: f64, has_frame: bool, failed: bool) -> Option<Duration> {
+    (!failed && !has_frame && now < deadline)
+        .then(|| Duration::from_secs_f64((deadline - now).min(0.25)))
 }
 
 fn progress_pixel_changed(before: f64, after: f64, duration: f64, width: u32) -> bool {
@@ -569,8 +585,15 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let paused = session.is_paused();
         changed |= paused != s.paused;
         s.paused = paused;
-        let meter = s.last_sample <= 0.0 || now - s.last_sample >= 0.25;
-        let position = if meter || (smooth && !paused) { session.position() } else { None };
+        let wait = s.local_meter_deadline.and_then(|deadline| {
+            local_meter_wait(deadline, now, session.has_frame(), player_error_diag.is_some())
+        });
+        if wait.is_none() {
+            s.local_meter_deadline = None;
+        }
+        let sample = wait.is_none() && player_error_diag.is_none();
+        let meter = sample && (s.last_sample <= 0.0 || now - s.last_sample >= 0.25);
+        let position = if meter || (sample && smooth && !paused) { session.position() } else { None };
         let duration = if meter { session.duration() } else { None };
         if meter {
             s.last_sample = now;
@@ -607,7 +630,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
             }
         }
-        if !paused {
+        if let Some(delay) = wait {
+            tx.wake_after(delay);
+        } else if !paused {
             if smooth {
                 tx.wake_after(Duration::from_millis(16));
             } else {
@@ -646,7 +671,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     // Local-only watch tracking rides the same ~4 Hz sample.
-    if s.local_play.is_some() {
+    if s.local_play.is_some() && !s.local_opening.pending() {
         let (pos, dur, paused) = (s.position, s.duration, s.paused);
         s.local_watch_sample(pos, dur, !paused);
     }
@@ -11765,6 +11790,15 @@ mod tests {
         }
         assert!(glide_frames > 3, "scroll glide self-drives frames: {glide_frames}/40");
         assert!(last_off > 0.0, "glide moved the offset: {last_off}");
+    }
+
+    #[test]
+    fn cold_local_meter_unblocks_on_video_error_or_audio_only_deadline() {
+        let deadline = 10.25;
+        assert_eq!(local_meter_wait(deadline, 10., false, false), Some(Duration::from_millis(250)));
+        assert_eq!(local_meter_wait(deadline, 10.1, true, false), None);
+        assert_eq!(local_meter_wait(deadline, 10.1, false, true), None);
+        assert_eq!(local_meter_wait(deadline, 10.25, false, false), None);
     }
 
     #[test]

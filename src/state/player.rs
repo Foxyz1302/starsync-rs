@@ -909,6 +909,8 @@ impl State {
     /// Forget per-source presentation state after the last watch sample.
     /// Volume, picture settings and saved track preferences stay local.
     pub(super) fn reset_playback_surface(&mut self) {
+        self.local_opening.cancel();
+        self.local_meter_deadline = None;
         self.toasts.clear_seeks();
         self.close_player_overlays();
         self.space_cancel();

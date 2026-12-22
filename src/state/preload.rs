@@ -166,8 +166,38 @@ struct Prepared {
     guest: Option<Input>,
 }
 
+// Session owns its render thread and joins it on drop. Give one retired
+// player time to detach without stalling the next UI frame. A burst of
+// swaps must not create an unbounded queue of GPU surfaces and decoders.
+#[derive(Default)]
+struct Retirement(Option<std::thread::JoinHandle<()>>);
+
+impl Retirement {
+    fn retire(&mut self, value: impl Send + 'static) {
+        if self.0.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            // At capacity, drop this one here as before.
+            return;
+        }
+        // If spawning fails the closure and its payload drop here too.
+        self.0 = std::thread::Builder::new()
+            .name("player-dispose".into())
+            .spawn(move || drop(value))
+            .ok();
+    }
+}
+
+impl Drop for Retirement {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct QueuePreload {
+    // Drain disposal before dropping shared source links at shutdown.
+    retirement: Retirement,
     pub(crate) links: crate::media::shared::Links,
     #[cfg(test)]
     pub(super) promotions: usize,
@@ -186,6 +216,22 @@ pub(crate) enum Readiness {
 }
 
 impl QueuePreload {
+    pub(crate) fn retire_player(&mut self, slot: &mut Option<Session>) {
+        if let Some(mut player) = slot.take() {
+            // Stop audio synchronously before handing off teardown.
+            player.pause();
+            self.retirement.retire(player);
+        }
+    }
+
+    fn discard_prepared(&mut self) {
+        if let Some(prepared) = self.prepared.take() {
+            // Preloads are always paused. Retain their page and guest
+            // resources until the player has been destroyed.
+            self.retirement.retire(prepared);
+        }
+    }
+
     pub(crate) fn readiness(&self, id: &str) -> Option<Readiness> {
         if self.requested.as_ref()?.id != id {
             return None;
@@ -219,13 +265,14 @@ impl QueuePreload {
     ) {
         if self.requested != want && self.requested.is_some() {
             self.lifetime = Default::default();
-            self.prepared = None;
+            self.discard_prepared();
             self.requested = None;
         }
         if let Some(rx) = &self.opening {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return,
                 Ok(result) if self.requested.is_some() => self.prepared = result,
+                Ok(Some(stale)) => self.retirement.retire(stale),
                 _ => {}
             }
             self.opening = None;
@@ -233,7 +280,7 @@ impl QueuePreload {
         if let Some(Prepared { player, .. }) = &mut self.prepared {
             player.poll();
             if player.take_error().is_some() {
-                self.prepared = None;
+                self.discard_prepared();
             }
         }
         let Some(want) = want else {
@@ -313,7 +360,7 @@ impl QueuePreload {
         prepared.player.poll();
         prepared.player.position()?;
         if prepared.player.take_error().is_some() {
-            self.prepared = None;
+            self.discard_prepared();
             return None;
         }
         prepared.page.take()
@@ -325,25 +372,23 @@ impl QueuePreload {
         headers: &[(String, String)],
         live: bool,
     ) -> Option<Session> {
-        let Prepared {
-            mut player, page, ..
-        } = self.prepared.take()?;
+        let mut prepared = self.prepared.take()?;
         self.requested = None;
-        let (url, fields) = player.opened_load()?;
-        if page.is_some()
+        let player = &mut prepared.player;
+        if prepared.page.is_some()
             || live
-            || url != load
-            || fields != headers
+            || !player.opened_load().is_some_and(|(url, fields)| url == load && fields == headers)
             || player.position().is_none()
             || player.take_error().is_some()
         {
+            self.retirement.retire(prepared);
             return None;
         }
         #[cfg(test)]
         {
             self.promotions += 1;
         }
-        Some(player)
+        Some(prepared.player)
     }
 }
 
@@ -607,6 +652,29 @@ mod tests {
     }
 
     #[test]
+    fn retirement_moves_one_drop_off_thread_and_bounds_bursts() {
+        struct Probe(mpsc::Sender<std::thread::ThreadId>, Option<mpsc::Receiver<()>>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+                if let Some(rx) = &self.1 {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let mut retirement = Retirement::default();
+        let here = std::thread::current().id();
+        retirement.retire(Probe(tx.clone(), Some(blocked)));
+        assert_ne!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), here);
+        retirement.retire(Probe(tx, None));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), here);
+        release.send(()).unwrap();
+        drop(retirement);
+    }
+
+    #[test]
     fn preload_stays_paused_then_promotes_only_the_matching_session() {
         let clip = std::env::temp_dir().join(format!("starsync-warm-{}.mkv", std::process::id()));
         let status = std::process::Command::new("ffmpeg")
@@ -661,6 +729,7 @@ mod tests {
             assert!(prepared.position().unwrap() < 0.1);
             if !promote {
                 assert!(queue.promote("other", &[], false).is_none());
+                assert!(queue.retirement.0.is_some());
                 continue;
             }
             let mut active = queue.promote(&url, &[], false).unwrap();
@@ -671,7 +740,11 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(20));
             }
+            let mut slot = Some(active);
+            queue.retire_player(&mut slot);
+            assert!(slot.is_none());
         }
+        drop(queue);
         let _ = std::fs::remove_file(clip);
     }
 

@@ -515,6 +515,8 @@ pub(crate) struct State {
     pub(crate) video_size: (f32, f32),
     pub(crate) render_target_settle: RenderTargetSettle,
     pub(crate) last_sample: f64,
+    /// Bound the wait for the first local video frame before reading mpv properties.
+    pub(crate) local_meter_deadline: Option<f64>,
     pub(crate) sync: Option<SyncSide>,
     /// Which server this app's client is in (Dart `Navigation.place`):
     /// home on its own server, a friend's joined from Join, or none.
@@ -1089,6 +1091,7 @@ pub(crate) struct State {
     pub(crate) local_play: Option<files::LocalPlay>,
     /// A local mpv open queued for the next poll.
     pub(crate) pending_local_open: Option<String>,
+    pub(crate) local_opening: crate::sync::session_sink::Opening<Session>,
     /// Test seam: record local opens instead of opening mpv.
     pub(crate) local_open_fake: Option<Arc<std::sync::Mutex<Vec<String>>>>,
     /// This install's own file currently put up (tile playing state).
@@ -1340,6 +1343,7 @@ impl Default for State {
             video_size: (0.0, 0.0),
             render_target_settle: Default::default(),
             last_sample: 0.0,
+            local_meter_deadline: None,
             sync: None,
             place: Place::None,
             your_server: your_server::OwnServer::default(),
@@ -1627,6 +1631,7 @@ impl Default for State {
             file_details_path: None,
             local_play: None,
             pending_local_open: None,
+            local_opening: Default::default(),
             local_open_fake: None,
             now_playing_file: None,
             files_starting: None,
@@ -2306,14 +2311,19 @@ impl State {
         waker: Waker,
     ) {
         self.reset_room_requests();
+        self.local_meter_deadline = None;
         // Joining a room ends any local-only playback (checkpointed).
+        if self.local_opening.pending() {
+            self.local_opening.cancel();
+            self.local_clip_mode = false;
+        }
         if self.local_play.is_some() {
             self.checkpoint_local();
             self.reset_playback_surface();
             self.local_play = None;
             self.pending_local_open = None;
             self.local_clip_mode = false;
-            self.session = None;
+            self.preload.retire_player(&mut self.session);
         }
         let identity = self
             .identity
@@ -3239,6 +3249,10 @@ impl State {
             self.send_msgs(msgs);
         } else if let Some(session) = &self.session {
             session.seek(position);
+        } else if (self.pending_local_open.is_some() || self.local_opening.pending())
+            && let Some(local) = &mut self.local_play
+        {
+            local.resume_pending = Some(position);
         }
         self.position = position;
         refresh_status(self);
@@ -4167,6 +4181,7 @@ impl State {
     }
 
     fn reset_room_requests(&mut self) {
+        self.page_request.reset_room();
         self.error = None;
         self.cancel_jellyfin_link_swap();
         self.jf_queue = Default::default();
