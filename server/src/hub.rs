@@ -1076,13 +1076,16 @@ impl ServerHub {
     /// The `state` broadcast for everyone.
     #[must_use]
     pub fn state_broadcast(&self) -> starsync_core::protocol::StateBroadcast {
-        let options = BroadcastOptions {
+        self.engine.broadcast_with(&self.broadcast_options())
+    }
+
+    fn broadcast_options(&self) -> BroadcastOptions {
+        BroadcastOptions {
             relay: self.relay_available(),
             relay_next: self.relay_next_available(),
             warm: self.warm_view(),
             source_gone: self.source_gone(),
-        };
-        self.engine.broadcast_with(&options)
+        }
     }
 
     /// Replaces the relay (`None`: the new media is not relayed). The old
@@ -1642,7 +1645,11 @@ impl ServerHub {
         if self.captions.as_ref().is_some_and(|c| c.media_id != self.engine.media_id) {
             self.captions = None;
         }
-        let raw = Utf8Bytes::from(json_string(&self.state_broadcast().to_json()));
+        if self.sockets.is_empty() {
+            return;
+        }
+        let state = self.engine.broadcast_json(&self.broadcast_options());
+        let raw = Utf8Bytes::from(json_string(&state));
         for ws in self.sockets.values() {
             ws.broadcast(&raw, None);
         }
@@ -1895,7 +1902,7 @@ impl ServerHub {
         } else {
             None
         };
-        let state = match self.state_broadcast().to_json() {
+        let state = match self.engine.broadcast_json(&self.broadcast_options()) {
             Value::Object(map) => Some(map),
             _ => None,
         };

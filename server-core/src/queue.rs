@@ -583,9 +583,13 @@ impl EngineQueue {
         self.entries.first().map(|entry| &entry.item)
     }
 
+    pub(crate) fn iter_items(&self) -> impl Iterator<Item = &QueueItem> {
+        self.entries.iter().map(|e| &e.item)
+    }
+
     /// The items in order.
     pub fn items(&self) -> Vec<QueueItem> {
-        self.entries.iter().map(|e| e.item.clone()).collect()
+        self.iter_items().cloned().collect()
     }
 
     pub fn is_empty(&self) -> bool {
