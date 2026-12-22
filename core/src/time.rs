@@ -156,7 +156,7 @@ pub fn parse_iso8601_utc_us(text: &str) -> Option<i64> {
     // i128 intermediate: a signed/wide year near i64::MAX digits is
     // possible in shape, so range-check on conversion instead of
     // wrapping.
-    let secs = days as i128 * 86_400 + (hour * 3600 + minute * 60 + second - offset_secs) as i128;
+    let secs = days * 86_400 + (hour * 3600 + minute * 60 + second - offset_secs) as i128;
     let us = secs * 1_000_000 + microsecond as i128;
     i64::try_from(us).ok()
 }
@@ -279,7 +279,8 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 
 /// Days since 1970-01-01 for a proleptic Gregorian date
 /// (Hinnant's `days_from_civil`).
-fn days_from_civil(year_in: i64, month: i64, day: i64) -> i64 {
+fn days_from_civil(year_in: i64, month: i64, day: i64) -> i128 {
+    let (year_in, month, day) = (i128::from(year_in), i128::from(month), i128::from(day));
     let year = if month <= 2 { year_in - 1 } else { year_in };
     let era = year.div_euclid(400);
     let year_of_era = year - era * 400; // [0, 399]
@@ -393,6 +394,9 @@ mod tests {
 
     #[test]
     fn garbage_and_out_of_range_are_none_never_now() {
+        for year in [i64::MAX, -i64::MAX] {
+            assert_eq!(parse_iso8601_utc_us(&format!("{year}-01-01T00:00:00Z")), None);
+        }
         for bad in [
             "",
             "garbage",
