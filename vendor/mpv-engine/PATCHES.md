@@ -147,3 +147,10 @@ The importer records an external ownership acquire from GENERAL into the
 shader-read layout through a wgpu command encoder. It holds the imported
 allocation and frame until both the acquire and texture use retire. AB30
 uses Rgb10a2Unorm. The Rune desktop uses its separate native surface path.
+
+## Linux export allocation identity
+
+`ExportedFrame::buffer_id()` identifies the pool allocation across frame
+reuse. This lets the session cache imports without querying procfs or
+depending on recycled fd numbers. Retire this patch when upstream exposes
+a stable DMA-BUF allocation ID.

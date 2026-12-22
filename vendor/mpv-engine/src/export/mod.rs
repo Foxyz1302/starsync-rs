@@ -787,6 +787,13 @@ impl ExportedFrame {
         self.buffer().dma_buf_fd()
     }
 
+    /// Process-local allocation identity. Stable across reuse of a pool
+    /// slot and independent of fd recycling after a resize.
+    #[cfg(target_os = "linux")]
+    pub fn buffer_id(&self) -> u64 {
+        self.buffer().buffer_id
+    }
+
     /// Bytes per row of the DMA-BUF's single plane (≥ `width * 4`).
     #[cfg(target_os = "linux")]
     pub fn stride(&self) -> u32 {
