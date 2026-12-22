@@ -3731,6 +3731,7 @@ impl State {
         self.home_loading = true;
         if let Some(home) = &mut self.home {
             home.continuing.take();
+            home.poster_scan.invalidate();
         }
         self.home_server = Some(server_id);
         service.start_browse_home(generation, snap);
