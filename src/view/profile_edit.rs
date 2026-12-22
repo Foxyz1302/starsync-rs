@@ -171,10 +171,7 @@ pub(crate) fn profile_name(
         .min_w(0.0)
         .single_line()
         .max_len(32)
-        .on_edit(|s: &mut State| {
-            s.on_party_name_edited();
-            &mut s.party_name
-        })
+        .on_edit(|s: &mut State| &mut s.party_name).on_input_change(|s: &mut State, _| s.on_party_name_edited())
         .on_focus_change(move |s: &mut State, has_focus, _tx| {
             s.on_profile_name_focus(&key_focus, has_focus);
         })
@@ -415,10 +412,7 @@ fn color_picker(s: &State, t: &tok::Theme, _dark: bool) -> El {
         .min_w(0.0)
         .single_line()
         .max_len(7)
-        .on_edit(|s: &mut State| {
-            s.on_profile_hex_edited();
-            &mut s.party_hex
-        })
+        .on_edit(|s: &mut State| &mut s.party_hex).on_input_change(|s: &mut State, _| s.on_profile_hex_edited())
         .on_focus_change(|s: &mut State, focused, _tx| s.on_profile_hex_focus(focused))
         .on_submit(|s: &mut State, _tx| s.on_profile_hex_submit())
         .on_key_preview(|_s: &mut State, key_ev: &rune::KeyEvent, tx: &mut Tx| {
