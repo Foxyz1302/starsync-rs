@@ -1338,6 +1338,7 @@ impl ConnectSettings {
 enum PersistJob {
     WindowBounds(PathBuf, crate::platform::window_memory::SavedBounds),
     Save { settings: Box<ConnectSettings>, debounce: bool },
+    History(PathBuf, crate::files::store::PendingHistory),
     Flush(std::sync::mpsc::Sender<()>),
 }
 
@@ -1367,6 +1368,7 @@ fn persist_loop(
             }
         }
         match job {
+            Some(PersistJob::History(path, pending)) => pending.write_latest(path),
             Some(PersistJob::Save { settings, debounce: true }) => pending = Some(settings),
             Some(PersistJob::Save { settings, debounce: false }) => save(settings),
             Some(PersistJob::WindowBounds(path, bounds)) => {
@@ -1378,6 +1380,14 @@ fn persist_loop(
             None if !waiting_for_drag => break,
             None => {}
         }
+    }
+}
+
+pub(crate) fn persist_history(path: PathBuf, pending: crate::files::store::PendingHistory) {
+    if let Err(err) = persist_sender().send(PersistJob::History(path, pending))
+        && let PersistJob::History(path, pending) = err.0
+    {
+        pending.write_latest(path);
     }
 }
 

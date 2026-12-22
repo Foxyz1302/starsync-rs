@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use starsync_core::watch_session::{WatchOutcome, WatchVerdict};
 
@@ -48,9 +49,25 @@ pub fn file_key(path: &str) -> String {
     format!("file:{path}")
 }
 
+type Entries = HashMap<String, WatchEntry>;
+
+/// The queue holds a ticket, not a separate full history per edit.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PendingHistory(Arc<Mutex<Option<Arc<Entries>>>>);
+
+impl PendingHistory {
+    pub(crate) fn write_latest(self, path: PathBuf) {
+        let snapshot = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(entries) = snapshot {
+            WatchStore::write(&path, &entries);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WatchStore {
-    entries: HashMap<String, WatchEntry>,
+    entries: Arc<Entries>,
+    pending: PendingHistory,
     path: Option<PathBuf>,
 }
 
@@ -65,14 +82,16 @@ impl WatchStore {
     /// (`State::default` and tests must not touch the disk).
     pub fn ephemeral() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: Arc::default(),
+            pending: PendingHistory::default(),
             path: None,
         }
     }
 
     pub fn load(path: PathBuf) -> Self {
         let mut store = Self {
-            entries: HashMap::new(),
+            entries: Arc::default(),
+            pending: PendingHistory::default(),
             path: Some(path.clone()),
         };
         let text = read_bounded(&path, MAX_STORE_BYTES).unwrap_or_default();
@@ -88,7 +107,7 @@ impl WatchStore {
             ) else {
                 continue;
             };
-            store.entries.insert(
+            Arc::make_mut(&mut store.entries).insert(
                 unescape(key),
                 WatchEntry {
                     played: played == "1",
@@ -98,7 +117,7 @@ impl WatchStore {
                 },
             );
         }
-        store.prune();
+        Self::prune(Arc::make_mut(&mut store.entries));
         store
     }
 
@@ -167,46 +186,40 @@ impl WatchStore {
             },
             WatchOutcome::Peek => return,
         };
-        self.entries.insert(key, next);
-        self.prune();
-        self.persist();
+        self.update(|entries| { entries.insert(key, next); });
     }
 
     /// A manual mark (the file details panel's Mark watched).
     pub fn set_played(&mut self, path: &str, played: bool, title: &str, at_ms: i64) {
         let key = file_key(path);
-        if played {
-            self.entries.insert(
-                key,
-                WatchEntry {
-                    played: true,
-                    resume_at: 0.0,
-                    title: title.to_owned(),
-                    at_ms,
-                },
-            );
-        } else {
-            match self.entries.get_mut(&key) {
-                Some(e) => {
-                    e.played = false;
-                    e.resume_at = 0.0;
-                    e.at_ms = at_ms;
-                }
-                None => {
-                    self.entries.insert(
-                        key,
-                        WatchEntry {
-                            played: false,
-                            resume_at: 0.0,
-                            title: title.to_owned(),
-                            at_ms,
-                        },
-                    );
-                }
+        self.update(|entries| {
+            let entry = entries.entry(key).or_insert_with(|| WatchEntry {
+                played, resume_at: 0.0, title: title.to_owned(), at_ms,
+            });
+            if played && entry.title != title {
+                entry.title = title.to_owned();
+            }
+            entry.played = played;
+            entry.resume_at = 0.0;
+            entry.at_ms = at_ms;
+        });
+    }
+
+    fn update(&mut self, edit: impl FnOnce(&mut Entries)) {
+        // Drop the superseded snapshot before editing so bursts can reuse
+        // the same allocation. Copy only if a reader already took it.
+        let mut pending = self.pending.0.lock().unwrap_or_else(|e| e.into_inner());
+        let queued = pending.take().is_some();
+        let entries = Arc::make_mut(&mut self.entries);
+        edit(entries);
+        Self::prune(entries);
+        if let Some(path) = &self.path {
+            *pending = Some(self.entries.clone());
+            if !queued {
+                drop(pending);
+                crate::state::settings::persist_history(path.clone(), self.pending.clone());
             }
         }
-        self.prune();
-        self.persist();
     }
 
     /// Every entry, newest first (Dart `WatchHistory.entries`).
@@ -218,30 +231,28 @@ impl WatchStore {
         out
     }
 
-    fn prune(&mut self) {
-        while self.entries.len() > WATCH_CAP {
-            let oldest = self
-                .entries
+    fn prune(entries: &mut Entries) {
+        while entries.len() > WATCH_CAP {
+            let oldest = entries
                 .iter()
                 .min_by_key(|(_, e)| e.at_ms)
                 .map(|(k, _)| k.clone());
             match oldest {
                 Some(k) => {
-                    self.entries.remove(&k);
+                    entries.remove(&k);
                 }
                 None => break,
             }
         }
     }
 
-    fn persist(&self) {
-        let Some(path) = &self.path else { return };
+    fn write(path: &std::path::Path, entries: &Entries) {
         let Some(parent) = path.parent() else { return };
         if std::fs::create_dir_all(parent).is_err() {
             return;
         }
-        let mut items: Vec<(&String, &WatchEntry)> = self.entries.iter().collect();
-        items.sort_by_key(|(k, _)| (*k).clone());
+        let mut items: Vec<(&String, &WatchEntry)> = entries.iter().collect();
+        items.sort_unstable_by(|a, b| a.0.cmp(b.0));
         let mut body = String::new();
         for (key, e) in items {
             body.push_str(&format!(
@@ -370,6 +381,27 @@ mod tests {
     }
 
     #[test]
+    fn rapid_history_edits_flush_the_latest_state_for_each_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("owner.txt");
+        let b = dir.path().join("guest.txt");
+        let mut owner = WatchStore::load(a.clone());
+        let mut guest = WatchStore::load(b.clone());
+        for i in 0..100 {
+            owner.set_played("clip", i % 2 == 0, "Owner", i);
+            guest.set_played("clip", i % 2 != 0, "Guest", i);
+        }
+        assert!(!owner.is_played("clip"));
+        assert!(guest.is_played("clip"));
+        drop((owner, guest));
+        crate::state::settings::flush_persist_worker();
+        let owner = WatchStore::load(a);
+        assert!(!owner.is_played("clip"));
+        assert_eq!(owner.entry_for_path("clip").unwrap().at_ms, 99);
+        assert!(WatchStore::load(b).is_played("clip"));
+    }
+
+    #[test]
     fn store_round_trip_cap_and_mode() {
         let dir = temp_path("roundtrip");
         let path = dir.join("watch_history.txt");
@@ -384,6 +416,7 @@ mod tests {
             111,
         );
         s.set_played("/lib/B - 02.mkv", true, "B - 02", 222);
+        crate::state::settings::flush_persist_worker();
         let reloaded = WatchStore::load(path.clone());
         let a = reloaded.entry_for_path("/lib/A - 01.mkv").expect("a");
         assert!(!a.played && a.resume_at == 61.5 && a.at_ms == 111);
