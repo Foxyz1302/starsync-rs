@@ -951,6 +951,7 @@ impl State {
         self.now_playing_file = None;
         self.local_clip_mode = true;
         self.pending_local_open = Some(path.to_owned());
+        super::refresh_status(self);
         self.file_details_path = None;
     }
 

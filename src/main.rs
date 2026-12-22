@@ -330,9 +330,17 @@ fn setup(s: &mut State, waker: Waker) {
     s.request_clipboard_offer_check();
 }
 
+fn progress_pixel_changed(before: f64, after: f64, duration: f64, width: u32) -> bool {
+    if duration <= 0.0 {
+        return false;
+    }
+    let pixel = |pos: f64| ((pos / duration).clamp(0.0, 1.0) * f64::from(width)).floor();
+    pixel(before) != pixel(after)
+}
+
 /// Per-frame: take new frames, resize the render target to the video area,
-/// sample position/duration every poll while playing (the ~4 Hz meter
-/// below paces buffered/hwdec/chapters/status).
+/// sample position at display cadence for visible controls and keep
+/// background playback bookkeeping on the slower meter.
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.ui_clock = now;
     s.render_scale = tx.scale();
@@ -351,7 +359,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.poll_updater(now, tx) {
         changed = true;
     }
-    let mut status_dirty = false;
     // Shell surfaces: toast expiry + clipboard settlements run
     // whether or not a sync session is up.
     if s.poll_toasts(now, tx) {
@@ -503,6 +510,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.render_target_settle = Default::default();
         None
     };
+    let smooth = s.transport_visible || s.player_mode() == state::PlayerMode::Mini || s.is_live();
     if let Some(session) = &mut s.session {
         // Resize settle (Dart `VideoOutputSizer`): the first valid
         // target goes straight to mpv; a drag only retargets once the
@@ -516,7 +524,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 TargetStep::Idle => {}
             }
         }
-        if session.poll() {
+        // A mounted NativeSurface wakes Rune and supplies its own frames.
+        // Software Pixels and changes to the surface geometry need a new view.
+        let previous_size = session.size();
+        if session.poll() && (!session.is_exported() || session.size() != previous_size) {
             changed = true;
         }
         if shader_log_diag.is_none() {
@@ -528,7 +539,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if let Some(error) = session.take_error() {
                 let diag_line = format!("player error: {error}");
                 s.error = Some(error);
-                status_dirty = true;
+                changed = true;
                 player_error_diag = Some(diag_line);
             }
         }
@@ -539,18 +550,21 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if session.subtitles_pending() || s.page_request.bili.as_ref().is_some_and(|b| b.busy()) {
             tx.wake_after(Duration::from_millis(100));
         }
-        s.paused = session.is_paused();
-        if s.last_sample <= 0.0 || now - s.last_sample >= 0.25 {
+        let paused = session.is_paused();
+        changed |= paused != s.paused;
+        s.paused = paused;
+        let meter = s.last_sample <= 0.0 || now - s.last_sample >= 0.25;
+        let position = if meter || (smooth && !paused) { session.position() } else { None };
+        let duration = if meter { session.duration() } else { None };
+        if meter {
             s.last_sample = now;
-            if let Some(position) = session.position() {
-                s.position = position;
-            }
-            if let Some(duration) = session.duration() {
-                s.duration = duration;
-            }
-            s.buffered = session.buffered_secs();
+            let buffered = session.buffered_secs();
             let cached = session.cached_ranges();
-            s.cached_ranges = starsync_core::CachedRanges { ranges: cached.ranges, to_end: cached.to_end };
+            let ranges = starsync_core::CachedRanges { ranges: cached.ranges, to_end: cached.to_end };
+            changed |= (smooth || s.settings.progress_line)
+                && (buffered != s.buffered || ranges != s.cached_ranges);
+            s.buffered = buffered;
+            s.cached_ranges = ranges;
             let hwdec = session.hwdec_current();
             if !hwdec.is_empty() && hwdec != s.hwdec_seen {
                 eprintln!("starsync: hwdec-current={hwdec}");
@@ -574,19 +588,19 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 s.tracks = tracks;
                 changed = true;
             }
-            status_dirty = true;
         }
-        // Playing fast path (after the meter gate, when the session
-        // borrow ends): sample position/duration every poll and keep
-        // vsync-paced wakes so the seek bar glides (Dart's position
-        // signal is continuous). The old unconditional 250 ms wake
-        // quantized the bar to 4 Hz. Paused keeps the slow cadence.
-        if !s.paused {
-            let sampled = (session.position(), session.duration());
-            if s.note_position_sample(sampled.0, sampled.1) {
-                changed = true;
+        if !paused {
+            if smooth {
+                tx.wake_after(Duration::from_millis(16));
+            } else {
+                tx.wake_after(Duration::from_secs_f64((s.last_sample + 0.25 - now).max(0.001)));
             }
-            tx.wake_after(Duration::from_millis(16));
+        }
+        let previous = s.position;
+        let old_duration = s.duration;
+        if s.note_position_sample(position, duration) {
+            changed |= smooth || s.duration != old_duration
+                || (s.settings.progress_line && progress_pixel_changed(previous, s.position, s.duration, target.0));
         }
     }
     if sampled_marks {
@@ -733,6 +747,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
             }
             if opened {
+                changed = true;
                 s.error = None;
                 if let Some(session) = session_slot.as_mut() {
                     session.set_volume(s.volume);
@@ -802,7 +817,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.poll_warm_guest();
         s.poll_source_events();
         tx.wake_after(Duration::from_millis(wake_ms));
-        let _ = status_dirty;
     }
     // Navigation arrival: a friend's server welcomed this client (seeded
     // test sides included) -> place friend; or it stopped sharing -> home.
@@ -841,9 +855,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.poll_start_card();
     changed |= s.poll_skip_announce(now);
     if s.poll_jf_adjacent() {
-        changed = true;
-    }
-    if refresh_status(s) {
         changed = true;
     }
     changed |= s.poll_danmaku(now, tx);
@@ -11562,6 +11573,14 @@ mod tests {
         }
         assert!(glide_frames > 3, "scroll glide self-drives frames: {glide_frames}/40");
         assert!(last_off > 0.0, "glide moved the offset: {last_off}");
+    }
+
+    #[test]
+    fn hidden_progress_only_moves_at_pixel_boundaries() {
+        assert!(!progress_pixel_changed(10.0, 10.25, 3600.0, 1920));
+        assert!(progress_pixel_changed(10.0, 12.0, 3600.0, 1920));
+        assert!(progress_pixel_changed(12.0, 10.0, 3600.0, 1920));
+        assert!(!progress_pixel_changed(0.0, 1.0, 0.0, 1920));
     }
 
     #[test]
