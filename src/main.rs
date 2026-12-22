@@ -11832,7 +11832,11 @@ mod tests {
 
     #[test]
     fn collapsed_stripe_run_tracks_buffer_and_hides_when_expanded() {
-        let mut rt = session_runtime();
+        let mut state = State::default();
+        state.local_clip_mode = true;
+        let mut rt = Runtime::new(state, view::view, (960.0, 600.0), Env { system_dark: true, scale: 1.25 });
+        rt.poll = Some(poll);
+        rt.frame(0.0);
         rt.update(|s, tx| {
             s.settings.controls_skin = starsync_core::settings_schema::ControlsSkin::Minimal;
             s.settings.progress_line = true;
@@ -11854,12 +11858,12 @@ mod tests {
             rt.state.position, rt.state.buffered);
         assert!(left + width <= origin + viewport);
         rt.update(|s, _| {
-            s.render_scale = 1.25;
             s.cached_ranges = starsync_core::CachedRanges {
                 ranges: vec![(35.0, 65.0)], to_end: false,
             };
         });
         frames(&mut rt, 4);
+        assert_eq!(rt.state.render_scale, 1.25);
         let ([a, _, w, _], _) = rt.presented("minimal-stripe-run").unwrap();
         let ([b, _, v, _], _) = rt.presented("minimal-stripe-run-1").unwrap();
         assert!(a >= origin && a + w <= origin + (viewport * 0.35).ceil());
