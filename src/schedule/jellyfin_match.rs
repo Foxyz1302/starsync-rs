@@ -181,9 +181,8 @@ impl JellyfinSeriesMatcher {
                 kind: SeriesMatchKind::ProviderId,
             });
         }
-        let fits = |s: &JellyfinSeriesInfo| {
-            s.year.is_none_or(|year| year <= a.time.with_timezone(&Utc).year() as i64)
-        };
+        let airing_year = a.time.with_timezone(&Utc).year() as i64;
+        let fits = |s: &JellyfinSeriesInfo| s.year.is_none_or(|year| year <= airing_year);
         let mut all = Vec::new();
         for n in a.names() {
             let nn = normalize_series(&n);
@@ -210,7 +209,7 @@ impl JellyfinSeriesMatcher {
                 main.push(nn);
             }
         }
-        let mut best: Option<JellyfinSeriesMatch> = None;
+        let mut best: Option<(&JellyfinSeriesInfo, SeriesMatchKind)> = None;
         let mut best_score = 0.0;
         for (index, names) in &self.names {
             let s = &self.series[*index];
@@ -223,7 +222,7 @@ impl JellyfinSeriesMatcher {
             for sn in names {
                 let mut hit = false;
                 for n in &main {
-                    let Some(rest) = n.strip_prefix(&format!("{sn} ")) else {
+                    let Some(rest) = n.strip_prefix(sn.as_str()).and_then(|tail| tail.strip_prefix(' ')) else {
                         continue;
                     };
                     hit = true;
@@ -249,20 +248,17 @@ impl JellyfinSeriesMatcher {
             };
             let better = match &best {
                 None => true,
-                Some(b) => {
-                    (kind == SeriesMatchKind::Title && b.kind == SeriesMatchKind::WeakTitle)
-                        || (kind == b.kind && score > best_score)
+                Some((_, previous)) => {
+                    (kind == SeriesMatchKind::Title && *previous == SeriesMatchKind::WeakTitle)
+                        || (kind == *previous && score > best_score)
                 }
             };
             if better {
-                best = Some(JellyfinSeriesMatch {
-                    series: s.clone(),
-                    kind,
-                });
+                best = Some((s, kind));
                 best_score = score;
             }
         }
-        best
+        best.map(|(series, kind)| JellyfinSeriesMatch { series: series.clone(), kind })
     }
 }
 
@@ -861,6 +857,14 @@ mod tests {
         ]);
         let a = named(1, 1, Utc.with_ymd_and_hms(2026, 11, 8, 12, 0, 0).unwrap(), "Rayearth");
         assert_eq!(m.match_airing(&a).unwrap().series.id, "old");
+    }
+
+    #[test]
+    fn title_prefix_must_end_at_a_word_boundary_and_best_match_wins() {
+        let m = JellyfinSeriesMatcher::new(vec![series("a", "Sky"), series("b", "Sky Blue")]);
+        assert!(m.match_airing(&named(1, 1, Utc::now(), "Skylight Season 2")).is_none());
+        let best = m.match_airing(&named(2, 1, Utc::now(), "Sky Blue Season 2")).unwrap();
+        assert_eq!(best.series.id, "b");
     }
 
     #[test]
