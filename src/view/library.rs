@@ -887,7 +887,7 @@ fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
     let cell = s.scroll_values(&cell_key);
     let rows = shown_rows.max(loaded_rows);
     let range = lib_vis::grid_rows(rows, pitch, cell[1], cell[3]);
-    let inner = windowed_rows(rows, pitch, range, |r| {
+    let inner = windowed_rows(rows, pitch, range.clone(), |r| {
         let mut line = row().key(format!("browse-row-{r}")).w_full().gap(12.0);
         for c in 0..cols {
             let idx = r * cols + c;
@@ -908,10 +908,15 @@ fn browse_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
         }
         line
     });
-    // Scroll offsets update outside State. A moving content rect
-    // schedules the view rebuild even when no poster finishes loading.
+    // The scroll writer updates the cell independently of the view.
+    let observed = cell_key.clone();
     let grid = col().key("browse-grid").w_full()
-        .child(inner.key("browse-content").on_layout(|_: &mut State, _| {}));
+        .child(inner.key("browse-content").on_layout_tx(move |s: &mut State, _, tx: &mut Tx| {
+            let cell = s.scroll_values(&observed);
+            if lib_vis::grid_rows(rows, pitch, cell[1], cell[3]) == range {
+                tx.live_only();
+            }
+        }));
     body = body.child(
         grid.grow(1.0).min_h(0.0).pb(lib_vis::LIBRARY_PAD_BOTTOM)
             .scroll(ScrollSpec { stick_bottom: false })
@@ -2967,8 +2972,12 @@ fn files_main(s: &State, t: &tok::Theme, dark: bool, narrow: bool, inner_w: f32)
         }
     }
     body.scroll(ScrollSpec { stick_bottom: false })
-        .on_layout(|s: &mut State, rect| {
+        .on_layout_tx(|s: &mut State, rect, tx: &mut Tx| {
+            let previous = s.scroll_values("files-main");
             *s.scroll_cell("files-main").lock().unwrap_or_else(|e| e.into_inner()) = rect;
+            if previous[1] == rect[1] && previous[3] == rect[3] {
+                tx.live_only();
+            }
         })
 }
 
@@ -3211,14 +3220,18 @@ fn files_grid(
     let pitch = image_h + lib_vis::CARD_TEXT_H + lib_vis::CARD_GAP;
     let rows = count.div_ceil(cols);
     let range = lib_vis::grid_rows(rows, pitch, viewport[1] - section[1], viewport[3]);
-    windowed_rows(rows, pitch, range, |r| {
+    windowed_rows(rows, pitch, range.clone(), |r| {
         let mut line = row().key(format!("{prefix}-{r}")).w_full().gap(lib_vis::CARD_GAP);
         for i in r * cols..((r + 1) * cols).min(count) {
             line = line.child(card(i));
         }
         line
-    }).key(key).on_layout(move |s: &mut State, rect| {
+    }).key(key).on_layout_tx(move |s: &mut State, rect, tx: &mut Tx| {
         *s.scroll_cell(key).lock().unwrap_or_else(|e| e.into_inner()) = rect;
+        let viewport = s.scroll_values("files-main");
+        if lib_vis::grid_rows(rows, pitch, viewport[1] - rect[1], viewport[3]) == range {
+            tx.live_only();
+        }
     })
 }
 
@@ -3262,7 +3275,8 @@ fn observe_thumb_tag(el: El, path: &str, card_tag: Option<String>) -> El {
     let unmounted = path.to_owned();
     el.on_intersection(
         rune::IntersectionSpec::default(),
-        move |s: &mut State, entry: rune::IntersectionEntry, _tx: &mut Tx| {
+        move |s: &mut State, entry: rune::IntersectionEntry, tx: &mut Tx| {
+            tx.live_only();
             if entry.is_intersecting && entry.intersection_ratio > 0.0 {
                 let pos = entry.target_rect[1] * 10000.0 + entry.target_rect[0];
                 s.thumb_shown(&observed, s.ui_clock, pos);

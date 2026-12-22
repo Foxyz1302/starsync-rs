@@ -3994,7 +3994,11 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         // player frame owns the controls' wake clock; a real move
         // restarts the 3 s hide countdown and leaving hides at once.
         .on_pointer_move_local(|s: &mut State, p, tx: &mut Tx| {
+            let visible = s.transport_visible;
             s.note_video_pointer(tx.clock(), p.window_x, p.window_y);
+            if visible == s.transport_visible {
+                tx.live_only();
+            }
         })
         .on_hover_change(|s: &mut State, inside: bool, tx: &mut Tx| {
             if inside {
