@@ -14,6 +14,7 @@
 //!   local frames also work when no series artwork is available.
 
 pub(crate) mod series;
+pub(super) mod upload;
 
 use std::collections::{HashMap, HashSet};
 
@@ -164,7 +165,7 @@ pub(super) fn fit_upload(bytes: Vec<u8>, slot: ArtSlot) -> Option<Vec<u8>> {
 
 /// Dart `_shrinkThumbnail`: shrink to a JPEG under the poster cap
 /// (widths 1280/960/640, quality 82); None when undecodable. Runs
-/// on the poll thread once per link thumb (bounded 1 MiB input).
+/// on the upload worker or the queue metadata worker.
 pub(crate) fn shrink_thumb(bytes: &[u8]) -> Option<Vec<u8>> {
     use image::ImageEncoder as _;
     if bytes.len() <= starsync_core::constants::MAX_POSTER_BYTES as usize {
@@ -296,6 +297,7 @@ impl State {
         changed |= self.poll_series_art();
         changed |= self.poll_art_send();
         self.poll_jf_own_art();
+        self.poll_art_upload();
         changed |= self.reuse_sent_art(scale);
         changed |= self.request_art(now_ms);
         changed
@@ -426,9 +428,11 @@ impl State {
             ArtSlot::Poster => accum.poster = bytes,
             ArtSlot::Banner => accum.banner = bytes,
             ArtSlot::Both => {
-                let shrunk = bytes.and_then(|b| shrink_thumb(&b));
-                accum.poster = shrunk.clone();
-                accum.banner = shrunk;
+                self.art_send_accum.remove(&media_id);
+                if let Some(image) = bytes {
+                    self.queue_art_upload(media_id, upload::Images::Shared(image));
+                }
+                return;
             }
         }
         accum.missing = accum.missing.saturating_sub(1);
@@ -443,20 +447,27 @@ impl State {
     }
 
     fn send_art_pair(&mut self, media_id: i64, poster: Option<Vec<u8>>, banner: Option<Vec<u8>>) {
+        self.queue_art_upload(media_id, upload::Images::Pair(poster, banner));
+    }
+
+    fn queue_art_upload(&mut self, media_id: i64, images: upload::Images) {
         if state_media_changed(&self.sync, media_id) { return; }
-        let msg = ClientMsg::Art(ArtMessage {
-            media_id,
-            poster: poster.as_deref().map(crate::state::settings::base64_encode),
-            banner: banner.as_deref().map(crate::state::settings::base64_encode),
-            ..Default::default()
-        });
-        // Only reuse bytes under their actual content hash. A server can
-        // reject a slot or replace it, and a stale echo must not poison art.
-        let bytes = [poster, banner].into_iter().flatten()
-            .map(|bytes| (starsync_server_core::sync_engine::avatar_hash_of(&bytes), bytes))
-            .collect();
-        self.sent_art = Some((media_id, bytes));
-        self.send_msgs(vec![msg]);
+        let Some(side) = &self.sync else { return };
+        if self.art_encoder.is_none() {
+            self.art_encoder = upload::Encoder::start(side.waker.clone());
+        }
+        if let Some(worker) = &mut self.art_encoder {
+            worker.submit(media_id, images);
+        }
+    }
+
+    fn poll_art_upload(&mut self) {
+        let Some(encoded) = self.art_encoder.as_mut().and_then(upload::Encoder::poll) else { return };
+        let media_id = encoded.message.media_id;
+        if state_media_changed(&self.sync, media_id) { return; }
+        // Only reuse actual content hashes confirmed by the server.
+        self.sent_art = Some((media_id, encoded.bytes));
+        self.send_msgs(vec![ClientMsg::Art(encoded.message)]);
     }
 
     fn reuse_sent_art(&mut self, scale: f32) -> bool {
@@ -527,11 +538,11 @@ impl State {
             // Our swap was superseded before art resolved: drop.
             return false;
         }
-        match &pending.kind {
+        match &mut pending.kind {
             ArtKind::Given(bytes) => {
-                let bytes = bytes.clone();
+                let bytes = std::mem::take(bytes);
                 self.pending_art = None;
-                self.land_send_bytes_now(media_id, ArtSlot::Both, Some(bytes));
+                self.queue_art_upload(media_id, upload::Images::Shared(bytes));
                 true
             }
             ArtKind::Urls { poster, banner } => {
@@ -582,7 +593,7 @@ impl State {
                 let path = path.clone();
                 if let Some(bytes) = self.thumb_bytes.get(&path).cloned() {
                     self.pending_art = None;
-                    self.land_send_bytes_now(media_id, ArtSlot::Both, Some(bytes));
+                    self.queue_art_upload(media_id, upload::Images::Shared(bytes));
                     return true;
                 }
                 self.request_file_thumb(&path);
@@ -627,13 +638,6 @@ impl State {
                 self.land_send_bytes(media_id, ArtSlot::Poster, None);
             }
         }
-    }
-
-    /// Immediate single-slot landing (given bytes): creates the
-    /// accum entry, lands the slot, sends if picture exists.
-    fn land_send_bytes_now(&mut self, media_id: i64, slot: ArtSlot, bytes: Option<Vec<u8>>) {
-        self.art_send_accum.insert(media_id, ArtSendAccum { poster: None, banner: None, missing: 1 });
-        self.land_send_bytes(media_id, slot, bytes);
     }
 
     pub(super) fn needs_art_thumb(&self, path: &str) -> bool {
@@ -859,6 +863,12 @@ mod tests {
         let hash = starsync_server_core::sync_engine::avatar_hash_of(&bytes);
         let mut s = room_state("", "", (640., 360.));
         s.send_art_pair(1, Some(bytes.clone()), None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while s.sent_art.is_none() {
+            s.poll_art_upload();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert!(!s.reuse_sent_art(1.));
         broadcast(&mut s, |st| {
             st.media.as_mut().unwrap().art = Some(serde_json::json!({"poster":hash}));

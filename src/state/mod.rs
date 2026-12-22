@@ -753,6 +753,7 @@ pub(crate) struct State {
     pub(crate) art_send_jobs: std::collections::HashMap<u64, (i64, art::ArtSlot)>,
     /// Send accumulation per media id until both slots resolve.
     pub(crate) art_send_accum: std::collections::HashMap<i64, art::ArtSendAccum>,
+    art_encoder: Option<art::upload::Encoder>,
     /// Jellyfin item fetch for an own swap's art when no item was at
     /// hand at swap time (queue swaps, restart restore; Dart
     /// `_sendArt`'s `jellyfinArt` fetch).
@@ -1467,6 +1468,7 @@ impl Default for State {
             pending_art: None,
             art_send_jobs: std::collections::HashMap::new(),
             art_send_accum: std::collections::HashMap::new(),
+            art_encoder: None,
             jf_art_fetch: None,
             jf_art_handled: None,
             thumb_bytes: std::collections::HashMap::new(),
@@ -4183,6 +4185,7 @@ impl State {
         self.pending_art = None;
         self.art_send_jobs.clear();
         self.art_send_accum.clear();
+        self.art_encoder = None;
         self.sent_art = None;
         self.jf_art_fetch = None;
         self.jf_art_handled = None;
