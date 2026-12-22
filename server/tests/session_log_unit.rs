@@ -627,3 +627,27 @@ async fn get_hours_defaults_to_six_and_clamps() {
     }
     log.close();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn log_scan_runs_off_the_request_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Clock::at(2026, 10, 12, 18, 0, 0);
+    let observed = Arc::new(Mutex::new(None));
+    let record = observed.clone();
+    let now = clock.now_fn();
+    let log = Arc::new(
+        SessionLog::builder(dir.path().to_str().unwrap())
+            .now(Arc::new(move || {
+                *record.lock() = Some(std::thread::current().id());
+                now()
+            }))
+            .open()
+            .unwrap(),
+    );
+    let mut app = app_with_log(log.clone(), &clock, vec![("s1", TOK_A, "Alice")]);
+    *observed.lock() = None;
+    let res = get(&mut app, &format!("/l/s1/{TOK_A}")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_ne!(observed.lock().unwrap(), std::thread::current().id());
+    log.close();
+}

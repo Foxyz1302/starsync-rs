@@ -495,35 +495,21 @@ pub fn redact_log(s: &str) -> String {
         return s.to_owned();
     }
     let r = redaction_regexes();
-    let mut out = r
-        .url
-        .replace_all(s, |c: &Captures| redact_url(&c[0]))
-        .into_owned();
-    out = r
-        .path_token
-        .replace_all(&out, |c: &Captures| format!("{}***", &c[1]))
-        .into_owned();
-    out = r
-        .json_secret
-        .replace_all(&out, |c: &Captures| format!(r#""{}":"***""#, &c[1]))
-        .into_owned();
-    out = r
-        .header_secret
-        .replace_all(&out, |c: &Captures| format!("{}: ***", &c[1]))
-        .into_owned();
-    out = r
-        .quoted_secret
-        .replace_all(&out, |c: &Captures| format!(r#"{}="***""#, &c[1]))
-        .into_owned();
-    out = r
-        .pair_secret
-        .replace_all(&out, |c: &Captures| format!("{}=***", &c[1]))
-        .into_owned();
-    out = r
-        .bearer
-        .replace_all(&out, |c: &Captures| format!("{} ***", &c[1]))
-        .into_owned();
-    out
+    // Keep the original or last replacement when a pass finds no match.
+    let mut out = std::borrow::Cow::Borrowed(s);
+    let mut replace = |pattern: &Regex, render: fn(&Captures) -> String| {
+        if let std::borrow::Cow::Owned(next) = pattern.replace_all(&out, render) {
+            out = std::borrow::Cow::Owned(next);
+        }
+    };
+    replace(&r.url, |c: &Captures| redact_url(&c[0]));
+    replace(&r.path_token, |c: &Captures| format!("{}***", &c[1]));
+    replace(&r.json_secret, |c: &Captures| format!(r#""{}":"***""#, &c[1]));
+    replace(&r.header_secret, |c: &Captures| format!("{}: ***", &c[1]));
+    replace(&r.quoted_secret, |c: &Captures| format!(r#"{}="***""#, &c[1]));
+    replace(&r.pair_secret, |c: &Captures| format!("{}=***", &c[1]));
+    replace(&r.bearer, |c: &Captures| format!("{} ***", &c[1]));
+    out.into_owned()
 }
 
 /// Dart `_redactUrl(url)`.
