@@ -3811,6 +3811,73 @@ fn schedule_wrap_recomputes_columns_on_resize() {
 }
 
 #[test]
+fn schedule_cover_prefetch_follows_vertical_scroll_and_handles_wrap() {
+    let mut rt = schedule_runtime();
+    let day = Local::now().date_naive();
+    let index = today_index(rt.state.schedule.start) as usize;
+    rt.update(|s, _| {
+        let mut snap = s.schedule.snapshot.clone().unwrap();
+        let first = snap.entries[0].clone();
+        snap.entries = (0..100).map(|i| {
+            let mut e = first.clone();
+            e.airing.anilist_id = 900 + i;
+            e.airing.time = at_local_day(day, 12);
+            e
+        }).collect();
+        s.schedule.replace_snapshot(Some(snap));
+    });
+    for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    let ids = |s: &State| s.schedule_poster_entries(index, s.scroll_values("schedule-board"))
+        .map(|e| e.airing.anilist_id).collect::<Vec<_>>();
+    let first = ids(&rt.state);
+    assert_eq!(first.first(), Some(&900));
+    assert!(first.len() < 10);
+    rt.update(|_, tx| tx.scroll_to_instant(&day_cards_key(day), 0.0, 50000.0));
+    for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    let last = ids(&rt.state);
+    assert_eq!(last.last(), Some(&999));
+    assert!(last.len() < 10);
+    rt.update(|s, _| s.schedule.wrap = true);
+    for _ in 0..8 { rt.frame(1.0 / 60.0); }
+    let start = rt.state.schedule_today_x();
+    rt.update(|_, tx| tx.scroll_to_instant("schedule-board", start, 0.0));
+    for _ in 0..8 { rt.frame(1.0 / 60.0); }
+    let first = ids(&rt.state);
+    assert_eq!(first.first(), Some(&900));
+    assert!(first.len() < 40);
+    assert!(rt.find(&day_card_key(day, 0)).is_some());
+    let layout = rt.state.wrapped_day(index);
+    let width = wrap_day_width(layout.columns.len());
+    let middle = layout.columns.len() / 2;
+    let mid_x = start + middle as f32 * (CARD_WIDTH + CARD_COL_GAP);
+    let viewport = rt.state.scroll_values("schedule-board")[2];
+    for x in [mid_x, start + width - viewport + BOARD_PAD_X, start] {
+        rt.update(|_, tx| tx.scroll_to_instant("schedule-board", x, 0.0));
+        for _ in 0..8 { rt.frame(1.0 / 60.0); }
+        let visible = ids(&rt.state);
+        assert!(!visible.is_empty() && visible.len() < 40, "{visible:?}");
+        let day_rect = element_rect(&rt, &day_column_key(day)).expect("wide day mounted");
+        assert!((day_rect[2] - width).abs() < 1.0);
+        for (column, entries) in layout.columns.iter().enumerate() {
+            let rect = element_rect(&rt, &day_card_key(day, column));
+            let id = 900 + entries[0] as i64;
+            assert_eq!(rect.is_some(), visible.contains(&id), "column {column} at {x}");
+            if let Some(rect) = rect {
+                let offset = CARD_PAD_X + column as f32 * (CARD_WIDTH + CARD_COL_GAP);
+                assert!((rect[0] - day_rect[0] - offset).abs() < 1.5, "{rect:?} {day_rect:?}");
+            }
+        }
+        if x == mid_x {
+            assert!(visible.contains(&(900 + layout.columns[middle][0] as i64)));
+        } else if x == start {
+            assert_eq!(visible, first);
+        } else {
+            assert_eq!(visible.last(), Some(&999));
+        }
+    }
+}
+
+#[test]
 fn schedule_wrap_prefetch_uses_visible_day_range() {
     let mut rt = wrap_runtime(1280.0);
     rt.update(|_, tx| tx.scroll_to_instant("schedule-board", 0.0, 0.0));
