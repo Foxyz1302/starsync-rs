@@ -510,8 +510,18 @@ impl State {
         if media_id != self.start_media_id {
             self.start_media_id = media_id;
             self.start_started = false;
+            // Do not cover an already playing room on a late join.
+            self.start_art_until = if started_now { 0.0 } else { self.ui_clock + 2.5 };
         }
-        if started_now {
+        if started_now && !self.start_started {
+            if media_id.is_some() && self.ui_clock < self.start_art_until
+                && self.now_playing().is_some_and(|now| {
+                    [now.poster_hash, now.banner_hash].iter()
+                        .any(|hash| !hash.is_empty() && self.art_image(hash).is_none())
+                })
+            {
+                return;
+            }
             self.start_started = true;
         }
     }

@@ -792,6 +792,8 @@ pub(crate) struct State {
     /// Start-card state: media id + whether playback started on it.
     pub(crate) start_media_id: Option<i64>,
     pub(crate) start_started: bool,
+    pub(crate) start_art_until: f64,
+    pub(crate) sent_art: Option<(i64, std::collections::HashMap<String, Vec<u8>>)>,
     /// Skip-pill announce: kind seen last + 5 s window end (Tx clock).
     pub(crate) skip_kind_seen: Option<starsync_core::SkipKind>,
     pub(crate) skip_announce_until: f64,
@@ -1481,6 +1483,8 @@ impl Default for State {
             countdown_secs: None,
             start_media_id: None,
             start_started: false,
+            start_art_until: 0.0,
+            sent_art: None,
             skip_kind_seen: None,
             skip_announce_until: 0.0,
             next_prompt_seen: None,
@@ -4164,6 +4168,7 @@ impl State {
         self.pending_art = None;
         self.art_send_jobs.clear();
         self.art_send_accum.clear();
+        self.sent_art = None;
         self.jf_art_fetch = None;
         self.jf_art_handled = None;
         self.system_pacer = Default::default();

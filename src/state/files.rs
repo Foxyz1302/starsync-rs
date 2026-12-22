@@ -961,6 +961,11 @@ impl State {
     /// open instead (tests).
     fn process_pending_local_open(&mut self, scale: f32) {
         let Some(path) = self.pending_local_open.take() else { return };
+        if let Some(next) = self.resolve_next_path_cached(&path) {
+            if !self.thumbs.contains_key(&next) {
+                self.request_file_thumb(&next);
+            }
+        }
         if let Some(fake) = &self.local_open_fake {
             fake.lock().unwrap_or_else(|e| e.into_inner()).push(path);
             return;
