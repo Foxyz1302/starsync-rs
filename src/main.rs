@@ -12682,15 +12682,18 @@ mod tests {
         let mut rt = online_runtime(&rec);
         let ([x, y, w, h], _) = rt.presented("seek-bar").expect("seek bar presented");
         assert!(w > 100.0, "seek bar has width {w}");
+        let before = rt.state.toasts.seq();
         rt.pointer_down(x + w * 0.5, y + h * 0.5);
         rt.frame(0.0);
         rt.pointer_move(x + w * 0.75, y + h * 0.5);
         rt.frame(0.0);
         let preview = rt.state.scrub_pos.expect("scrub preview");
+        assert_eq!(rt.state.toasts.seq(), before, "no intermediate seek notices");
         assert!((preview - 75.0).abs() < 5.0, "preview at {preview}");
         rt.pointer_up(x + w * 0.75, y + h * 0.5);
         rt.frame(0.0);
         assert!(rt.state.scrub_pos.is_none(), "preview cleared on release");
+        assert_eq!(rt.state.toasts.seq(), before + 1, "one notice on release");
         // The gate settles after 300 ms of quiet (wall clock in poll).
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
         while std::time::Instant::now() < deadline

@@ -822,7 +822,7 @@ impl State {
                 events.push(NoticeEvent::PlaybackStarted(title));
             }
         }
-        let mut changed = false;
+        let mut changed = self.detect_seek(&state, &own, now);
         for event in &events {
             changed |= self.handle_notice(event, now);
         }

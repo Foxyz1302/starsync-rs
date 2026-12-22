@@ -186,6 +186,7 @@ pub struct ConnectSettings {
     /// Joins and leaves also notify while out/backgrounded
     /// (default off).
     pub notify_people: bool,
+    pub seek_popups: bool,
     /// App sounds volume 0..1 (default 1; stored and applied to the
     /// app's own cues, never the video).
     pub sound_volume: f64,
@@ -306,6 +307,7 @@ impl ConnectSettings {
             danmaku_style: String::new(),
             chat_popups: ChatPopups::All,
             notify_people: false,
+            seek_popups: true,
             sound_volume: 1.0,
             sounds_off: Vec::new(),
             sound_preset: "cosmic".to_owned(),
@@ -498,6 +500,7 @@ impl ConnectSettings {
                     "notifyStyle" => settings.notify_style = NotifyStyle::from_wire(&value),
                     "danmakuStyle" => settings.danmaku_style = value,
                     "chatPopups" => settings.chat_popups = ChatPopups::from_wire(&value),
+                    "seekPopups" => settings.seek_popups = parse_bool(&value),
                     "notifyPeople" => settings.notify_people = parse_bool(&value),
                     "soundVolume" => {
                         if let Some(v) = parse_f64(&value) {
@@ -943,6 +946,11 @@ impl ConnectSettings {
         self.persist();
     }
 
+    pub fn set_seek_popups(&mut self, on: bool) {
+        self.seek_popups = on;
+        self.persist();
+    }
+
     pub fn set_notify_people(&mut self, on: bool) {
         self.notify_people = on;
         self.persist();
@@ -1291,6 +1299,7 @@ impl ConnectSettings {
         body.push_str(&format!("notifyStyle={}\n", self.notify_style.wire()));
         body.push_str(&format!("danmakuStyle={}\n", escape(&self.danmaku_style)));
         body.push_str(&format!("chatPopups={}\n", self.chat_popups.wire()));
+        body.push_str(&format!("seekPopups={}\n", flag(self.seek_popups)));
         body.push_str(&format!("notifyPeople={}\n", flag(self.notify_people)));
         body.push_str(&format!("soundVolume={}\n", self.sound_volume));
         if !self.sounds_off.is_empty() {
@@ -2060,6 +2069,7 @@ mod tests {
         s.set_notify_style(NotifyStyle::Danmaku);
         s.set_chat_popups(ChatPopups::Paused);
         s.set_notify_people(true);
+        s.set_seek_popups(false);
         s.set_sound_volume(0.25);
         s.set_sound_on("join", false);
         s.set_sound_preset("abyss");
@@ -2096,6 +2106,7 @@ mod tests {
         assert_eq!(r.notify_style, NotifyStyle::Danmaku);
         assert_eq!(r.chat_popups, ChatPopups::Paused);
         assert!(r.notify_people);
+        assert!(!r.seek_popups);
         assert_eq!(r.sound_volume, 0.25);
         assert!(!r.sound_on("join"));
         assert!(r.sound_on("leave"));
