@@ -406,7 +406,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -928,7 +928,7 @@ dependencies = [
 [[package]]
 name = "leaf-pasteboard"
 version = "0.1.0"
-source = "git+https://github.com/Foxyz1302/leaf-rune-stuff?rev=2696b3d3f1c00e475315d761a3be4da9ef5126e8#2696b3d3f1c00e475315d761a3be4da9ef5126e8"
+source = "git+https://github.com/Foxyz1302/leaf-rune-stuff?rev=fc6a99bbf987034ddbf8ff8c09aaf0e8e894e4f9#fc6a99bbf987034ddbf8ff8c09aaf0e8e894e4f9"
 dependencies = [
  "image",
  "rune",
@@ -937,7 +937,7 @@ dependencies = [
 [[package]]
 name = "leaf-ui"
 version = "0.1.0"
-source = "git+https://github.com/Foxyz1302/leaf-rune-stuff?rev=2696b3d3f1c00e475315d761a3be4da9ef5126e8#2696b3d3f1c00e475315d761a3be4da9ef5126e8"
+source = "git+https://github.com/Foxyz1302/leaf-rune-stuff?rev=fc6a99bbf987034ddbf8ff8c09aaf0e8e894e4f9#fc6a99bbf987034ddbf8ff8c09aaf0e8e894e4f9"
 dependencies = [
  "rune",
 ]
@@ -1043,7 +1043,7 @@ dependencies = [
 [[package]]
 name = "mpv-engine"
 version = "0.2.1"
-source = "git+https://github.com/Foxyz1302/leaf-rune-stuff?rev=2696b3d3f1c00e475315d761a3be4da9ef5126e8#2696b3d3f1c00e475315d761a3be4da9ef5126e8"
+source = "git+https://github.com/Foxyz1302/leaf-rune-stuff?rev=fc6a99bbf987034ddbf8ff8c09aaf0e8e894e4f9#fc6a99bbf987034ddbf8ff8c09aaf0e8e894e4f9"
 dependencies = [
  "libc",
  "parking_lot",
@@ -1055,7 +1055,7 @@ dependencies = [
 [[package]]
 name = "mpv-session"
 version = "0.1.0"
-source = "git+https://github.com/Foxyz1302/leaf-rune-stuff?rev=2696b3d3f1c00e475315d761a3be4da9ef5126e8#2696b3d3f1c00e475315d761a3be4da9ef5126e8"
+source = "git+https://github.com/Foxyz1302/leaf-rune-stuff?rev=fc6a99bbf987034ddbf8ff8c09aaf0e8e894e4f9#fc6a99bbf987034ddbf8ff8c09aaf0e8e894e4f9"
 dependencies = [
  "mpv-engine",
  "rune",
@@ -1231,7 +1231,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2240,7 +2240,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2657,10 +2657,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3184,7 +3184,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
