@@ -804,7 +804,7 @@ struct PageCore {
 struct PageState {
     picked: Option<Vec<YtDlpTrack>>,
     inner: Vec<Option<Arc<HttpRelayBytes>>>,
-    pieces: Vec<Option<UpstreamPieces>>,
+    pieces: Vec<Option<Arc<UpstreamPieces>>>,
     tracks: Option<Vec<RelayTrack>>,
     sizes: HashMap<usize, i64>,
     generation: usize,
@@ -1035,7 +1035,7 @@ impl PageCore {
         }
     }
 
-    async fn pieces_of(self: &Arc<Self>, index: usize) -> Result<UpstreamPieces, RelayError> {
+    async fn pieces_of(self: &Arc<Self>, index: usize) -> Result<Arc<UpstreamPieces>, RelayError> {
         if let Some(known) = self.state.lock().await.pieces[index].clone() {
             return Ok(known);
         }
@@ -1048,6 +1048,7 @@ impl PageCore {
         };
         match self.load_pieces(&format).await {
             Ok(pieces) => {
+                let pieces = Arc::new(pieces);
                 self.state.lock().await.pieces[index] = Some(pieces.clone());
                 Ok(pieces)
             }
@@ -1066,6 +1067,7 @@ impl PageCore {
                         .clone()
                 };
                 let pieces = self.load_pieces(&format).await?;
+                let pieces = Arc::new(pieces);
                 self.state.lock().await.pieces[index] = Some(pieces.clone());
                 Ok(pieces)
             }
@@ -1306,7 +1308,7 @@ impl PageCore {
         }
         // The playlists of the tracks that were read: same shape, else the
         // video changed.
-        let had: Vec<(usize, UpstreamPieces)> = {
+        let had: Vec<(usize, Arc<UpstreamPieces>)> = {
             let st = self.state.lock().await;
             st.pieces
                 .iter()
@@ -1314,13 +1316,13 @@ impl PageCore {
                 .filter_map(|(i, p)| p.as_ref().map(|p| (i, p.clone())))
                 .collect()
         };
-        let mut pieces: Vec<Option<UpstreamPieces>> = (0..next.len()).map(|_| None).collect();
+        let mut pieces: Vec<Option<Arc<UpstreamPieces>>> = (0..next.len()).map(|_| None).collect();
         for (i, old) in &had {
             let p = self.load_pieces(&next[*i].format).await?;
             if !p.list.same_shape(&old.list) {
                 return Err(video_changed().into());
             }
-            pieces[*i] = Some(p);
+            pieces[*i] = Some(Arc::new(p));
         }
         let old_inner = {
             let mut st = self.state.lock().await;
@@ -1401,7 +1403,7 @@ struct PagePieces {
 #[async_trait]
 impl RelayPieces for PagePieces {
     async fn list(&self) -> Result<RelayPieceList, RelayError> {
-        Ok(self.media.pieces_of(self.index).await?.list)
+        Ok(self.media.pieces_of(self.index).await?.list.clone())
     }
 
     fn read(&self, piece: u64) -> RelayByteStream {
@@ -1544,15 +1546,35 @@ mod tests {
         Url::parse(s).unwrap()
     }
 
+    struct Pending;
+    #[async_trait]
+    impl YtDlpResolver for Pending {
+        async fn resolve(&self, _: &str) -> Result<YtDlpInfo, YtDlpException> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn segment_reads_share_the_cached_playlist() {
+        let media = PageRelayMedia::new(
+            url("https://example.invalid/page"),
+            Arc::new(Pending),
+            None,
+            Duration::ZERO,
+        );
+        let playlist = Arc::new(crate::relay_pieces::parse_hls_playlist(
+            "#EXTM3U\n#EXTINF:2,\na.ts\n#EXTINF:2,\nb.ts\n#EXT-X-ENDLIST\n",
+            media.page(),
+        ).unwrap());
+        media.core.state.lock().await.pieces.push(Some(playlist.clone()));
+        let cached = media.core.pieces_of(0).await.unwrap();
+        assert!(Arc::ptr_eq(&playlist, &cached));
+        let track = PagePieces { media: media.core.clone(), index: 0 };
+        assert_eq!(track.list().await.unwrap(), playlist.list);
+    }
+
     #[tokio::test]
     async fn cancelled_refresh_allows_a_new_resolver() {
-        struct Pending;
-        #[async_trait]
-        impl YtDlpResolver for Pending {
-            async fn resolve(&self, _: &str) -> Result<YtDlpInfo, YtDlpException> {
-                std::future::pending().await
-            }
-        }
         let media = PageRelayMedia::new(
             url("https://example.invalid/page"),
             Arc::new(Pending),
