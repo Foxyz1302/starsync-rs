@@ -23,6 +23,7 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Map as JsonMap, Value};
 use starsync_core::JellyfinClientInfo;
@@ -147,6 +148,21 @@ fn host_of(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_owned())
 }
 
+/// Keep only the latest unsaved route and dismissal state. The worker
+/// takes ownership before serializing, so the UI never waits for disk I/O
+/// while replacing a pending browse snapshot.
+#[derive(Clone, Default)]
+pub(crate) struct BrowseWrite(Arc<Mutex<Option<AccountsStore>>>);
+
+impl BrowseWrite {
+    pub(crate) fn run(self) {
+        let snapshot = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(store) = snapshot {
+            store.write_now();
+        }
+    }
+}
+
 /// All linked Jellyfin servers plus the install-wide device id.
 #[derive(Clone)]
 pub struct AccountsStore {
@@ -163,6 +179,7 @@ pub struct AccountsStore {
     /// Persisted browser route stack per server (Dart `browse:<id>`
     /// JSON route stack, accounts.dart:476-492; saved on every move).
     browse: std::collections::HashMap<String, Value>,
+    pending_browse: Option<BrowseWrite>,
 }
 
 impl std::fmt::Debug for AccountsStore {
@@ -194,6 +211,7 @@ impl AccountsStore {
             account_revision: Default::default(),
             dismissed: std::collections::HashMap::new(),
             browse: std::collections::HashMap::new(),
+            pending_browse: None,
         }
     }
 
@@ -400,8 +418,11 @@ impl AccountsStore {
     /// Save [location] (encoded route stack) for [server_id]
     /// (Dart `saveBrowseLocation`, accounts.dart:485-492).
     pub fn save_browse_location(&mut self, server_id: &str, location: Value) {
+        if self.browse.get(server_id) == Some(&location) {
+            return;
+        }
         self.browse.insert(server_id.to_owned(), location);
-        self.persist();
+        self.queue_browse_write();
     }
 
     /// Continue-row entries removed by hand on [server_id]
@@ -422,7 +443,7 @@ impl AccountsStore {
             all.truncate(200);
             *entries = all.into_iter().collect();
         }
-        self.persist();
+        self.queue_browse_write();
     }
 
     /// Forget an account locally (sign-out's storage half).
@@ -434,7 +455,28 @@ impl AccountsStore {
         self.accounts_changed();
     }
 
-    fn persist(&self) {
+    fn queue_browse_write(&mut self) {
+        if self.path.is_none() { return; }
+        let mut snapshot = self.clone();
+        // The snapshot must not retain a reference to its own queue.
+        snapshot.pending_browse = None;
+        let pending = self.pending_browse.get_or_insert_with(Default::default);
+        let replaced = pending.0.lock().unwrap_or_else(|e| e.into_inner()).replace(snapshot);
+        if replaced.is_none() {
+            crate::state::settings::persist_browse(pending.clone());
+        }
+    }
+
+    fn persist(&mut self) {
+        // A sign-out or credential change must never be overwritten by
+        // an older route write. Preserve synchronous durability here.
+        if self.pending_browse.take().is_some() {
+            crate::state::settings::flush_persist_worker();
+        }
+        self.write_now();
+    }
+
+    fn write_now(&self) {
         let Some(path) = &self.path else { return };
         let mut map = JsonMap::new();
         map.insert("device_id".into(), Value::String(self.device_id.clone()));
@@ -632,6 +674,7 @@ mod tests {
         assert!(!debugged.contains("SECRET-TOKEN"), "token never in Debug: {debugged}");
         assert!(debugged.contains("<redacted>"));
 
+        crate::state::settings::flush_persist_worker();
         let reloaded = AccountsStore::load(path.clone());
         assert_eq!(reloaded.accounts.len(), 2);
         assert_eq!(reloaded.account("srv1").unwrap().token, "SECRET-TOKEN-1");
@@ -658,6 +701,7 @@ mod tests {
 
         // Browse location per server round-trips in the same JSON.
         store.save_browse_location("srv1", serde_json::json!([{"r": "lib", "id": "v1", "name": "Shows", "type": "CollectionFolder"}]));
+        crate::state::settings::flush_persist_worker();
         let reloaded = AccountsStore::load(path.clone());
         assert_eq!(
             reloaded.browse_location("srv1").and_then(|v| v.as_array()).map(|a| a.len()),
@@ -671,6 +715,23 @@ mod tests {
         assert!(!store.own_jellyfin("srv1"));
         assert_eq!(store.linked_server_ids(), vec!["srv2"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_navigation_cannot_restore_a_signed_out_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut store = AccountsStore::load(path.clone());
+        store.upsert(account("srv", "fixture"));
+        for page in 0..50 {
+            store.save_browse_location("srv", serde_json::json!({"page": page}));
+        }
+        store.remove("srv");
+        drop(store);
+        crate::state::settings::flush_persist_worker();
+        let saved = AccountsStore::load(path);
+        assert!(saved.account("srv").is_none());
+        assert_eq!(saved.browse_location("srv"), Some(&serde_json::json!({"page": 49})));
     }
 
     #[test]
@@ -688,6 +749,7 @@ mod tests {
         assert_eq!(got["show-a"], 1_000);
         assert!(store.continue_dismissed("nope").is_empty());
 
+        crate::state::settings::flush_persist_worker();
         let reloaded = AccountsStore::load(path.clone());
         assert_eq!(reloaded.continue_dismissed("srv1")["show-b"], 2_000);
         assert_eq!(reloaded.continue_dismissed("srv2")["show-c"], 3_000);
