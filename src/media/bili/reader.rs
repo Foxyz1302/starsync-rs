@@ -8,7 +8,8 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
+        mpsc::{SyncSender, TrySendError, sync_channel},
     },
     time::Duration,
 };
@@ -83,31 +84,62 @@ pub(super) fn open(dump: &Value) -> Option<(String, Reader)> {
         .name("bili-reader".into())
         .spawn(move || {
             let streams = Arc::new(streams);
-            let workers = Arc::new(AtomicUsize::new(0));
+            let mut workers = Vec::new();
             for socket in listener.incoming() {
                 if stopped.load(Ordering::Acquire) {
                     break;
                 }
                 let Ok(socket) = socket else { break };
-                if workers.load(Ordering::Relaxed) >= 8 {
-                    continue;
-                }
-                let (streams, stop, count) = (streams.clone(), stopped.clone(), workers.clone());
-                workers.fetch_add(1, Ordering::Relaxed);
-                if std::thread::Builder::new()
-                    .name("bili-range".into())
-                    .spawn(move || {
-                        let _ = serve(socket, &streams, &stop);
-                        count.fetch_sub(1, Ordering::Relaxed);
-                    })
-                    .is_err()
-                {
-                    workers.fetch_sub(1, Ordering::Relaxed);
-                }
+                dispatch(&mut workers, socket, &streams, &stopped);
             }
         })
         .ok()?;
     Some((load, reader))
+}
+
+/// Grow only when all existing workers are busy. A rendezvous channel
+/// has no backlog, so a seek never queues behind an old network read.
+/// Closing the listener drops all senders and wakes idle workers.
+fn dispatch(
+    workers: &mut Vec<SyncSender<TcpStream>>,
+    mut socket: TcpStream,
+    streams: &Arc<Vec<Stream>>,
+    stopped: &Arc<AtomicBool>,
+) {
+    let mut i = 0;
+    while i < workers.len() {
+        match workers[i].try_send(socket) {
+            Ok(()) => return,
+            Err(TrySendError::Full(returned)) => {
+                socket = returned;
+                i += 1;
+            }
+            Err(TrySendError::Disconnected(returned)) => {
+                socket = returned;
+                workers.swap_remove(i);
+            }
+        }
+    }
+    if workers.len() >= 8 {
+        return;
+    }
+    let (tx, rx) = sync_channel(0);
+    let streams = streams.clone();
+    let stop = stopped.clone();
+    if std::thread::Builder::new()
+        .name("bili-range".into())
+        .spawn(move || {
+            for socket in std::iter::once(socket).chain(rx) {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = serve(socket, &streams, &stop);
+            }
+        })
+        .is_ok()
+    {
+        workers.push(tx);
+    }
 }
 
 fn bounds(value: &str, len: u64) -> Option<(u64, u64)> {
@@ -223,5 +255,29 @@ fn seek_ranges() {
     assert_eq!(bounds("bytes=1-90", 10), Some((1, 9)));
     for bad in ["bytes=10-", "bytes=3-1", "bytes=0-1,3-4", "bytes=-0"] {
         assert_eq!(bounds(bad, 10), None);
+    }
+}
+
+#[test]
+fn range_workers_reuse_threads_and_release_on_shutdown() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let streams = Arc::new(Vec::new());
+    let stopped = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    for _ in 0..16 {
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        client.write_all(b"HEAD /missing HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
+        dispatch(&mut workers, listener.accept().unwrap().0, &streams, &stopped);
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 404"));
+    }
+    assert!(workers.len() <= 8);
+    drop(workers);
+    let start = std::time::Instant::now();
+    while Arc::strong_count(&streams) > 1 {
+        assert!(start.elapsed() < Duration::from_secs(3), "idle workers retained stream URLs");
+        std::thread::yield_now();
     }
 }
