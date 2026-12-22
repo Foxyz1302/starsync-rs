@@ -130,14 +130,10 @@ pub(crate) fn startup_plan(
     }
 }
 
-fn apply_intents(conn: &Connection, link: &mut dyn Link, intents: Vec<ConnIntent>) {
+fn apply_intents(conn: &mut Connection, link: &mut dyn Link, intents: Vec<ConnIntent>) {
     for intent in intents {
         match intent {
-            ConnIntent::Dial(msg) => {
-                if let Some(params) = conn.params() {
-                    link.connect(&params.host.clone(), params.port, &msg);
-                }
-            }
+            ConnIntent::Dial(msg) => conn.dispatch_dial(link, &msg),
             ConnIntent::Drop => link.disconnect(),
         }
     }

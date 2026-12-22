@@ -3025,11 +3025,7 @@ impl State {
 /// Apply one `Connection` intent to a side's link.
 pub(crate) fn apply_conn_intent(side: &mut SyncSide, intent: ConnIntent) {
     match intent {
-        ConnIntent::Dial(msg) => {
-            if let Some(params) = side.conn.params() {
-                side.link.connect(&params.host.clone(), params.port, &msg);
-            }
-        }
+        ConnIntent::Dial(msg) => side.conn.dispatch_dial(&mut *side.link, &msg),
         ConnIntent::Drop => side.link.disconnect(),
     }
 }

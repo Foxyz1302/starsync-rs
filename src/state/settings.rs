@@ -1449,6 +1449,7 @@ enum PersistJob {
     WindowBounds(PathBuf, crate::platform::window_memory::SavedBounds),
     Save { settings: Box<ConnectSettings>, debounce: bool },
     History(PathBuf, crate::files::store::PendingHistory),
+    Identity(crate::sync::IdentityStore, tokio::sync::oneshot::Sender<bool>),
     Flush(std::sync::mpsc::Sender<()>),
 }
 
@@ -1486,6 +1487,11 @@ fn persist_loop(
                 }
             }
             Some(PersistJob::Browse(job)) => job.run(),
+            Some(PersistJob::Identity(snapshot, ack)) => {
+                // A retired dial drops its receiver, never its reserved sequence.
+                let persisted = snapshot.persist().is_ok();
+                let _ = ack.send(persisted);
+            }
             Some(PersistJob::Flush(ack)) => { let _ = ack.send(()); }
             None if !waiting_for_drag => break,
             None => {}
@@ -1537,6 +1543,14 @@ pub(crate) fn persist_browse(job: crate::jellyfin::accounts::BrowseWrite) {
     {
         job.run();
     }
+}
+
+/// A per-dial FIFO barrier, never coalesced with a newer identity.
+pub(crate) fn persist_identity(snapshot: crate::sync::IdentityStore) -> tokio::sync::oneshot::Receiver<bool> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // A failed send drops the acknowledgement, failing the dial closed.
+    let _ = persist_sender().send(PersistJob::Identity(snapshot, tx));
+    rx
 }
 
 /// Drain every queued write (FIFO barrier): called at exit so the

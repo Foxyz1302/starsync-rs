@@ -41,10 +41,22 @@ pub enum LinkEvent {
     Closed { detail: String, code: Option<i64> },
 }
 
+pub type PersistAck = tokio::sync::oneshot::Receiver<bool>;
+
+struct HelloJson {
+    text: String,
+    persisted: Option<PersistAck>,
+}
+
 /// The transport the connection/coordinator logic runs over.
 pub trait Link {
     /// Drain queued inbound events (non-blocking).
     fn poll_events(&mut self) -> Vec<LinkEvent>;
+    /// In-memory links record commands without opening a socket. The
+    /// real transport waits for the matching identity write off-thread.
+    fn connect_after(&mut self, host: &str, port: u16, hello: &ClientMsg, _persisted: Option<PersistAck>) {
+        self.connect(host, port, hello);
+    }
     /// Queue one outbound frame (serialized by the transport).
     fn send(&mut self, msg: &ClientMsg);
     /// (Re)dial `host:port` and send `hello` once the socket is open.
@@ -58,7 +70,7 @@ enum LinkCmd {
     Connect {
         host: String,
         port: u16,
-        hello_json: String,
+        hello_json: HelloJson,
         events: mpsc::Sender<LinkEvent>,
         cancelled: tokio::sync::oneshot::Receiver<()>,
     },
@@ -131,8 +143,13 @@ impl Link for WsLink {
     }
 
     fn connect(&mut self, host: &str, port: u16, hello: &ClientMsg) {
+        self.connect_after(host, port, hello, None);
+    }
+
+    fn connect_after(&mut self, host: &str, port: u16, hello: &ClientMsg, persisted: Option<PersistAck>) {
         self.retire();
-        if let Ok(hello_json) = serde_json::to_string(hello) {
+        if let Ok(text) = serde_json::to_string(hello) {
+            let hello_json = HelloJson { text, persisted };
             let (events, receiver) = mpsc::channel();
             let (cancel, cancelled) = tokio::sync::oneshot::channel();
             self.event_rx = receiver;
@@ -261,7 +278,14 @@ async fn run_link(
     }
 }
 
-async fn dial(host: &str, port: u16, hello: String) -> Result<Socket, LinkEvent> {
+async fn dial(host: &str, port: u16, hello: HelloJson) -> Result<Socket, LinkEvent> {
+    // The surrounding select cancels this wait on disconnect or redial.
+    // The FIFO writer still finishes the reservation even on cancellation.
+    if let Some(ack) = hello.persisted {
+        if !matches!(ack.await, Ok(true)) {
+            return Err(failed("cannot save connection identity".to_owned()));
+        }
+    }
     // A retired probe can finish on the blocking pool without delaying
     // the replacement dial or opening a WebSocket for the old room.
     let probe_host = host.to_owned();
@@ -283,7 +307,7 @@ async fn dial(host: &str, port: u16, hello: String) -> Result<Socket, LinkEvent>
         .await
         .map_err(|_| failed("connect timed out".to_owned()))?
         .map_err(|e| failed(format!("connect failed: {e}")))?;
-    timeout(WRITE_LIMIT, socket.send(Message::Text(hello.into())))
+    timeout(WRITE_LIMIT, socket.send(Message::Text(hello.text.into())))
         .await
         .map_err(|_| failed("hello timed out".to_owned()))?
         .map_err(|e| failed(format!("hello failed: {e}")))?;
@@ -439,6 +463,28 @@ mod tests {
         assert!(link.poll_events().is_empty());
         assert!(!link.is_open());
         link.disconnect();
+    }
+
+    #[tokio::test]
+    async fn identity_gate_blocks_real_dial_and_rejects_missing_or_failed_writes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for outcome in [Some(false), None] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let hello = HelloJson { text: "{}".into(), persisted: Some(rx) };
+            let dial = dial("127.0.0.1", port, hello);
+            tokio::pin!(dial);
+            assert!(timeout(Duration::from_millis(10), &mut dial).await.is_err());
+            if let Some(value) = outcome {
+                tx.send(value).unwrap();
+            } else {
+                drop(tx);
+            }
+            assert!(matches!(dial.await, Err(LinkEvent::Closed { detail, .. })
+                if detail == "cannot save connection identity"));
+            assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
     }
 
     #[test]
