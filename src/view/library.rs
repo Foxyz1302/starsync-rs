@@ -586,8 +586,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
         y += lib_vis::row_block_stride_h(true);
     }
 
-    for (view_id, view_name, items) in home.latest.iter() {
-        let cards_list = crate::state::library::latest_cards(items, s.settings.hide_re_releases, &home.series_created);
+    for ((view_id, view_name, _), cards_list) in home.latest.iter().zip(home.latest_rows(s.settings.hide_re_releases)) {
         if cards_list.is_empty() {
             continue;
         }
