@@ -372,7 +372,6 @@ struct State {
     ahead: u64,
     back: u64,
     pin: u64,
-    wait_limit: Duration,
     new_id: Box<dyn Fn() -> u64 + Send + Sync>,
     together: Option<(String, String)>,
     feed: Option<Arc<dyn RelayFeed>>,
@@ -396,6 +395,7 @@ struct State {
 }
 
 struct Inner {
+    wait_limit: Duration,
     state: Mutex<State>,
     kick: Notify,
     moved_tx: watch::Sender<u64>,
@@ -403,10 +403,11 @@ struct Inner {
 }
 
 impl Inner {
-    fn new(state: State) -> Self {
+    fn new(state: State, wait_limit: Duration) -> Self {
         let (moved_tx, _) = watch::channel(0u64);
         let (ready_tx, _) = watch::channel(false);
         Self {
+            wait_limit,
             state: Mutex::new(state),
             kick: Notify::new(),
             moved_tx,
@@ -419,7 +420,9 @@ impl Inner {
     }
 
     fn wake_held(&self) {
-        self.moved_tx.send_modify(|v| *v = v.wrapping_add(1));
+        if self.moved_tx.receiver_count() != 0 {
+            self.moved_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
     }
 }
 
@@ -511,7 +514,6 @@ impl RelayBuffer {
             ahead: options.ahead,
             back: options.back,
             pin: options.pin,
-            wait_limit: options.wait_limit,
             new_id: next_id,
             together: options.together,
             feed: None,
@@ -532,7 +534,7 @@ impl RelayBuffer {
             bytes_to_viewers: 0,
         };
         Self {
-            inner: Arc::new(Inner::new(state)),
+            inner: Arc::new(Inner::new(state, options.wait_limit)),
         }
     }
 
@@ -545,7 +547,7 @@ impl RelayBuffer {
     }
 
     pub fn wait_limit(&self) -> Duration {
-        self.inner.state.lock().wait_limit
+        self.inner.wait_limit
     }
 
     pub fn together(&self) -> Option<(String, String)> {
@@ -827,7 +829,7 @@ impl RelayBuffer {
         let mut rx = self.inner.ready_tx.subscribe();
         let already = *rx.borrow();
         if !already {
-            let wait_limit = self.inner.state.lock().wait_limit;
+            let wait_limit = self.inner.wait_limit;
             let _ = tokio::time::timeout(wait_limit, rx.changed()).await;
         }
         let st = self.inner.state.lock();
@@ -913,45 +915,19 @@ impl RelayBuffer {
                 if st.off > st.end {
                     return None;
                 }
-                let s = st.off / SLICE;
-                let from = (st.off - s * SLICE) as usize;
-                let data = wait_bytes(&st.inner, &st.viewer, s, from, st.req, st.tail).await;
-                let disposed = st.inner.state.lock().disposed;
-                if disposed {
-                    st.done = true;
-                    return Some((Err(RelayReadError::Ended(RelayEnded)), st));
-                }
-                let Some(data) = data else {
-                    st.done = true;
-                    return Some((Err(RelayReadError::Missing { offset: st.off }), st));
+                let chunk = match wait_bytes(&mut st).await {
+                    Ok(chunk) if chunk.is_empty() => continue,
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        st.done = true;
+                        return Some((Err(error), st));
+                    }
                 };
-                let remaining = st.end - st.off + 1;
-                let n = (data.len() as u64).min(remaining) as usize;
-                if n == 0 {
-                    continue;
-                }
-                let chunk = if n == data.len() {
-                    data
-                } else {
-                    data.slice(0..n)
-                };
-                {
-                    let mut state = st.inner.state.lock();
-                    state.bytes_to_viewers = state.bytes_to_viewers.saturating_add(n as u64);
-                }
+                let n = chunk.len();
                 if let Some(cb) = st.on_sent.as_mut() {
                     cb(n as u64);
                 }
                 st.off += n as u64;
-                {
-                    let mut state = st.inner.state.lock();
-                    if let Some(v) = state.viewers.get_mut(&st.viewer) {
-                        v.last_active = Instant::now();
-                        if !st.tail && v.newest == st.req {
-                            v.pos = st.off;
-                        }
-                    }
-                }
                 st.inner.wake_kick();
                 st.inner.wake_held();
                 return Some((Ok(chunk), st));
@@ -1370,97 +1346,102 @@ fn unblock(st: &mut State, s: u64, req: u64) -> bool {
     false
 }
 
-async fn wait_bytes(
-    inner: &Arc<Inner>,
-    viewer: &str,
-    s: u64,
-    from: usize,
-    req: u64,
-    tail: bool,
-) -> Option<Bytes> {
-    let wait_limit = inner.state.lock().wait_limit;
+async fn wait_bytes(read: &mut ReadState) -> Result<Bytes, RelayReadError> {
+    let inner = &read.inner;
+    let viewer = read.viewer.as_str();
+    let s = read.off / SLICE;
+    let from = (read.off % SLICE) as usize;
+    let req = read.req;
+    let tail = read.tail;
+    let wait_limit = inner.wait_limit;
     let mut deadline = Instant::now() + wait_limit;
-    let _guard = BlockGuard {
-        inner: inner.clone(),
-        slice: s,
-        req,
-    };
+    let mut guard = None;
     loop {
         enum Step {
-            Bytes(Bytes),
             Waiter(oneshot::Receiver<()>),
             Held(watch::Receiver<u64>),
-            None,
         }
         let (step, cancel) = {
             let mut st = inner.state.lock();
-            let whole = st.slices.get(&s).cloned();
-            if let Some(whole) = whole {
-                let data = if from == 0 {
-                    whole
-                } else {
-                    whole.slice(from..)
-                };
-                (Step::Bytes(data), None)
-            } else {
-                let partial = match st.pull_now.as_ref() {
+            if st.disposed {
+                return Err(RelayReadError::Ended(RelayEnded));
+            }
+            let available = match st.slices.get(&s) {
+                Some(whole) => Some(whole.slice(from..)),
+                None => match st.pull_now.as_ref() {
                     Some(pl) if pl.pos / SLICE == s && pl.start <= s * SLICE => pl.part_from(from),
                     _ => None,
-                };
-                if let Some(part) = partial {
-                    (Step::Bytes(part), None)
-                } else if st.disposed || Instant::now() > deadline {
-                    (Step::None, None)
-                } else if !pinned(&st, s)
-                    && drives(&st, viewer, req, tail)
-                    && held_name(&st, viewer)
-                {
-                    // Too far past its partner: waits for it, asking nothing.
-                    if unblock(&mut st, s, req) {
-                        inner.wake_kick();
+                },
+            };
+            if let Some(mut data) = available {
+                // Select, count and advance under one lock. The caller invokes
+                // on_sent after this guard has been released.
+                let n = (data.len() as u64).min(read.end - read.off + 1);
+                data.truncate(n as usize);
+                st.bytes_to_viewers = st.bytes_to_viewers.saturating_add(n);
+                if let Some(v) = st.viewers.get_mut(viewer) {
+                    v.last_active = Instant::now();
+                    if !tail && v.newest == req {
+                        v.pos = read.off + n;
                     }
-                    let rx = inner.moved_tx.subscribe();
-                    (Step::Held(rx), None)
-                } else {
-                    let is_driving = drives(&st, viewer, req, tail);
-                    let mut cancel = None;
-                    if is_driving {
-                        st.blocked.entry(s).or_insert_with(Instant::now);
-                        st.blocked_by.entry(s).or_default().insert(req);
-                        if let Some(v) = st.viewers.get_mut(viewer) {
-                            v.blocking = Some((s, req));
-                        }
-                        // A pull nobody waits on gives way at once; one serving
-                        // another blocked viewer hands over at its next slice
-                        // boundary.
-                        let at = st.pull_now.as_ref().map(|pl| pl.pos / SLICE);
-                        if let Some(at) = at {
-                            if at != s && !st.blocked.contains_key(&at) {
-                                if let Some(id) = end_pull(&mut st) {
-                                    if let Some(feed) = st.feed.clone() {
-                                        cancel = Some((feed, id));
-                                    }
-                                }
-                                inner.wake_kick();
-                            }
-                        }
-                        inner.wake_kick();
-                    } else if unblock(&mut st, s, req) {
-                        inner.wake_kick();
-                    }
-                    let (tx, rx) = oneshot::channel();
-                    let list = st.waiters.entry(s).or_default();
-                    list.retain(|tx| !tx.is_closed());
-                    list.push(tx);
-                    (Step::Waiter(rx), cancel)
                 }
+                return Ok(data);
+            }
+            if Instant::now() > deadline {
+                return Err(RelayReadError::Missing { offset: read.off });
+            } else if !pinned(&st, s)
+                && drives(&st, viewer, req, tail)
+                && held_name(&st, viewer)
+            {
+                // Too far past its partner: waits for it, asking nothing.
+                if unblock(&mut st, s, req) {
+                    inner.wake_kick();
+                }
+                let rx = inner.moved_tx.subscribe();
+                (Step::Held(rx), None)
+            } else {
+                let is_driving = drives(&st, viewer, req, tail);
+                let mut cancel = None;
+                if is_driving {
+                    guard.get_or_insert_with(|| BlockGuard {
+                        inner: inner.clone(),
+                        slice: s,
+                        req,
+                    });
+                    st.blocked.entry(s).or_insert_with(Instant::now);
+                    st.blocked_by.entry(s).or_default().insert(req);
+                    if let Some(v) = st.viewers.get_mut(viewer) {
+                        v.blocking = Some((s, req));
+                    }
+                    // A pull nobody waits on gives way at once; one serving
+                    // another blocked viewer hands over at its next slice
+                    // boundary.
+                    let at = st.pull_now.as_ref().map(|pl| pl.pos / SLICE);
+                    if let Some(at) = at {
+                        if at != s && !st.blocked.contains_key(&at) {
+                            if let Some(id) = end_pull(&mut st) {
+                                if let Some(feed) = st.feed.clone() {
+                                    cancel = Some((feed, id));
+                                }
+                            }
+                            inner.wake_kick();
+                        }
+                    }
+                    inner.wake_kick();
+                } else if unblock(&mut st, s, req) {
+                    inner.wake_kick();
+                }
+                let (tx, rx) = oneshot::channel();
+                let list = st.waiters.entry(s).or_default();
+                list.retain(|tx| !tx.is_closed());
+                list.push(tx);
+                (Step::Waiter(rx), cancel)
             }
         };
         if let Some((feed, id)) = cancel {
             feed.cancel(id);
         }
         match step {
-            Step::Bytes(data) => return Some(data),
             Step::Waiter(rx) => {
                 let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
             }
@@ -1468,7 +1449,6 @@ async fn wait_bytes(
                 deadline = Instant::now() + wait_limit;
                 let _ = tokio::time::timeout(Duration::from_secs(2), rx.changed()).await;
             }
-            Step::None => return None,
         }
     }
 }
@@ -1778,6 +1758,30 @@ mod tests {
         );
         assert!(!feed.pulls().is_empty());
         buf.dispose();
+    }
+
+    #[tokio::test]
+    async fn cached_range_shares_storage_and_reports_after_unlock() {
+        let buf = RelayBuffer::new();
+        let data = bytes_of(128);
+        {
+            let mut st = buf.inner.state.lock();
+            st.size = 128;
+            st.slices.insert(0, data.clone());
+        }
+        let observed = buf.clone();
+        let sent = Box::new(move |n| {
+            let st = observed.inner.state.try_lock().expect("callback outside buffer lock");
+            assert_eq!(n, 11);
+            assert_eq!(st.bytes_to_viewers, 11);
+            assert!(st.blocked.is_empty());
+        });
+        let mut stream = buf.read("a", 9, 19, Some(sent));
+        let chunk = stream.next().await.unwrap().unwrap();
+        assert_eq!(chunk.as_ref(), &data[9..20]);
+        assert_eq!(chunk.as_ptr(), data[9..].as_ptr());
+        assert!(stream.next().await.is_none());
+        assert_eq!(buf.bytes_to_viewers(), 11);
     }
 
     #[tokio::test]
