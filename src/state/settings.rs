@@ -1336,6 +1336,7 @@ impl ConnectSettings {
 }
 
 enum PersistJob {
+    WindowBounds(PathBuf, crate::platform::window_memory::SavedBounds),
     Save { settings: Box<ConnectSettings>, debounce: bool },
     Flush(std::sync::mpsc::Sender<()>),
 }
@@ -1368,6 +1369,11 @@ fn persist_loop(
         match job {
             Some(PersistJob::Save { settings, debounce: true }) => pending = Some(settings),
             Some(PersistJob::Save { settings, debounce: false }) => save(settings),
+            Some(PersistJob::WindowBounds(path, bounds)) => {
+                if let Err(error) = crate::platform::window_memory::save_file(&path, &bounds) {
+                    eprintln!("starsync: window memory: cannot write {}: {error}", path.display());
+                }
+            }
             Some(PersistJob::Flush(ack)) => { let _ = ack.send(()); }
             None if !waiting_for_drag => break,
             None => {}
@@ -1389,6 +1395,12 @@ fn persist_sender() -> std::sync::mpsc::Sender<PersistJob> {
             tx
         })
         .clone()
+}
+
+/// Resize events are already debounced by RuntimeWindowMemory. Keep the
+/// final close snapshot ordered with earlier writes and the exit barrier.
+pub(crate) fn persist_bounds(path: PathBuf, bounds: crate::platform::window_memory::SavedBounds) -> bool {
+    persist_sender().send(PersistJob::WindowBounds(path, bounds)).is_ok()
 }
 
 /// Drain every queued write (FIFO barrier): called at exit so the
