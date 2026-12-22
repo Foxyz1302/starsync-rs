@@ -380,7 +380,10 @@ impl AccountsStore {
         if let Some(account) = self.accounts.iter_mut().find(|a| a.server_id == server_id) {
             if !account.expired {
                 account.expired = true;
-                self.accounts_changed();
+                // A 401 changes status only. Invalidate access immediately and
+                // let the next credential change drain this metadata write.
+                self.account_revision = Default::default();
+                self.queue_browse_write();
             }
         }
     }
@@ -726,6 +729,8 @@ mod tests {
         store.mark_expired("srv1");
         assert!(!store.own_jellyfin("srv1"));
         assert_eq!(store.linked_server_ids(), vec!["srv2"]);
+        crate::state::settings::flush_persist_worker();
+        assert!(AccountsStore::load(path).account("srv1").unwrap().expired);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -751,6 +756,34 @@ mod tests {
         assert_eq!(selected.base_url(), "https://new.invalid");
         assert_eq!(selected.user_name, "New");
         assert_eq!(selected.user_image_tag.as_deref(), Some("tag"));
+    }
+
+    #[test]
+    fn queued_expiry_cannot_overwrite_relinked_or_removed_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut store = AccountsStore::load(path.clone());
+        store.upsert(account("srv", "first"));
+        let linked = store.account_revision().clone();
+        store.mark_expired("srv");
+        assert!(store.pending_browse.is_some());
+        let expired = store.account_revision().clone();
+        assert!(!Arc::ptr_eq(&linked, &expired));
+        store.mark_expired("srv");
+        assert!(Arc::ptr_eq(&expired, store.account_revision()));
+
+        store.upsert(account("srv", "replacement"));
+        assert!(AccountsStore::load(path.clone()).own_jellyfin("srv"));
+        crate::state::settings::flush_persist_worker();
+        let saved = AccountsStore::load(path.clone());
+        assert_eq!(saved.account("srv").unwrap().token, "replacement");
+        assert!(saved.own_jellyfin("srv"));
+
+        store.mark_expired("srv");
+        store.remove("srv");
+        assert!(AccountsStore::load(path.clone()).account("srv").is_none());
+        crate::state::settings::flush_persist_worker();
+        assert!(AccountsStore::load(path).account("srv").is_none());
     }
 
     #[test]
