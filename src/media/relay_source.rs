@@ -48,7 +48,7 @@ use starsync_core::constants::{
     SILENCE_SECS,
 };
 use starsync_core::relay::{
-    DEFAULT_SID, SourceInfo, SourceTrackInfo, encode_binary_frame, is_relay_stop_code,
+    DEFAULT_SID, SourceInfo, SourceTrackInfo, is_relay_stop_code,
     parse_source_frame, source_frame_text,
 };
 use starsync_core::constants::CloseCodes;
@@ -701,6 +701,44 @@ fn handle_text(
     }
 }
 
+/// Read straight into the WebSocket frame allocation. A short upstream
+/// read must still go out immediately. Compact small fragments so they
+/// cannot pin a full 64 KiB each while waiting for acknowledgements.
+fn forward_frames(
+    reader: &mut dyn std::io::Read,
+    mut remaining: Option<u64>,
+    id: u32,
+    cancelled: &AtomicBool,
+    early_eof: &str,
+    mut emit: impl FnMut(Vec<u8>, u64) -> Result<(), String>,
+) -> Result<(), String> {
+    let header = id.to_be_bytes();
+    let mut frame = Vec::new();
+    while remaining != Some(0) {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        let limit = remaining.unwrap_or(u64::MAX).min(RELAY_FRAME_BYTES as u64) as usize;
+        frame.resize(header.len() + limit, 0);
+        frame[..header.len()].copy_from_slice(&header);
+        let n = reader.read(&mut frame[header.len()..]).map_err(|_| "media read failed")?;
+        if n == 0 {
+            return if remaining.is_some() { Err(early_eof.into()) } else { Ok(()) };
+        }
+        frame.truncate(header.len() + n);
+        let outgoing = if frame.len() < frame.capacity() / 2 {
+            frame.clone()
+        } else {
+            std::mem::take(&mut frame)
+        };
+        emit(outgoing, n as u64)?;
+        if let Some(left) = remaining.as_mut() {
+            *left -= n as u64;
+        }
+    }
+    Ok(())
+}
+
 /// One pull's worker: read the range, frame what fits the window,
 /// then `end` (or `fail` with the reason) unless cancelled.
 #[allow(clippy::too_many_arguments)]
@@ -715,41 +753,25 @@ fn serve_pull(
     window: Arc<RelayWindow>,
     bytes_sent: Arc<AtomicU64>,
 ) {
-    use std::io::Read;
     let send = |msg| out_tx.send(Out::Frame(Arc::clone(&pull), msg)).map_err(|_| "channel closed");
-    let mut emit = |data: &[u8]| -> Result<(), String> {
-        for chunk in data.chunks(RELAY_FRAME_BYTES as usize) {
-            let n = chunk.len() as u64;
-            if !window.reserve(&pull, n) {
-                return Err("cancelled".into());
-            }
-            send(Message::Binary(encode_binary_frame(id, chunk).into()))?;
-            bytes_sent.fetch_add(n, Ordering::Relaxed);
+    let emit = |frame: Vec<u8>, n| -> Result<(), String> {
+        if !window.reserve(&pull, n) {
+            return Err("cancelled".into());
         }
+        send(Message::Binary(frame.into()))?;
+        bytes_sent.fetch_add(n, Ordering::Relaxed);
         Ok(())
     };
     let result = (|| -> Result<(), String> {
-        let src = match source {
-            TrackSource::Bytes(src) => return src.stream_range(start, end, &mut emit),
-            TrackSource::Pieces(src) => src,
-        };
-        let (mut reader, mut remaining) = src.open(piece.ok_or("missing piece")? as usize)?;
-        let mut buffer = vec![0; RELAY_FRAME_BYTES as usize];
-        while !pull.cancelled.load(Ordering::Acquire) && remaining != Some(0) {
-            let limit = remaining.unwrap_or(u64::MAX).min(buffer.len() as u64) as usize;
-            let n = reader.read(&mut buffer[..limit]).map_err(|_| "media read failed")?;
-            if n == 0 {
-                if remaining.is_some() {
-                    return Err("incomplete piece range".into());
-                }
-                break;
+        match source {
+            TrackSource::Bytes(src) => src.with_readers(start, end, &mut |reader, count| {
+                forward_frames(reader, Some(count), id, &pull.cancelled, "upstream ended early", &emit)
+            }),
+            TrackSource::Pieces(src) => {
+                let (mut reader, remaining) = src.open(piece.ok_or("missing piece")? as usize)?;
+                forward_frames(&mut reader, remaining, id, &pull.cancelled, "incomplete piece range", emit)
             }
-            if let Some(left) = remaining.as_mut() {
-                *left -= n as u64;
-            }
-            emit(&buffer[..n])?;
         }
-        Ok(())
     })();
     if !pull.cancelled.load(Ordering::Acquire) {
         let frame = match result {
@@ -938,6 +960,48 @@ mod tests {
             assert!(Instant::now() < deadline, "serving never came up");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn full_frame_moves_reader_storage_and_preserves_wire_format() {
+        use std::cell::Cell;
+        struct Reader<'a>(&'a Cell<*const u8>);
+        impl std::io::Read for Reader<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+                self.0.set(dst.as_ptr());
+                dst.fill(0x85);
+                Ok(dst.len())
+            }
+        }
+        let addr = Cell::new(std::ptr::null());
+        let mut sizes = Vec::new();
+        let count = RELAY_FRAME_BYTES as u64 + 17;
+        forward_frames(&mut Reader(&addr), Some(count), u32::MAX, &AtomicBool::new(false),
+            "early", |frame, n| {
+                let message = super::Message::Binary(frame.into());
+                let super::Message::Binary(bytes) = message else { unreachable!() };
+                assert_eq!(bytes[4..].as_ptr(), addr.get());
+                assert_eq!(&bytes[..], starsync_core::encode_binary_frame(u32::MAX, &vec![0x85; n as usize]));
+                sizes.push(n);
+                Ok(())
+            }).unwrap();
+        assert_eq!(sizes, [RELAY_FRAME_BYTES as u64, 17]);
+    }
+
+    #[test]
+    fn tiny_fragments_do_not_pin_a_frame_or_read_past_cancellation() {
+        let cancelled = AtomicBool::new(false);
+        let mut input = &b"tiny"[..];
+        let result = forward_frames(&mut input, None, 5, &cancelled, "early", |frame, n| {
+            assert_eq!(n, 4);
+            assert!(frame.capacity() < 64);
+            assert_eq!(frame, starsync_core::encode_binary_frame(5, b"tiny"));
+            cancelled.store(true, Ordering::Release);
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err(), "cancelled");
+        assert_eq!(forward_frames(&mut input, Some(1), 5, &AtomicBool::new(false),
+            "early", |_, _| unreachable!()).unwrap_err(), "early");
     }
 
     #[test]

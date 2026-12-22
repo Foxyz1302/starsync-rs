@@ -60,13 +60,24 @@ pub trait ByteSource: Send + Sync {
     /// Total length in bytes, when known (`None` = cannot tell; the
     /// source then cannot open its `info` and fails in plain words).
     fn len(&self) -> Option<u64>;
-    /// Forward the inclusive range in order, stopping on a sink error.
+    /// Offer each part of the inclusive range in order. The consumer
+    /// reads exactly the advertised count into its own buffers or returns
+    /// an error, which stops subsequent requests.
+    fn with_readers(
+        &self,
+        start: u64,
+        end: u64,
+        consume: &mut dyn FnMut(&mut dyn std::io::Read, u64) -> Result<(), String>,
+    ) -> Result<(), String>;
+
     fn stream_range(
         &self,
         start: u64,
         end: u64,
         emit: &mut dyn FnMut(&[u8]) -> Result<(), String>,
-    ) -> Result<(), String>;
+    ) -> Result<(), String> {
+        self.with_readers(start, end, &mut |reader, count| forward(reader, count, emit))
+    }
 
     #[cfg(test)]
     fn read_range(&self, start: u64, end: u64) -> Result<Vec<u8>, String> {
@@ -115,16 +126,16 @@ impl ByteSource for LocalFileSource {
         std::fs::metadata(&self.path).ok().map(|m| m.len())
     }
 
-    fn stream_range(
+    fn with_readers(
         &self,
         start: u64,
         end: u64,
-        emit: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+        consume: &mut dyn FnMut(&mut dyn std::io::Read, u64) -> Result<(), String>,
     ) -> Result<(), String> {
         let count = end.checked_sub(start).and_then(|n| n.checked_add(1)).ok_or("bad range")?;
         let mut file = File::open(&self.path).map_err(|_| "cannot open media")?;
         file.seek(SeekFrom::Start(start)).map_err(|_| "cannot seek media")?;
-        forward(file, count, emit)
+        consume(&mut file, count)
     }
 }
 
@@ -327,11 +338,11 @@ impl ByteSource for HttpRangeSource {
         (*slot).flatten()
     }
 
-    fn stream_range(
+    fn with_readers(
         &self,
         start: u64,
         end: u64,
-        emit: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+        consume: &mut dyn FnMut(&mut dyn std::io::Read, u64) -> Result<(), String>,
     ) -> Result<(), String> {
         if end < start || end == u64::MAX {
             return Err("bad range".into());
@@ -346,7 +357,7 @@ impl ByteSource for HttpRangeSource {
                 200 => return Err("upstream ignores Range".into()),
                 status => return Err(format!("upstream HTTP {status}")),
             };
-            forward(resp.body_mut().as_reader(), through - pos + 1, emit)?;
+            consume(&mut resp.body_mut().as_reader(), through - pos + 1)?;
             pos = through + 1;
         }
         Ok(())
