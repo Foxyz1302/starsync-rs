@@ -210,7 +210,7 @@ pub struct Board {
     next: f64,
     force: bool,
     flow_address: String,
-    accounts_sig: String,
+    account_snapshot: Option<Arc<ScheduleAccounts>>,
     configured: bool,
     initialized: bool,
     kept_checked: bool,
@@ -267,7 +267,7 @@ impl Default for Board {
             next: 0.,
             force: false,
             flow_address: String::new(),
-            accounts_sig: String::new(),
+            account_snapshot: None,
             configured: false,
             initialized: false,
             kept_checked: false,
@@ -482,10 +482,16 @@ fn today_index(start: NaiveDate) -> i64 {
     (Local::now().date_naive() - start).num_days().clamp(0, 27)
 }
 
+#[derive(Default)]
+struct ScheduleAccounts {
+    revision: Option<Arc<()>>,
+    list: Vec<AccountInfo>,
+    default_server: Option<String>,
+}
+
 #[derive(Clone)]
 struct SchedEnv {
-    accounts: Vec<AccountInfo>,
-    default_server: Option<String>,
+    accounts: Arc<ScheduleAccounts>,
     address: String,
     explicit: Option<String>,
     caches: Arc<ScheduleCaches>,
@@ -503,7 +509,7 @@ impl SchedEnv {
     fn flow_client(&self) -> FlowClient {
         FlowClient::from_accounts(
             &self.address,
-            &self.accounts,
+            &self.accounts.list,
             self.explicit.as_deref(),
             Arc::clone(&self.caches.flow),
         )
@@ -522,10 +528,10 @@ impl SchedEnv {
         let base = self.base();
         let token = self.flow_token();
         let account = jellyfin_account_for(
-            &self.accounts,
+            &self.accounts.list,
             token.as_deref(),
             &base,
-            self.default_server.as_deref(),
+            self.accounts.default_server.as_deref(),
         );
         store::schedule_key_for(
             &base,
@@ -534,19 +540,7 @@ impl SchedEnv {
         )
     }
 
-    fn accounts_sig(&self) -> String {
-        let mut out = String::new();
-        for a in &self.accounts {
-            out.push_str(&format!(
-                "{}:{}:{}:{};",
-                a.server_id,
-                a.user_id,
-                a.token,
-                a.urls.join(",")
-            ));
-        }
-        out
-    }
+
 }
 
 impl State {
@@ -608,32 +602,33 @@ impl State {
             .filter(|v| !v.trim().is_empty())
     }
 
-    fn schedule_accounts(&self) -> Vec<AccountInfo> {
+    fn schedule_accounts(&self) -> Arc<ScheduleAccounts> {
+        let cached = self.schedule.account_snapshot.as_ref();
         let Some(store) = &self.jellyfin_accounts else {
-            return Vec::new();
+            return cached.filter(|c| c.revision.is_none()).cloned().unwrap_or_default();
         };
         let store = store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(snapshot) = cached
+            && snapshot.revision.as_ref().is_some_and(|r| Arc::ptr_eq(r, store.account_revision()))
+        {
+            return snapshot.clone();
+        }
         let client_info = store.client_info();
-        store
-            .accounts()
-            .iter()
-            .map(|a| AccountInfo {
-                server_id: a.server_id.clone(),
-                server_name: a.server_name.clone(),
-                urls: a.urls.clone(),
-                user_id: a.user_id.clone(),
-                user_name: a.user_name.clone(),
-                token: a.token.clone(),
-                expired: a.expired,
-                client_info: client_info.clone(),
-            })
-            .collect()
-    }
-
-    fn schedule_default_server(&self) -> Option<String> {
-        let store = self.jellyfin_accounts.as_ref()?;
-        let store = store.lock().unwrap_or_else(|e| e.into_inner());
-        store.default_account().map(|a| a.server_id.clone())
+        let list = store.accounts().iter().map(|a| AccountInfo {
+            server_id: a.server_id.clone(),
+            server_name: a.server_name.clone(),
+            urls: a.urls.clone(),
+            user_id: a.user_id.clone(),
+            user_name: a.user_name.clone(),
+            token: a.token.clone(),
+            expired: a.expired,
+            client_info: client_info.clone(),
+        }).collect();
+        Arc::new(ScheduleAccounts {
+            revision: Some(store.account_revision().clone()),
+            list,
+            default_server: store.default_account().map(|a| a.server_id.clone()),
+        })
     }
 
     pub(crate) fn file_flow(&self) -> Option<(u64, FlowClient)> {
@@ -643,14 +638,16 @@ impl State {
         let client = env.flow_client();
         if !client.has_home_account() && env.flow_token().is_none() { return None; }
         let mut hash = DefaultHasher::new();
-        (env.key(), env.accounts_sig(), env.explicit).hash(&mut hash);
+        (env.key(), env.explicit).hash(&mut hash);
+        for a in &env.accounts.list {
+            (&a.server_id, &a.user_id, &a.token, &a.urls).hash(&mut hash);
+        }
         Some((hash.finish(), client))
     }
 
     fn schedule_env(&self) -> SchedEnv {
         SchedEnv {
             accounts: self.schedule_accounts(),
-            default_server: self.schedule_default_server(),
             address: self.schedule_flow_address(),
             explicit: self.schedule_explicit_server(),
             caches: Arc::clone(&self.schedule.caches),
@@ -841,7 +838,7 @@ impl State {
         let wake = self.waker.clone();
         let rx = worker_job(wake, move || {
             let cache = Arc::new(Mutex::new(FlowCache::default()));
-            let client = FlowClient::from_accounts(&address, &accounts, None, cache);
+            let client = FlowClient::from_accounts(&address, &accounts.list, None, cache);
             (generation, client.me(false))
         });
         self.schedule.flow_card.load = Some(rx);
@@ -968,8 +965,20 @@ impl State {
         let mut env = self.schedule_env();
         let address = env.address.trim().to_owned();
         let configured = env.configured();
-        let accounts_sig = env.accounts_sig();
-        if self.schedule.accounts_sig != accounts_sig {
+        // Compare account contents only on a revision change. Validation
+        // can refresh display names without changing the schedule owner.
+        let previous = self.schedule.account_snapshot.replace(env.accounts.clone());
+        let accounts_changed = previous.as_ref().is_some_and(|old| {
+            !Arc::ptr_eq(old, &env.accounts) && (
+                old.default_server != env.accounts.default_server
+                || old.list.len() != env.accounts.list.len()
+                || old.list.iter().zip(&env.accounts.list).any(|(a, b)| {
+                    a.server_id != b.server_id || a.user_id != b.user_id
+                        || a.urls != b.urls || a.token != b.token
+                })
+            )
+        }) || (previous.is_none() && !env.accounts.list.is_empty());
+        if accounts_changed {
             // Series visibility and episode progress belong to the signed-in
             // user. Leave outstanding workers writing into the old caches.
             self.schedule.caches = Arc::new(ScheduleCaches {
@@ -985,14 +994,13 @@ impl State {
             let b = &mut self.schedule;
             if !b.initialized
                 || b.flow_address != address
-                || b.accounts_sig != accounts_sig
+                || accounts_changed
                 || b.configured != configured
             {
                 b.initialized = true;
                 b.kept_checked = false;
                 b.kept_load = None;
                 b.flow_address = address.clone();
-                b.accounts_sig = accounts_sig.clone();
                 b.configured = configured;
                 b.window_start = window_start;
                 b.start = window_start;
@@ -1321,8 +1329,8 @@ impl State {
                     .anilist_url
                     .clone()
                     .unwrap_or_else(|| ANILIST.to_owned()),
-                accounts: env.accounts.clone(),
-                default_server_id: env.default_server.clone(),
+                accounts: env.accounts.list.clone(),
+                default_server_id: env.accounts.default_server.clone(),
                 flow_address: env.address.clone(),
                 flow_explicit_server: env.explicit.clone(),
                 force,
@@ -1459,8 +1467,8 @@ impl State {
                 let rx = worker_job(Some(wake), move || {
                     let flow = env.flow_client();
                     data::resolve_jellyfin_episode(
-                        &env.accounts,
-                        env.default_server.as_deref(),
+                        &env.accounts.list,
+                        env.accounts.default_server.as_deref(),
                         &base,
                         flow_token.as_deref(),
                         Some(&flow),

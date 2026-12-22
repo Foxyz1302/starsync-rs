@@ -4579,6 +4579,28 @@ fn state_with_account(account: AccountInfo) -> crate::state::State {
 }
 
 #[test]
+fn schedule_reuses_accounts_until_credentials_or_server_selection_change() {
+    let mut state = state_with_account(account("srv", "https://example.org", "first", "one"));
+    let first = state.schedule_accounts();
+    state.schedule.account_snapshot = Some(first.clone());
+    let store = state.jellyfin_accounts.as_ref().unwrap();
+    store.lock().unwrap().save_browse_location("srv", serde_json::Value::Null);
+    assert!(Arc::ptr_eq(&first, &state.schedule_accounts()));
+    store.lock().unwrap().mark_expired("srv");
+    let expired = state.schedule_accounts();
+    assert!(expired.list[0].expired);
+    assert!(!Arc::ptr_eq(&first, &expired));
+    state.schedule.account_snapshot = Some(expired);
+    store.lock().unwrap().apply_validated("srv", "https://new.example.org", None, None);
+    let fresh = state.schedule_accounts();
+    assert!(!fresh.list[0].expired);
+    assert_eq!(fresh.list[0].urls[0], "https://new.example.org");
+    state.schedule.account_snapshot = Some(fresh);
+    store.lock().unwrap().remove("srv");
+    assert!(state.schedule_accounts().list.is_empty());
+}
+
+#[test]
 fn schedule_action_requests_episode_with_flow_numbering() {
     for mapped in [false, true] {
         check_episode_request(mapped);

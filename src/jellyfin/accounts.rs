@@ -154,6 +154,9 @@ pub struct AccountsStore {
     device_id: String,
     default_server_id: Option<String>,
     accounts: Vec<JellyfinAccount>,
+    // Identity shared by unmodified clones. Route and dismissal writes
+    // do not affect credentials or which server is selected.
+    account_revision: std::sync::Arc<()>,
     /// Continue-row dismissals per server: continueKey → dismissed-at
     /// epoch ms (accounts.dart `dismissed:` values, newest 200 kept).
     dismissed: std::collections::HashMap<String, std::collections::HashMap<String, i64>>,
@@ -188,6 +191,7 @@ impl AccountsStore {
             device_id: String::new(),
             default_server_id: None,
             accounts: Vec::new(),
+            account_revision: Default::default(),
             dismissed: std::collections::HashMap::new(),
             browse: std::collections::HashMap::new(),
         }
@@ -254,6 +258,15 @@ impl AccountsStore {
     pub fn load_default() -> Self {
         let path = crate::platform::paths::data_dir_current().join("jellyfin-accounts.json");
         Self::load(path)
+    }
+
+    pub(crate) fn account_revision(&self) -> &std::sync::Arc<()> {
+        &self.account_revision
+    }
+
+    fn accounts_changed(&mut self) {
+        self.account_revision = Default::default();
+        self.persist();
     }
 
     pub fn accounts(&self) -> &[JellyfinAccount] {
@@ -340,7 +353,7 @@ impl AccountsStore {
             )
             .filter(|id| !id.is_empty());
         }
-        self.persist();
+        self.accounts_changed();
     }
 
     /// A 401 came back for this server's token: mark it expired
@@ -349,7 +362,7 @@ impl AccountsStore {
         if let Some(account) = self.accounts.iter_mut().find(|a| a.server_id == server_id) {
             if !account.expired {
                 account.expired = true;
-                self.persist();
+                self.accounts_changed();
             }
         }
     }
@@ -367,7 +380,7 @@ impl AccountsStore {
         }
         account.user_image_tag = user_image_tag;
         account.expired = false;
-        self.persist();
+        self.accounts_changed();
     }
 
     /// Make [server_id] the default account (Settings' "Use as
@@ -375,7 +388,7 @@ impl AccountsStore {
     pub fn set_default(&mut self, server_id: &str) {
         if self.account(server_id).is_some() && self.default_server_id.as_deref() != Some(server_id) {
             self.default_server_id = Some(server_id.to_owned());
-            self.persist();
+            self.accounts_changed();
         }
     }
 
@@ -418,7 +431,7 @@ impl AccountsStore {
         if self.default_server_id.as_deref() == Some(server_id) {
             self.default_server_id = self.accounts.first().map(|a| a.server_id.clone());
         }
-        self.persist();
+        self.accounts_changed();
     }
 
     fn persist(&self) {
