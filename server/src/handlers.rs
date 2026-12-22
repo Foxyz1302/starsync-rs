@@ -389,13 +389,24 @@ pub(crate) fn accept_parsed_hello(
 
 /// Handles one text frame on a welcomed `/sync` socket. A socket whose token
 /// was taken over by another hello is ignored; any frame touches the viewer
-/// and member liveness before parsing; malformed known frames get an `err`
+/// and member liveness before dispatch; malformed known frames get an `err`
 /// frame and leave the socket open.
 pub fn handle_sync_text(
     hub: &mut ServerHub,
     state: &mut SyncConnectionState,
     ws: &SocketHandle,
     text: &str,
+) {
+    handle_sync_frame(hub, state, ws, parse_client_frame_str(text));
+}
+
+/// Parsing needs no room state. Check ownership after parsing so a socket
+/// replaced during a large frame cannot touch the new connection.
+pub(crate) fn handle_sync_frame(
+    hub: &mut ServerHub,
+    state: &mut SyncConnectionState,
+    ws: &SocketHandle,
+    parsed: ParseResult<ClientFrame>,
 ) {
     if !state.welcomed {
         return;
@@ -423,7 +434,7 @@ pub fn handle_sync_text(
             .map(|viewer| viewer.name.clone())
     });
 
-    let frame = match parse_client_frame_str(text) {
+    let frame = match parsed {
         ParseResult::Ignored => return,
         ParseResult::Refused(error) => {
             // Frames before hello aside, an established socket has no hello
