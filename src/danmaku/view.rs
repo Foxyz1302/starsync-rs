@@ -222,8 +222,7 @@ pub(crate) fn view(s: &State, dark: bool) -> Option<El> {
     Some(layer)
 }
 
-fn preview_strip(s: &State, t: &tok::Theme, dark: bool) -> El {
-    let style = DanmakuStyle::read(&s.settings.danmaku_style);
+fn preview_strip(s: &State, t: &tok::Theme, dark: bool, style: &DanmakuStyle) -> El {
     let p = &s.danmaku.preview;
     let height = PREVIEW_HEIGHT;
     let (w, h) = if p.size.0 > 0.0 && p.size.1 > 0.0 {
@@ -506,7 +505,7 @@ fn band_knob(d: &DanmakuStyle, t: &tok::Theme, dark: bool) -> El {
     .min_w(0.0)
     .h(24.0)
     .on_step(|s: &mut State, steps: i32, tx: &mut Tx| {
-        let mut style = DanmakuStyle::read(&s.settings.danmaku_style);
+        let mut style = s.danmaku.preview.style_for(&s.settings.danmaku_style);
         let delta = f64::from(steps) * 0.05;
         if s.danmaku.preview.band_thumb_bottom {
             style.band_bottom = ((style.band_bottom + delta)
@@ -530,7 +529,7 @@ fn band_knob(d: &DanmakuStyle, t: &tok::Theme, dark: bool) -> El {
         let inner = (drag.w - 14.0).max(1.0);
         let frac = f64::from(((drag.x - 7.0) / inner).clamp(0.0, 1.0));
         let v = (frac * 0.9 * 100.0).round() / 100.0;
-        let mut style = DanmakuStyle::read(&s.settings.danmaku_style);
+        let mut style = s.danmaku.preview.style_for(&s.settings.danmaku_style);
         if matches!(drag.phase, Phase::Down) {
             s.danmaku.preview.band_thumb_bottom =
                 (v - style.band_bottom).abs() < (v - style.band_top).abs();
@@ -567,7 +566,7 @@ fn toggle_knob(
         .hover(ix::HOVER)
         .pressable()
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            let mut style = DanmakuStyle::read(&s.settings.danmaku_style);
+            let mut style = s.danmaku.preview.style_for(&s.settings.danmaku_style);
             toggle(&mut style);
             s.set_danmaku_look(style, tx.clock());
         })
@@ -652,11 +651,11 @@ fn outline_readout(outline: f64) -> String {
 }
 
 pub(crate) fn controls(s: &State, t: &tok::Theme, dark: bool) -> El {
-    let d = DanmakuStyle::read(&s.settings.danmaku_style);
+    let d = s.danmaku.preview.style_for(&s.settings.danmaku_style);
     let limits = DanmakuStyleLimits::CROSS_SECS;
     let mut out = col().key("danmaku-knobs").w_full();
     out = out.child(el().h(6.0).a11y_hidden());
-    out = out.child(preview_strip(s, t, dark));
+    out = out.child(preview_strip(s, t, dark, &d));
     out = out.child(el().h(6.0).a11y_hidden());
     out = out
         .child(knob_slider(
@@ -670,7 +669,7 @@ pub(crate) fn controls(s: &State, t: &tok::Theme, dark: bool) -> El {
             t,
             dark,
             |s, v, tx| {
-                let mut style = DanmakuStyle::read(&s.settings.danmaku_style);
+                let mut style = s.danmaku.preview.style_for(&s.settings.danmaku_style);
                 style.cross_secs = v;
                 s.set_danmaku_look(style, tx.clock());
             },
@@ -686,7 +685,7 @@ pub(crate) fn controls(s: &State, t: &tok::Theme, dark: bool) -> El {
             t,
             dark,
             |s, v, tx| {
-                let mut style = DanmakuStyle::read(&s.settings.danmaku_style);
+                let mut style = s.danmaku.preview.style_for(&s.settings.danmaku_style);
                 style.max_on_screen = v.round() as i64;
                 s.set_danmaku_look(style, tx.clock());
             },
@@ -703,7 +702,7 @@ pub(crate) fn controls(s: &State, t: &tok::Theme, dark: bool) -> El {
             t,
             dark,
             |s, v, tx| {
-                let mut style = DanmakuStyle::read(&s.settings.danmaku_style);
+                let mut style = s.danmaku.preview.style_for(&s.settings.danmaku_style);
                 style.opacity = v;
                 s.set_danmaku_look(style, tx.clock());
             },
@@ -719,7 +718,7 @@ pub(crate) fn controls(s: &State, t: &tok::Theme, dark: bool) -> El {
             t,
             dark,
             |s, v, tx| {
-                let mut style = DanmakuStyle::read(&s.settings.danmaku_style);
+                let mut style = s.danmaku.preview.style_for(&s.settings.danmaku_style);
                 style.size = v;
                 s.set_danmaku_look(style, tx.clock());
             },
@@ -737,7 +736,7 @@ pub(crate) fn controls(s: &State, t: &tok::Theme, dark: bool) -> El {
             t,
             dark,
             |s, v, tx| {
-                let mut style = DanmakuStyle::read(&s.settings.danmaku_style);
+                let mut style = s.danmaku.preview.style_for(&s.settings.danmaku_style);
                 style.weight = ((v / 100.0).round() as i64 * 100).clamp(400, 900);
                 s.set_danmaku_look(style, tx.clock());
             },
@@ -753,7 +752,7 @@ pub(crate) fn controls(s: &State, t: &tok::Theme, dark: bool) -> El {
             t,
             dark,
             |s, v, tx| {
-                let mut style = DanmakuStyle::read(&s.settings.danmaku_style);
+                let mut style = s.danmaku.preview.style_for(&s.settings.danmaku_style);
                 style.outline = v;
                 s.set_danmaku_look(style, tx.clock());
             },

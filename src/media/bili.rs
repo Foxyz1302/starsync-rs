@@ -130,6 +130,14 @@ impl Job {
     }
 }
 
+#[derive(PartialEq)]
+enum MenuState {
+    Progress(usize),
+    Loading,
+    Retry(&'static str),
+    Translate,
+}
+
 #[derive(Default)]
 pub(crate) struct Playback {
     reader: Option<reader::Reader>,
@@ -146,7 +154,7 @@ pub(crate) struct Playback {
     complete: bool,
     attaching: bool,
     error: Option<&'static str>,
-    last_label: Option<String>,
+    last_label: Option<MenuState>,
 }
 impl std::fmt::Debug for Playback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -260,18 +268,27 @@ impl Playback {
             .then_some(ENGLISH)
     }
 
-    pub fn item(&self) -> Option<String> {
+    fn menu_state(&self) -> Option<MenuState> {
         if self.english || self.chinese.is_none() {
             return None;
         }
         Some(if let Some(job) = &self.job {
-            format!("Translating · {}%", job.progress.load(Ordering::Relaxed))
+            MenuState::Progress(job.progress.load(Ordering::Relaxed))
         } else if self.attaching {
-            "Loading English subtitles…".into()
+            MenuState::Loading
         } else if let Some(err) = self.error {
-            format!("{err} · Retry")
+            MenuState::Retry(err)
         } else {
-            "English · Translate Chinese locally".into()
+            MenuState::Translate
+        })
+    }
+
+    pub fn item(&self) -> Option<String> {
+        Some(match self.menu_state()? {
+            MenuState::Progress(n) => format!("Translating · {n}%"),
+            MenuState::Loading => "Loading English subtitles…".into(),
+            MenuState::Retry(err) => format!("{err} · Retry"),
+            MenuState::Translate => "English · Translate Chinese locally".into(),
         })
     }
     pub fn busy(&self) -> bool {
@@ -290,7 +307,7 @@ impl Playback {
     /// At page open mpv has not attached the tracks yet. Check the page
     /// itself for native or cached English before starting the local worker.
     pub fn start_for_room(&mut self) {
-        if !self.tracks.iter().any(|t| language(&t.language) == Some("eng")) {
+        if !self.tracks.iter().any(|t| t.language == "eng") {
             self.start();
         }
     }
@@ -374,7 +391,7 @@ impl Playback {
                 || ids.iter().any(|&(_, index)| {
                     self.tracks
                         .iter()
-                        .any(|t| t.index == index && language(&t.language) == Some("eng"))
+                        .any(|t| t.index == index && t.language == "eng")
                 });
             if self.attaching {
                 self.attaching = false;
@@ -397,7 +414,7 @@ impl Playback {
                 }
             }
         }
-        let label = self.item();
+        let label = self.menu_state();
         let changed = self.last_label != label;
         self.last_label = label;
         changed
