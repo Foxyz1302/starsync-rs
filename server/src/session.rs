@@ -41,8 +41,9 @@ pub enum MediaGate {
 pub type ByteSink = Box<dyn Fn(u64) + Send + Sync>;
 
 fn credit(counter: &AtomicI64, n: i64) {
-    // The tally publishes no other state.
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+    // The tally publishes no other state; retry under contention so
+    // concurrent chunks never lose their credit.
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
         Some(v.saturating_add(n))
     });
 }
