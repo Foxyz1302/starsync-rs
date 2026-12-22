@@ -5640,12 +5640,17 @@ impl State {
         );
     }
 
-    /// Open a URL in the system browser (Linux `xdg-open` /
-    /// Windows `explorer`; Dart `openLink`).
+    /// Open a URL in the system browser without invoking a shell.
     pub(crate) fn open_url_external(&mut self, url: &str) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
-            if std::process::Command::new("xdg-open")
+            #[cfg(target_os = "linux")]
+            let opener = "xdg-open";
+            #[cfg(target_os = "macos")]
+            let opener = "open";
+            #[cfg(windows)]
+            let opener = "explorer";
+            if std::process::Command::new(opener)
                 .arg(url)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -5656,13 +5661,7 @@ impl State {
                 return;
             }
         }
-        #[cfg(windows)]
-        {
-            if std::process::Command::new("explorer").arg(url).spawn().is_ok() {
-                return;
-            }
-        }
-        self.diag(&format!("open in browser failed for {url}"));
+        self.diag("open in browser failed");
     }
 
     /// Open the logs/data folder (Linux `xdg-open` / Windows

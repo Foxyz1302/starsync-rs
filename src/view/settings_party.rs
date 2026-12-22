@@ -940,7 +940,6 @@ const THIRD_PARTY_BRIEF: [&str; 6] = [
 ];
 
 fn about_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
-    let prim = primary(dark);
     let mut body = col().w_full().gap(4.0);
     body = body.child(text("Starsync").font(TextStyle::new(20.0, 700.0)).color(t.text));
     body = body.child(
@@ -987,26 +986,8 @@ fn about_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                     })
                     .child(icon_text(glyphs::COPY, 18.0, t.text_secondary)),
             )
-            .child(action_button("about-source", "Source", false, t, dark, |_s: &mut State, _tx: &mut Tx| {
-                #[cfg(target_os = "linux")]
-                {
-                    let _ = std::process::Command::new("xdg-open")
-                        .arg("https://github.com/Foxyz1302/starsync")
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
-                }
-                #[cfg(windows)]
-                {
-                    let _ = std::process::Command::new("explorer")
-                        .arg("https://github.com/Foxyz1302/starsync")
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
-                }
-                let _ = prim;
+            .child(action_button("about-source", "Source", false, t, dark, |s: &mut State, _tx: &mut Tx| {
+                s.open_url_external("https://github.com/Foxyz1302/starsync");
             })),
     );
     body = body.child(setting_row(
