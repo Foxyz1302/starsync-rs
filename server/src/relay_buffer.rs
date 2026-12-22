@@ -376,7 +376,9 @@ struct State {
     together: Option<(String, String)>,
     feed: Option<Arc<dyn RelayFeed>>,
     size: u64,
-    slices: IndexMap<u64, Bytes>,
+    // Keep insertion age independent of the physical order after swap_remove.
+    slices: IndexMap<u64, (u64, Bytes)>,
+    slice_seq: u64,
     waiters: HashMap<u64, Vec<oneshot::Sender<()>>>,
     /// slice -> wait start
     blocked: IndexMap<u64, Instant>,
@@ -392,6 +394,17 @@ struct State {
     filler_running: bool,
     bytes_from_feed: u64,
     bytes_to_viewers: u64,
+}
+
+impl State {
+    fn cache_slice(&mut self, index: u64, bytes: Bytes) {
+        if let Some((_, current)) = self.slices.get_mut(&index) {
+            *current = bytes;
+        } else {
+            self.slice_seq += 1;
+            self.slices.insert(index, (self.slice_seq, bytes));
+        }
+    }
 }
 
 struct Inner {
@@ -519,6 +532,7 @@ impl RelayBuffer {
             feed: None,
             size: 0,
             slices: IndexMap::new(),
+            slice_seq: 0,
             waiters: HashMap::new(),
             blocked: IndexMap::new(),
             blocked_by: HashMap::new(),
@@ -561,7 +575,7 @@ impl RelayBuffer {
 
     pub fn cached_bytes(&self) -> u64 {
         let st = self.inner.state.lock();
-        st.slices.values().map(|s| s.len() as u64).sum()
+        st.slices.values().map(|(_, s)| s.len() as u64).sum()
     }
 
     pub fn bytes_from_feed(&self) -> u64 {
@@ -745,7 +759,7 @@ impl RelayBuffer {
                 let done = pl.pos == slice_end_excl;
                 if done {
                     let whole = pl.take_slice();
-                    st.slices.insert(s, whole);
+                    st.cache_slice(s, whole);
                     // A whole slice came: the source works again.
                     st.failures = 0;
                     // A long pull stays within the budget as it goes.
@@ -1199,31 +1213,31 @@ fn evict(st: &mut State) {
         .ahead
         .saturating_add(st.back)
         .saturating_add(st.pin.saturating_mul(2));
-    let mut total = (st.slices.len() as u64).saturating_mul(SLICE);
-    if total <= limit {
+    let excess = (st.slices.len() as u64).saturating_sub(limit / SLICE) as usize;
+    if excess == 0 {
         return;
     }
     let at = active_positions(st);
-    let mut dist: HashMap<u64, i128> = HashMap::with_capacity(st.slices.len());
-    let mut order: Vec<u64> = Vec::with_capacity(st.slices.len());
-    for &s in st.slices.keys() {
-        dist.insert(s, distance(st, s, &at));
-        order.push(s);
-    }
-    order.sort_by(|a, b| dist[b].cmp(&dist[a]));
-    for s in order {
-        if total <= limit {
-            break;
+    // Stable farthest-first policy: older entries lose ties even after
+    // swap-removal moved a younger slice into an earlier physical slot.
+    let candidates = st.slices.iter().filter_map(|(&index, &(age, _))| {
+        let d = distance(st, index, &at);
+        (d >= 0 && !has_waiter(st, index)).then_some((d, std::cmp::Reverse(age), index))
+    });
+    if excess == 1 {
+        // Normal steady state: a single new slice just crossed the limit.
+        if let Some((_, _, index)) = candidates.max() {
+            st.slices.swap_remove(&index);
         }
-        let d = dist.get(&s).copied().unwrap_or(0);
-        if d < 0 {
-            break;
+    } else {
+        // A budget reduction can require multiple removals in one pass.
+        let mut ranked: Vec<_> = candidates.collect();
+        if ranked.len() > excess {
+            ranked.select_nth_unstable_by(excess, |a, b| b.cmp(a));
         }
-        if has_waiter(st, s) {
-            continue;
+        for (_, _, index) in ranked.into_iter().take(excess) {
+            st.slices.swap_remove(&index);
         }
-        st.slices.shift_remove(&s);
-        total = total.saturating_sub(SLICE);
     }
 }
 
@@ -1367,7 +1381,7 @@ async fn wait_bytes(read: &mut ReadState) -> Result<Bytes, RelayReadError> {
                 return Err(RelayReadError::Ended(RelayEnded));
             }
             let available = match st.slices.get(&s) {
-                Some(whole) => Some(whole.slice(from..)),
+                Some((_, whole)) => Some(whole.slice(from..)),
                 None => match st.pull_now.as_ref() {
                     Some(pl) if pl.pos / SLICE == s && pl.start <= s * SLICE => pl.part_from(from),
                     _ => None,
@@ -1767,7 +1781,7 @@ mod tests {
         {
             let mut st = buf.inner.state.lock();
             st.size = 128;
-            st.slices.insert(0, data.clone());
+            st.cache_slice(0, data.clone());
         }
         let observed = buf.clone();
         let sent = Box::new(move |n| {
@@ -1782,6 +1796,27 @@ mod tests {
         assert_eq!(chunk.as_ptr(), data[9..].as_ptr());
         assert!(stream.next().await.is_none());
         assert_eq!(buf.bytes_to_viewers(), 11);
+    }
+
+    #[test]
+    fn equal_distance_eviction_keeps_age_order_after_swaps_and_replacement() {
+        let buf = RelayBuffer::with_options(RelayBufferOptions {
+            ahead: 2 * SLICE, back: 0, pin: 0, ..Default::default()
+        });
+        let mut st = buf.inner.state.lock();
+        st.size = 12 * SLICE;
+        // No viewers, so every unpinned entry has equal priority.
+        for i in [6, 4, 7, 8] {
+            st.cache_slice(i, Bytes::new());
+            evict(&mut st);
+        }
+        assert!(st.slices.contains_key(&7) && st.slices.contains_key(&8));
+        st.cache_slice(7, Bytes::from_static(b"replacement"));
+        st.cache_slice(2, Bytes::new());
+        st.cache_slice(1, Bytes::new());
+        evict(&mut st);
+        assert_eq!(st.slices.len(), 2);
+        assert!(st.slices.contains_key(&2) && st.slices.contains_key(&1));
     }
 
     #[tokio::test]
@@ -1802,7 +1837,7 @@ mod tests {
             v.last_active = Instant::now();
             st.viewers.insert("v".to_string(), v);
             for s in [0u64, 19, 11, 12, 3, 4, 2] {
-                st.slices.insert(s, Bytes::from(vec![s as u8; 32]));
+                st.cache_slice(s, Bytes::from(vec![s as u8; 32]));
             }
             let (tx, rx) = oneshot::channel();
             st.waiters.insert(2, vec![tx]);

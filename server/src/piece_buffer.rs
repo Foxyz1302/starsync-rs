@@ -235,38 +235,33 @@ impl Inner {
         let Some(list) = self.list.clone() else {
             return f64::INFINITY;
         };
-        let mut cached: Vec<usize> = self
-            .pieces
-            .keys()
-            .copied()
-            .filter(|&i| list.pieces[i].is_segment())
-            .collect();
-        let mut total: u64 = cached.iter().map(|&i| self.pieces[&i].len() as u64).sum();
-        // Farthest first.
-        cached.sort_by(|&a, &b| {
-            distance(b, off, positions)
-                .partial_cmp(&distance(a, off, positions))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let limit = self.ahead + self.back;
-        let mut k = 0;
-        while k < cached.len() && total > limit {
-            let i = cached[k];
-            if self.waited(i) {
-                k += 1;
-                continue;
+        let segments = self.pieces.iter().filter(|&(&i, _)| list.pieces[i].is_segment());
+        let mut total: u64 = segments.clone().map(|(_, bytes)| bytes.len() as u64).sum();
+        let limit = self.ahead.saturating_add(self.back);
+        if total <= limit {
+            self.cached_seg_bytes = total;
+            // Read-ahead only needs the maximum distance, not the full order.
+            return segments.map(|(&i, _)| distance(i, off, positions))
+                .reduce(f64::max).unwrap_or(f64::INFINITY);
+        }
+
+        // Evaluate viewer distances once per segment even under pressure.
+        let mut cached: Vec<_> = segments.map(|(&i, _)| (i, distance(i, off, positions))).collect();
+        cached.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut keep = f64::INFINITY;
+        for (i, d) in cached {
+            if total <= limit {
+                keep = d;
+                break;
             }
-            if let Some(p) = self.pieces.remove(&i) {
-                total -= p.len() as u64;
+            if !self.waited(i) {
+                if let Some(p) = self.pieces.remove(&i) {
+                    total -= p.len() as u64;
+                }
             }
-            k += 1;
         }
         self.cached_seg_bytes = total;
-        if k < cached.len() {
-            distance(cached[k], off, positions)
-        } else {
-            f64::INFINITY
-        }
+        keep
     }
 
     /// The active viewers' positions, slowest first (Dart `_active` +
@@ -766,12 +761,20 @@ impl PieceBuffer {
             self.wake();
             return;
         }
+        // Reserve on the first chunk only. Bound speculative capacity by
+        // observed bytes so a tiny piece cannot pin a large estimate.
+        let reserve = if pull.buf.is_empty() {
+            (g.est(pull.piece) as usize).min(data.len().saturating_mul(2)).min(limit)
+        } else {
+            0
+        };
         let n = data.len() as u64;
         if let Some(feed) = g.feed.clone() {
             feed.arrived(id, n);
         }
         g.bytes_from_feed += n;
         if let Some(pl) = g.pull.as_mut() {
+            pl.buf.reserve(reserve);
             pl.buf.extend_from_slice(data);
         }
     }
@@ -1203,6 +1206,33 @@ impl TrackBuffer for PieceBuffer {
 mod offset_tests {
     use super::*;
     use starsync_core::relay_pieces::RelayPiece;
+
+    #[test]
+    fn segment_distance_and_budget_ignore_init_and_keep_waited_pieces() {
+        let buf = PieceBuffer::new();
+        let mut g = buf.s.inner.lock();
+        let mut pieces = vec![RelayPiece::segment(2., None, None, None, false); 5];
+        pieces[0] = RelayPiece::init();
+        let list = Arc::new(RelayPieceList::new(pieces));
+        g.list = Some(list.clone());
+        for i in 0..5 {
+            g.pieces.insert(i, Bytes::from_static(b"1234"));
+            g.sizes.insert(i, 4);
+        }
+        let off = g.offsets(&list, &[2]);
+        g.ahead = 16;
+        g.back = 0;
+        assert_eq!(g.evict(&off, &[2]), 16.);
+        assert_eq!(g.cached_seg_bytes, 16);
+        g.ahead = 12;
+        let mut viewer = Viewer::new();
+        viewer.waiting = Some(1);
+        g.viewers.insert("viewer".into(), viewer);
+        assert_eq!(g.evict(&off, &[2]), 4.);
+        assert_eq!(g.cached_seg_bytes, 12);
+        assert!(g.pieces.contains_key(&0) && g.pieces.contains_key(&1));
+        assert!(!g.pieces.contains_key(&4));
+    }
 
     #[test]
     fn oversized_piece_discards_partial_bytes_and_ignores_late_end() {
