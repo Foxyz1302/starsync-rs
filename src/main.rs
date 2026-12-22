@@ -439,7 +439,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // vsync pace (Dart ticks the hold from a per-frame Ticker,
     // app_keys.dart:48-51; a 50 ms wake stepped the hold pill).
     if s.space.down() {
-        s.space_tick(now);
+        if modal_dismiss(s).is_some() {
+            s.space_cancel();
+        } else {
+            s.space_tick(now);
+        }
         tx.wake_after(Duration::from_millis(16));
         changed = true;
     }
@@ -857,6 +861,62 @@ fn global_shortcut(key: &rune::KeyEvent) -> bool {
     key.mods.ctrl && matches!((shortcut_char(key), key.mods.shift), (Some(','), _) | (Some('b'), true))
 }
 
+/// Match the shell layer order from front to back. Both key preview and
+/// the unfocused fallback must defer to the same dialog.
+fn modal_dismiss(s: &State) -> Option<fn(&mut State)> {
+    use state::{LibrarySource, PlayerMode, ShellTab};
+    let close: fn(&mut State) = if s.picker_open {
+        State::close_picture_picker
+    } else if s.picture_view.is_some() {
+        State::close_picture_view
+    } else if s.profile_card_open {
+        State::close_profile_card
+    } else if s.selected_member.is_some() {
+        State::close_person
+    } else if s.jf_adding && s.tab != ShellTab::Settings
+        && s.jf_flow.as_ref().is_some_and(|f| f.reconnect.is_some())
+    {
+        State::close_jf_add
+    } else if s.confirm_show_mark.is_some() {
+        State::confirm_show_mark_cancel
+    } else if s.context_menu.is_some() {
+        State::close_context_menu
+    } else if s.link_menu_url.is_some() {
+        |s| s.link_menu_url = None
+    } else if s.members_open && s.sync.is_some() {
+        |s| s.members_open = false
+    } else if s.name_prompt_open {
+        State::name_prompt_cancel
+    } else if s.updater.go_back_confirm.is_some() {
+        State::stay_on_test_build
+    } else if s.updater.dialog_open {
+        State::close_update_dialog
+    } else if s.whatsnew_open {
+        State::dismiss_whats_new
+    } else if s.handoff.is_some() {
+        State::close_handoff
+    } else if s.leave_confirm_open {
+        State::cancel_leave_confirm
+    } else if s.problem_open {
+        State::close_problem
+    } else if s.join_open {
+        State::close_join_popover
+    } else if s.player_mode() == PlayerMode::Full {
+        return None;
+    } else if s.tab == ShellTab::Schedule && s.schedule.menu.is_some() {
+        State::schedule_close_menu
+    } else if s.tab == ShellTab::Schedule && s.schedule.chooser.is_some() {
+        State::schedule_dismiss_chooser
+    } else if s.tab == ShellTab::Library && s.library_source == LibrarySource::Files
+        && (s.identification.wrong_show.is_some() || s.identification.episode_numbers.is_some())
+    {
+        |s| s.identification.close_dialogs()
+    } else {
+        return None;
+    };
+    Some(close)
+}
+
 /// Session keyboard (Dart GUIDE "Keyboard shortcuts", verified
 /// against `session_player.dart:420-458` + `space_key.dart`; keys
 /// never act while typing in a text field — `tx.text_focused()`, which
@@ -870,7 +930,11 @@ fn global_shortcut(key: &rune::KeyEvent) -> bool {
 pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     // Any key is activity (auto sit-out, Dart `markInput`).
     s.mark_input_clock(tx.clock());
-    if s.problem_open {
+    if let Some(close) = modal_dismiss(s) {
+        if matches!(key.key, rune::Key::Escape) {
+            close(s);
+            return true;
+        }
         return false;
     }
     // The screenshot selection claims every key while it is up
@@ -889,29 +953,6 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.shot_key(shot_key, tx);
         }
         return true;
-    }
-    // Anchored menu / show-mark confirmation / reconnect dialog
-    // claim Esc first.
-    if matches!(key.key, rune::Key::Escape) {
-        if s.confirm_show_mark.is_some() {
-            s.confirm_show_mark_cancel();
-            return true;
-        }
-        if s.context_menu.is_some() {
-            s.close_context_menu();
-            return true;
-        }
-        if s.identification.wrong_show.is_some() || s.identification.episode_numbers.is_some() {
-            s.identification.close_dialogs();
-            return true;
-        }
-        if s.jf_adding
-            && s.tab != state::ShellTab::Settings
-            && s.jf_flow.as_ref().is_some_and(|f| f.reconnect.is_some())
-        {
-            s.close_jf_add();
-            return true;
-        }
     }
     // Library search Esc (browser.dart `_onKey`): clear the search
     // first — even with the search field focused — then (next Esc)
@@ -955,9 +996,6 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.request_queue_paste(tx);
             return true;
         }
-        if s.handoff.is_some() {
-            return false;
-        }
         s.request_handoff_paste(tx);
         return true;
     }
@@ -984,18 +1022,6 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if matches!(key.key, rune::Key::Escape) {
         // Dart's chain (session_player.dart): menus/panel, chat,
         // fullscreen, shrink the player — then (mini) ask to leave.
-        if s.handoff.is_some() {
-            s.close_handoff();
-            return true;
-        }
-        if s.leave_confirm_open {
-            s.cancel_leave_confirm();
-            return true;
-        }
-        if s.join_open {
-            s.close_join_popover();
-            return true;
-        }
         // Player menus and the Up next panel are Dart popup routes:
         // Esc closes them before any player key. The settings panel is
         // not a route; its Esc is a full-player key (debounced).
@@ -1005,34 +1031,6 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.player_panel_open && !full {
             s.player_panel_open = false;
-            return true;
-        }
-        if s.name_prompt_open {
-            s.name_prompt_cancel();
-            return true;
-        }
-        if s.updater.go_back_confirm.is_some() {
-            s.stay_on_test_build();
-            return true;
-        }
-        if s.updater.dialog_open {
-            s.close_update_dialog();
-            return true;
-        }
-        if s.whatsnew_open {
-            s.dismiss_whats_new();
-            return true;
-        }
-        if s.members_open {
-            s.members_open = false;
-            return true;
-        }
-        if s.link_menu_url.is_some() {
-            s.link_menu_url = None;
-            return true;
-        }
-        if s.selected_member.is_some() {
-            s.close_person();
             return true;
         }
         if s.quick_chat_open {
@@ -5907,6 +5905,42 @@ mod tests {
         frames(&mut rt, 4);
         assert_eq!(rt.state.image_inflight.len(), 0, "no repeated requests once cached");
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn closing_dialogs_tolerate_edits_before_the_next_frame() {
+        let (root, fake) = files_fixture();
+        let mut rt = files_runtime(&root, fake);
+        let show = rt.state.files_library().unwrap().show("showa").unwrap().clone();
+        rt.update(|s, _| {
+            s.identification.search_override = Some(vec![]);
+            s.open_wrong_show_dialog(&show);
+        });
+        frames(&mut rt, 3);
+        tap(&mut rt, "wrong-show-query");
+        rt.state.identification.close_wrong_show();
+        rt.key(rune::Key::Text("x".into()).into());
+        frames(&mut rt, 2);
+        assert!(rt.state.identification.wrong_show.is_none());
+
+        rt.update(|s, _| s.open_episode_numbers_dialog(&show));
+        frames(&mut rt, 3);
+        let season = rt.state.identification.episode_numbers.as_ref().unwrap().rows[0].season;
+        tap(&mut rt, &format!("offset:{}", season.map_or("null".into(), |n| n.to_string())));
+        rt.state.identification.episode_numbers.as_mut().unwrap().rows.clear();
+        rt.key(rune::Key::Text("1".into()).into());
+        frames(&mut rt, 2);
+        rt.update(|s, _| s.identification.close_episode_numbers());
+        frames(&mut rt, 2);
+        tap(&mut rt, "tab-settings");
+        tap(&mut rt, "settings-library");
+        tap(&mut rt, "jf-add-server");
+        tap(&mut rt, "jf-address");
+        rt.state.close_jf_add();
+        rt.key(rune::Key::Text("x".into()).into());
+        frames(&mut rt, 2);
+        assert!(rt.state.jf_flow.is_none());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -14789,6 +14823,45 @@ mod tests {
         assert!(rt.state.shot.is_none(), "Shift+S saves at once (no overlay)");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "whole frame saved");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_dialogs_block_shortcuts_and_escape_closes_one_layer() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.update(|s, _| s.open_profile_card());
+        frames(&mut rt, 4);
+        let before = (rt.state.tab, rt.state.muted, rt.state.fullscreen, rt.state.volume);
+        for key in [rune::Key::Text(" ".into()), rune::Key::Text("m".into()),
+            rune::Key::Text("f".into()), rune::Key::Up, rune::Key::Tab] {
+            rt.key(key.into());
+            rt.frame(0.);
+        }
+        rt.key(native_ctrl(','));
+        frames(&mut rt, 2);
+        assert_eq!((rt.state.tab, rt.state.muted, rt.state.fullscreen, rt.state.volume), before);
+        assert!(!rt.state.space.down() && !rt.state.chat_open);
+        rt.update(|s, _| s.open_picture_picker());
+        frames(&mut rt, 3);
+        rt.key(rune::Key::Escape.into());
+        frames(&mut rt, 3);
+        assert!(!rt.state.picker_open && rt.state.profile_card_open);
+        rt.key(rune::Key::Escape.into());
+        frames(&mut rt, 3);
+        assert!(!rt.state.profile_card_open);
+        assert_eq!(rt.state.player_mode(), state::PlayerMode::Full);
+        rt.update(|s, _| {
+            schedule::demo(s);
+            s.select_tab(state::ShellTab::Schedule);
+            s.schedule.chooser = Some(schedule::Chooser { index: 0, title: "Test".into(), hits: vec![] });
+            s.schedule_open_menu(0, 10., 10.);
+        });
+        frames(&mut rt, 2);
+        rt.key(rune::Key::Escape.into());
+        frames(&mut rt, 2);
+        assert!(rt.state.schedule.menu.is_none() && rt.state.schedule.chooser.is_some());
+        rt.key(rune::Key::Escape.into());
+        frames(&mut rt, 2);
+        assert!(rt.state.schedule.chooser.is_none());
     }
 
     #[test]

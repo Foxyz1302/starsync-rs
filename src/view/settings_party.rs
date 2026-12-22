@@ -12,7 +12,7 @@ use crate::view::icons::{glyphs, icon_text};
 use crate::view::interaction as ix;
 use crate::view::interaction::PressFeedback;
 
-use crate::view::settings::{action_button, cycle_select, muted_text, panel, setting_row, text_field};
+use crate::view::settings::{action_button, cycle_select, muted_text, panel, setting_row, text_field, text_field_opt};
 use crate::view::primary;
 
 fn you_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
@@ -490,13 +490,13 @@ pub(crate) fn jf_flow_view(s: &State, t: &tok::Theme, dark: bool) -> El {
             out = out.child(
                 row().w_full().gap(12.0).items_center()
                     .child(
-                        el().grow(1.0).min_w(0.0).child(text_field(
+                        el().grow(1.0).min_w(0.0).child(text_field_opt(
                             "jf-address",
                             "jellyfin.example.com",
                             &flow.address,
                             false,
                             t,
-                            |s: &mut State| &mut s.jf_flow.as_mut().expect("flow").address,
+                            |s: &mut State| Some(&mut s.jf_flow.as_mut()?.address),
                             |s: &mut State, _tx: &mut Tx| s.jf_probe(),
                         )),
                     )
