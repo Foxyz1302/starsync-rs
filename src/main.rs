@@ -6820,6 +6820,27 @@ mod tests {
     }
 
     #[test]
+    fn files_large_season_scroll_preserves_gap_and_file_keys() {
+        let (root, mut fake) = files_fixture();
+        for n in 4..=90 {
+            std::fs::write(root.join(format!("ShowA/[Grp] ShowA - {n:02}.mkv")), [0; 10]).unwrap();
+        }
+        fake.insert(root.to_string_lossy().into_owned(), files::scan_folder_sync(&root.to_string_lossy()));
+        let mut rt = files_runtime(&root, fake);
+        tap(&mut rt, "showcard:showa");
+        frames(&mut rt, 8);
+        let last = format!("filerow:{}", root.join("ShowA/[Grp] ShowA - 90.mkv").display());
+        let gap = "gap:2 isn't in your folders";
+        assert!(rt.find(gap).is_some());
+        assert!(rt.find(&last).is_none());
+        rt.update(|_, tx| tx.scroll_to_instant("files-main", 0.0, 100_000.0));
+        frames(&mut rt, 8);
+        assert!(rt.find(gap).is_none());
+        assert!(rt.find(&last).is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn files_tab_shows_sections_show_page_gap_and_details() {
         let (root, fake) = files_fixture();
         let mut rt = files_runtime(&root, fake);
