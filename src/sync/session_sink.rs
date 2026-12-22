@@ -1245,12 +1245,15 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         self.backend.live_load()
     }
 
-    fn fetch_live_window(
+    fn start_live_window_read(
         &mut self,
-        url: &str,
-        headers: &[(String, String)],
-    ) -> Option<starsync_core::HlsWindow> {
-        fetch_live_window(url, headers)
+        url: String,
+        headers: Vec<(String, String)>,
+        reply: std::sync::mpsc::Sender<Option<starsync_core::HlsWindow>>,
+    ) {
+        let _ = std::thread::Builder::new().name("live-playlist".into()).spawn(move || {
+            let _ = reply.send(fetch_live_window(&url, &headers));
+        });
     }
 
     fn set_live_hint(&mut self, live: bool) {
@@ -1264,10 +1267,8 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
 /// (Dart `fetchHlsWindow`, live_window.dart:143-165: at most two
 /// hops, a non-200 answer is none). The body read is capped — a
 /// playlist is small, and an unending body must not grow without
-/// bound. Blocking, once per URL per media (the coordinator's
-/// `LiveWindow` caches the answer), on the drain that first needs
-/// it — Dart reads asynchronously; the difference is a brief stall
-/// on live opens only.
+/// bound. Runs on a worker. The coordinator polls for the result
+/// on subsequent live updates and caches it per URL and media.
 pub fn fetch_live_window(url: &str, headers: &[(String, String)]) -> Option<starsync_core::HlsWindow> {
     use std::io::Read;
     use std::str::FromStr;
