@@ -1207,6 +1207,7 @@ pub(crate) struct State {
     /// Where the yt-dlp cookie store lives (`<data>/yt-dlp`; set in
     /// `setup`, tests point it at a temp dir).
     pub(crate) cookies_dir: Option<std::path::PathBuf>,
+    cookie_import: Option<std::sync::mpsc::Receiver<Result<crate::media::cookies::CookieImport, String>>>,
     /// The cookies summary line ("N cookies for …" / browser / none).
     pub(crate) cookies_summary: String,
     /// The last cookies action error (Dart's `_error` line under the
@@ -1682,6 +1683,7 @@ impl Default for State {
             ytdlp_last_error: None,
             ytdlp_update_toast_pending: false,
             cookies_dir: None,
+            cookie_import: None,
             cookies_summary: String::new(),
             cookies_error: None,
             cookies_has_source: false,
@@ -5154,7 +5156,10 @@ impl State {
     /// (Dart `YtDlpCookieSettings._summary`): the private copy's count
     /// + site-grouped sites, the browser pick, or none.
     pub(crate) fn refresh_cookies_summary(&mut self) {
-        let source = self.cookie_source();
+        self.apply_cookie_source(self.cookie_source());
+    }
+
+    fn apply_cookie_source(&mut self, source: Option<starsync_core::cookies::CookieSource>) {
         self.cookies_has_source = source.is_some();
         self.cookies_summary = cookies_summary_for_source(source.as_ref());
         // Existing workers snapshot the choice for each new job.
@@ -5173,29 +5178,57 @@ impl State {
     /// card without clobbering the previous source.
     pub(crate) fn on_cookies_file_picked(&mut self, path: &std::path::Path) {
         use starsync_core::cookies::parse_cookies;
-        let all = match crate::media::cookies::read_cookie_file(path)
-            .and_then(|text| parse_cookies(&text))
-        {
-            Ok(all) => all,
-            Err(e) => {
-                self.cookies_error = Some(format!("Can't read that file: {e}"));
-                self.refresh_cookies_summary();
-                return;
-            }
-        };
+        self.cookie_import = None;
         let Some(store) = self.cookie_store() else {
             self.cookies_error = Some("Could not keep the cookies: no data folder".to_owned());
-            self.refresh_cookies_summary();
             return;
         };
-        match store.save_file(&all) {
+        let path = path.to_owned();
+        let wake = self.waker.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new().name("cookie-import".into()).spawn(move || {
+            let result = crate::media::cookies::read_cookie_file(&path)
+                .and_then(|text| parse_cookies(&text))
+                .map_err(|e| format!("Can't read that file: {e}"))
+                .and_then(|all| store.prepare_file(&all)
+                    .map_err(|e| format!("Could not keep the cookies: {e}")));
+            if tx.send(result).is_ok() {
+                if let Some(wake) = wake { wake(); }
+            }
+        });
+        if started.is_ok() {
+            self.cookie_import = Some(rx);
+        } else {
+            self.cookies_error = Some("Could not start cookie import".into());
+        }
+    }
+
+    pub(crate) fn poll_cookie_import(&mut self) -> bool {
+        let Some(rx) = &self.cookie_import else { return false };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(_) => Err("Cookie import interrupted".to_owned()),
+        };
+        self.cookie_import = None;
+        match result.and_then(|stage| stage.install().map_err(|e| format!("Could not keep the cookies: {e}"))) {
             Ok(saved) => {
                 self.cookies_error = None;
                 self.settings.set_ytdlp_cookies_file(&saved.path);
+                self.apply_cookie_source(Some(starsync_core::cookies::CookieSource::File(saved)));
             }
-            Err(e) => self.cookies_error = Some(format!("Could not keep the cookies: {e}")),
+            Err(message) => self.cookies_error = Some(message),
         }
-        self.refresh_cookies_summary();
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_cookie_import(&mut self) {
+        let start = std::time::Instant::now();
+        while !self.poll_cookie_import() {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     pub(crate) fn save_cookies_browser(&mut self, browser: &str, profile: &str) {
@@ -5210,6 +5243,7 @@ impl State {
             self.refresh_cookies_summary();
             return;
         };
+        self.cookie_import = None;
         match store.save_browser(browser, profile) {
             Ok(()) => {
                 self.cookies_error = None;
@@ -5222,6 +5256,7 @@ impl State {
     }
 
     pub(crate) fn remove_cookies(&mut self) {
+        self.cookie_import = None;
         let Some(store) = self.cookie_store() else {
             self.settings.clear_ytdlp_cookies();
             self.cookies_error = None;
@@ -7098,6 +7133,7 @@ mod tests {
         )
         .unwrap();
         s.on_cookies_file_picked(&export);
+        s.wait_cookie_import();
         assert_eq!(s.cookies_error, None);
         assert!(s.cookies_has_source);
         assert_eq!(
@@ -7130,7 +7166,9 @@ mod tests {
         // the previous source intact.
         let bad = dir.join("bad.json");
         std::fs::write(&bad, "[{").unwrap();
+        s.on_cookies_file_picked(&export);
         s.on_cookies_file_picked(&bad);
+        s.wait_cookie_import();
         assert_eq!(
             s.cookies_error.as_deref(),
             Some("Can't read that file: not valid JSON")
