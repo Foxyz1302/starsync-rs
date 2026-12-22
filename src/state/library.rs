@@ -3448,7 +3448,13 @@ impl State {
             changed = true;
         }
         if browsing && !self.library_visible && self.home_server.is_some() {
-            self.library_dirty = true;
+            if self.library_refresh_at == 0. {
+                // A restored snapshot is being displayed for the first time.
+                // Keep any offline warning and its explicit Retry action.
+                self.library_refresh_at = now + 180.;
+            } else {
+                self.library_dirty = true;
+            }
         }
         self.library_visible = browsing;
         if browsing {
