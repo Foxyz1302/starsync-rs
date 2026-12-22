@@ -131,20 +131,27 @@ fn grab_with_session(
     let deadline = Instant::now() + GRAB_TIMEOUT;
     let mut sought_at: Option<Instant> = None;
     let mut saw_frame = false;
+    let mut target = 0.0;
     while Instant::now() < deadline {
-        session.poll();
-        if session.size().0 > 0 {
+        if session.poll() && session.has_frame() {
             saw_frame = true;
         }
         if sought_at.is_none() {
             if let Some(duration) = session.duration() {
-                session.seek(duration * 0.25);
+                // Do not let the startup frame satisfy the post-seek check.
+                target = duration * 0.25;
                 session.pause();
+                session.seek(target);
+                saw_frame = false;
                 sought_at = Some(Instant::now());
             } else if session.take_error().is_some() {
                 return None;
             }
-        } else if !session.seeking() && saw_frame {
+        } else if saw_frame && !session.seeking()
+            && (session.position().is_some_and(|p| (p - target).abs() <= 0.25)
+                // Keep a fallback for sparse keyframes and imprecise seeks.
+                || sought_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(2)))
+        {
             // The seeked frame is presented: screenshot it (mpv
             // syncs the capture internally). The write may flush
             // asynchronously — poll for the file like Dart does.
