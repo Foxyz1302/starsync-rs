@@ -66,8 +66,23 @@ const ICONS: &[(u16, &[u8])] = &[
 
 /// The `.desktop` entry text with the running binary quoted in `Exec`
 /// (the Dart template with this app's packaging metadata).
-pub fn desktop_entry_text(exe: &str) -> String {
-    format!(
+pub fn desktop_entry_text(exe: &str) -> Option<String> {
+    if exe.is_empty() || exe.chars().any(char::is_control) {
+        return None;
+    }
+    // Escape the quoted Exec argument, then escape its backslashes for
+    // the desktop entry string parser. Only the final %u is a field code.
+    let mut quoted = String::with_capacity(exe.len());
+    for ch in exe.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => quoted.push('\\'),
+            '%' => quoted.push('%'),
+            _ => {}
+        }
+        quoted.push(ch);
+    }
+    let exe = quoted.replace('\\', r"\\");
+    Some(format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=Starsync RS\n\
@@ -79,7 +94,7 @@ pub fn desktop_entry_text(exe: &str) -> String {
          MimeType={SCHEME_MIME_TYPE};\n\
          Categories=AudioVideo;Video;Player;Network;\n\
          Terminal=false\n"
-    )
+    ))
 }
 
 /// What one external command printed.
@@ -259,6 +274,10 @@ pub fn install_desktop_entry(options: InstallOptions) -> Vec<String> {
         }
     };
 
+    let Some(entry) = desktop_entry_text(&options.executable) else {
+        lines.push("desktop entry: unsupported executable path".to_owned());
+        return lines;
+    };
     remove_legacy(&share, &mut lines);
 
     for &(size, bytes) in ICONS {
@@ -274,7 +293,6 @@ pub fn install_desktop_entry(options: InstallOptions) -> Vec<String> {
         }
     }
 
-    let entry = desktop_entry_text(&options.executable);
     let file = share.join("applications").join(DESKTOP_FILE_NAME);
     if let Err(error) = write_text_if_changed(&file, &entry) {
         lines.push(format!("desktop entry: {error}"));
@@ -502,9 +520,18 @@ mod tests {
     }
 
     #[test]
+    fn exec_path_is_one_literal_argument() {
+        assert!(desktop_entry_text("/opt/app\nName=other").is_none());
+        assert!(desktop_entry_text("/opt/app\r").is_none());
+        let entry = desktop_entry_text(r#"/opt/a "b"\$c`d%f/app"#).unwrap();
+        let exec = entry.lines().find(|line| line.starts_with("Exec=")).unwrap();
+        assert_eq!(exec, r#"Exec="/opt/a \\"b\\"\\\\\\$c\\`d%%f/app" %u"#);
+    }
+
+    #[test]
     fn the_entry_text_matches_the_packaging_template() {
         let exe = "/opt/Starsync Folder/starsync-rs";
-        let text = desktop_entry_text(exe);
+        let text = desktop_entry_text(exe).unwrap();
         assert_eq!(
             text,
             "[Desktop Entry]\n\
@@ -578,7 +605,7 @@ mod tests {
         assert!(other_icon.is_file());
 
         let entry = std::fs::read_to_string(apps.join(DESKTOP_FILE_NAME)).unwrap();
-        assert_eq!(entry, desktop_entry_text(exe.to_string_lossy().as_ref()));
+        assert_eq!(entry, desktop_entry_text(exe.to_string_lossy().as_ref()).unwrap());
 
         for &(size, bytes) in ICONS {
             let icon = share

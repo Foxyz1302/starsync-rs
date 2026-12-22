@@ -77,11 +77,11 @@ pub struct Handoff {
     pub activation: String,
 }
 
-/// One handoff line on the wire: the plain line when there is no
+/// One handoff line on the wire: plain single-line text when there is no
 /// activation token (unchanged protocol), else a one-line JSON
 /// envelope (an invite line never starts with `{`).
 pub fn encode_handoff(handoff: &Handoff) -> String {
-    if handoff.activation.is_empty() {
+    if handoff.activation.is_empty() && !handoff.line.contains(['\r', '\n']) {
         return handoff.line.clone();
     }
     serde_json::json!({
@@ -697,6 +697,10 @@ mod tests {
             line: "starsync://h.example:9000/?name=A".to_owned(),
             activation: String::new(),
         };
+        let multiline = Handoff { line: "first\r\nsecond".into(), ..Default::default() };
+        let encoded = encode_handoff(&multiline);
+        assert!(!encoded.contains(['\r', '\n']));
+        assert_eq!(parse_handoff(&encoded), multiline);
         assert_eq!(encode_handoff(&plain), plain.line);
         assert_eq!(parse_handoff(&plain.line), plain);
 
@@ -763,6 +767,7 @@ mod tests {
 
     #[test]
     fn forward_line_picks_first_invite_else_empty() {
+        assert_eq!(forward_line_from_args(["starsync://h/#note\n".into()]), "");
         assert_eq!(
             forward_line_from_args(vec![
                 "/some/file.mkv".to_owned(),

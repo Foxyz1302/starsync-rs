@@ -82,6 +82,11 @@ impl InviteLink {
     /// userinfo before an `@` is discarded, and an empty port after
     /// `:` means no port. A fragment is ignored.
     pub fn parse(text: &str) -> Option<InviteLink> {
+        // Single-instance handoffs frame each invite as one line. Check the
+        // original string before trimming or discarding a fragment.
+        if text.contains(['\r', '\n']) {
+            return None;
+        }
         let trimmed = text.trim();
         let rest = strip_scheme(trimmed)?;
         // A fragment is not part of the link.
@@ -523,6 +528,13 @@ mod tests {
         );
         assert!(InviteLink::parse("starsync://host.example:9000/").is_some());
         assert!(InviteLink::parse("starsync://host.example:9000").is_some());
+    }
+
+    #[test]
+    fn invite_is_one_line_even_with_a_fragment() {
+        assert!(InviteLink::parse("starsync://h/?name=A\nB").is_none());
+        assert!(InviteLink::parse("starsync://h/#note\r").is_none());
+        assert!(InviteLink::parse("starsync://h/?name=A%0AB").is_some());
     }
 
     #[test]
