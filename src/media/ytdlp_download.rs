@@ -64,6 +64,41 @@ pub enum DownloadOutcome {
     Failed(String),
 }
 
+pub(crate) enum UpdateEvent {
+    Located { path: Option<PathBuf>, version: Option<String>, checking: bool },
+    Finished(DownloadOutcome),
+}
+
+/// Publish the installed version before any network wait. Reuse that
+/// probe only for this run and this exact path. A downloaded candidate
+/// must always pass its own execution check.
+pub(crate) fn probe_and_update(
+    path: Option<PathBuf>,
+    config: Option<&DownloadConfig>,
+    force: bool,
+    now_ms: i64,
+    version_of: &dyn Fn(&Path) -> Option<String>,
+    mut send: impl FnMut(UpdateEvent),
+) {
+    let version = path.as_deref().and_then(version_of);
+    send(UpdateEvent::Located {
+        path: path.clone(),
+        version: version.clone(),
+        checking: config.is_some(),
+    });
+    if let Some(cfg) = config {
+        let managed = cfg.managed_path();
+        let outcome = run_download(cfg, force, now_ms, &|candidate| {
+            if candidate == managed && Some(candidate) == path.as_deref() {
+                version.clone()
+            } else {
+                version_of(candidate)
+            }
+        });
+        send(UpdateEvent::Finished(outcome));
+    }
+}
+
 /// The release asset for a platform/arch (Dart `ytDlpAssetName`,
 /// yt_dlp.dart:345-353; musl Linux builds preferred when present).
 pub fn asset_name(os: &str, arch: &str, musl: bool) -> Option<&'static str> {
@@ -346,6 +381,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn startup_reuses_the_installed_version_and_probe_only_skips_updates() {
+        use std::cell::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DownloadConfig {
+            dir: dir.path().to_owned(), exe_name: "yt-dlp".into(),
+            releases_base: String::new(), api_url: String::new(), asset: String::new(),
+        };
+        std::fs::write(cfg.managed_path(), b"fixture").unwrap();
+        write_stamp(&cfg.dir, 1_700_000_000_000);
+        for config in [None, Some(&cfg)] {
+            let calls = Cell::new(0);
+            let events = Cell::new(0);
+            probe_and_update(Some(cfg.managed_path()), config, false, 1_700_000_000_100,
+                &|_| { calls.set(calls.get() + 1); Some("v1".into()) },
+                |event| {
+                    match event {
+                        UpdateEvent::Located { checking, version, .. } => {
+                            assert_eq!(events.get(), 0);
+                            assert_eq!(checking, config.is_some());
+                            assert_eq!(version.as_deref(), Some("v1"));
+                        }
+                        UpdateEvent::Finished(DownloadOutcome::UpToDate { version }) => {
+                            assert_eq!(events.get(), 1);
+                            assert_eq!(version, "v1");
+                        }
+                        _ => panic!("unexpected update result"),
+                    }
+                    events.set(events.get() + 1);
+                });
+            assert_eq!(calls.get(), 1);
+            assert_eq!(events.get(), if config.is_some() { 2 } else { 1 });
+        }
+    }
+
+    #[test]
     fn asset_names_match_dart() {
         assert_eq!(asset_name("linux", "x86_64", false), Some("yt-dlp_linux"));
         assert_eq!(asset_name("linux", "x86_64", true), Some("yt-dlp_musllinux"));
@@ -471,7 +541,20 @@ mod tests {
         // API endpoint unreachable: the redirect tag answer must do.
         let (base, _api) = stub_server(FAKE, true, true);
         let cfg = stub_cfg(&dir, base, "http://127.0.0.1:1/nope".to_owned());
-        let outcome = run_download(&cfg, true, 1_700_000_000_000, &real_version);
+        let probes = std::cell::RefCell::new(Vec::new());
+        let mut outcome = None;
+        probe_and_update(None, Some(&cfg), true, 1_700_000_000_000, &|path| {
+            probes.borrow_mut().push(path.to_owned());
+            real_version(path)
+        }, |event| {
+            if let UpdateEvent::Finished(result) = event {
+                outcome = Some(result);
+            }
+        });
+        let probes = probes.into_inner();
+        assert_eq!(probes.len(), 1);
+        assert_ne!(probes[0], cfg.managed_path(), "probe the staged binary before installing");
+        let outcome = outcome.unwrap();
         assert_eq!(
             outcome,
             DownloadOutcome::Ready {
