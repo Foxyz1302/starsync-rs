@@ -466,9 +466,9 @@ struct EntryMeta {
 
 fn safe_segments(name: &str) -> Result<Vec<String>> {
     let norm = name.replace('\\', "/");
-    let bytes = norm.as_bytes();
-    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    if norm.starts_with('/') || has_drive {
+    // Each component will be joined separately, including after wrapper
+    // stripping. Never let one replace the path prefix on Windows.
+    if norm.starts_with('/') || norm.contains(':') {
         return Err("Update refused: unsafe archive entry.");
     }
     let segments: Vec<String> = norm
@@ -502,23 +502,47 @@ fn wrapper_depth(segments: &[Vec<String>]) -> usize {
 }
 
 fn link_stays_inside(link_dir: &[String], target: &str) -> bool {
-    if target.starts_with('/') || target.contains('\\') {
+    if target.is_empty() || target.starts_with('/') || target.contains(['\\', ':']) {
         return false;
     }
-    let mut stack: Vec<&str> = link_dir.iter().map(String::as_str).collect();
+    // Leading parents are relative to real directories we created. Once
+    // a named component could be another link, counting ".." is unsafe.
+    let mut parents = link_dir.len();
     for segment in target.split('/') {
-        if segment.is_empty() || segment == "." {
-            continue;
-        }
-        if segment == ".." {
-            if stack.pop().is_none() {
-                return false;
-            }
-        } else {
-            stack.push(segment);
+        match segment {
+            "" | "." => {}
+            ".." if parents > 0 => parents -= 1,
+            ".." => return false,
+            _ => parents = 0,
         }
     }
     true
+}
+
+/// Both decoders write to a freshly created private stage. Finish all
+/// directory creation before adding any links. A link used as a parent
+/// will collide with that real directory and cannot redirect a write.
+fn finish_links(meta: &[EntryMeta], segments: &[Vec<String>], depth: usize, stage: &Path) -> Result<()> {
+    let mut links = Vec::new();
+    for (entry, parts) in meta.iter().zip(segments) {
+        let EntryKind::Symlink(target) = &entry.kind else { continue };
+        let Some((name, dirs)) = parts.get(depth..).and_then(|rel| rel.split_last()) else {
+            return Err("Update refused: unsafe symlink.");
+        };
+        if !link_stays_inside(dirs, target) {
+            return Err("Update refused: unsafe symlink.");
+        }
+        let parent = dirs.iter().fold(stage.to_path_buf(), |p, s| p.join(s));
+        fs::create_dir_all(&parent).map_err(|_| WRITE)?;
+        links.push((parent.join(name), target));
+    }
+    for (path, target) in links {
+        if exists_no_follow(&path) {
+            return Err("Update refused: unsafe symlink.");
+        }
+        create_symlink(target, &path).map_err(|_| WRITE)?;
+    }
+    Ok(())
 }
 
 fn decode_tar_meta(archive: &Path) -> Result<Vec<EntryMeta>> {
@@ -582,15 +606,7 @@ fn extract_tar(archive: &Path, meta: &[EntryMeta], segments: &[Vec<String>], dep
         let rel = &segs[depth..];
         let path = rel.iter().fold(stage.to_path_buf(), |p, s| p.join(s));
         match &m.kind {
-            EntryKind::Symlink(target) => {
-                if !link_stays_inside(&rel[..rel.len() - 1], target) {
-                    return Err("Update refused: unsafe symlink.");
-                }
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent).map_err(|_| WRITE)?;
-                }
-                create_symlink(target, &path).map_err(|_| WRITE)?;
-            }
+            EntryKind::Symlink(_) => continue,
             EntryKind::Directory => {
                 fs::create_dir_all(&path).map_err(|_| WRITE)?;
             }
@@ -680,15 +696,7 @@ fn extract_zip(archive: &Path, meta: &[EntryMeta], segments: &[Vec<String>], dep
         let rel = &segs[depth..];
         let path = rel.iter().fold(stage.to_path_buf(), |p, s| p.join(s));
         match &m.kind {
-            EntryKind::Symlink(target) => {
-                if !link_stays_inside(&rel[..rel.len() - 1], target) {
-                    return Err("Update refused: unsafe symlink.");
-                }
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent).map_err(|_| WRITE)?;
-                }
-                create_symlink(target, &path).map_err(|_| WRITE)?;
-            }
+            EntryKind::Symlink(_) => continue,
             EntryKind::Directory => {
                 fs::create_dir_all(&path).map_err(|_| WRITE)?;
             }
@@ -740,10 +748,11 @@ fn extract_archive(archive: &Path, stage: &Path) -> Result<()> {
     }
     let depth = wrapper_depth(&segments);
     if head.starts_with(&[0x1f, 0x8b]) {
-        extract_tar(archive, &meta, &segments, depth, stage)
+        extract_tar(archive, &meta, &segments, depth, stage)?;
     } else {
-        extract_zip(archive, &meta, &segments, depth, stage)
+        extract_zip(archive, &meta, &segments, depth, stage)?;
     }
+    finish_links(&meta, &segments, depth, stage)
 }
 
 struct Moved {
@@ -1178,6 +1187,45 @@ mod tests {
         fs::write(&archive, gzip(&link)).unwrap();
         assert!(apply_bundle(&archive, &root).is_err());
         assert_eq!(fs::read(root.join("starsync-rs")).unwrap(), b"old-app");
+    }
+
+    #[test]
+    fn bundle_links_require_portable_relative_targets() {
+        let dirs = ["lib".to_owned()];
+        assert!(link_stays_inside(&dirs, "../bin/tool"));
+        assert!(link_stays_inside(&dirs, "libmpv.so.2"));
+        for target in ["C:/tool", "D:tool", "alias/../tool", "../../tool", "/tool"] {
+            assert!(!link_stays_inside(&dirs, target));
+        }
+        assert!(safe_segments("bundle/C:/tool").is_err());
+    }
+
+    #[test]
+    fn bundle_links_cannot_share_paths_with_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("install");
+        fake_root(&root);
+        let files = [
+            ("bundle/starsync-rs", &b"app"[..], 0o755),
+            ("bundle/starsync-server", &b"server"[..], 0o755),
+            ("bundle/lib/helper", &b"helper"[..], 0o644),
+        ];
+        let tar = dir.path().join("test.tar.gz");
+        fs::write(&tar, gzip(&tarball(&files, Some(("bundle/lib", "bin"))))).unwrap();
+        let zip = dir.path().join("test.zip");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.add_symlink("bundle/lib", "bin", opts).unwrap();
+        for (name, data, _) in files {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+        for archive in [tar, zip] {
+            assert_eq!(apply_bundle(&archive, &root), Err("Update refused: unsafe symlink."));
+            assert_eq!(fs::read(root.join("starsync-rs")).unwrap(), b"old-app");
+            assert!(!root.join(STAGING_DIR).exists());
+        }
     }
 
     #[test]
