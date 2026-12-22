@@ -226,7 +226,7 @@ fn session_model_tokens_gate_and_nudge_limits() {
 
     session.add_bytes(Some(a.as_str()), 100);
     session.add_bytes(Some(a.as_str()), 50);
-    assert_eq!(session.tokens[&a].bytes_served, 150);
+    assert_eq!(session.tokens[&a].bytes_served(), 150);
     assert_eq!(session.total_bytes_served(), 150);
 
     let t0 = base_time();
@@ -988,4 +988,25 @@ fn bye_socket_gone_and_close_guests_lifecycle() {
         .expect("leave line for closed guest");
     assert_eq!(leave["reason"], "closed");
     assert_eq!(leave["actorId"], guest.member_id.as_str());
+}
+
+#[test]
+fn streaming_counters_do_not_retain_the_hub() {
+    use starsync_server::hub::jellyfin_session_lookup;
+    use starsync_server::media_endpoint::MediaSessions;
+    use starsync_server::relay_routes::RelaySessions;
+    use starsync_server::session::DEFAULT_SESSION_ID;
+
+    let mut hub = hub_at("", base_time());
+    let token = hub.session_mut().issue_token("alice", "").unwrap();
+    let hub = Arc::new(Mutex::new(hub));
+    let sid = DEFAULT_SESSION_ID;
+    let file = MediaSessions::byte_sink(hub.clone(), sid.into(), token.clone());
+    let relay = RelaySessions::byte_sink(hub.clone(), sid.into(), token.clone());
+    let jellyfin = jellyfin_session_lookup(&hub)(sid).unwrap().byte_sink(token);
+    assert_eq!(Arc::strong_count(&hub), 1);
+    file(10);
+    relay(20);
+    jellyfin(30);
+    assert_eq!(hub.lock().session().total_bytes_served(), 60);
 }

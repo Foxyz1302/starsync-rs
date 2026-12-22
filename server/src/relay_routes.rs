@@ -1565,9 +1565,13 @@ async fn fetch_link_task(relay: Arc<ActiveRelay>, media: Arc<dyn RelayMedia>, na
 /// [`MediaGate::Gone`] for an unknown session id (410),
 /// [`MediaGate::Unauthorized`] for a bad token (401) and [`MediaGate::Ok`]
 /// otherwise; `add_bytes` credits bytes served to a viewer's token.
-pub trait RelaySessions: Send + Sync {
+pub trait RelaySessions: Send + Sync + 'static {
     fn gate(&self, sid: &str, token: &str) -> MediaGate;
     fn add_bytes(&self, sid: &str, token: &str, n: u64);
+
+    fn byte_sink(self: Arc<Self>, sid: String, token: String) -> crate::session::ByteSink {
+        Box::new(move |n| self.add_bytes(&sid, &token, n))
+    }
 }
 
 /// A closure-based [`RelaySessions`] implementation, handy for wiring.
@@ -2214,12 +2218,8 @@ async fn handle_viewer(
     {
         None
     } else {
-        let sessions = routes.sessions.clone();
-        let sid_for_sent = sid.clone();
-        let token_for_sent = token.clone();
-        let on_sent: Box<dyn FnMut(u64) + Send> = Box::new(move |n: u64| {
-            sessions.add_bytes(&sid_for_sent, &token_for_sent, n);
-        });
+        let sent = routes.sessions.clone().byte_sink(sid, token.clone());
+        let on_sent: Box<dyn FnMut(u64) + Send> = Box::new(move |n| sent(n));
         buffer.read(&token, resolution.start as u64, end as u64, Some(on_sent))
     };
     range_http_response(
