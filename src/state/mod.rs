@@ -982,12 +982,11 @@ pub(crate) struct State {
     /// shows. Pages below the top keep their loaded state.
     pub(crate) browse_stack: Vec<library::BrowseRoute>,
     pub(crate) jf_image_gen: u64,
-    /// Bounded decoded poster cache (cap 512, FIFO evict). Raw bytes
+    /// Bounded decoded poster cache (cap 512, LRU). Raw bytes
     /// live in `image_bytes` so an evicted decode is redone locally
     /// instead of fetched again.
     pub(crate) images: library::ImageMap,
-    pub(crate) image_order: library::ImageOrder,
-    /// Raw downloaded poster bytes by URL (bounded, FIFO-evicting):
+    /// Raw downloaded poster bytes by URL (bounded, LRU):
     /// keeps navigation/reopen from refetching images whose decoded
     /// entry left `images`.
     pub(crate) image_bytes: library::PosterBytes,
@@ -1577,8 +1576,7 @@ impl Default for State {
             series_last_tap: None,
             browse_stack: vec![library::BrowseRoute::Home],
             jf_image_gen: 0,
-            images: std::collections::HashMap::new(),
-            image_order: std::collections::VecDeque::new(),
+            images: Default::default(),
             image_bytes: Default::default(),
             series_thumbs: Default::default(),
             details_thumbs: Default::default(),
