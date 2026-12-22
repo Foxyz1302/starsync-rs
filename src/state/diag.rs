@@ -57,12 +57,16 @@ const HEADER_NAMES: [&[u8]; 6] = [
     b"x-mediabrowser-token",
 ];
 
-fn eq_ci(bytes: &[u8], at: usize, pat: &[u8]) -> bool {
-    bytes.len() >= at + pat.len()
-        && bytes[at..at + pat.len()]
-            .iter()
-            .zip(pat.iter())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+/// All patterns start with a lowercase ASCII letter. Check the
+/// boundary once before trying the ordered, case-insensitive matches.
+fn name_at<'a>(bytes: &[u8], at: usize, names: &[&'a [u8]]) -> Option<&'a [u8]> {
+    let first = bytes.get(at)?.to_ascii_lowercase();
+    if !first.is_ascii_lowercase() || !boundary(bytes, at) {
+        return None;
+    }
+    names.iter().copied().find(|name| {
+        first == name[0] && bytes.get(at..at + name.len()).is_some_and(|part| part.eq_ignore_ascii_case(name))
+    })
 }
 
 fn is_word(byte: u8) -> bool {
@@ -76,17 +80,11 @@ fn boundary(bytes: &[u8], at: usize) -> bool {
 /// The secret name starting at [at] on a word boundary, if any
 /// (longest match, like the regex alternation's intent).
 fn secret_name_at(bytes: &[u8], at: usize) -> Option<&'static [u8]> {
-    if !boundary(bytes, at) {
-        return None;
-    }
-    SECRET_NAMES.iter().copied().find(|name| eq_ci(bytes, at, name))
+    name_at(bytes, at, &SECRET_NAMES)
 }
 
 fn header_name_at(bytes: &[u8], at: usize) -> Option<&'static [u8]> {
-    if !boundary(bytes, at) {
-        return None;
-    }
-    HEADER_NAMES.iter().copied().find(|name| eq_ci(bytes, at, name))
+    name_at(bytes, at, &HEADER_NAMES)
 }
 
 fn skip_ws(bytes: &[u8], mut at: usize) -> usize {
@@ -188,52 +186,38 @@ fn scrub_owned(mut out: String, secrets: &[String]) -> String {
     out
 }
 
+// The scanners advance by byte but only split at ASCII delimiters or
+// string ends. Copy unchanged UTF-8 spans once per match rather than
+// appending every individual character on every pass.
 fn redact_urls(s: &str) -> String {
     let bytes = s.as_bytes();
     let schemes: [&[u8]; 5] = [b"https://", b"http://", b"wss://", b"ws://", b"starsync://"];
     let mut out = String::with_capacity(s.len());
+    let mut unchanged = 0;
     let mut i = 0;
     while i < bytes.len() {
-        let scheme = schemes.iter().find(|scheme| eq_ci(bytes, i, scheme) && boundary(bytes, i));
-        match scheme {
-            Some(scheme) => {
-                let start = i;
-                let mut end = i + scheme.len();
-                while end < bytes.len() && !matches!(bytes[end], b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'<' | b'>') {
-                    end += 1;
-                }
-                out.push_str(&s[i..start]);
-                out.push_str(&redact_url(&s[start..end]));
-                i = end;
+        if let Some(scheme) = name_at(bytes, i, &schemes) {
+            let mut end = i + scheme.len();
+            while end < bytes.len() && !matches!(bytes[end], b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'<' | b'>') {
+                end += 1;
             }
-            None => {
-                // Push one UTF-8 char at a time.
-                let ch_len = utf8_len(bytes[i]);
-                out.push_str(&s[i..i + ch_len]);
-                i += ch_len;
-            }
+            out.push_str(&s[unchanged..i]);
+            out.push_str(&redact_url(&s[i..end]));
+            unchanged = end;
+            i = end;
+        } else {
+            i += 1;
         }
     }
+    out.push_str(&s[unchanged..]);
     out
-}
-
-fn utf8_len(byte: u8) -> usize {
-    if byte < 0x80 {
-        1
-    } else if byte >= 0xF0 {
-        4
-    } else if byte >= 0xE0 {
-        3
-    } else {
-        2
-    }
-    .min(4)
 }
 
 /// `/[rmjail]/<seg>/<32 hex>` -> seg prefix kept, token starred.
 fn redact_path_tokens(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
+    let mut unchanged = 0;
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'/'
@@ -254,16 +238,16 @@ fn redact_path_tokens(s: &str) -> String {
                 && bytes[tok_start..tok_end].iter().all(|b| b.is_ascii_hexdigit())
                 && (tok_end == bytes.len() || !bytes[tok_end].is_ascii_alphanumeric());
             if is_token {
-                out.push_str(&s[i..tok_start]);
+                out.push_str(&s[unchanged..tok_start]);
                 out.push_str("***");
                 i = tok_end;
+                unchanged = i;
                 continue;
             }
         }
-        let ch_len = utf8_len(bytes[i]);
-        out.push_str(&s[i..i + ch_len]);
-        i += ch_len;
+        i += 1;
     }
+    out.push_str(&s[unchanged..]);
     out
 }
 
@@ -271,6 +255,7 @@ fn redact_path_tokens(s: &str) -> String {
 fn redact_json_secrets(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
+    let mut unchanged = 0;
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'"' {
@@ -294,9 +279,10 @@ fn redact_json_secrets(s: &str) -> String {
                                 k += 1;
                             }
                             if k < bytes.len() {
-                                out.push_str(&s[i..name_end + 1]);
+                                out.push_str(&s[unchanged..name_end + 1]);
                                 out.push_str(":\"***\"");
                                 i = k + 1;
+                                unchanged = i;
                                 continue;
                             }
                         }
@@ -304,10 +290,9 @@ fn redact_json_secrets(s: &str) -> String {
                 }
             }
         }
-        let ch_len = utf8_len(bytes[i]);
-        out.push_str(&s[i..i + ch_len]);
-        i += ch_len;
+        i += 1;
     }
+    out.push_str(&s[unchanged..]);
     out
 }
 
@@ -315,13 +300,14 @@ fn redact_json_secrets(s: &str) -> String {
 fn redact_header_secrets(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
+    let mut unchanged = 0;
     let mut i = 0;
     while i < bytes.len() {
         if let Some(name) = header_name_at(bytes, i) {
             let name_end = i + name.len();
             let j = skip_ws(bytes, name_end);
             if j < bytes.len() && bytes[j] == b':' {
-                out.push_str(&s[i..name_end]);
+                out.push_str(&s[unchanged..name_end]);
                 out.push_str(": ***");
                 // Runs to the end of the line.
                 let mut k = j + 1;
@@ -329,13 +315,13 @@ fn redact_header_secrets(s: &str) -> String {
                     k += 1;
                 }
                 i = k;
+                unchanged = i;
                 continue;
             }
         }
-        let ch_len = utf8_len(bytes[i]);
-        out.push_str(&s[i..i + ch_len]);
-        i += ch_len;
+        i += 1;
     }
+    out.push_str(&s[unchanged..]);
     out
 }
 
@@ -343,6 +329,7 @@ fn redact_header_secrets(s: &str) -> String {
 fn redact_pair_secrets(s: &str, quoted: bool) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
+    let mut unchanged = 0;
     let mut i = 0;
     while i < bytes.len() {
         if let Some(name) = secret_name_at(bytes, i) {
@@ -353,9 +340,10 @@ fn redact_pair_secrets(s: &str, quoted: bool) -> String {
                 if quoted {
                     if v < bytes.len() && bytes[v] == b'"' {
                         if let Some(close) = bytes[v + 1..].iter().position(|b| *b == b'"') {
-                            out.push_str(&s[i..name_end]);
+                            out.push_str(&s[unchanged..name_end]);
                             out.push_str("=\"***\"");
                             i = v + 1 + close + 1;
+                            unchanged = i;
                             continue;
                         }
                     }
@@ -369,18 +357,18 @@ fn redact_pair_secrets(s: &str, quoted: bool) -> String {
                         k += 1;
                     }
                     if k > v {
-                        out.push_str(&s[i..name_end]);
+                        out.push_str(&s[unchanged..name_end]);
                         out.push_str("=***");
                         i = k;
+                        unchanged = i;
                         continue;
                     }
                 }
             }
         }
-        let ch_len = utf8_len(bytes[i]);
-        out.push_str(&s[i..i + ch_len]);
-        i += ch_len;
+        i += 1;
     }
+    out.push_str(&s[unchanged..]);
     out
 }
 
@@ -388,12 +376,10 @@ fn redact_pair_secrets(s: &str, quoted: bool) -> String {
 fn redact_bearer(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
+    let mut unchanged = 0;
     let mut i = 0;
     while i < bytes.len() {
-        let scheme = [b"bearer".as_slice(), b"basic".as_slice()]
-            .into_iter()
-            .find(|scheme| boundary(bytes, i) && eq_ci(bytes, i, scheme));
-        if let Some(scheme) = scheme {
+        if let Some(scheme) = name_at(bytes, i, &[b"bearer", b"basic"]) {
             let name_end = i + scheme.len();
             let j = skip_ws(bytes, name_end);
             if j > name_end {
@@ -404,17 +390,17 @@ fn redact_bearer(s: &str) -> String {
                     k += 1;
                 }
                 if k - j >= 8 {
-                    out.push_str(&s[i..name_end]);
+                    out.push_str(&s[unchanged..name_end]);
                     out.push_str(" ***");
                     i = k;
+                    unchanged = i;
                     continue;
                 }
             }
         }
-        let ch_len = utf8_len(bytes[i]);
-        out.push_str(&s[i..i + ch_len]);
-        i += ch_len;
+        i += 1;
     }
+    out.push_str(&s[unchanged..]);
     out
 }
 
@@ -1068,6 +1054,18 @@ pub fn post_diag(url: &str, body: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redact_preserves_utf8_around_multiple_adjacent_credentials() {
+        for name in SECRET_NAMES {
+            let key = std::str::from_utf8(name).unwrap().to_ascii_uppercase();
+            let line = format!("🦊{key}=秘密,é{key}=second;🐾");
+            assert_eq!(redact_log(&line), format!("🦊{key}=***,é{key}=***;🐾"));
+        }
+        let line = "Ω Basic abcdefghi中 Bearer 0123456789🪐";
+        assert_eq!(redact_log(line), "Ω Basic ***中 Bearer ***🪐");
+        assert_eq!(redact_log("🎞️https://example.invalid/🍿?apikey=private Ω"), "🎞️https://example.invalid/🍿?apikey=*** Ω");
+    }
 
     #[test]
     fn redact_urls_queries_userinfo_fragments() {
