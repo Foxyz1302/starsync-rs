@@ -30,7 +30,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -228,9 +228,9 @@ pub struct ThumbService {
     result_rx: mpsc::Receiver<ThumbOutcome>,
     /// Current request generation; bumping cancels queued work.
     generation: Arc<AtomicU64>,
-    /// Paths whose pending job was cancelled because their tile left
-    /// the viewport (not remembered as failures).
-    cancelled_paths: Arc<Mutex<HashSet<String>>>,
+    /// Track only dispatched paths until their outcome is collected.
+    /// A delayed hide for an idle tile cannot leave a cancellation tombstone.
+    active_paths: Arc<Mutex<HashMap<String, (u64, bool)>>>,
     /// Jobs accepted by `request` (diagnostics/tests for request loops).
     requests: Arc<AtomicUsize>,
 }
@@ -251,7 +251,7 @@ impl ThumbService {
         let (job_tx, job_rx) = mpsc::channel::<Job>();
         let (result_tx, result_rx) = mpsc::channel::<ThumbOutcome>();
         let generation = Arc::new(AtomicU64::new(0));
-        let cancelled_paths = Arc::new(Mutex::new(HashSet::new()));
+        let active_paths = Arc::new(Mutex::new(HashMap::new()));
         let requests = Arc::new(AtomicUsize::new(0));
         let job_rx = Arc::new(Mutex::new(job_rx));
         let count = grabbers.len().max(1);
@@ -263,7 +263,7 @@ impl ThumbService {
             let result_tx = result_tx.clone();
             let worker_gen = Arc::clone(&generation);
             let maintenance = Arc::clone(&maintenance);
-            let cancelled = Arc::clone(&cancelled_paths);
+            let cancelled = Arc::clone(&active_paths);
             let waker = waker.clone();
             if let Ok(handle) = std::thread::Builder::new()
                 .name(format!("starsync-thumb-{index}"))
@@ -279,7 +279,7 @@ impl ThumbService {
             job_tx,
             result_rx,
             generation,
-            cancelled_paths,
+            active_paths,
             requests,
         }
     }
@@ -297,6 +297,8 @@ impl ThumbService {
     }
 
     pub fn bump_generation(&self) -> u64 {
+        let mut active = self.active_paths.lock().unwrap_or_else(|e| e.into_inner());
+        active.clear();
         self.generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
@@ -304,32 +306,36 @@ impl ThumbService {
     /// in-flight paths, like Dart's `_inFlight`).
     pub fn request(&self, path: &str, size: u64, modified_ms: i64, generation: u64) {
         self.requests.fetch_add(1, Ordering::SeqCst);
-        self.cancelled_paths
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(path);
-        let _ = self.job_tx.send(Job {
+        let mut active = self.active_paths.lock().unwrap_or_else(|e| e.into_inner());
+        active.insert(path.to_owned(), (generation, false));
+        if self.job_tx.send(Job {
             path: path.to_owned(),
             size,
             modified_ms,
             generation,
-        });
+        }).is_err() {
+            active.remove(path);
+        }
     }
 
     /// Viewport cancel: a tile left the screen before its frame was
     /// made. The worker skips it without remembering a failure; the
     /// state re-requests it if the tile comes back.
     pub fn cancel(&self, path: &str) {
-        self.cancelled_paths
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(path.to_owned());
+        let mut active = self.active_paths.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, cancelled)) = active.get_mut(path) {
+            *cancelled = true;
+        }
     }
 
     /// Drain finished outcomes.
     pub fn poll_results(&self) -> Vec<ThumbOutcome> {
         let mut out = Vec::new();
         while let Ok(item) = self.result_rx.try_recv() {
+            let mut active = self.active_paths.lock().unwrap_or_else(|e| e.into_inner());
+            if active.get(&item.path).is_some_and(|(generation, _)| *generation == item.generation) {
+                active.remove(&item.path);
+            }
             out.push(item);
         }
         out
@@ -342,21 +348,17 @@ fn worker_loop(
     job_rx: Arc<Mutex<mpsc::Receiver<Job>>>,
     result_tx: mpsc::Sender<ThumbOutcome>,
     generation: Arc<AtomicU64>,
-    cancelled_paths: Arc<Mutex<HashSet<String>>>,
+    active_paths: Arc<Mutex<HashMap<String, (u64, bool)>>>,
     waker: rune::Waker,
     maintenance: Arc<Mutex<CacheMaintenance>>,
 ) {
     loop {
         let job = {
             let guard = job_rx.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.recv_timeout(Duration::from_millis(100)) {
-                Ok(job) => Some(job),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            }
+            let Ok(job) = guard.recv() else { return };
+            job
         };
-        let Some(job) = job else { continue };
-        let outcome = process_job(&cache_dir, &mut *grabber, &job, &generation, &cancelled_paths, &maintenance);
+        let outcome = process_job(&cache_dir, &mut *grabber, &job, &generation, &active_paths, &maintenance);
         if result_tx.send(outcome).is_err() {
             return;
         }
@@ -369,14 +371,14 @@ fn process_job(
     grabber: &mut dyn ThumbGrabber,
     job: &Job,
     generation: &AtomicU64,
-    cancelled_paths: &Arc<Mutex<HashSet<String>>>,
+    active_paths: &Arc<Mutex<HashMap<String, (u64, bool)>>>,
     maintenance: &Mutex<CacheMaintenance>,
 ) -> ThumbOutcome {
     let cancelled_path = || {
-        cancelled_paths
+        active_paths
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&job.path)
+            .get(&job.path).is_some_and(|(_, cancelled)| *cancelled)
     };
     let cancelled = || generation.load(Ordering::SeqCst) != job.generation || cancelled_path();
     let key = thumbnail_key(&job.path, job.size, job.modified_ms);
@@ -855,6 +857,10 @@ mod tests {
             assert!(Instant::now() < deadline, "cancelled outcome landed");
             std::thread::sleep(Duration::from_millis(2));
         }
+        for i in 0..1000 {
+            svc.cancel(&format!("/lib/idle-{i}.mkv"));
+        }
+        assert!(svc.active_paths.lock().unwrap().is_empty());
         let gone = gone.unwrap();
         assert!(gone.cancelled, "outcome marked cancelled");
         assert!(gone.result.is_none());
