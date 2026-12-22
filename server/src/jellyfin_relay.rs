@@ -41,24 +41,9 @@
 //! upstream response (connect + request + response headers); here one
 //! timeout covers the same window.
 //!
-//! # Interface assumptions (integration seams)
-//!
-//! `crate::session`, `crate::hub` and `crate::sync_server` are stubs owned
-//! by parallel ports; this module injects everything through closures and
-//! one trait so the integration pass only has to adapt names:
-//!
-//! - [`RelaySession`] is the part of `session.dart`'s `Session` the route
-//!   reads: `gate(token) -> MediaGate`, `media?.jellyfin`,
-//!   `addBytes(token, n)`. `SessionMap.get(sid)` is the [`JellyfinRelay`]
-//!   `sessions` lookup closure; adapt the real `Session` with a small impl.
-//! - `ServerHub.loginFor(serverId)` and the `relay`/`relayNext` state bits
-//!   are [`login_for`], [`relay_available`], [`relay_next_available`] and
-//!   [`next_jellyfin_ref`] over the hub's `jellyfinLogins`; wire
-//!   `credential_for` to `login_for` and `next` to the queue's first item.
-//!   (An empty `serverId` credential is looked up once at hub start via
-//!   `/System/Info/Public` — hub startup's job, not this route's.)
-//! - `sync_server.rs` mounts with [`mount_jellyfin_relay_route`] (pattern
-//!   [`JELLYFIN_RELAY_PATTERN`]) and passes its media logger as `on_log`.
+//! The server authorizes each range and binds its viewer counter in one
+//! room snapshot. The injected session and credential hooks remain available
+//! to independent mounts and loopback tests.
 
 use std::{
     pin::Pin,
@@ -154,9 +139,7 @@ fn same_item_id(a: &str, b: &str) -> bool {
     normalize(a) == normalize(b)
 }
 
-/// The part of the session (`session.dart`) the route reads. `crate::session`
-/// is a stub owned by a parallel port; the integration pass adapts the real
-/// `Session` to this trait (or provides closures over it).
+/// Session hooks for independent mounts.
 pub trait RelaySession: Send + Sync + 'static {
     /// `Session.gate(token)`: only [`MediaGate::Ok`] is served; any other
     /// outcome is the 401 (the Dart route's `switch` default).
@@ -188,12 +171,42 @@ pub type NextRef = Arc<dyn Fn() -> Option<JellyfinRef> + Send + Sync>;
 /// viewer token.
 pub type RelayLog = Arc<dyn Fn(&str, &MediaLog) + Send + Sync>;
 
-/// Everything the route needs, injected (the Dart mount function's
-/// `sessions`, `credentialFor`, `client`, `next`, `onLog`, `timeout`).
+enum Access {
+    Hub(Arc<parking_lot::Mutex<crate::hub::ServerHub>>),
+    Hooks {
+        sessions: SessionLookup,
+        credential_for: CredentialLookup,
+        next: Option<NextRef>,
+    },
+}
+
+struct Admission {
+    reference: JellyfinRef,
+    cred: JellyfinCredential,
+    credit: crate::session::ByteSink,
+}
+
+// The current item wins. A login for a different item changes 404 to 403.
+fn select_item<'a, C>(
+    id: &str,
+    current: Option<&'a JellyfinRef>,
+    next: Option<&'a JellyfinRef>,
+    login: impl Fn(&str) -> Option<C>,
+) -> Result<(&'a JellyfinRef, C), StatusCode> {
+    let mut status = StatusCode::NOT_FOUND;
+    for item in [current, next].into_iter().flatten() {
+        if let Some(cred) = login(&item.server_id) {
+            if same_item_id(id, &item.item_id) {
+                return Ok((item, cred));
+            }
+            status = StatusCode::FORBIDDEN;
+        }
+    }
+    Err(status)
+}
+
 pub struct JellyfinRelay {
-    sessions: SessionLookup,
-    credential_for: CredentialLookup,
-    next: Option<NextRef>,
+    access: Access,
     on_log: Option<RelayLog>,
     timeout: Duration,
     http: reqwest::Client,
@@ -203,10 +216,16 @@ impl JellyfinRelay {
     /// The required dependencies; the upstream client is the default
     /// no-redirect pooled client and the timeout [`DEFAULT_UPSTREAM_TIMEOUT`].
     pub fn new(sessions: SessionLookup, credential_for: CredentialLookup) -> Self {
+        Self::with_access(Access::Hooks { sessions, credential_for, next: None })
+    }
+
+    pub(crate) fn for_hub(hub: Arc<parking_lot::Mutex<crate::hub::ServerHub>>) -> Self {
+        Self::with_access(Access::Hub(hub))
+    }
+
+    fn with_access(access: Access) -> Self {
         Self {
-            sessions,
-            credential_for,
-            next: None,
+            access,
             on_log: None,
             timeout: DEFAULT_UPSTREAM_TIMEOUT,
             http: default_http_client(),
@@ -215,8 +234,44 @@ impl JellyfinRelay {
 
     /// The Up next hook (`next:` in Dart).
     pub fn with_next(mut self, next: NextRef) -> Self {
-        self.next = Some(next);
+        if let Access::Hooks { next: slot, .. } = &mut self.access {
+            *slot = Some(next);
+        }
         self
+    }
+
+    fn admit(&self, sid: &str, token: &str, item_id: &str) -> Result<Admission, StatusCode> {
+        match &self.access {
+            Access::Hub(hub) => {
+                // Bind authorization, media, login and accounting to the same
+                // session before releasing the guard for upstream HTTP.
+                let hub = hub.lock();
+                let session = hub.sessions.get(sid).ok_or(StatusCode::GONE)?;
+                let viewer = session.tokens.get(token).ok_or(StatusCode::UNAUTHORIZED)?;
+                let current = session.media.as_ref().and_then(|m| m.jellyfin.as_ref());
+                let next = hub.engine.queue.first().and_then(|q| q.media.jellyfin.as_ref());
+                let (reference, cred) = select_item(item_id, current, next, |id| hub.login_for(id))?;
+                Ok(Admission {
+                    reference: reference.clone(),
+                    cred: cred.clone(),
+                    credit: viewer.byte_sink(),
+                })
+            }
+            Access::Hooks { sessions, credential_for, next } => {
+                let session = sessions(sid).ok_or(StatusCode::GONE)?;
+                if session.gate(Some(token)) != MediaGate::Ok {
+                    return Err(StatusCode::UNAUTHORIZED);
+                }
+                let current = session.current_jellyfin();
+                let next = next.as_ref().and_then(|get| get());
+                let (reference, cred) = select_item(item_id, current.as_ref(), next.as_ref(), |id| credential_for(id))?;
+                Ok(Admission {
+                    reference: reference.clone(),
+                    cred,
+                    credit: session.byte_sink(token.to_owned()),
+                })
+            }
+        }
     }
 
     /// The media log sink (`onLog:` in Dart).
@@ -260,35 +315,9 @@ impl JellyfinRelay {
             on_log: self.on_log.clone(),
         };
 
-        let Some(session) = (self.sessions)(&sid) else {
-            return plain_response(StatusCode::GONE);
-        };
-        if session.gate(Some(&token)) != MediaGate::Ok {
-            return plain_response(StatusCode::UNAUTHORIZED);
-        }
-        let on_login = |reference: Option<JellyfinRef>| -> Option<JellyfinRef> {
-            reference.filter(|r| (self.credential_for)(&r.server_id).is_some())
-        };
-        let current = on_login(session.current_jellyfin());
-        let up_next = match &self.next {
-            Some(next) => on_login(next()),
-            None => None,
-        };
-        if current.is_none() && up_next.is_none() {
-            return plain_response(StatusCode::NOT_FOUND);
-        }
-        // The active item wins over Up next's.
-        let Some(reference) = [current, up_next]
-            .into_iter()
-            .flatten()
-            .find(|r| same_item_id(&item_id, &r.item_id))
-        else {
-            return plain_response(StatusCode::FORBIDDEN);
-        };
-        // Unreachable when `on_login` passed; kept non-panicking anyway.
-        let Some(cred) = (self.credential_for)(&reference.server_id) else {
-            meta.log(502, 0);
-            return plain_response(StatusCode::BAD_GATEWAY);
+        let Admission { reference, cred, credit } = match self.admit(&sid, &token, &item_id) {
+            Ok(admission) => admission,
+            Err(status) => return plain_response(status),
         };
 
         let upstream_uri = match jellyfin_static_stream_uri(&cred, &reference) {
@@ -375,7 +404,7 @@ impl JellyfinRelay {
         let body = RelayBody {
             inner: Box::pin(upstream.bytes_stream()),
             state: Some(BodyState {
-                credit: session.byte_sink(meta.token.clone()),
+                credit,
                 status: status.as_u16(),
                 sent: 0,
                 meta,
@@ -1040,6 +1069,35 @@ mod tests {
         let items = [QueueItem::new(media, QueueHow::Jellyfin, "Next")];
         assert_eq!(next_jellyfin_ref(&items).unwrap().item_id, NEXT_ITEM);
         assert!(next_jellyfin_ref(&[]).is_none());
+    }
+
+    #[test]
+    fn hub_admission_binds_the_credential_and_counter_before_streaming() {
+        use crate::session::{DEFAULT_SESSION_ID, SessionMap, SessionMedia};
+
+        let mut hub = crate::hub::ServerHub::new(SessionMap::new(), "");
+        let token = hub.session_mut().issue_token("alice", "").unwrap();
+        hub.session_mut().media = Some(SessionMedia {
+            jellyfin: Some(reference(SERVER_ID, ITEM)),
+            ..Default::default()
+        });
+        let hub = Arc::new(Mutex::new(hub));
+        let relay = JellyfinRelay::for_hub(hub.clone());
+        let sid = DEFAULT_SESSION_ID;
+        assert!(matches!(relay.admit("gone", &token, ITEM), Err(StatusCode::GONE)));
+        assert!(matches!(relay.admit(sid, "bad", ITEM), Err(StatusCode::UNAUTHORIZED)));
+        assert!(matches!(relay.admit(sid, &token, ITEM), Err(StatusCode::NOT_FOUND)));
+        hub.lock().jellyfin_logins.push(credential("http://localhost", SERVER_ID, "first"));
+        assert!(matches!(relay.admit(sid, &token, NEXT_ITEM), Err(StatusCode::FORBIDDEN)));
+        let admitted = relay.admit(sid, &token, ITEM).unwrap();
+        let mut guard = hub.try_lock().expect("no room lock during streaming");
+        guard.jellyfin_logins.clear();
+        let viewer = guard.session_mut().tokens.shift_remove(&token).unwrap();
+        assert_eq!(admitted.cred.token, "first");
+        (admitted.credit)(42);
+        assert_eq!(viewer.bytes_served(), 42);
+        drop(guard);
+        assert!(matches!(relay.admit(sid, &token, ITEM), Err(StatusCode::UNAUTHORIZED)));
     }
 
     // ---- the relay endpoint over a real loopback mount ----
