@@ -1111,3 +1111,77 @@ fn heartbeat_coalesces_playing_reports_but_buffer_holds_are_immediate() {
     assert_eq!(hub.engine.transport, Transport::Playing);
     assert_eq!(last_of_type(&a.frames(), "state").unwrap()["transport"], "playing");
 }
+
+#[test]
+fn heartbeat_batches_only_established_live_samples_and_preserves_gate_updates() {
+    use starsync_core::protocol::ReportMessage;
+    use starsync_core::sync_engine::Transport;
+
+    let mut hub = hub_at("", base_time());
+    let (socket, handle, mut alice) = join(&mut hub, "", "alice", "", 0);
+    assert!(hub.engine.apply_swap(&alice.token, HelloMedia::new("live", 0, 0.)));
+    let id = hub.engine.members[&alice.token].id.clone();
+    let mut report = |hub: &mut ServerHub, edge: f64, from, buffered, error: &str| {
+        let mut sample = ReportMessage::new(edge - 10., buffered, hub.engine.event_id);
+        sample.media_id = hub.engine.media_id;
+        sample.from = from;
+        sample.edge = edge;
+        sample.error = error.to_owned();
+        if edge == 0. {
+            sample.position = 505.;
+            sample.duration = 505.;
+        }
+        handle_sync_text(hub, &mut alice.state, &handle, &sample.to_json().to_string());
+    };
+    let immediate = || {
+        assert!(!frames_of_type(&socket.frames(), "state").is_empty());
+        socket.clear();
+    };
+    socket.clear();
+    report(&mut hub, 200., 50., 10., "");
+    immediate();
+    report(&mut hub, 201., 51., 10., "");
+    assert_eq!(hub.engine.transport, Transport::Playing);
+    socket.clear();
+    for i in 2..=4 {
+        report(&mut hub, 200. + i as f64, 50. + i as f64, 10. + i as f64, "");
+    }
+    assert_eq!(hub.engine.live_from(), 54.);
+    assert_eq!(hub.engine.group.as_ref().unwrap().viewers[&id].edge, 204.);
+    assert!(socket.frames().is_empty());
+    hub.heartbeat();
+    let states = frames_of_type(&socket.frames(), "state");
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0]["liveFrom"], 54.);
+    socket.clear();
+
+    hub.engine.group.as_mut().unwrap().viewers[&id].skipped = true;
+    report(&mut hub, 205., 55., 10., "");
+    assert!(!hub.engine.group.as_ref().unwrap().viewers[&id].skipped);
+    immediate();
+    report(&mut hub, 206., 56., 0., "");
+    assert_eq!(hub.engine.transport, Transport::Held);
+    immediate();
+    report(&mut hub, 207., 57., 10., "");
+    assert_eq!(hub.engine.transport, Transport::Playing);
+    immediate();
+    report(&mut hub, 208., 58., 10., "player failed");
+    immediate();
+    report(&mut hub, 209., 59., 10., "");
+    immediate();
+    report(&mut hub, 210., 0., 10., "");
+    immediate();
+    report(&mut hub, 211., 132., 10., "");
+    assert!(hub.engine.live_from() > 0.);
+    immediate();
+    report(&mut hub, 212., 133., 10., "");
+    assert_eq!(hub.engine.live_from(), 0.);
+    immediate();
+    let event = hub.engine.event_id;
+    report(&mut hub, 500., 250., 10., "");
+    assert!(hub.engine.event_id > event);
+    immediate();
+    report(&mut hub, 0., 250., 10., "");
+    assert_eq!(hub.engine.transport, Transport::Finished);
+    immediate();
+}

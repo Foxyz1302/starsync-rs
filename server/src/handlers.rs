@@ -20,11 +20,12 @@ use starsync_core::errors::ProtocolException;
 use starsync_core::logging::create_logger;
 use starsync_core::protocol::{
     ClientFrame, CloseCodes, ErrCode, ErrorFrame, HelloMedia, HelloMessage, MediaRelay,
-    ParseResult, PongMessage, RelayTrackSpec, SwapIntent, WelcomeMessage, avatar_too_large,
+    ParseResult, PongMessage, RelayTrackSpec, ReportMessage, SwapIntent, WelcomeMessage, avatar_too_large,
     captions_json, clean_member_name, decode_picture, parse_client_frame_str, pick_proto,
 };
 use starsync_core::queue::{QueueHow, QueueIntent, QueueItem, clean_queue_text};
-use starsync_core::sync_engine::{JoinOptions, PreparedArt, PreparedAvatar, Transport};
+use starsync_core::sync_engine::{JoinOptions, PreparedArt, PreparedAvatar, SyncEngine, Transport};
+use starsync_core::transport_v17::Standing;
 
 use crate::hub::{
     ActiveRelay, FailFn, HubEvent, RelayFetchRequest, RelayLiveNotifier, RelayMemberRequest,
@@ -506,6 +507,41 @@ pub(crate) fn handle_sync_frame(
     hub.poll_events();
 }
 
+/// A sample can wait for the heartbeat only after this viewer has
+/// established the current media and its gate. The engine still applies
+/// every sample immediately and may veto batching by changing transport.
+fn routine_report(engine: &SyncEngine, token: &str, report: &ReportMessage) -> bool {
+    let Some(member) = engine.members.get(token) else { return false };
+    let Some(group) = engine.group.as_ref() else { return false };
+    let Some(view) = group.viewers.get(&member.id) else { return false };
+    if report.event_id != engine.event_id || report.media_id != engine.media_id
+        || report.error != member.error || view.loading
+        || report.jf.as_ref().is_some_and(|jf| jf != &member.jf)
+    {
+        return false;
+    }
+    if !engine.live() {
+        // Even paused viewers can send identical samples for hours.
+        return report.edge <= 0.
+            && (report.duration <= 0. || engine.duration().is_some())
+            && (engine.transport == Transport::Playing
+                || (view.buffered == report.buffered && view.spot == Some(report.position)));
+    }
+
+    // Keep first edges, live-window acquisition/loss, discontinuities,
+    // error/skip recovery and end-of-stream on the immediate path.
+    let steady = |old: f64, new: f64| {
+        (0.0..=RelayConstants::DRIFT_SEEK_THRESHOLD_SECS).contains(&(new - old))
+    };
+    engine.transport == Transport::Playing && group.playing && group.wants_play
+        && group.live_anchor.is_some()
+        && view.standing == Standing::Watching && !view.gone && !view.skipped && !view.error
+        && view.ended.is_none() && report.duration == 0.
+        && view.edge > 0. && steady(view.edge, report.edge)
+        && (view.from > 0.) == (report.from > 0.) && steady(view.from, report.from)
+        && view.spot.is_some_and(|old| steady(old, report.position))
+}
+
 fn dispatch_frame(
     hub: &mut ServerHub,
     token: Option<&str>,
@@ -604,7 +640,7 @@ fn dispatch_frame(
                 .engine
                 .members
                 .get(token)
-                .map(|member| member.error.clone())
+                .map(|member| member.error.as_str())
                 .unwrap_or_default();
             if intent.error != before && intent.media_id == hub.engine.media_id {
                 let line = if intent.error.is_empty() {
@@ -619,33 +655,17 @@ fn dispatch_frame(
                 };
                 create_logger("server_hub").warning(line);
             }
-            // Every report still updates the gate immediately. During steady
-            // VOD playback the heartbeat can fan out buffer/position samples
-            // once per room instead of once per viewer. Loading, errors,
-            // access changes, new durations and live windows need prompt updates.
             let engine = &mut hub.engine;
             let transport = engine.transport;
-            let routine = intent.event_id == engine.event_id
-                && intent.media_id == engine.media_id
-                && !engine.live()
-                && intent.edge <= 0.
-                && (intent.duration <= 0. || engine.duration().is_some())
-                && intent.error == before
-                && engine.members.get(token).is_some_and(|member| {
-                    intent.jf.as_ref().is_none_or(|jf| jf == &member.jf)
-                        && engine.group.as_ref()
-                            .and_then(|group| group.viewers.get(&member.id))
-                            .is_some_and(|view| {
-                                // A paused viewer can keep sending exactly the
-                                // same sample for hours. Preserve immediate hold
-                                // changes as other viewers catch up.
-                                !view.loading && (transport == Transport::Playing
-                                    || (view.buffered == intent.buffered
-                                        && view.spot == Some(intent.position)))
-                            })
-                });
+            let routine = routine_report(engine, token, &intent);
+            // A small shift in the oldest retained timestamp can cross
+            // the minimum rewind window without a transport event.
+            let rewind = (routine && engine.live() && intent.from > 0.)
+                .then(|| engine.live_from() > 0.);
             engine.receive_report(token, &intent);
-            if !routine || engine.event_id != intent.event_id || engine.transport != transport {
+            if !routine || engine.event_id != intent.event_id || engine.transport != transport
+                || rewind.is_some_and(|before| before != (engine.live_from() > 0.))
+            {
                 hub.changed();
             }
         }
