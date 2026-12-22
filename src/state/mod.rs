@@ -1937,6 +1937,14 @@ impl State {
         }
     }
 
+    /// The Link page is the visible body (inline errors show there).
+    fn link_page_visible(&self) -> bool {
+        self.tab == ShellTab::Library
+            && self.library_source == LibrarySource::Link
+            && self.player_mode() != PlayerMode::Full
+            && self.image_lab.is_none()
+    }
+
     /// The player is drawn somewhere (full body or mini corner).
     pub(crate) fn player_showing(&self) -> bool {
         self.player_mode() != PlayerMode::None
@@ -2815,6 +2823,12 @@ impl State {
     /// recent, then dial — the version gate runs in the dial itself
     /// (`probe_health` in the link), refusals land back in the card.
     pub(crate) fn connect_from_join(&mut self) {
+        if matches!(
+            self.sync.as_ref().map(|side| side.conn.state()),
+            Some(crate::sync::ConnState::Connecting)
+        ) {
+            return;
+        }
         let address = self.join_address.text.trim().to_owned();
         if address.is_empty() {
             self.join_error = Some("Add your friend's address first.".to_owned());
@@ -5327,6 +5341,10 @@ impl State {
         }
     }
 
+    pub(crate) fn ytdlp_busy(&self) -> bool {
+        self.ytdlp_download_rx.is_some()
+    }
+
     pub(crate) fn poll_ytdlp_download(&mut self, now: f64) -> bool {
         use crate::media::ytdlp_download::{DownloadOutcome, UpdateEvent};
         let mut changed = false;
@@ -5854,9 +5872,12 @@ impl State {
                 Landed::Note(note) => {
                     self.diag(&format!("link probe: {note}"));
                     if self.probe_from_library {
-                        self.link_note = Some(note);
+                        self.link_note = Some(note.clone());
                         self.link_busy = false;
                         self.link_open_pending = None;
+                        if !self.link_page_visible() {
+                            self.show_toast_at(self.ui_clock, note);
+                        }
                     } else {
                         self.source_note = Some(note);
                         self.link_busy = false;

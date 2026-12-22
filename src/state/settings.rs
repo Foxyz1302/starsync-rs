@@ -57,6 +57,15 @@ pub struct Recent {
     pub password: String,
 }
 
+/// Identity of a recent server row: lowercase host + numeric port
+/// (Dart `RecentServer.key`), so "Host:8080" and "host:8080" are one.
+fn recent_key(address: &str) -> String {
+    match super::parse_address(address) {
+        Some((host, port)) => format!("{}:{port}", host.to_lowercase()),
+        None => address.trim().to_lowercase(),
+    }
+}
+
 /// A link put up before, newest first (Dart `RecentLink`,
 /// library_link.dart:23-57): what it showed when put up — title,
 /// thumbnail URL, the preview's second line — and when.
@@ -386,11 +395,16 @@ impl ConnectSettings {
                         else {
                             continue;
                         };
-                        settings.recents.push(Recent {
+                        let recent = Recent {
                             name: unescape(name),
                             address: unescape(address),
                             password: unescape(password),
-                        });
+                        };
+                        // Older builds kept a row per profile name; one per
+                        // server now (first is newest).
+                        if !settings.recents.iter().any(|r| recent_key(&r.address) == recent_key(&recent.address)) {
+                            settings.recents.push(recent);
+                        }
                     }
                     "folder" => {
                         if !value.is_empty() && !settings.folders.contains(&value) {
@@ -636,13 +650,14 @@ impl ConnectSettings {
     }
 
     /// Record a connect attempt as the last-used values and the newest
-    /// recent (exact duplicates move to the front), then persist.
+    /// recent (one row per server, newest first like Dart's
+    /// `RecentServer.key`), then persist.
     pub fn record(&mut self, name: &str, address: &str, password: &str) {
         self.name = name.to_owned();
         self.address = address.to_owned();
         self.password = password.to_owned();
-        self.recents
-            .retain(|r| !(r.name == name && r.address == address && r.password == password));
+        let key = recent_key(address);
+        self.recents.retain(|r| recent_key(&r.address) != key);
         self.recents.insert(
             0,
             Recent {

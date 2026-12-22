@@ -453,6 +453,21 @@ impl JellyfinClient {
         Ok(ItemPage::from_json(&self.get_map("GET", "/Items", &query, None, true)?).items)
     }
 
+    /// The episode's season row (unplayed count) for the Continue cards'
+    /// remaining count: one bounded request per batch, memoized.
+    fn seasons_info(&self, season_ids: &[String]) -> JResult<Vec<JellyfinItem>> {
+        if season_ids.is_empty() { return Ok(Vec::new()); }
+        let uid = self.uid()?.to_owned();
+        let query = vec![
+            ("userId".into(), uid),
+            ("ids".into(), season_ids.join(",")),
+            ("includeItemTypes".into(), item_type::SEASON.into()),
+            ("enableImages".into(), "false".into()),
+            ("enableUserData".into(), "true".into()),
+        ];
+        Ok(ItemPage::from_json(&self.get_map("GET", "/Items", &query, None, true)?).items)
+    }
+
     /// Episodes and movies the user finished, most recently played
     /// first (client.dart:360-370).
     pub fn recently_played(&self, limit: i64) -> JResult<Vec<JellyfinItem>> {
@@ -1014,6 +1029,9 @@ pub struct HomeData {
     /// Latest re-release rule then keeps those episodes visible.
     pub series_created: HashMap<String, i64>,
     pub series_remaining: HashMap<String, i64>,
+    /// Season id -> unplayed episodes in that season (from the season
+    /// row), for the Continue card's "+ N more" count.
+    pub season_remaining: HashMap<String, i64>,
 }
 
 /// One details-panel load (item + seasons + next-up episode).
@@ -1780,6 +1798,32 @@ const SERIES_CREATED_BATCH: usize = 50;
 /// Resolve each series' library-added time, serving memo hits and
 /// loading the rest in bounded batch requests. Failures leave entries
 /// missing (callers treat missing conservatively).
+fn load_season_info(
+    client: &JellyfinClient, ctx: &MemoCtx<'_>, season_ids: &[String],
+) -> HashMap<String, i64> {
+    let mut counts = HashMap::new();
+    let mut missing = Vec::new();
+    for id in season_ids {
+        match ctx.get(&format!("season-info:{id}")) {
+            Some(MemoValue::SeriesInfo(_, Some(count))) => {
+                counts.insert(id.clone(), count);
+            }
+            _ => missing.push(id.clone()),
+        }
+    }
+    for chunk in missing.chunks(SERIES_CREATED_BATCH) {
+        let Ok(found) = client.seasons_info(chunk) else { continue };
+        for item in found {
+            if !chunk.contains(&item.id) { continue; }
+            if let Some(count) = item.user_data.unplayed_item_count {
+                ctx.store(&format!("season-info:{}", item.id), MemoValue::SeriesInfo(None, Some(count)));
+                counts.insert(item.id, count);
+            }
+        }
+    }
+    counts
+}
+
 fn load_series_info(
     client: &JellyfinClient, ctx: &MemoCtx<'_>, series_ids: &[String],
 ) -> (HashMap<String, i64>, HashMap<String, i64>) {
@@ -1896,7 +1940,14 @@ fn run_home(account: &AccountSnap, memo: &Arc<Mutex<RequestMemo>>) -> Result<Hom
         .filter_map(|item| item.series_id.clone()));
     series_ids.sort_unstable();
     series_ids.dedup();
+    let mut season_ids: Vec<String> = resume.iter().chain(&next_up)
+        .filter(|item| item.kind() == starsync_core::ItemKind::Episode)
+        .filter_map(|item| item.season_id.clone())
+        .collect();
+    season_ids.sort_unstable();
+    season_ids.dedup();
     let (series_created, series_remaining) = load_series_info(&client, &ctx, &series_ids);
+    let season_remaining = load_season_info(&client, &ctx, &season_ids);
     Ok(HomeData {
         views,
         resume,
@@ -1905,6 +1956,7 @@ fn run_home(account: &AccountSnap, memo: &Arc<Mutex<RequestMemo>>) -> Result<Hom
         latest,
         series_created,
         series_remaining,
+        season_remaining,
     })
 }
 

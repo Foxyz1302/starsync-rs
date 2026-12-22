@@ -295,20 +295,21 @@ pub(crate) fn avatar_el_with_progress(
         // behind the image.
         .press(ix::PRESS)
         .press_brightness(0.86)
-        .press_motion(ix::press_down(), ix::press_up())
-        .child(
+        .press_motion(ix::press_down(), ix::press_up());
+    if let Some(image) = image {
+        // Clip the picture alone. The ring and corner badges overhang it.
+        av = av.child(
+            el().absolute(0.0, 0.0).size(size, size).clip_rounded(radius)
+                .child(fade_in_image(image, img_prefix, rune::SurfaceFit::Fill)),
+        );
+    } else {
+        av = av.child(
             el().absolute(0.0, 0.0).size(size, size).center().a11y_hidden()
                 .child(
                     text(initial(name))
                         .font(TextStyle::new(size * 0.42, 600.0))
                         .color(initial_color(color)),
                 ),
-        );
-    if let Some(image) = image {
-        // Clip the picture alone. The ring and corner badges overhang it.
-        av = av.child(
-            el().absolute(0.0, 0.0).size(size, size).clip_rounded(radius)
-                .child(fade_in_image(image, img_prefix, rune::SurfaceFit::Fill)),
         );
     }
     // AFK/Out darken the picture itself (never transparency).

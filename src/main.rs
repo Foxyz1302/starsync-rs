@@ -5531,6 +5531,7 @@ mod tests {
             latest: vec![("view1".to_owned(), "Shows".to_owned(), vec![ep.clone(), movie])],
             series_created: std::collections::HashMap::new(),
             series_remaining: Default::default(),
+            season_remaining: Default::default(),
         };
         fake.details = crate::jellyfin::DetailsData {
             item: series,

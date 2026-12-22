@@ -639,23 +639,52 @@ use starsync_core::cookies::COOKIE_BROWSERS;
 
 fn web_links_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
     let prim = primary(dark);
-    let title = match &s.ytdlp_version {
-        Some(version) => format!("Version {version}"),
-        None => "Not downloaded yet".to_owned(),
+    let busy = s.ytdlp_busy();
+    let title = if busy {
+        "Downloading…".to_owned()
+    } else {
+        match &s.ytdlp_version {
+            Some(version) => format!("Version {version}"),
+            None => "Not downloaded yet".to_owned(),
+        }
     };
-    let mut body = col().w_full().gap(8.0);
-    body = body.child(
-        row().w_full().gap(10.0).items_center()
-            .child(icon_text(glyphs::GLOBE, 20.0, prim))
-            .child(text(title).font(type_::BODY).color(t.text).grow(1.0))
-            .child(action_button("ytdlp-update", "Update now", false, t, dark, |s: &mut State, _tx: &mut Tx| {
+    let mut update = el().key("ytdlp-update")
+        .role("button")
+        .label("Update now".to_owned())
+        .focusable(!busy)
+        .px(14.0)
+        .py(7.0)
+        .radius(8.0)
+        .fill(t.control_track);
+    if busy {
+        update = update.opacity(0.55);
+    } else {
+        update = update
+            .cursor(rune::Cursor::Pointer)
+            .hover(ix::HOVER)
+            .pressable()
+            .on_press(|s: &mut State, _tx: &mut Tx| {
                 // Force the managed download/update on its worker;
                 // the outcome toasts when it lands
                 // (`poll_ytdlp_download`).
                 s.ytdlp_update_toast_pending = true;
                 s.start_ytdlp_update(true);
-            })),
+            });
+    }
+    let update = update.child(text("Update now").font(type_::LABEL).color(t.text));
+    let mut body = col().w_full().gap(8.0);
+    body = body.child(
+        row().w_full().gap(10.0).items_center()
+            .child(icon_text(glyphs::GLOBE, 20.0, prim))
+            .child(text(title).font(type_::BODY).color(t.text).grow(1.0))
+            .child(update),
     );
+    if let Some(err) = &s.ytdlp_last_error {
+        body = body.child(
+            text(err.clone()).key("ytdlp-error").w_full().wrap().font(type_::LABEL)
+                .color(Color { r: 0.9, g: 0.45, b: 0.4, a: 1.0 }),
+        );
+    }
     body = body.child(muted_text(
         "Plays links to web pages (YouTube, X, …) in all three link modes. Downloaded and kept up to date by the app; checked once a day.",
         t,

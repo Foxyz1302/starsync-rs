@@ -1820,13 +1820,15 @@ fn link_mode_card(s: &State, t: &tok::Theme, dark: bool, mode: starsync_core::Li
             s.link_relay = mode;
         })
         .child(
-            row().w_full().gap(if compact { 10.0 } else { 14.0 })
-                .items_center()
+            match compact {
+                true => row().w_full().gap(10.0).items_start(),
+                false => row().w_full().gap(14.0).items_center(),
+            }
                 .child(icon_text(glyph, if compact { 20.0 } else { 24.0 }, if selected { prim } else { t.text_secondary }))
                 .child(
-                    col().grow(1.0).gap(2.0)
+                    col().grow(1.0).min_w(0.0).gap(2.0)
                         .child(text(mode.label().to_owned()).font(TextStyle::new(13.0, 600.0)).color(if selected { prim } else { t.text }))
-                        .child(text(mode.sub().to_owned()).w_full().wrap().max_lines(2).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
+                        .child(text(mode.sub().to_owned()).w_full().wrap().max_lines(2).min_h(30.0).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
                 ),
         )
 }
@@ -1878,6 +1880,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
             .placeholder("https://…".to_owned(), t.text_secondary)
             .color(t.text)
             .h(56.0)
+            .py(16.0)
             .px(16.0)
             .grow(1.0)
             .min_w(0.0)
@@ -1938,7 +1941,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
             });
     }
     let put_icon = if busy {
-        icon_text(glyphs::LOADER, 18.0, Color::WHITE).key("link-open-busy")
+        icon_text(glyphs::LOADER, 18.0, Color::WHITE).key("link-open-busy").looping(rune::LoopSpec::rotation(1.0))
     } else {
         icon_text(glyphs::PLAY, 18.0, Color::WHITE)
     };
@@ -2090,7 +2093,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
         let menu_url = url.clone();
         let mut texts = col().grow(1.0).min_w(0.0);
         if loading {
-            texts = texts.child(icon_text(glyphs::LOADER, 18.0, t.text_secondary));
+            texts = texts.child(icon_text(glyphs::LOADER, 18.0, t.text_secondary).key("link-preview-busy").looping(rune::LoopSpec::rotation(1.0)));
         } else {
             texts = texts
                 .child(text(title).key("link-preview-title").w_full().wrap().max_lines(2).font(TextStyle::new(16.0, 600.0)).color(t.text))
@@ -2159,6 +2162,8 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                 .role("button")
                 .label("Other ways".to_owned())
                 .focusable(true)
+                .self_start()
+                .radius(13.0)
                 .px(8.0)
                 .py(4.0)
                 .cursor(rune::Cursor::Pointer)
@@ -2189,9 +2194,9 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
             } else {
                 let card_w = (inner_w - 10.0) / 2.0;
                 modes = modes.child(
-                    row().w_full().gap(10.0).items_start()
-                        .child(el().w(card_w).child(link_mode_card(s, t, dark, starsync_core::LinkRelay::Direct, true)))
-                        .child(el().w(card_w).child(link_mode_card(s, t, dark, starsync_core::LinkRelay::Server, true))),
+                    row().key("link-modes-row").w_full().gap(10.0).items_stretch()
+                        .child(link_mode_card(s, t, dark, starsync_core::LinkRelay::Direct, true).w(card_w).min_w(0.0))
+                        .child(link_mode_card(s, t, dark, starsync_core::LinkRelay::Server, true).w(card_w).min_w(0.0)),
                 );
             }
         }

@@ -58,7 +58,7 @@ fn join_field(
     input
 }
 
-fn recent_row(s: &State, t: &tok::Theme, index: usize) -> El {
+fn recent_row(s: &State, t: &tok::Theme, index: usize, enabled: bool) -> El {
     let recent = &s.settings.recents[index];
     let (host, port) = parse_address(&recent.address).unwrap_or_else(|| (recent.address.clone(), 0));
     let health = s.health_for(&host, port);
@@ -92,20 +92,26 @@ fn recent_row(s: &State, t: &tok::Theme, index: usize) -> El {
                 .child(text("needs update").font(TextStyle::new(11.0, 400.0)).color(Color::WHITE)),
         );
     }
-    row()
+    let mut row_el = row()
         .key(format!("recent-{index}"))
         .role("button")
         .label(title.clone())
-        .focusable(true)
+        .focusable(enabled)
         .w_full()
         .px(4.0)
         .py(4.0)
         .gap(10.0)
-        .items_center()
-        .cursor(rune::Cursor::Pointer)
-        .hover(ix::HOVER)
-        .pressable()
-        .on_press(move |s: &mut State| s.join_recent(index))
+        .items_center();
+    if enabled {
+        row_el = row_el
+            .cursor(rune::Cursor::Pointer)
+            .hover(ix::HOVER)
+            .pressable()
+            .on_press(move |s: &mut State| s.join_recent(index));
+    } else {
+        row_el = row_el.opacity(0.55);
+    }
+    row_el
         .child(icon_text(icon, 18.0, t.text_secondary))
         .child(
             col()
@@ -155,22 +161,22 @@ pub(crate) fn join_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .color(t.text),
         );
 
+    let connecting = matches!(
+        s.sync.as_ref().map(|side| side.conn.state()),
+        Some(ConnState::Connecting)
+    );
     if !s.settings.recents.is_empty() {
         let mut recents = col().key("join-recents").gap(2.0).w_full().child(
             text("Recent").font(type_::LABEL).color(t.text_secondary),
         );
         for index in 0..s.settings.recents.len() {
-            recents = recents.child(recent_row(s, t, index));
+            recents = recents.child(recent_row(s, t, index, !connecting));
         }
         card = card
             .child(recents)
             .child(el().key("join-divider").w_full().h(1.0).fill(t.separator).a11y_hidden());
     }
 
-    let connecting = matches!(
-        s.sync.as_ref().map(|side| side.conn.state()),
-        Some(ConnState::Connecting)
-    );
     let refused = matches!(
         s.sync.as_ref().map(|side| side.conn.state()),
         Some(ConnState::Refused { .. } | ConnState::Replaced)

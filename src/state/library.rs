@@ -87,6 +87,7 @@ impl Default for HomeData {
             latest: Vec::new(),
             series_created: HashMap::new(),
             series_remaining: HashMap::new(),
+            season_remaining: HashMap::new(),
         }
     }
 }
@@ -3202,9 +3203,12 @@ impl State {
                     let _ = pending;
                     let problem = self.link_preview.as_ref().and_then(|p| p.problem.clone());
                     if let Some(problem) = problem {
-                        self.link_note = Some(problem);
+                        self.link_note = Some(problem.clone());
                         self.link_can_force = true;
                         self.link_busy = false;
+                        if !self.link_page_visible() {
+                            self.show_toast_at(now, problem);
+                        }
                     } else {
                         self.link_busy = false;
                         self.submit_library_link_open(&url);
@@ -3545,13 +3549,15 @@ impl State {
     pub(crate) fn continue_subtitle(&self, item: &JellyfinItem) -> String {
         let mut line = card_subtitle(item, false);
         if item.kind() == ItemKind::Episode {
-            if let Some(count) = item.series_id.as_ref()
-                .and_then(|id| self.home.as_ref()?.series_remaining.get(id))
-            {
-                let after = count.saturating_sub(i64::from(!item.user_data.played)).max(0);
-                let unit = if after == 1 { "ep" } else { "eps" };
+            let count = item.season_id.as_ref()
+                .and_then(|id| self.home.as_ref()?.season_remaining.get(id).copied())
+                .or_else(|| item.series_id.as_ref()
+                    .and_then(|id| self.home.as_ref()?.series_remaining.get(id).copied()))
+                .unwrap_or(0);
+            let after = count.saturating_sub(i64::from(!item.user_data.played)).max(0);
+            if after > 0 {
                 if !line.is_empty() { line.push_str(" · "); }
-                line.push_str(&format!("{after} {unit} after"));
+                line.push_str(&format!("+ {after} more"));
             }
         }
         line
@@ -3567,10 +3573,12 @@ impl State {
         let now = crate::sync::now_ms();
         let mut updated = None;
         let mut completed_series = None;
+        let mut completed_season = None;
         self.visit_loaded_items(|item| {
             if item.id == stop.item {
                 if !item.user_data.played && stop.ticks.is_none() {
                     completed_series = item.series_id.clone();
+                    completed_season = item.season_id.clone();
                 }
                 item.user_data.played = stop.ticks.is_none();
                 item.user_data.playback_position_ticks = stop.ticks.unwrap_or(0);
@@ -3580,6 +3588,9 @@ impl State {
         });
         if let Some(home) = &mut self.home {
             if let Some(count) = completed_series.and_then(|id| home.series_remaining.get_mut(&id)) {
+                *count = count.saturating_sub(1).max(0);
+            }
+            if let Some(count) = completed_season.and_then(|id| home.season_remaining.get_mut(&id)) {
                 *count = count.saturating_sub(1).max(0);
             }
             home.resume.retain(|i| i.id != stop.item);
@@ -4481,6 +4492,7 @@ pub(crate) fn demo_fake_library() -> LibraryFake {
             ],
             series_created: HashMap::new(),
             series_remaining: HashMap::new(),
+            season_remaining: HashMap::new(),
         },
         details: DetailsData { item: series.clone(), series: None, seasons: vec![season], next: Some(ep.clone()) },
         episodes: vec![ep, ep2],
@@ -4734,14 +4746,22 @@ mod continue_tests {
         let mut s = State::default();
         let mut item = ep("e", "show", NOW);
         let mut home = HomeData::default();
-        assert!(!s.continue_subtitle(&item).contains("after"));
+        assert!(!s.continue_subtitle(&item).contains("+ "));
+        home.season_remaining.insert("season".into(), 5);
         home.series_remaining.insert("show".into(), 8);
+        item.season_id = Some("season".into());
         s.home = Some(home.into());
-        assert!(s.continue_subtitle(&item).ends_with("7 eps after"));
+        assert!(s.continue_subtitle(&item).ends_with("+ 4 more"));
         item.user_data.played = true;
-        assert!(s.continue_subtitle(&item).ends_with("8 eps after"));
+        assert!(s.continue_subtitle(&item).ends_with("+ 5 more"));
+        s.home.as_mut().unwrap().season_remaining.insert("season".into(), 1);
+        item.user_data.played = false;
+        assert!(!s.continue_subtitle(&item).contains("+ "), "zero left says nothing");
+        item.season_id = None;
+        item.user_data.played = false;
+        assert!(s.continue_subtitle(&item).ends_with("+ 7 more"));
         item.item_type = "Movie".into();
-        assert!(!s.continue_subtitle(&item).contains("after"));
+        assert!(!s.continue_subtitle(&item).contains("+ "));
     }
 
     #[test]
@@ -4853,6 +4873,7 @@ mod continue_tests {
             latest: vec![],
             series_created: HashMap::new(),
             series_remaining: HashMap::new(),
+            season_remaining: HashMap::new(),
         };
         fake.details = DetailsData { item: series, series: None, seasons: vec![], next: Some(resume_ep) };
         let mut s = State::default();
@@ -5494,6 +5515,7 @@ mod image_pipeline_tests {
             latest: vec![("lib1".to_owned(), "Movies".to_owned(), items)],
             series_created: HashMap::new(),
             series_remaining: HashMap::new(),
+            season_remaining: HashMap::new(),
         }
     }
 
