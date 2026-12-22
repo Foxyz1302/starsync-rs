@@ -9,7 +9,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -85,10 +85,51 @@ pub(crate) fn snapshot(media_id: i64, srt: &str) -> Option<Captions> {
     (c.valid() && !c.cues.is_empty()).then_some(c)
 }
 
+// The translator appends complete SRT blocks. Parse only the suffix since
+// the last published preview, even when several batches were skipped.
+#[derive(Default)]
+struct TranslationBuilder {
+    parsed: usize,
+    captions: Option<Captions>,
+}
+
+impl TranslationBuilder {
+    fn prepare(&mut self, text: &str, done: bool) -> Result<Translation> {
+        if self.parsed == 0 {
+            self.captions = snapshot(0, text);
+        } else if let Some(mut prior) = self.captions.take() {
+            if let Some(next) = snapshot(0, &text[self.parsed..]) {
+                prior.cues.extend(next.cues);
+                self.captions = prior.valid().then_some(prior);
+            }
+        }
+        self.parsed = text.len();
+        // Protocol 17 replaces the whole track. An oversized track stays
+        // available privately, just like a translation loaded from cache.
+        let snapshot = if done { self.captions.take() } else { self.captions.clone() };
+        Ok(Translation { file: file(text)?, snapshot })
+    }
+}
+
 struct Job {
     progress: Arc<AtomicUsize>,
-    result: mpsc::Receiver<Result<(Translation, bool)>>,
+    preview: Arc<Mutex<Option<Translation>>>,
+    result: mpsc::Receiver<Result<Translation>>,
 }
+
+impl Job {
+    fn next(&self) -> Option<Result<(Translation, bool)>> {
+        // Completion supersedes an unconsumed preview, including on error.
+        match self.result.try_recv() {
+            Ok(result) => Some(result.map(|update| (update, true))),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("Translation stopped")),
+            Err(mpsc::TryRecvError::Empty) => {
+                self.preview.lock().unwrap().take().map(|update| Ok((update, false)))
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Playback {
     reader: Option<reader::Reader>,
@@ -261,7 +302,9 @@ impl Playback {
         let Some(text) = self.chinese.clone() else {
             return;
         };
-        let (tx, result) = mpsc::sync_channel(1);
+        let (tx, result) = mpsc::channel();
+        let preview = Arc::new(Mutex::new(None));
+        let pending = Arc::clone(&preview);
         let model = self.model.clone();
         let path = self.cache_path.clone();
         let progress = Arc::new(AtomicUsize::new(0));
@@ -270,8 +313,9 @@ impl Playback {
         if std::thread::Builder::new()
             .name("bili-translate".into())
             .spawn(move || {
-                // Keep the first and final snapshots. Skip redundant interim
-                // file writes and reloads when batches finish in a burst.
+                let mut builder = TranslationBuilder::default();
+                // Keep one preview. A busy player must never stall the model
+                // or cause a backlog of temporary files and subtitle reloads.
                 let mut last_partial: Option<std::time::Instant> = None;
                 let result = translate::translate(&text, &model, &weak, |s| {
                     if last_partial
@@ -280,20 +324,23 @@ impl Playback {
                         return Ok(());
                     }
                     last_partial = Some(std::time::Instant::now());
-                    tx.send(Ok((translation(s)?, false)))
-                        .map_err(|_| "Cancelled")
+                    if pending.lock().unwrap().is_none() {
+                        let update = builder.prepare(s, false)?;
+                        *pending.lock().unwrap() = Some(update);
+                    }
+                    Ok(())
                 })
                 .and_then(|s| {
                     if let Some(path) = path {
                         let _ = cache::save(&path, &s);
                     }
-                    Ok((translation(&s)?, true))
+                    builder.prepare(&s, true)
                 });
                 let _ = tx.send(result);
             })
             .is_ok()
         {
-            self.job = Some(Job { progress, result })
+            self.job = Some(Job { progress, preview, result })
         } else {
             self.error = Some("Cannot start translation")
         }
@@ -338,12 +385,7 @@ impl Playback {
                 }
             }
             if let Some(job) = &self.job {
-                let update = match job.result.try_recv() {
-                    Err(mpsc::TryRecvError::Empty) => None,
-                    Err(mpsc::TryRecvError::Disconnected) => Some(Err("Translation stopped")),
-                    Ok(result) => Some(result),
-                };
-                if let Some(update) = update {
+                if let Some(update) = job.next() {
                     match update.and_then(|(file, done)| self.publish(session, file, done)) {
                         Ok(true) => self.job = None,
                         Ok(false) => {}
