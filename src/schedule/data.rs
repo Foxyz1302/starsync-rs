@@ -1163,8 +1163,7 @@ fn air_days(airing_at: DateTime<Utc>) -> Vec<NaiveDate> {
     out
 }
 
-/// AnimeFlow's episode for [e] from the fresh series detail: same AniList
-/// id and episode, else absolute number, else the same air day.
+/// Use explicit AniList numbering before legacy TVDB, absolute or date hints.
 pub fn flow_episode_for(
     client: &FlowClient,
     entry: &Entry,
@@ -1174,22 +1173,26 @@ pub fn flow_episode_for(
     };
     let detail = client.series_detail(series_id)?;
     let a = &entry.airing;
-    let mine: Vec<&Episode> = detail
-        .episodes
-        .iter()
-        .filter(|x| x.anilist_id.is_none() || x.anilist_id == Some(a.anilist_id))
-        .collect();
-    Ok(mine
-        .iter()
-        .find(|x| x.anilist_id == Some(a.anilist_id) && x.episode == a.episode)
-        .or_else(|| mine.iter().find(|x| x.absolute == Some(a.episode)))
-        .or_else(|| {
-            mine.iter().find(|x| {
-                x.air_date
-                    .is_some_and(|d| same_air_day(d.with_timezone(&Utc), a.time))
-            })
-        })
-        .map(|x| (*x).clone()))
+    let mut mapped = detail.episodes.iter().filter(|x| {
+        x.anilist_id == Some(a.anilist_id) && x.anilist_episode.is_some()
+    }).peekable();
+    // As in match_schedule, a missing mapping in a numbered cour must
+    // not pick another episode just because its TVDB number coincides.
+    if mapped.peek().is_some() {
+        return Ok(mapped.find(|x| x.anilist_episode == Some(a.episode)).cloned());
+    }
+    let mut mine = detail.episodes.iter().filter(|x| {
+        x.anilist_id.is_none() || x.anilist_id == Some(a.anilist_id)
+    });
+    Ok(mine.clone()
+        .find(|x| x.anilist_id == Some(a.anilist_id)
+            && entry.season.is_none_or(|season| season == x.season)
+            && x.episode == entry.jellyfin_episode.unwrap_or(a.episode))
+        .or_else(|| mine.clone().find(|x| x.absolute == Some(a.episode)))
+        .or_else(|| mine.find(|x| {
+            x.air_date.is_some_and(|d| same_air_day(d.with_timezone(&Utc), a.time))
+        }))
+        .cloned())
 }
 
 /// The (season, episode) AnimeFlow uses for [e]; falls back to the matched
