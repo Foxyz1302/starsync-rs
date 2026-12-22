@@ -130,29 +130,52 @@ fn serve(mut socket: TcpStream, streams: &[Stream], stop: &AtomicBool) -> io::Re
     socket.set_read_timeout(Some(Duration::from_secs(3)))?;
     socket.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut buf = [0; 16384];
-    let mut used = 0;
-    loop {
-        let n = socket.read(&mut buf[used..])?;
-        if n == 0 || stop.load(Ordering::Acquire) {
+    let mut used: usize = 0;
+    // A bounded number of bodyless requests can share one socket and worker.
+    // Keep bytes following the head for pipelined requests.
+    for turn in 0..64 {
+        let mut scan = 0;
+        while !buf[scan..used].windows(4).any(|w| w == b"\r\n\r\n") {
+            scan = used.saturating_sub(3);
+            let n = socket.read(&mut buf[used..])?;
+            if n == 0 { return Ok(()); }
+            used += n;
+        }
+        if stop.load(Ordering::Acquire) { return Ok(()); }
+        let mut headers = [httparse::EMPTY_HEADER; 64];
+        let mut req = httparse::Request::new(&mut headers);
+        let Ok(httparse::Status::Complete(consumed)) = req.parse(&buf[..used]) else {
+            return Ok(());
+        };
+        if !matches!(req.method, Some("GET" | "HEAD")) { return Ok(()); }
+        let keep = turn < 63 && req.version == Some(1) && !req.headers.iter().any(|h| {
+            h.name.eq_ignore_ascii_case("Transfer-Encoding")
+                || h.name.eq_ignore_ascii_case("Content-Length") && h.value != b"0"
+                || h.name.eq_ignore_ascii_case("Connection")
+                    && h.value.split(|&b| b == b',').any(|v| v.trim_ascii().eq_ignore_ascii_case(b"close"))
+        });
+        if !reply(&mut socket, streams, stop, &req, keep)? || !keep {
             return Ok(());
         }
-        used += n;
-        if buf[..used].windows(4).any(|s| s == b"\r\n\r\n") {
-            break;
-        }
+        buf.copy_within(consumed..used, 0);
+        used -= consumed;
     }
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut req = httparse::Request::new(&mut headers);
-    if !matches!(req.parse(&buf[..used]), Ok(httparse::Status::Complete(_)))
-        || !matches!(req.method, Some("GET" | "HEAD"))
-    {
-        return Ok(());
-    }
+    Ok(())
+}
+
+fn reply(
+    socket: &mut TcpStream,
+    streams: &[Stream],
+    stop: &AtomicBool,
+    req: &httparse::Request<'_, '_>,
+    keep: bool,
+) -> io::Result<bool> {
     let Some(stream) = streams.iter().find(|s| Some(s.path.as_str()) == req.path) else {
-        return socket.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        socket.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")?;
+        return Ok(false);
     };
     let len = stream.len;
-    let (mut start, end) = if let Some(range) = req
+    let (start, end) = if let Some(range) = req
         .headers
         .iter()
         .find(|h| h.name.eq_ignore_ascii_case("Range"))
@@ -161,10 +184,11 @@ fn serve(mut socket: TcpStream, streams: &[Stream], stop: &AtomicBool) -> io::Re
             .ok()
             .and_then(|v| bounds(v, len))
         else {
-            return write!(
+            write!(
                 socket,
                 "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{len}\r\nConnection: close\r\n\r\n"
-            );
+            )?;
+            return Ok(false);
         };
         write!(
             socket,
@@ -177,23 +201,19 @@ fn serve(mut socket: TcpStream, streams: &[Stream], stop: &AtomicBool) -> io::Re
     };
     write!(
         socket,
-        "Content-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
-        end - start + 1
+        "Content-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: {}\r\n\r\n",
+        end - start + 1, if keep { "keep-alive" } else { "close" }
     )?;
-    if req.method == Some("HEAD") {
-        return Ok(());
-    }
-    while start <= end && !stop.load(Ordering::Acquire) {
-        let last = start.saturating_add(1024 * 1024 - 1).min(end);
-        stream.source.stream_range(start, last, &mut |chunk| {
+    if req.method != Some("HEAD") && !stop.load(Ordering::Acquire) {
+        // HttpRangeSource already splits at the configured CDN limit.
+        stream.source.stream_range(start, end, &mut |chunk| {
             if stop.load(Ordering::Acquire) {
                 return Err("stopped".into());
             }
             socket.write_all(chunk).map_err(|_| "player closed".into())
         }).map_err(|_| io::Error::other("stream unavailable"))?;
-        start = last + 1;
     }
-    Ok(())
+    Ok(true)
 }
 
 #[test]
