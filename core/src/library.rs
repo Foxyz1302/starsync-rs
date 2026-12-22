@@ -23,41 +23,33 @@
 //!   the lookahead Dart patterns use; `regex` cannot).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fancy_regex::Regex;
 
-fn re(pattern: &'static str) -> &'static Regex {
-    // One slot per distinct pattern string: leak-free memo keyed by
-    // the pattern literal itself (all call sites pass &'static str).
-    thread_local! {
-        static CACHE: std::cell::RefCell<HashMap<&'static str, &'static Regex>> =
-            std::cell::RefCell::new(HashMap::new());
-    }
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if let Some(r) = c.get(pattern) {
-            return *r;
-        }
-        let r = Box::leak(Box::new(Regex::new(pattern).expect("library regex compiles")));
-        c.insert(pattern, r);
-        r
-    })
+// Each literal has one lazy, process-wide compiled pattern. Scanners
+// run on short-lived threads and must not own their own pattern cache.
+macro_rules! pattern {
+    ($name:ident, $source:literal) => {
+        static $name: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new($source).expect("library regex compiles"));
+    };
 }
 
-fn first_match<'a>(pattern: &'static str, s: &'a str) -> Option<fancy_regex::Match<'a>> {
-    re(pattern).find(s).ok().flatten()
+fn first_match<'a>(pattern: &Regex, s: &'a str) -> Option<fancy_regex::Match<'a>> {
+    pattern.find(s).ok().flatten()
 }
 
-fn captures<'a>(pattern: &'static str, s: &'a str) -> Option<fancy_regex::Captures<'a>> {
-    re(pattern).captures(s).ok().flatten()
+fn captures<'a>(pattern: &Regex, s: &'a str) -> Option<fancy_regex::Captures<'a>> {
+    pattern.captures(s).ok().flatten()
 }
 
-fn all_matches<'a>(pattern: &'static str, s: &'a str) -> Vec<fancy_regex::Match<'a>> {
-    re(pattern).find_iter(s).filter_map(|r| r.ok()).collect()
+fn all_matches<'a>(pattern: &Regex, s: &'a str) -> Vec<fancy_regex::Match<'a>> {
+    pattern.find_iter(s).filter_map(|r| r.ok()).collect()
 }
 
-fn replace_all(pattern: &'static str, s: &str, replacement: &str) -> String {
+fn replace_all(pattern: &Regex, s: &str, replacement: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut last = 0usize;
     for m in all_matches(pattern, s) {
@@ -72,7 +64,7 @@ fn replace_all(pattern: &'static str, s: &str, replacement: &str) -> String {
     out
 }
 
-fn replace_first(pattern: &'static str, s: &str, replacement: &str) -> String {
+fn replace_first(pattern: &Regex, s: &str, replacement: &str) -> String {
     match first_match(pattern, s) {
         Some(m) => format!(
             "{}{}{}",
@@ -166,39 +158,42 @@ pub fn normalize_series(s: &str) -> String {
 
 fn let_no_apos(s: &str) -> String {
     let cleaned: String = s.chars().filter(|c| !matches!(c, '\'' | '’' | '`')).collect();
-    replace_all(r"[^\p{L}\p{N}]+", &cleaned, " ")
+    replace_all(&P_NON_WORD, &cleaned, " ")
         .trim()
         .to_owned()
 }
 
 // Release tags: the title ends where the first of these starts.
-const P_JUNK: &str = r"(?i)\b(?:2160p|1440p|1080[pi]|720p|576p|480p|4K|UHD|[xh]\.?26[45]|HEVC|AVC|AV1|VP9|WEB(?:-?DL|-?Rip)?|BD(?:Rip|Remux)?|Blu-?Ray|BRRip|DVD(?:Rip)?|HDTV|HDR(?:10)?|DV|REMUX|AAC(?:\d\.\d)?|FLAC|Opus|DTS(?:-HD)?|E?-?AC-?3|DDP?\d?|TrueHD|Atmos|10-?bit|8-?bit|Hi10P?|PROPER|REPACK|Dual[ -]Audio|Multi(?:ple)?[ -]Subs?(?:titles?)?|AMZN|NF|CR|DSNP|HMAX|ATVP|Batch|Complete)\b";
-const P_EXT: &str = r"(?i)\.(?=[a-z0-9]*[a-z])[a-z0-9]{2,4}$";
-const P_LEADING_GROUP: &str = r"^\s*\[([^\]]+)\]";
-const P_SCENE_GROUP: &str = r"-([A-Za-z0-9]+)$";
-const P_BRACKET_YEAR: &str = r"[(\[]((?:19|20)\d{2})[)\]]";
-const P_BRACKETS: &str = r"\[[^\]]*\]|\([^)]*\)|\{[^}]*\}|【[^】]*】";
-const P_PARENTHETICAL: &str = r"\(([^)]*)\)";
-const P_SEASON_PHRASE: &str = r"(?i)^\s*(?:Season\s?(\d{1,2})|S(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)\s+Season)(?:\s*[-–:~]\s*(.+?))?\s*$";
-const P_SXE: &str = r"(?i)\bS(\d{1,2})[ .]?E(\d{1,4})(?:v\d)?(?!\d)";
-const P_NXN: &str = r"\b(\d{1,2})x(\d{2,3})\b";
-const P_DASH_NUMBER: &str = r"\s[-–]\s(\d{1,4})(?:v\d)?(?=$|[\s\-~.])";
-const P_EPISODE_WORD: &str = r"(?i)\b(?:Episode|Ep\.?|E)\s?(\d{1,4})(?:v\d)?\b";
-const P_BARE_NUMBER: &str = r"^(?!(?:19|20)\d\d(?:v\d)?$)(\d{1,4})(?:v\d)?$";
-const P_EXTRA_ANYWHERE: &str = r"(?i)(?:^|\s)(NCOP|NCED|OVA|OAD|ONA)\s?(\d{1,2})?(?:v\d)?(?=$|\s)";
-const P_EXTRA_AFTER_DASH: &str = r"(?i)\s[-–]\s(?:Creditless\s|Clean\s|NC\s)?(OP|ED|SP|Specials?|Extras?|Recap|Preview|PV|CM|Menu|Opening|Ending)\s?(\d{1,2})?(?:v\d)?(?=$|\s)";
-const P_CREDITLESS: &str = r"(?i)^\s[-–]\s(?:Creditless|Clean|NC)\s";
-const P_MOVIE_AFTER_DASH: &str = r"(?i)\s[-–]\s(?:The\s)?Movie(?:\s(\d{1,2}))?(?=$|\s)";
-const P_GEKIJOBAN: &str = r"(?i)^\s*Gekij(?:ou|ō|o)ban\s+";
-const P_SEASON_IN_TITLE: &str = r"(?i)\s(?:S(\d{1,2})|Season\s?(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)\s+Season)\s*$";
-const P_SEASON_ONLY: &str = r"(?i)^(?:S(\d{1,2})|Season\s?(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)\s+Season)$";
-const P_TRAILING_YEAR: &str = r"\s((?:19|20)\d{2})$";
-const P_RANGE: &str = r"\s(\d{1,4})\s?[-~–]\s?(\d{1,4})$";
-const P_EXTRAS_FOLDER: &str = r"(?i)^(?:Extras?|Specials?|SPs?|Bonus|NC(?:OP|ED)?s?|Creditless|OP\s?&?\s?ED|Openings?|Endings?|Menus?|PVs?|CMs?|Featurettes?)$";
-const P_WORD_DOT_WORD: &str = r"\w\.\w";
-const P_WS_RUN: &str = r"\s+";
-const P_TRIM_TAIL: &str = r"[\s\-–:,~]+$";
-const P_DOT_UNDS: &str = r"[._]+";
+pattern!(P_NON_WORD, r"[^\p{L}\p{N}]+");
+pattern!(P_SEASON_KEY, r"\|s(\d*)\|e(\d+)$");
+pattern!(P_NORMALIZED_SEASON, r"\b(?:season (\d{1,2})|(\d{1,2})(?:st|nd|rd|th) season|s(\d{1,2}))\b");
+pattern!(P_JUNK, r"(?i)\b(?:2160p|1440p|1080[pi]|720p|576p|480p|4K|UHD|[xh]\.?26[45]|HEVC|AVC|AV1|VP9|WEB(?:-?DL|-?Rip)?|BD(?:Rip|Remux)?|Blu-?Ray|BRRip|DVD(?:Rip)?|HDTV|HDR(?:10)?|DV|REMUX|AAC(?:\d\.\d)?|FLAC|Opus|DTS(?:-HD)?|E?-?AC-?3|DDP?\d?|TrueHD|Atmos|10-?bit|8-?bit|Hi10P?|PROPER|REPACK|Dual[ -]Audio|Multi(?:ple)?[ -]Subs?(?:titles?)?|AMZN|NF|CR|DSNP|HMAX|ATVP|Batch|Complete)\b");
+pattern!(P_EXT, r"(?i)\.(?=[a-z0-9]*[a-z])[a-z0-9]{2,4}$");
+pattern!(P_LEADING_GROUP, r"^\s*\[([^\]]+)\]");
+pattern!(P_SCENE_GROUP, r"-([A-Za-z0-9]+)$");
+pattern!(P_BRACKET_YEAR, r"[(\[]((?:19|20)\d{2})[)\]]");
+pattern!(P_BRACKETS, r"\[[^\]]*\]|\([^)]*\)|\{[^}]*\}|【[^】]*】");
+pattern!(P_PARENTHETICAL, r"\(([^)]*)\)");
+pattern!(P_SEASON_PHRASE, r"(?i)^\s*(?:Season\s?(\d{1,2})|S(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)\s+Season)(?:\s*[-–:~]\s*(.+?))?\s*$");
+pattern!(P_SXE, r"(?i)\bS(\d{1,2})[ .]?E(\d{1,4})(?:v\d)?(?!\d)");
+pattern!(P_NXN, r"\b(\d{1,2})x(\d{2,3})\b");
+pattern!(P_DASH_NUMBER, r"\s[-–]\s(\d{1,4})(?:v\d)?(?=$|[\s\-~.])");
+pattern!(P_EPISODE_WORD, r"(?i)\b(?:Episode|Ep\.?|E)\s?(\d{1,4})(?:v\d)?\b");
+pattern!(P_BARE_NUMBER, r"^(?!(?:19|20)\d\d(?:v\d)?$)(\d{1,4})(?:v\d)?$");
+pattern!(P_EXTRA_ANYWHERE, r"(?i)(?:^|\s)(NCOP|NCED|OVA|OAD|ONA)\s?(\d{1,2})?(?:v\d)?(?=$|\s)");
+pattern!(P_EXTRA_AFTER_DASH, r"(?i)\s[-–]\s(?:Creditless\s|Clean\s|NC\s)?(OP|ED|SP|Specials?|Extras?|Recap|Preview|PV|CM|Menu|Opening|Ending)\s?(\d{1,2})?(?:v\d)?(?=$|\s)");
+pattern!(P_CREDITLESS, r"(?i)^\s[-–]\s(?:Creditless|Clean|NC)\s");
+pattern!(P_MOVIE_AFTER_DASH, r"(?i)\s[-–]\s(?:The\s)?Movie(?:\s(\d{1,2}))?(?=$|\s)");
+pattern!(P_GEKIJOBAN, r"(?i)^\s*Gekij(?:ou|ō|o)ban\s+");
+pattern!(P_SEASON_IN_TITLE, r"(?i)\s(?:S(\d{1,2})|Season\s?(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)\s+Season)\s*$");
+pattern!(P_SEASON_ONLY, r"(?i)^(?:S(\d{1,2})|Season\s?(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)\s+Season)$");
+pattern!(P_TRAILING_YEAR, r"\s((?:19|20)\d{2})$");
+pattern!(P_RANGE, r"\s(\d{1,4})\s?[-~–]\s?(\d{1,4})$");
+pattern!(P_EXTRAS_FOLDER, r"(?i)^(?:Extras?|Specials?|SPs?|Bonus|NC(?:OP|ED)?s?|Creditless|OP\s?&?\s?ED|Openings?|Endings?|Menus?|PVs?|CMs?|Featurettes?)$");
+pattern!(P_WORD_DOT_WORD, r"\w\.\w");
+pattern!(P_WS_RUN, r"\s+");
+pattern!(P_TRIM_TAIL, r"[\s\-–:,~]+$");
+pattern!(P_DOT_UNDS, r"[._]+");
 
 fn parse_i32(s: &str) -> Option<i32> {
     s.parse::<i32>().ok()
@@ -211,11 +206,11 @@ fn group_int(caps: &fancy_regex::Captures<'_>, idx: usize) -> Option<i32> {
 /// Season and season name from parentheticals (Dart
 /// `_parentheticalSeason`).
 fn parenthetical_season(s: &str) -> (Option<i32>, Option<String>) {
-    for m in all_matches(P_PARENTHETICAL, s) {
+    for m in all_matches(&P_PARENTHETICAL, s) {
         let inner = m.as_str();
         // inner includes the parens; Dart reads group(1).
         let text = &inner[1..inner.len().saturating_sub(1)];
-        if let Some(p) = captures(P_SEASON_PHRASE, text) {
+        if let Some(p) = captures(&P_SEASON_PHRASE, text) {
             let n = group_int(&p, 1).or_else(|| group_int(&p, 2)).or_else(|| group_int(&p, 3));
             let sub = p.get(4).map(|m| m.as_str().trim().to_owned());
             let sub = sub.filter(|t| !t.is_empty());
@@ -226,7 +221,7 @@ fn parenthetical_season(s: &str) -> (Option<i32>, Option<String>) {
 }
 
 fn trim_tail(s: &str) -> String {
-    replace_first(P_TRIM_TAIL, s, "").trim().to_owned()
+    replace_first(&P_TRIM_TAIL, s, "").trim().to_owned()
 }
 
 fn title_word(w: &str) -> String {
@@ -254,7 +249,7 @@ fn extra_label(s: &str, m_start: usize, m_end: usize, caps: &fancy_regex::Captur
     };
     // Creditless prefix at the match start (Dart matchAsPrefix).
     let rest = &s[m_start..];
-    let creditless = re(P_CREDITLESS)
+    let creditless = P_CREDITLESS
         .find_from_pos(rest, 0)
         .ok()
         .flatten()
@@ -264,7 +259,7 @@ fn extra_label(s: &str, m_start: usize, m_end: usize, caps: &fancy_regex::Captur
     }
     // `OVA - 02`: the number may follow the dash instead.
     let n = caps.get(2).map(|m| m.as_str().to_owned()).or_else(|| {
-        captures(P_DASH_NUMBER, &s[m_end..]).and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
+        captures(&P_DASH_NUMBER, &s[m_end..]).and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
     });
     match n.and_then(|t| parse_i32(&t)) {
         None => upper,
@@ -347,24 +342,24 @@ pub fn parse_release_name(file_name: &str) -> ParsedName {
 /// [`parse_release_name`] with the "current year" explicit (Dart
 /// reads `DateTime.now().year + 1` for the trailing-year cutoff).
 pub fn parse_release_name_at(file_name: &str, current_year: i64) -> ParsedName {
-    let mut s = replace_first(P_EXT, file_name, "").trim().to_owned();
+    let mut s = replace_first(&P_EXT, file_name, "").trim().to_owned();
     let original = s.clone();
-    let mut group = captures(P_LEADING_GROUP, &s)
+    let mut group = captures(&P_LEADING_GROUP, &s)
         .and_then(|c| c.get(1).map(|m| m.as_str().trim().to_owned()));
-    let mut year = captures(P_BRACKET_YEAR, &s).and_then(|c| group_int(&c, 1));
+    let mut year = captures(&P_BRACKET_YEAR, &s).and_then(|c| group_int(&c, 1));
     let paren = parenthetical_season(&s);
-    s = replace_all(P_BRACKETS, &s, " ");
+    s = replace_all(&P_BRACKETS, &s, " ");
 
     // Dots and underscores as separators (scene style), unless the name
     // already has spaces and only the odd `Dr. Stone` dot.
-    let dotted = !s.contains(' ') || all_matches(P_WORD_DOT_WORD, &s).len() > 2;
+    let dotted = !s.contains(' ') || all_matches(&P_WORD_DOT_WORD, &s).len() > 2;
     if dotted {
         // `...H264-GRP`, but not `...WEB-DL`.
-        let tags = all_matches(P_JUNK, &s);
+        let tags = all_matches(&P_JUNK, &s);
         if group.is_none() {
             if let Some(last) = tags.last() {
                 if last.end() < s.len() {
-                    if let Some(g) = captures(P_SCENE_GROUP, &s) {
+                    if let Some(g) = captures(&P_SCENE_GROUP, &s) {
                         if let Some(gm) = g.get(1) {
                             group = Some(gm.as_str().to_owned());
                         }
@@ -377,10 +372,10 @@ pub fn parse_release_name_at(file_name: &str, current_year: i64) -> ParsedName {
         }
         s = s.replace('.', " ");
     }
-    s = replace_all(P_WS_RUN, &s.replace('_', " "), " ").trim().to_owned();
+    s = replace_all(&P_WS_RUN, &s.replace('_', " "), " ").trim().to_owned();
 
     // Release tags end the interesting part.
-    if let Some(junk) = first_match(P_JUNK, &s) {
+    if let Some(junk) = first_match(&P_JUNK, &s) {
         if junk.start() > 0 {
             s = s[..junk.start()].trim().to_owned();
         }
@@ -388,7 +383,7 @@ pub fn parse_release_name_at(file_name: &str, current_year: i64) -> ParsedName {
 
     let mut movie = false;
     let mut movie_number: Option<i32> = None;
-    if let Some(gk) = first_match(P_GEKIJOBAN, &s) {
+    if let Some(gk) = first_match(&P_GEKIJOBAN, &s) {
         movie = true;
         s = s[gk.end()..].to_owned();
     }
@@ -398,9 +393,9 @@ pub fn parse_release_name_at(file_name: &str, current_year: i64) -> ParsedName {
     let mut extra: Option<String> = None;
     let mut cut = s.len();
 
-    let extra_caps = captures(P_EXTRA_AFTER_DASH, &s).or_else(|| captures(P_EXTRA_ANYWHERE, &s));
-    let sxe_caps = captures(P_SXE, &s);
-    let movie_caps = captures(P_MOVIE_AFTER_DASH, &s);
+    let extra_caps = captures(&P_EXTRA_AFTER_DASH, &s).or_else(|| captures(&P_EXTRA_ANYWHERE, &s));
+    let sxe_caps = captures(&P_SXE, &s);
+    let movie_caps = captures(&P_MOVIE_AFTER_DASH, &s);
     let movie_end = movie_at_end(&s);
 
     if let Some(ec) = extra_caps {
@@ -426,14 +421,14 @@ pub fn parse_release_name_at(file_name: &str, current_year: i64) -> ParsedName {
         movie = true;
         movie_number = num;
         cut = pos;
-    } else if let Some(nxn) = captures(P_NXN, &s) {
+    } else if let Some(nxn) = captures(&P_NXN, &s) {
         season = group_int(&nxn, 1);
         episode = group_int(&nxn, 2);
         cut = nxn.get(0).expect("nxn match").start();
     } else {
-        let m = captures(P_DASH_NUMBER, &s)
-            .or_else(|| captures(P_EPISODE_WORD, &s))
-            .or_else(|| if movie { None } else { captures(P_BARE_NUMBER, &s) });
+        let m = captures(&P_DASH_NUMBER, &s)
+            .or_else(|| captures(&P_EPISODE_WORD, &s))
+            .or_else(|| if movie { None } else { captures(&P_BARE_NUMBER, &s) });
         if let Some(m) = m {
             episode = group_int(&m, 1);
             cut = m.get(0).expect("episode match").start();
@@ -442,7 +437,7 @@ pub fn parse_release_name_at(file_name: &str, current_year: i64) -> ParsedName {
 
     let mut series = s[..cut].to_owned();
     // Season pack or season marker kept in the title.
-    if let Some(s_in) = captures(P_SEASON_IN_TITLE, &series) {
+    if let Some(s_in) = captures(&P_SEASON_IN_TITLE, &series) {
         if season.is_none() {
             season = group_int(&s_in, 1)
                 .or_else(|| group_int(&s_in, 2))
@@ -454,7 +449,7 @@ pub fn parse_release_name_at(file_name: &str, current_year: i64) -> ParsedName {
     season = season.or(paren.0);
     series = trim_tail(&series);
     // A trailing year is the release year, unless it is too far ahead.
-    if let Some(ty) = captures(P_TRAILING_YEAR, &series) {
+    if let Some(ty) = captures(&P_TRAILING_YEAR, &series) {
         if let Some(y) = group_int(&ty, 1) {
             if (y as i64) <= current_year + 1 {
                 if year.is_none() {
@@ -468,7 +463,7 @@ pub fn parse_release_name_at(file_name: &str, current_year: i64) -> ParsedName {
     series = trim_tail(&series);
     // A name that is only an episode or extra has no title.
     if series.is_empty() && episode.is_none() && extra.is_none() && !movie {
-        series = replace_all(P_DOT_UNDS, &original, " ").trim().to_owned();
+        series = replace_all(&P_DOT_UNDS, &original, " ").trim().to_owned();
     }
     ParsedName {
         series,
@@ -524,30 +519,30 @@ impl FolderHint {
 /// Parses one folder name (no separators) (Dart `parseFolderName`).
 pub fn parse_folder_name(name: &str) -> FolderHint {
     let mut s = name.trim().to_owned();
-    let group = captures(P_LEADING_GROUP, &s)
+    let group = captures(&P_LEADING_GROUP, &s)
         .and_then(|c| c.get(1).map(|m| m.as_str().trim().to_owned()));
-    let bracket_year = captures(P_BRACKET_YEAR, &s).and_then(|c| group_int(&c, 1));
+    let bracket_year = captures(&P_BRACKET_YEAR, &s).and_then(|c| group_int(&c, 1));
     let paren = parenthetical_season(&s);
-    s = replace_all(P_BRACKETS, &s, " ");
-    let dotted = !s.contains(' ') || all_matches(P_WORD_DOT_WORD, &s).len() > 2;
+    s = replace_all(&P_BRACKETS, &s, " ");
+    let dotted = !s.contains(' ') || all_matches(&P_WORD_DOT_WORD, &s).len() > 2;
     if dotted {
         s = s.replace('.', " ");
     }
-    s = replace_all(P_WS_RUN, &s.replace('_', " "), " ").trim().to_owned();
-    if let Some(junk) = first_match(P_JUNK, &s) {
+    s = replace_all(&P_WS_RUN, &s.replace('_', " "), " ").trim().to_owned();
+    if let Some(junk) = first_match(&P_JUNK, &s) {
         if junk.start() > 0 {
             s = s[..junk.start()].trim().to_owned();
         }
     }
     s = trim_tail(&s);
-    if first_match(P_EXTRAS_FOLDER, &s).is_some() {
+    if first_match(&P_EXTRAS_FOLDER, &s).is_some() {
         return FolderHint {
             group,
             extras: true,
             ..FolderHint::default()
         };
     }
-    if let Some(only) = captures(P_SEASON_ONLY, &s) {
+    if let Some(only) = captures(&P_SEASON_ONLY, &s) {
         let season = group_int(&only, 1)
             .or_else(|| group_int(&only, 2))
             .or_else(|| group_int(&only, 3));
@@ -559,7 +554,7 @@ pub fn parse_folder_name(name: &str) -> FolderHint {
     }
     let mut first: Option<i32> = None;
     let mut last: Option<i32> = None;
-    if let Some(r) = captures(P_RANGE, &s) {
+    if let Some(r) = captures(&P_RANGE, &s) {
         if let (Some(a), Some(b)) = (group_int(&r, 1), group_int(&r, 2)) {
             if a <= b && !(a >= 1900 && b <= 2100) {
                 first = Some(a);
@@ -570,7 +565,7 @@ pub fn parse_folder_name(name: &str) -> FolderHint {
         }
     }
     let mut season = paren.0;
-    if let Some(s_in) = captures(P_SEASON_IN_TITLE, &s) {
+    if let Some(s_in) = captures(&P_SEASON_IN_TITLE, &s) {
         if season.is_none() {
             season = group_int(&s_in, 1)
                 .or_else(|| group_int(&s_in, 2))
@@ -580,7 +575,7 @@ pub fn parse_folder_name(name: &str) -> FolderHint {
         s = trim_tail(&s[..start]);
     }
     let mut year = bracket_year;
-    if let Some(ty) = captures(P_TRAILING_YEAR, &s) {
+    if let Some(ty) = captures(&P_TRAILING_YEAR, &s) {
         let m0 = ty.get(0).expect("trailing year");
         if m0.start() > 0 {
             if year.is_none() {
@@ -956,7 +951,7 @@ impl LocalShow {
 }
 
 fn parse_episode_key(key: &str) -> Option<(Option<i32>, i32)> {
-    let caps = captures(r"\|s(\d*)\|e(\d+)$", key)?;
+    let caps = captures(&P_SEASON_KEY, key)?;
     let season_text = caps.get(1)?.as_str();
     let season = if season_text.is_empty() {
         None
@@ -1083,11 +1078,15 @@ pub fn next_after_path(library: &LocalLibrary, path: &str) -> Option<LocalNext> 
 /// The show and season a file names, with its folders as hints
 /// (Dart `readLocalFile`).
 pub fn read_local_file(file: &LocalFile, roots: &[String]) -> LocalEpisode {
+    read_with_hints(file, &folder_hints_for(file, roots))
+}
+
+fn folder_hints_for(file: &LocalFile, roots: &[String]) -> Vec<FolderHint> {
+    folders_below(&file.path, roots).iter().map(|d| parse_folder_name(d)).collect()
+}
+
+fn read_with_hints(file: &LocalFile, hints: &[FolderHint]) -> LocalEpisode {
     let p = parse_release_name(file.name());
-    let hints: Vec<FolderHint> = folders_below(&file.path, roots)
-        .iter()
-        .map(|d| parse_folder_name(d))
-        .collect();
     let titled = hints
         .iter()
         .find(|h| !h.title.is_empty() && h.title.chars().any(|c| c.is_alphabetic()));
@@ -1175,12 +1174,16 @@ pub fn read_local_file(file: &LocalFile, roots: &[String]) -> LocalEpisode {
 pub fn group_local(files: &[LocalFile], roots: &[String]) -> LocalLibrary {
     let mut ignored = 0usize;
     let mut read: Vec<LocalEpisode> = Vec::new();
+    // Roots are fixed for one scan. Use full parent paths so identical
+    // season names under different shows never share their ancestry.
+    let mut folders = HashMap::new();
     for f in files {
         if kind_of(&f.path) != FileKind::Video {
             ignored += 1;
             continue;
         }
-        read.push(read_local_file(f, roots));
+        let hints = folders.entry(f.folder()).or_insert_with(|| folder_hints_for(f, roots));
+        read.push(read_with_hints(f, hints));
     }
     let mut by_key: HashMap<String, Vec<LocalEpisode>> = HashMap::new();
     let mut extras_map: HashMap<String, Vec<LocalEpisode>> = HashMap::new();
@@ -1208,9 +1211,10 @@ pub fn group_local(files: &[LocalFile], roots: &[String]) -> LocalLibrary {
         if e.kind != LocalKind::Episode {
             continue;
         }
-        let h = parse_folder_name(base_name(e.folder()));
+        let Some(h) = folders[e.folder()].first() else { continue };
         let Some(last) = h.last_episode else { continue };
-        if h.key() != e.show_key && !h.key().is_empty() {
+        let folder_key = h.key();
+        if folder_key != e.show_key && !folder_key.is_empty() {
             continue;
         }
         let k = format!("{}|{}", e.show_key, season_key_part(e.season));
@@ -1550,7 +1554,7 @@ pub fn season_marker(names: &[String]) -> Option<i32> {
 
 fn season_of(normalized: &str) -> Option<i32> {
     if let Some(m) = captures(
-        r"\b(?:season (\d{1,2})|(\d{1,2})(?:st|nd|rd|th) season|s(\d{1,2}))\b",
+        &P_NORMALIZED_SEASON,
         normalized,
     ) {
         return group_int(&m, 1).or_else(|| group_int(&m, 2)).or_else(|| group_int(&m, 3));
@@ -2031,6 +2035,27 @@ mod tests {
         let c = group(&sorted);
         assert_eq!(dump(&b), dump(&a));
         assert_eq!(dump(&c), dump(&a));
+    }
+
+    #[test]
+    fn scan_threads_share_compiled_release_patterns() {
+        let worker = std::thread::spawn(|| {
+            assert_eq!(parse_release_name("Example S02E03.mkv").episode, Some(3));
+            LazyLock::force(&P_SXE)
+        });
+        assert!(std::ptr::eq(worker.join().unwrap(), LazyLock::force(&P_SXE)));
+    }
+
+    #[test]
+    fn folder_cache_respects_ancestry_and_watched_root_changes() {
+        let files: Vec<_> = ["Blue/Season 2/01", "Green/Season 2/01", "Blue/Season 2/02"]
+            .iter().map(|p| LocalFile::new(format!("{ROOT}/{p}.mkv"), 1, 0)).collect();
+        for roots in [vec![ROOT.to_owned()], vec![format!("{ROOT}/Blue/Season 2")]] {
+            let library = group_local(&files, &roots);
+            for file in &files {
+                assert_eq!(library.by_path(&file.path), Some(&read_local_file(file, &roots)));
+            }
+        }
     }
 
     #[test]
