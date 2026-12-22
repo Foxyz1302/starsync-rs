@@ -1809,20 +1809,44 @@ fn run_home(account: &AccountSnap, memo: &Arc<Mutex<RequestMemo>>) -> Result<Hom
     let views: Vec<JellyfinItem> = all_views.into_iter().filter(is_video_library).collect();
     let resume = ctx.items(&client, "resume", |c| c.resume(40, None))?;
     let next_up = ctx.items(&client, "nextup", |c| c.next_up(40, None, None, true))?;
-    // Only for ordering: a failure leaves the row as it is
-    // (home_page.dart:114-116); failures are never memoized.
-    let recently_played = ctx
-        .items(&client, "played", |c| c.recently_played(150))
-        .unwrap_or_default();
-    let mut latest = Vec::new();
-    // Every video view gets a Latest row (home_page.dart:58 — no cap).
-    for view in views.iter() {
-        let key = format!("latest:{}", view.id);
-        let items = ctx
-            .items(&client, &key, |c| c.latest(&view.id, 100, false))
-            .unwrap_or_default();
-        latest.push((view.id.clone(), view.name.clone(), items));
+    // The remaining rows are independent and optional. Keep their output
+    // slots in library order, even when requests complete out of order.
+    let mut recently_played = Vec::new();
+    let mut latest: Vec<_> = views.iter()
+        .map(|view| (view.id.clone(), view.name.clone(), Vec::new()))
+        .collect();
+    let rows = std::iter::once(("played".to_owned(), None, &mut recently_played))
+        .chain(latest.iter_mut().map(|(id, _, items)| {
+            (format!("latest:{id}"), Some(id.as_str()), items)
+        }));
+    let mut missing = Vec::new();
+    for (key, parent, slot) in rows {
+        if let Some(MemoValue::Items(items)) = ctx.get(&key) {
+            *slot = items.as_ref().clone();
+        } else {
+            missing.push((key, parent, slot));
+        }
     }
+    // Use the browse worker plus at most two helpers. Warm loads spawn none.
+    let helpers = missing.len().saturating_sub(1).min(2);
+    let pending = Mutex::new(missing.into_iter());
+    let load = || loop {
+        let job = pending.lock().unwrap_or_else(|e| e.into_inner()).next();
+        let Some((key, parent, slot)) = job else { break };
+        // A failed ordering request leaves the row as-is (home_page.dart:114-116).
+        // Failed rows stay empty and are retried on the next load.
+        *slot = ctx.items(&client, &key, |c| match parent {
+            Some(id) => c.latest(id, 100, false),
+            None => c.recently_played(150),
+        }).unwrap_or_default();
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..helpers {
+            // If a helper can't start, the browse worker drains the queue.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, &load);
+        }
+        load();
+    });
     let mut series_ids: Vec<String> = Vec::new();
     for (_, _, items) in &latest {
         for item in items {
@@ -3038,6 +3062,66 @@ mod tests {
         let again = run_home(&account, &memo).unwrap();
         assert_eq!(again.series_created, data.series_created);
         assert!(stub.requests.try_recv().is_err(), "memo hit made no request");
+    }
+
+    #[test]
+    fn run_home_overlaps_optional_rows_and_preserves_failed_slots() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let account = home_account(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = std::thread::spawn(move || {
+            let start = Instant::now();
+            let accept = || loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                        let mut lines = BufReader::new(&stream).lines();
+                        let head = lines.next().unwrap().unwrap();
+                        for line in lines {
+                            if line.unwrap().is_empty() { break; }
+                        }
+                        return (head, stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(start.elapsed() < Duration::from_secs(5), "requests serialized");
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            let reply = |mut stream: std::net::TcpStream, status: &str, body: &str| {
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            };
+            for body in [
+                r#"{"Items":[{"Id":"a","Name":"A"},{"Id":"b","Name":"B"},{"Id":"c","Name":"C"}]}"#,
+                r#"{"Items":[]}"#, r#"{"Items":[]}"#,
+            ] {
+                reply(accept().1, "200 OK", body);
+            }
+            // Withhold all replies until three independent requests are in flight.
+            let mut batch: Vec<_> = (0..3).map(|_| accept()).collect();
+            let respond = |(head, stream): (String, std::net::TcpStream)| {
+                if head.contains("parentId=a") {
+                    reply(stream, "200 OK", r#"[{"Id":"first"}]"#);
+                } else if head.contains("parentId=b") {
+                    reply(stream, "500 Error", "{}");
+                } else if head.contains("parentId=c") {
+                    reply(stream, "200 OK", r#"[{"Id":"last"}]"#);
+                } else {
+                    reply(stream, "200 OK", r#"{"Items":[{"Id":"seen"}]}"#);
+                }
+            };
+            respond(batch.pop().unwrap());
+            respond(accept());
+            for request in batch.into_iter().rev() { respond(request); }
+        });
+        let data = run_home(&account, &Arc::new(Mutex::new(RequestMemo::default()))).unwrap();
+        server.join().unwrap();
+        assert_eq!(data.recently_played[0].id, "seen");
+        assert_eq!(data.latest[0].2[0].id, "first");
+        assert!(data.latest[1].2.is_empty());
+        assert_eq!(data.latest[2].2[0].id, "last");
     }
 
     #[test]
