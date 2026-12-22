@@ -5,7 +5,13 @@ use crate::media::bili::Playback;
 use mpv_session::{ExternalSubtitle, Session};
 use starsync_core::{ClientMsg, ServerMsg, captions::Captions};
 use std::{fmt::Write as _, io::Write as _};
-use tempfile::TempPath;
+use tempfile::{NamedTempFile, TempPath};
+use std::sync::{Arc, mpsc};
+
+struct Preparing {
+    snapshot: Arc<Captions>,
+    result: mpsc::Receiver<std::io::Result<NamedTempFile>>,
+}
 
 const ROOM: i64 = i64::MIN + 1;
 
@@ -25,7 +31,8 @@ pub(crate) struct Room {
     media: i64,
     sharing: bool,
     sent: Option<u64>,
-    incoming: Option<Captions>,
+    incoming: Option<Arc<Captions>>,
+    preparing: Option<Preparing>,
     dirty: bool,
     file: Option<TempPath>,
     // A viewer's explicit Off or other track wins even if the first
@@ -70,7 +77,8 @@ impl Room {
                 if c.from_id == self.member {
                     return;
                 }
-                self.incoming = (!c.cues.is_empty()).then(|| c.clone());
+                self.incoming = (!c.cues.is_empty()).then(|| Arc::new(c.clone()));
+                if self.incoming.is_none() { self.preparing = None; }
                 self.sharing = false;
                 self.sent = None;
                 self.dirty = true;
@@ -82,6 +90,7 @@ impl Room {
     fn reset(&mut self, media: i64) {
         self.media = media;
         self.incoming = None;
+        self.preparing = None;
         self.sharing = false;
         self.sent = None;
         self.prefer_local = false;
@@ -167,7 +176,7 @@ impl Room {
         Some(ClientMsg::Captions(snapshot))
     }
 
-    pub fn apply(&mut self, session: Option<&mut Session>, opened: bool) -> bool {
+    pub fn apply(&mut self, session: Option<&mut Session>, opened: bool, wake: Option<&rune::Waker>) -> bool {
         if opened || session.is_none() {
             self.file = None;
             self.dirty = self.incoming.is_some();
@@ -185,7 +194,36 @@ impl Room {
             {
                 return false;
             }
-            if update(session, &mut self.file, c).is_err() {
+            // Only one temporary file in flight. Superseded snapshots
+            // never replace the visible track, including after a reconnect.
+            if let Some(job) = &self.preparing {
+                let result = match job.result.try_recv() {
+                    Ok(result) => result,
+                    Err(mpsc::TryRecvError::Empty) => return false,
+                    Err(_) => Err(std::io::Error::other("caption worker stopped")),
+                };
+                let current = Arc::ptr_eq(&job.snapshot, c);
+                self.preparing = None;
+                if current {
+                    if result.and_then(|f| update(session, &mut self.file, f)).is_err() {
+                        self.error = Some("Cannot load · Retry");
+                    }
+                    self.dirty = false;
+                    return true;
+                }
+            }
+            let (tx, result) = mpsc::channel();
+            let snapshot = Arc::clone(c);
+            let wake = wake.cloned();
+            if std::thread::Builder::new().name("room-captions".into()).spawn(move || {
+                let file = prepare(&snapshot);
+                if tx.send(file).is_ok() {
+                    if let Some(wake) = wake { wake(); }
+                }
+            }).is_ok() {
+                self.preparing = Some(Preparing { snapshot: Arc::clone(c), result });
+                return false;
+            } else {
                 self.error = Some("Cannot load · Retry");
             }
         } else if self.file.take().is_some() {
@@ -196,9 +234,13 @@ impl Room {
     }
 }
 
-fn update(player: &mut Session, path: &mut Option<TempPath>, c: &Captions) -> std::io::Result<()> {
+fn prepare(c: &Captions) -> std::io::Result<NamedTempFile> {
     let mut f = tempfile::Builder::new().suffix(".srt").tempfile()?;
     f.write_all(render(c).as_bytes())?;
+    Ok(f)
+}
+
+fn update(player: &mut Session, path: &mut Option<TempPath>, f: NamedTempFile) -> std::io::Result<()> {
     if let Some(target) = path {
         f.persist(target)?;
         if !player.reload_local_subtitle(ROOM) {
@@ -258,7 +300,7 @@ mod tests {
             room.event(&LinkEvent::Frame(ServerMsg::Captions(c.clone())))
         };
         receive(&mut room, &c);
-        room.apply(None, false);
+        room.apply(None, false, None);
         assert!(room.offered() && room.label(None).is_none());
         let mut s = Session::open_sw(
             "av://lavfi:color=c=black:size=640x360:rate=24:duration=20".into(),
@@ -268,10 +310,11 @@ mod tests {
             SessionOptions::silent(),
         )
         .unwrap();
-        room.apply(Some(&mut s), true);
+        room.apply(Some(&mut s), true, None);
         let start = Instant::now();
-        while s.subtitles_pending() {
+        while room.dirty || s.subtitles_pending() {
             s.poll();
+            room.apply(Some(&mut s), false, None);
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -284,22 +327,32 @@ mod tests {
         s.select_track(TrackKind::Sub, None);
         c.cues.push((4000, 9000, "Second".into()));
         receive(&mut room, &c);
-        room.apply(Some(&mut s), false);
+        room.apply(Some(&mut s), false, None);
         assert_eq!(s.current_track_ids().1, None);
         assert_eq!(s.external_subtitle_ids().len(), 1);
         let id = s.external_subtitle_ids()[0].0;
         room.picked_subtitle(&s, Some(id));
         s.select_track(TrackKind::Sub, Some(id));
-        room.apply(Some(&mut s), false);
+        room.apply(Some(&mut s), false, None);
+        assert!(room.preparing.is_some());
+        c.cues.push((9000, 10000, "Newest".into()));
+        receive(&mut room, &c);
+        let start = Instant::now();
+        while room.dirty || s.subtitles_pending() {
+            s.poll();
+            room.apply(Some(&mut s), false, None);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(s.current_track_ids().1, Some(id));
         assert!(
             std::fs::read_to_string(room.file.as_ref().unwrap())
                 .unwrap()
-                .contains("Second")
+                .contains("Newest")
         );
         room.event(&event(serde_json::json!({"t":"state","mediaId":4})));
         receive(&mut room, &c);
-        room.apply(Some(&mut s), false);
+        room.apply(Some(&mut s), false, None);
         assert!(room.file.is_none() && !room.offered());
         assert!(s.external_subtitle_ids().is_empty());
     }
@@ -334,7 +387,7 @@ mod tests {
             };
             receive(&mut room, &c);
             assert_eq!(room.label(None), Some("English · Room translation"));
-            assert!(!room.apply(Some(&mut session), false));
+            assert!(!room.apply(Some(&mut session), false, None));
             assert!(!session.subtitles_pending());
             room.event(&welcome(3));
             receive(&mut room, &c);
