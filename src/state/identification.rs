@@ -12,6 +12,35 @@ use std::{
 type RankedReply = Result<anilist::Ranked, &'static str>;
 type Reply = Result<Vec<Entry>, &'static str>;
 
+type LookupJob = Box<dyn FnOnce() + Send>;
+
+/// Lazily created on the first lookup. The scheduler limits outstanding
+/// requests to one lookup and two downloads. Separate queues keep the
+/// AniList rate-limit sleep from holding up cover downloads.
+#[derive(Default)]
+struct LookupWorkers(Option<mpsc::Sender<LookupJob>>);
+
+impl LookupWorkers {
+    fn submit(&mut self, count: usize, job: impl FnOnce() + Send + 'static) {
+        let queue = self.0.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel::<LookupJob>();
+            let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+            for _ in 0..count {
+                let rx = rx.clone();
+                std::thread::spawn(move || loop {
+                    let task = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(task) = task else { break };
+                    task();
+                });
+            }
+            tx
+        });
+        if queue.send(Box::new(job)).is_err() {
+            self.0 = None;
+        }
+    }
+}
+
 /// What a pin covers (Dart `PinScope`): the whole show or one folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PinScope {
@@ -55,35 +84,6 @@ pub(crate) struct EpisodeNumbersState {
     pub show_key: String,
     pub show_title: String,
     pub rows: Vec<EpisodeNumberRow>,
-}
-
-type LookupJob = Box<dyn FnOnce() + Send>;
-
-/// Lazily created on the first lookup. The scheduler limits outstanding
-/// requests to one lookup and two downloads. Separate queues keep the
-/// AniList rate-limit sleep from holding up cover downloads.
-#[derive(Default)]
-struct LookupWorkers(Option<mpsc::Sender<LookupJob>>);
-
-impl LookupWorkers {
-    fn submit(&mut self, count: usize, job: impl FnOnce() + Send + 'static) {
-        let queue = self.0.get_or_insert_with(|| {
-            let (tx, rx) = mpsc::channel::<LookupJob>();
-            let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
-            for _ in 0..count {
-                let rx = rx.clone();
-                std::thread::spawn(move || loop {
-                    let task = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    let Ok(task) = task else { break };
-                    task();
-                });
-            }
-            tx
-        });
-        if queue.send(Box::new(job)).is_err() {
-            self.0 = None;
-        }
-    }
 }
 
 #[derive(Default)]
