@@ -799,7 +799,6 @@ struct PageCore {
     /// One refresh at a time; joiners share its outcome (Dart's
     /// `_refreshing` future).
     refresh_slot: parking_lot::Mutex<Option<RefreshShared>>,
-    refreshed_at: parking_lot::Mutex<Option<Instant>>,
 }
 
 struct PageState {
@@ -824,12 +823,14 @@ impl RefreshOutcome {
 }
 
 struct RefreshShared {
+    started: Instant,
     rx: watch::Receiver<RefreshOutcome>,
 }
 
 impl RefreshShared {
     fn is_done(&self) -> bool {
-        self.rx.borrow().is_done()
+        // A dropped leader closes its watch channel without publishing Done.
+        self.rx.has_changed().is_err() || self.rx.borrow().is_done()
     }
 }
 
@@ -887,7 +888,6 @@ impl PageRelayMedia {
                     generation: 0,
                 }),
                 refresh_slot: parking_lot::Mutex::new(None),
-                refreshed_at: parking_lot::Mutex::new(None),
             }),
         }
     }
@@ -1234,36 +1234,36 @@ impl PageCore {
         if current != generation {
             return Ok(());
         }
-        // Join a refresh in flight; drop a finished one; refuse (Dart's
-        // `Future.error`) when the last resolve is younger than the gap.
-        let joined = {
+        // Claim or join under a single lock so simultaneous readers cannot
+        // both start a resolve. Keep the retry gap even on cancellation.
+        let claim = {
             let mut slot = self.refresh_slot.lock();
-            let in_flight = slot.as_ref().filter(|s| !s.is_done()).map(|s| s.rx.clone());
-            if in_flight.is_none() {
-                *slot = None;
+            match slot.as_ref() {
+                Some(active) if !active.is_done() => Err(active.rx.clone()),
+                Some(last) if last.started.elapsed() < self.refresh_gap => return Err(cause),
+                _ => {
+                    let (tx, rx) = watch::channel(RefreshOutcome::Running);
+                    *slot = Some(RefreshShared {
+                        started: Instant::now(),
+                        rx,
+                    });
+                    Ok(tx)
+                }
             }
-            in_flight
         };
-        if let Some(mut rx) = joined {
-            return match rx.wait_for(RefreshOutcome::is_done).await {
-                Ok(rx) => match (*rx).clone() {
-                    RefreshOutcome::Done(Ok(())) => Ok(()),
-                    RefreshOutcome::Done(Err(e)) => Err(e.0.into()),
-                    RefreshOutcome::Running => Err("the re-resolve did not finish".into()),
-                },
-                Err(_) => Err("the re-resolve ended without an answer".into()),
-            };
-        }
-        {
-            let last = *self.refreshed_at.lock();
-            if last.is_some_and(|at| at.elapsed() < self.refresh_gap) {
-                // Resolved a moment ago and refused again: not once more.
-                return Err(cause);
+        let tx = match claim {
+            Ok(tx) => tx,
+            Err(mut rx) => {
+                return match rx.wait_for(RefreshOutcome::is_done).await {
+                    Ok(rx) => match (*rx).clone() {
+                        RefreshOutcome::Done(Ok(())) => Ok(()),
+                        RefreshOutcome::Done(Err(e)) => Err(e.0.into()),
+                        RefreshOutcome::Running => Err("the re-resolve did not finish".into()),
+                    },
+                    Err(_) => Err("the re-resolve ended without an answer".into()),
+                };
             }
-        }
-        let (tx, rx) = watch::channel(RefreshOutcome::Running);
-        *self.refresh_slot.lock() = Some(RefreshShared { rx });
-        *self.refreshed_at.lock() = Some(Instant::now());
+        };
         log().info(format!(
             "relay of {}: a format URL expired (HTTP {}), resolving the page again",
             log_url(&self.page),
@@ -1542,6 +1542,35 @@ mod tests {
 
     fn url(s: &str) -> Url {
         Url::parse(s).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelled_refresh_allows_a_new_resolver() {
+        struct Pending;
+        #[async_trait]
+        impl YtDlpResolver for Pending {
+            async fn resolve(&self, _: &str) -> Result<YtDlpInfo, YtDlpException> {
+                std::future::pending().await
+            }
+        }
+        let media = PageRelayMedia::new(
+            url("https://example.invalid/page"),
+            Arc::new(Pending),
+            None,
+            Duration::ZERO,
+        );
+        let refresh = || Box::pin(media.core.refresh(0, "expired".into()));
+        let mut leader = refresh();
+        let mut joiner = refresh();
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        assert!(futures_util::poll!(&mut joiner).is_pending());
+        drop(leader);
+        assert!(matches!(
+            futures_util::poll!(&mut joiner),
+            std::task::Poll::Ready(Err(_))
+        ));
+        let mut replacement = refresh();
+        assert!(futures_util::poll!(&mut replacement).is_pending());
     }
 
     /// 'link classifier: media types and media file names are files; pages,
