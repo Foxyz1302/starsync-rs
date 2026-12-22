@@ -4222,6 +4222,14 @@ mod tests {
         assert!(rt.find("feed-avatar-0").is_some(), "chat avatar mounted");
         assert!(rt.find("feed-icon-0").is_none(), "no activity rows while off");
 
+        tap(&mut rt, "feed-avatar-0");
+        frames(&mut rt, 3);
+        assert_eq!(rt.state.person_chat_row, Some(0));
+        assert!(rt.find("person-card").is_some());
+        rt.key(rune::Key::Escape.into());
+        frames(&mut rt, 3);
+        assert!(rt.state.selected_member.is_none() && rt.state.chat_open);
+
         // Toggle on: join/chat/pause interleave in arrival order.
         tap(&mut rt, "chat-activity");
         assert!(rt.state.show_activity);
