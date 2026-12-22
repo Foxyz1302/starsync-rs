@@ -1981,6 +1981,9 @@ impl State {
     /// Expand the mini player to fill the body (Dart `_expand`).
     pub(crate) fn expand_player(&mut self) {
         if self.player_open() {
+            self.mini_dragging = false;
+            self.mini_pos = None;
+            self.mini_snap_from = None;
             self.player_mode_field = PlayerMode::Full;
         }
     }

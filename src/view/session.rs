@@ -300,8 +300,8 @@ const VOLUME_BOOST: Color = Color { r: 1.0, g: 0.718, b: 0.302, a: 1.0 };
 /// Dart `_VolumePainter` (controls/volume.dart:183-238): a 24pt box,
 /// 3px track at height/2, fill to min(v,100), boost segment above 100,
 /// a tick at 100, and an r5 thumb circle at (x(volume), height/2).
-fn volume_bar_art(s: &State, t: &tok::Theme, dark: bool, width: f32, key: &'static str) -> (El, El, El) {
-    let v = s.volume.clamp(0.0, 150.0);
+fn volume_bar_art(volume: f64, t: &tok::Theme, dark: bool, width: f32, key: &'static str) -> (El, El, El) {
+    let v = volume.clamp(0.0, 150.0);
     let frac = (v / 150.0) as f32;
     let fill_frac = ((v.min(100.0)) / 150.0) as f32;
     let boost_frac = (((v - 100.0).max(0.0)) / 150.0) as f32;
@@ -340,7 +340,7 @@ fn volume_bar_art(s: &State, t: &tok::Theme, dark: bool, width: f32, key: &'stat
 }
 
 fn volume_bar(s: &State, t: &tok::Theme, dark: bool, width: f32, key: &'static str) -> El {
-    let (track, tick, thumb) = volume_bar_art(s, t, dark, width, key);
+    let (track, tick, thumb) = volume_bar_art(s.volume, t, dark, width, key);
     el().key(key)
         .role("slider")
         .label("Volume")
@@ -4060,10 +4060,10 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
     // under the top bar (topHeight 72 + 8), shown 1 s after a wheel or
     // arrow-key step or M, independent of the controls' visibility.
     if s.volume_flash_at.is_some() {
-        let v = s.volume.clamp(0.0, 150.0);
+        let v = if s.muted { 0.0 } else { s.volume.clamp(0.0, 150.0) };
         let icon_glyph = if v <= 0.0 { glyphs::VOLUME_OFF } else { glyphs::VOLUME_ON };
         let icon_color = if v > 100.0 { VOLUME_BOOST } else { Color::WHITE };
-        let (track, tick, thumb) = volume_bar_art(s, &t, dark, 96.0, "volume-readout-bar");
+        let (track, tick, thumb) = volume_bar_art(v, &t, dark, 96.0, "volume-readout-bar");
         let readout = glass(999.0)
             .key("volume-readout")
             .items_center()

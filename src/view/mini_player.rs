@@ -44,7 +44,7 @@ fn mini_button(key: &'static str, glyph: &'static str, label: &str, accent: bool
 
 /// The mini player over a body of `body_w`×`body_h` (the tab area,
 /// chat panel excluded by the caller).
-pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El {
+pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32, body_top: f32) -> El {
     let w = MINI_W.min(body_w.max(0.0));
     let h = MINI_H.min(body_h.max(0.0));
     // Dart: `_drag ?? _cornerPos(...)` — the stored drag position
@@ -192,7 +192,7 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
             .h(16.0)
             .items_end()
             .on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
-                if drag.w > 0.0 && s.effective_duration() > 0.0 {
+                if !drag.cancelled() && drag.w > 0.0 && s.effective_duration() > 0.0 {
                     let target = f64::from((drag.x / drag.w).clamp(0.0, 1.0)) * s.effective_duration();
                     s.user_seek_to(target, tx.scale());
                 }
@@ -230,12 +230,10 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32) -> El
                 Phase::Down => s.mini_drag_down(drag.x, drag.y),
                 Phase::Move => {
                     let [wx, wy] = drag.window_point();
-                    // The mini's window coords include the fixed
-                    // strip above the body (60 px).
-                    s.mini_drag_move(wx, wy - 60.0, body_w, body_h);
+                    s.mini_drag_move(wx, wy - body_top, body_w, body_h);
                 }
                 Phase::Up => {
-                    if drag.clicks >= 2 {
+                    if !drag.cancelled() && drag.clicks >= 2 {
                         s.expand_player();
                     } else {
                         s.mini_drag_end(body_w, body_h, tx.clock());

@@ -208,13 +208,14 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         match s.tab {
             ShellTab::Library => ("library", library::library_view(s, dark, body_w)),
             ShellTab::Schedule => ("schedule", crate::schedule::view::board(s, dark)),
-            ShellTab::Settings => ("settings", settings::settings_view(s, dark, win_w)),
+            ShellTab::Settings => ("settings", settings::settings_view(s, dark, body_w)),
         }
     };
     // Dart AppShell: `if (!_fullscreen) PartyStrip(...)`, and the
     // strip is the 60 pt band above the body — fullscreen hands the
     // whole window to the body (session_player fills it).
-    let body_h = (win_h - if s.fullscreen { 0.0 } else { 60.0 } - band_h).max(1.0);
+    let body_top = if s.fullscreen { 0.0 } else { 60.0 + band_h };
+    let body_h = (win_h - body_top).max(1.0);
     // Fade-through approximation: 360 ms fade + 0.985 scale, keyed by
     // what the body shows (motion.dart:20-54; two-phase dead-time not
     // replicable at this pin).
@@ -264,7 +265,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // wrapper and the details dock alike, snapped in the
     // body-minus-chat area above.
     if mode == crate::state::PlayerMode::Mini {
-        body_row = body_row.child(mini_player::mini_player(s, dark, body_w, body_h));
+        body_row = body_row.child(mini_player::mini_player(s, dark, body_w, body_h, body_top));
     }
 
     let mut root = col()
