@@ -331,19 +331,19 @@ fn setup(s: &mut State, waker: Waker) {
     s.request_clipboard_offer_check();
 }
 
-// A hidden live band is blank in both skins. Keep the meter sampling
-// for room and live-edge calculations without scheduling a UI animation.
-fn position_ui(s: &State) -> (bool, bool) {
-    let smooth = s.transport_visible || s.player_mode() == state::PlayerMode::Mini;
-    (smooth, s.settings.progress_line && !s.is_live())
-}
-
 fn progress_pixel_changed(before: f64, after: f64, duration: f64, width: u32) -> bool {
     if duration <= 0.0 {
         return false;
     }
     let pixel = |pos: f64| ((pos / duration).clamp(0.0, 1.0) * f64::from(width)).floor();
     pixel(before) != pixel(after)
+}
+
+// A hidden live band is blank in both skins. Keep the meter sampling
+// for room and live-edge calculations without scheduling a UI animation.
+fn position_ui(s: &State) -> (bool, bool) {
+    let smooth = s.transport_visible || s.player_mode() == state::PlayerMode::Mini;
+    (smooth, s.settings.progress_line && !s.is_live())
 }
 
 /// Per-frame: take new frames, resize the render target to the video area,
@@ -11691,6 +11691,14 @@ mod tests {
     }
 
     #[test]
+    fn hidden_progress_only_moves_at_pixel_boundaries() {
+        assert!(!progress_pixel_changed(10.0, 10.25, 3600.0, 1920));
+        assert!(progress_pixel_changed(10.0, 12.0, 3600.0, 1920));
+        assert!(progress_pixel_changed(12.0, 10.0, 3600.0, 1920));
+        assert!(!progress_pixel_changed(0.0, 1.0, 0.0, 1920));
+    }
+
+    #[test]
     fn hidden_live_band_does_not_schedule_position_frames() {
         let mut rt = live_runtime(&RecordingLink::default(), 150., 42172.);
         for skin in [starsync_core::settings_schema::ControlsSkin::Minimal,
@@ -11708,14 +11716,6 @@ mod tests {
                 s.player_mode_field = state::PlayerMode::Full;
             });
         }
-    }
-
-    #[test]
-    fn hidden_progress_only_moves_at_pixel_boundaries() {
-        assert!(!progress_pixel_changed(10.0, 10.25, 3600.0, 1920));
-        assert!(progress_pixel_changed(10.0, 12.0, 3600.0, 1920));
-        assert!(progress_pixel_changed(12.0, 10.0, 3600.0, 1920));
-        assert!(!progress_pixel_changed(0.0, 1.0, 0.0, 1920));
     }
 
     #[test]
