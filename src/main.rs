@@ -578,15 +578,17 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             // Chapters/tracks resample with the meter (menus, marks,
             // dots, badges); a change rebuilds the chrome.
             sampled_marks = true;
-            let chapters = session.chapters();
-            if chapters != s.chapters {
-                s.chapters = chapters;
-                changed = true;
-            }
-            let tracks = session.tracks();
-            if tracks != s.tracks {
-                s.tracks = tracks;
-                changed = true;
+            if session.take_metadata_dirty() {
+                let chapters = session.chapters();
+                if chapters != s.chapters {
+                    s.chapters = chapters;
+                    changed = true;
+                }
+                let tracks = session.tracks();
+                if tracks != s.tracks {
+                    s.tracks = tracks;
+                    changed = true;
+                }
             }
         }
         if !paused {
@@ -624,7 +626,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     // The open-time track pick re-applies once the list settles
     // (waitForTracks gate).
-    if s.apply_pending_track() {
+    if sampled_marks && !s.tracks.is_empty() && s.apply_pending_track() {
         changed = true;
     }
     // Local-only watch tracking rides the same ~4 Hz sample.

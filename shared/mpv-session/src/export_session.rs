@@ -42,6 +42,7 @@ pub(crate) struct ExportSession {
     inverse_tone_mapping: bool,
     // libmpv reloads glsl-shaders by path when the Anime4K chain changes.
     expansion: Option<tempfile::TempPath>,
+    pub(super) metadata: crate::meta::MetadataWatch,
     pub(super) engine: Arc<Engine>,
     surface: NativeSurface,
     /// One Rune import per live pool allocation.
@@ -178,6 +179,7 @@ impl ExportSession {
         .map_err(|_| "mpv load failed".to_owned())?;
 
         let mut session = Self {
+            metadata: crate::meta::MetadataWatch::new(&engine),
             engine,
             surface,
             buffers: VecDeque::with_capacity(POOL_SIZE),
@@ -585,6 +587,7 @@ impl ExportSession {
     /// are logged; the frame is dropped back to the pool either way.
     pub fn poll(&mut self) -> bool {
         for event in self.engine.pump_events() {
+            self.metadata.event(&event);
             if matches!(event, mpv_engine::PlaybackEvent::Loaded) {
                 self.loaded = true;
                 self.source_size = Default::default();

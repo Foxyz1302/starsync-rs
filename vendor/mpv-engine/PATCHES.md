@@ -163,3 +163,10 @@ Reserve slots under the pool lock and perform GPU allocation and deletion
 on the render thread after unlocking. Return a presented frame before
 notifying waiters, with the swap and retry flags set in the same critical
 section. Retire when the upstream pool uses equivalent synchronization.
+
+## Change-only property observations
+
+`Engine::observe_changes` requests MPV_FORMAT_NONE so list changes can
+invalidate cached metadata without copying the list into events. Empty
+property notifications produce `PlaybackEvent::PropertyInvalidated`, also
+covering unavailable values. Remove once upstream exposes this observation mode.

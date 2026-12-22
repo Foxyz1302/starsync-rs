@@ -16,7 +16,33 @@
 //! and cache/compare. Empty when nothing is loaded or the
 //! properties are unavailable.
 
-use mpv_engine::Engine;
+use mpv_engine::{Engine, PlaybackEvent};
+
+/// The UI owns the displayed lists. Collapse bursts of mpv changes into
+/// one refresh at its next sample, retaining polling if registration fails.
+pub(crate) struct MetadataWatch {
+    dirty: bool,
+    observing: bool,
+}
+
+impl MetadataWatch {
+    pub fn new(engine: &Engine) -> Self {
+        let observing = ["track-list", "chapter-list", "aid", "sid"]
+            .iter()
+            .all(|name| engine.observe_changes(name).is_ok());
+        Self { dirty: true, observing }
+    }
+
+    pub fn event(&mut self, event: &PlaybackEvent) {
+        if matches!(event, PlaybackEvent::Loaded | PlaybackEvent::PropertyInvalidated { .. }) {
+            self.dirty = true;
+        }
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        !self.observing || std::mem::take(&mut self.dirty)
+    }
+}
 
 /// One chapter start (Dart `MediaChapter`'s title/start pair; the
 /// consumer derives index/end: end is the next start, or the
@@ -139,18 +165,22 @@ pub fn read_tracks(engine: &Engine) -> Vec<Track> {
     let mut tracks = Vec::new();
     for i in 0..MAX_ENTRIES {
         let base = format!("track-list/{i}");
-        if engine.get_property::<i64>(&format!("{base}/id")).is_err() {
+        let Ok(id) = engine.get_property::<i64>(&format!("{base}/id")) else {
             break;
-        }
+        };
         let get_str = |suffix: &str| engine.get_property::<String>(&format!("{base}/{suffix}")).ok();
+        let Some(kind) = get_str("type") else { continue };
+        if TrackKind::parse(&kind).is_none() {
+            continue;
+        }
         let get_bool = |suffix: &str| {
             engine
                 .get_property::<bool>(&format!("{base}/{suffix}"))
                 .unwrap_or(false)
         };
         let track = track_from_props(
-            engine.get_property::<i64>(&format!("{base}/id")).ok(),
-            get_str("type").as_deref(),
+            Some(id),
+            Some(&kind),
             get_str("title").as_deref(),
             get_str("lang").as_deref(),
             get_str("codec").as_deref(),

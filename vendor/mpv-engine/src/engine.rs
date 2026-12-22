@@ -61,6 +61,13 @@ pub enum PlaybackEvent {
         /// The new value, in the [`PropertyFormat`] the observation chose.
         value: PropertyValue,
     },
+    /// A change-only observation fired, or an observed value became unavailable.
+    PropertyInvalidated {
+        /// Observation handle.
+        id: ObserveId,
+        /// Name passed to the observation.
+        name: String,
+    },
     /// The mpv core is shutting down — e.g. a `quit` issued through
     /// [`Engine::command`], or an input binding if input was enabled.
     /// No further events follow; drop the [`Engine`] soon. (A file that
@@ -639,7 +646,15 @@ impl Engine {
         Ok(ObserveId(id))
     }
 
-    /// Cancel one observation made with [`observe`](Self::observe).
+    /// Observe a property without asking libmpv to copy its value into
+    /// each event. Useful for invalidating cached list-valued properties.
+    pub fn observe_changes(&self, name: &str) -> Result<ObserveId> {
+        let id = self.next_observe_id.fetch_add(1, Ordering::Relaxed);
+        self.mpv.observe_property(id, name, Format::None)?;
+        Ok(ObserveId(id))
+    }
+
+    /// Cancel a value or change-only observation.
     pub fn unobserve(&self, id: ObserveId) -> Result<()> {
         self.mpv.unobserve_property(id.0)?;
         Ok(())
@@ -723,11 +738,12 @@ impl Engine {
                     name,
                     data,
                 } => {
-                    // A `None` here means the property became unavailable
-                    // (or arrived in a format this crate doesn't deliver)
-                    // — skipped rather than delivered as a bogus value,
-                    // and the drain keeps going.
-                    if let Some(value) = property_value(data) {
+                    if matches!(data, PropertyData::None) {
+                        out.push(PlaybackEvent::PropertyInvalidated {
+                            id: ObserveId(userdata),
+                            name,
+                        });
+                    } else if let Some(value) = property_value(data) {
                         out.push(PlaybackEvent::PropertyChanged {
                             id: ObserveId(userdata),
                             name,

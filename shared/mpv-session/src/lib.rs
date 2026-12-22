@@ -379,6 +379,15 @@ impl Session {
         }
     }
 
+    /// Whether the caller should refresh its chapter and track snapshots.
+    /// Direct reads remain available for commands needing immediate feedback.
+    pub fn take_metadata_dirty(&mut self) -> bool {
+        match &mut self.0 {
+            Backend::Exported(session) => session.metadata.take_dirty(),
+            Backend::Sw(session) => session.metadata.take_dirty(),
+        }
+    }
+
     /// The playing source's audio/subtitle tracks (video tracks are
     /// not listed), read on demand the same way.
     pub fn tracks(&self) -> Vec<Track> {
@@ -1074,6 +1083,8 @@ mod tests {
 
         // Selection goes through the expanded list: pick the second
         // audio and the subtitle, both stick.
+        assert!(session.take_metadata_dirty());
+        assert!(!session.take_metadata_dirty(), "unchanged lists should stay cached");
         let second_audio = audios[1].id;
         let sub_id = sub.id;
         session.select_track(TrackKind::Audio, Some(second_audio));
@@ -1082,7 +1093,7 @@ mod tests {
         loop {
             session.poll();
             let (aid, sid) = session.current_track_ids();
-            if aid == Some(second_audio) && sid == Some(sub_id) {
+            if aid == Some(second_audio) && sid == Some(sub_id) && session.take_metadata_dirty() {
                 break;
             }
             assert!(Instant::now() < deadline, "track selection did not stick: aid={aid:?} sid={sid:?}");

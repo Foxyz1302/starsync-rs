@@ -136,6 +136,7 @@ impl Shared {
 /// One playing source. `poll` moves the newest rendered frame into `pixels`;
 /// transport calls go straight to mpv.
 pub(crate) struct SwSession {
+    pub(super) metadata: crate::meta::MetadataWatch,
     pub(super) engine: Arc<Engine>,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
@@ -241,6 +242,7 @@ impl SwSession {
         let worker = std::thread::spawn(move || render_loop(thread_engine, thread_shared));
 
         let mut session = Self {
+            metadata: crate::meta::MetadataWatch::new(&engine),
             engine,
             shared,
             worker: Some(worker),
@@ -503,6 +505,7 @@ impl SwSession {
     /// taken (the texture updated; a resize also needs a view rebuild).
     pub fn poll(&mut self) -> bool {
         for event in self.engine.pump_events() {
+            self.metadata.event(&event);
             if matches!(event, mpv_engine::PlaybackEvent::Loaded) {
                 self.loaded = true;
                 self.source_size = Default::default();
