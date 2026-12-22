@@ -201,20 +201,30 @@ impl State {
             .filter(|img| img.is_ready() && img.error().is_none())
     }
 
-    /// Hashes the current state wants kept (now-playing poster +
-    /// banner, queue thumbs): the eviction live set.
+    // Only the announced successor can consume a second backdrop.
+    fn start_art(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.sync.as_ref().and_then(|side| side.coord.last_state()).into_iter()
+            .flat_map(|state| {
+                let next = state.advance.as_ref().and_then(|advance| {
+                    state.queue.first().filter(|item| item.id == advance.id)
+                });
+                state.media.iter().chain(next.map(|item| &item.media))
+            })
+            .filter_map(|media| media.art.as_ref())
+            .map(|art| {
+                let hash = |key: &str| art.get(key).and_then(|v| v.as_str()).unwrap_or("");
+                (hash("poster"), hash("banner"))
+            })
+    }
+
     fn live_art_hashes(&self) -> HashSet<String> {
         let mut out = HashSet::new();
         let Some(side) = &self.sync else { return out };
         let Some(state) = side.coord.last_state() else { return out };
-        if let Some(media) = &state.media {
-            if let Some(art) = &media.art {
-                for key in ["poster", "banner"] {
-                    if let Some(h) = art.get(key).and_then(|v| v.as_str()) {
-                        if !h.is_empty() {
-                            out.insert(h.to_owned());
-                        }
-                    }
+        for (poster, banner) in self.start_art() {
+            for hash in [poster, banner] {
+                if !hash.is_empty() {
+                    out.insert(hash.to_owned());
                 }
             }
         }
@@ -231,14 +241,8 @@ impl State {
     /// bound oldest-first among non-live hashes.
     fn insert_art(&mut self, hash: String, bytes: Vec<u8>, scale: f32) {
         if let Some(cache) = &self.image_cache {
-            // Only the live backdrop (banner, or a poster when no
-            // banner exists) decodes at the full StartCard window box;
-            // posters and queue thumbs stay on the small cover box.
-            let backdrop = self.now_playing().is_some_and(|now| {
-                (!now.banner_hash.is_empty() && now.banner_hash == hash)
-                    || (now.banner_hash.is_empty()
-                        && !now.poster_hash.is_empty()
-                        && now.poster_hash == hash)
+            let backdrop = self.start_art().any(|(poster, banner)| {
+                hash == if banner.is_empty() { poster } else { banner }
             });
             let image = if backdrop {
                 decode_art_backdrop(cache, bytes.clone(), self.video_size, scale)
@@ -292,6 +296,7 @@ impl State {
         changed |= self.poll_series_art();
         changed |= self.poll_art_send();
         self.poll_jf_own_art();
+        changed |= self.reuse_sent_art(scale);
         changed |= self.request_art(now_ms);
         changed
     }
@@ -445,7 +450,31 @@ impl State {
             banner: banner.as_deref().map(crate::state::settings::base64_encode),
             ..Default::default()
         });
+        // Only reuse bytes under their actual content hash. A server can
+        // reject a slot or replace it, and a stale echo must not poison art.
+        let bytes = [poster, banner].into_iter().flatten()
+            .map(|bytes| (starsync_server_core::sync_engine::avatar_hash_of(&bytes), bytes))
+            .collect();
+        self.sent_art = Some((media_id, bytes));
         self.send_msgs(vec![msg]);
+    }
+
+    fn reuse_sent_art(&mut self, scale: f32) -> bool {
+        let Some((id, mut bytes)) = self.sent_art.take() else { return false };
+        if state_media_changed(&self.sync, id) { return false; }
+        let mut changed = false;
+        if let Some(now) = self.now_playing() {
+            for hash in [now.poster_hash, now.banner_hash] {
+                if let Some(data) = bytes.remove(&hash) {
+                    self.insert_art(hash, data, scale);
+                    changed = true;
+                }
+            }
+        }
+        if !bytes.is_empty() {
+            self.sent_art = Some((id, bytes));
+        }
+        changed
     }
 
     /// Start one send fetch on the art worker and account its slot.
@@ -763,6 +792,80 @@ mod tests {
         s.video_size = video_size;
         s.image_cache = Some(crate::state::library::new_image_cache());
         s
+    }
+
+    // Incoming server update on the same room connection.
+    fn broadcast(s: &mut State, edit: impl FnOnce(&mut starsync_core::StateBroadcast)) {
+        let side = s.sync.as_mut().unwrap();
+        let mut st = side.coord.last_state().unwrap().clone();
+        st.event_id += 1;
+        edit(&mut st);
+        side.coord.on_server_msg(&starsync_core::ServerMsg::State(st), crate::sync::now_ms(),
+            &mut crate::sync::coordinator::FakePlayer::default());
+    }
+
+    #[test]
+    fn countdown_keeps_the_next_backdrop_and_cover_through_swap() {
+        let mut s = room_state("", "", (640., 360.));
+        broadcast(&mut s, |st| {
+            let mut next = starsync_core::QueueItem::default();
+            next.id = "next".into();
+            next.media.name = "Show 2".into();
+            next.media.art = Some(serde_json::json!({"poster":"p", "banner":"b"}));
+            st.queue.push(next);
+            st.advance = Some(Default::default());
+            st.advance.as_mut().unwrap().id = "next".into();
+        });
+        assert_eq!(s.live_art_hashes(), HashSet::from(["p".into(), "b".into()]));
+        s.insert_art("b".into(), solid_png(640, 360), 1.);
+        s.insert_art("p".into(), solid_png(200, 300), 1.);
+        for i in 0..ART_KEEP {
+            s.insert_art(i.to_string(), solid_png(4, 4), 1.);
+        }
+        for _ in 0..150 {
+            if s.art_image("b").is_some() && s.art_image("p").is_some() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        broadcast(&mut s, |st| {
+            st.media_id += 1;
+            st.media = Some(st.queue.remove(0).media);
+            st.advance = None;
+        });
+        assert_eq!(s.art_image("b").unwrap().size(), Some([640, 360]));
+        assert!(s.art_image("p").is_some());
+        s.poll_start_card();
+        broadcast(&mut s, |st| st.transport = "playing".into());
+        s.poll_start_card();
+        assert!(s.start_started);
+    }
+
+    #[test]
+    fn start_card_waits_only_for_declared_art_and_only_until_deadline() {
+        for poster in ["", "missing"] {
+            let mut s = room_state(poster, "", (640., 360.));
+            s.poll_start_card();
+            broadcast(&mut s, |st| st.transport = "playing".into());
+            s.poll_start_card();
+            assert_eq!(s.start_started, poster.is_empty());
+            s.ui_clock = 2.5;
+            s.poll_start_card();
+            assert!(s.start_started);
+        }
+    }
+
+    #[test]
+    fn sender_reuses_only_confirmed_hashes() {
+        let bytes = solid_png(32, 32);
+        let hash = starsync_server_core::sync_engine::avatar_hash_of(&bytes);
+        let mut s = room_state("", "", (640., 360.));
+        s.send_art_pair(1, Some(bytes.clone()), None);
+        assert!(!s.reuse_sent_art(1.));
+        broadcast(&mut s, |st| {
+            st.media.as_mut().unwrap().art = Some(serde_json::json!({"poster":hash}));
+        });
+        assert!(s.reuse_sent_art(1.));
+        assert_eq!(s.art_bytes.get(&hash), Some(&bytes));
+        assert!(s.sent_art.is_none());
     }
 
     #[test]

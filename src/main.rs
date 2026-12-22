@@ -854,7 +854,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // announce, jellyfin neighbourhood) ride every frame.
     s.refresh_countdown(sync::now_ms());
     s.poll_live(sync::now_ms());
+    let was_started = s.start_started;
     s.poll_start_card();
+    changed |= s.start_started != was_started;
+    if !s.start_started && s.start_media_id.is_some() && s.start_art_until > now {
+        tx.wake_after(Duration::from_secs_f64(s.start_art_until - now));
+    }
     changed |= s.poll_skip_announce(now);
     if s.poll_jf_adjacent() {
         changed = true;
