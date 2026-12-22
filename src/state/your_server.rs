@@ -3145,6 +3145,7 @@ mod tests {
                 assert!(Instant::now() < deadline, "owner stopped at {}", host.state.position);
                 std::thread::sleep(StdDuration::from_millis(16));
             }
+            crate::state::settings::flush_persist_worker();
             assert!(crate::files::WatchStore::load(history).is_played(clip.to_str().unwrap()));
             let after = crate::files::WatchStore::load(viewer).entries_newest_first();
             assert!(!after[0].1.played);
