@@ -391,14 +391,25 @@ impl AccountsStore {
         let Some(account) = self.accounts.iter_mut().find(|a| a.server_id == server_id) else {
             return;
         };
+        let name = user_name.filter(|n| !n.is_empty());
+        if !account.expired && account.urls.first().is_some_and(|url| url == url_used)
+            && !account.urls.iter().skip(1).any(|url| url == url_used)
+            && name.is_none_or(|name| name == account.user_name)
+            && account.user_image_tag == user_image_tag
+        {
+            return;
+        }
         account.urls.retain(|u| u != url_used);
         account.urls.insert(0, url_used.to_owned());
-        if let Some(name) = user_name.filter(|n| !n.is_empty()) {
-            account.user_name = name.to_owned();
+        if let Some(name) = name {
+            name.clone_into(&mut account.user_name);
         }
         account.user_image_tag = user_image_tag;
         account.expired = false;
-        self.accounts_changed();
+        // Validation only refreshes metadata for a stored token. Use the
+        // browse queue so later sign-out still drains it before removal.
+        self.account_revision = Default::default();
+        self.queue_browse_write();
     }
 
     /// Make [server_id] the default account (Settings' "Use as
@@ -406,7 +417,8 @@ impl AccountsStore {
     pub fn set_default(&mut self, server_id: &str) {
         if self.account(server_id).is_some() && self.default_server_id.as_deref() != Some(server_id) {
             self.default_server_id = Some(server_id.to_owned());
-            self.accounts_changed();
+            self.account_revision = Default::default();
+            self.queue_browse_write();
         }
     }
 
@@ -715,6 +727,30 @@ mod tests {
         assert!(!store.own_jellyfin("srv1"));
         assert_eq!(store.linked_server_ids(), vec!["srv2"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_validation_skips_unchanged_accounts_and_coalesces_profile_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut store = AccountsStore::load(path.clone());
+        store.upsert(account("first", "fixture"));
+        store.upsert(account("second", "fixture"));
+        let revision = store.account_revision().clone();
+        let saved = store.account("second").unwrap().clone();
+        store.apply_validated("second", saved.base_url(), Some(""), saved.user_image_tag.clone());
+        assert!(std::sync::Arc::ptr_eq(&revision, store.account_revision()));
+        assert!(store.pending_browse.is_none());
+        store.set_default("second");
+        store.apply_validated("second", "https://new.invalid", Some("New"), Some("tag".into()));
+        assert!(!std::sync::Arc::ptr_eq(&revision, store.account_revision()));
+        crate::state::settings::flush_persist_worker();
+        let loaded = AccountsStore::load(path);
+        let selected = loaded.default_account().unwrap();
+        assert_eq!(selected.server_id, "second");
+        assert_eq!(selected.base_url(), "https://new.invalid");
+        assert_eq!(selected.user_name, "New");
+        assert_eq!(selected.user_image_tag.as_deref(), Some("tag"));
     }
 
     #[test]
