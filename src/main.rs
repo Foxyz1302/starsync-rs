@@ -3411,10 +3411,16 @@ mod tests {
             "probe failure noted: {:?}",
             rt.state.queue_add_note
         );
+        rt.update(|s, _| s.queue_add_typing = true);
         // Esc closes the panel.
         rt.key(rune::KeyEvent::from(rune::Key::Escape));
         rt.frame(0.0);
         assert!(!rt.state.queue_panel_open, "Esc closed the queue panel");
+        assert!(!rt.state.queue_add_typing);
+        tap(&mut rt, "up-next-button");
+        tap(&mut rt, "queue-add-link");
+        tap(&mut rt, "queue-close");
+        assert!(!rt.state.queue_add_typing);
     }
 
     #[test]
@@ -4066,9 +4072,10 @@ mod tests {
         let mut rt = online_runtime(&rec);
         rt.update(|s, _tx| s.queue_panel_open = true);
         rt.frame(0.0);
-        let dir = std::env::temp_dir().join("starsync-parity-handoff");
-        let video = dir.join("clip.mkv");
-        let content = rune::ClipboardContent::new("").with_files(vec![video]);
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("my clip.mkv");
+        std::fs::write(&video, b"test").unwrap();
+        let content = rune::ClipboardContent::new(video.display().to_string());
         ctrl_v(&mut rt);
         answer_clipboard(&mut rt, content);
         frames(&mut rt, 3);
@@ -8572,6 +8579,24 @@ mod tests {
                 "details float left of the chat dock at {w}x{h}: float={float:?} chat={chat:?}"
             );
         }
+    }
+
+    #[test]
+    fn members_card_headroom_fill_tracks_available_width() {
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime_brb_w(&rec, true, 1280., 720.);
+        let mut state = queue_state(vec![]);
+        state.media.as_mut().unwrap().relay = Some(starsync_core::MediaRelay {
+            source: "m2".into(), live: true, rate: 4_000_000, need: 1_000_000,
+            ..Default::default()
+        });
+        rec.push(sync::link::LinkEvent::Frame(starsync_core::ServerMsg::State(state)));
+        frames(&mut rt, 6);
+        tap(&mut rt, "server-label");
+        frames(&mut rt, 20);
+        let bar = element_rect(&rt, "headroom-bar").unwrap();
+        let fill = element_rect(&rt, "headroom-fill").unwrap();
+        assert!(bar[2] > 0. && (bar[2] - fill[2]).abs() < 1., "{bar:?} {fill:?}");
     }
 
     #[test]
