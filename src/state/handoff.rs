@@ -69,6 +69,45 @@ fn is_link(t: &str) -> bool {
         && t.len() > lower.find("://").map(|i| i + 3).unwrap_or(usize::MAX)
 }
 
+// Prefer a complete file path before treating spaces as item separators.
+fn queue_paste_items(files: &[std::path::PathBuf], text: &str) -> Vec<String> {
+    let mut picks = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |raw: &str| {
+        let pick = if is_link(raw) {
+            raw.to_owned()
+        } else {
+            let path = if raw.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("file://")) {
+                let Some(file) = url::Url::parse(raw).ok().and_then(|url| url.to_file_path().ok()) else {
+                    return false;
+                };
+                file.to_string_lossy().into_owned()
+            } else {
+                raw.to_owned()
+            };
+            if kind_of(&path) != FileKind::Video || !std::path::Path::new(&path).is_file() {
+                return false;
+            }
+            path
+        };
+        if seen.insert(pick.clone()) {
+            picks.push(pick);
+        }
+        true
+    };
+    for file in files {
+        add(&file.to_string_lossy());
+    }
+    for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if !add(line) && line.contains(char::is_whitespace) {
+            for part in line.split_whitespace() {
+                add(part);
+            }
+        }
+    }
+    picks
+}
+
 /// Classify pasted [paths] (files first) or [text], mirroring Dart
 /// `classifyHandoff`: videos win over folders; nonexistent paths
 /// count for nothing.
@@ -246,23 +285,7 @@ impl State {
                 content.files().len()
             ));
             let now = tx.clock();
-            let mut raw: Vec<String> =
-                content.files().iter().map(|p| p.to_string_lossy().into_owned()).collect();
-            raw.extend(content.text().split_whitespace().map(str::to_owned));
-            let mut seen: Vec<String> = Vec::new();
-            let mut picks: Vec<String> = Vec::new();
-            for r in raw {
-                let p = r.trim().to_owned();
-                if p.is_empty() || seen.contains(&p) {
-                    continue;
-                }
-                seen.push(p.clone());
-                if is_link(&p) {
-                    picks.push(p);
-                } else if std::path::Path::new(&p).is_file() && kind_of(&p) == FileKind::Video {
-                    picks.push(p);
-                }
-            }
+            let picks = queue_paste_items(content.files(), content.text());
             if picks.is_empty() {
                 s.queue_add_note =
                     Some("Nothing to add: copy a link (http:// or https://) or a video file".to_owned());
@@ -373,6 +396,20 @@ mod tests {
         let dir = std::env::temp_dir().join("starsync-handoff-classify");
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn queue_paste_keeps_spaced_paths_decodes_uris_and_deduplicates_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("first clip.mkv");
+        let b = dir.path().join("second #2.mp4");
+        for file in [&a, &b] { std::fs::write(file, b"x").unwrap(); }
+        let uri = url::Url::from_file_path(&b).unwrap();
+        let text = format!("{}\r\n{uri}\nhttps://example.org/1 https://example.org/2", a.display());
+        let items = queue_paste_items(&[], &text);
+        assert_eq!(items, vec![a.display().to_string(), b.display().to_string(),
+            "https://example.org/1".into(), "https://example.org/2".into()]);
+        assert_eq!(queue_paste_items(&[a, b], &text), items);
     }
 
     #[test]

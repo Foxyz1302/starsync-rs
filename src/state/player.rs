@@ -901,8 +901,6 @@ impl State {
         self.close_player_overlays();
         self.space_cancel();
         self.quick_chat_open = false;
-        self.queue_drop = None;
-        self.queue_add_typing = false;
         self.radial = None;
         self.shot = None;
         self.mini_dragging = false;
@@ -927,6 +925,12 @@ impl State {
         self.error = None;
     }
 
+    pub(crate) fn close_queue_panel(&mut self) {
+        self.queue_panel_open = false;
+        self.queue_add_typing = false;
+        self.queue_drop = None;
+    }
+
     /// Close every Minimal overlay menu/panel.
     pub(crate) fn close_player_overlays(&mut self) {
         self.queue_preview = Default::default();
@@ -934,7 +938,7 @@ impl State {
         self.track_menu = None;
         self.chapters_menu_open = false;
         self.player_panel_open = false;
-        self.queue_panel_open = false;
+        self.close_queue_panel();
     }
 
     /// Close the modal player menus/popovers only (the settings panel
@@ -943,7 +947,7 @@ impl State {
         self.more_menu_open = false;
         self.track_menu = None;
         self.chapters_menu_open = false;
-        self.queue_panel_open = false;
+        self.close_queue_panel();
     }
 
     pub(crate) fn any_overlay_open(&self) -> bool {
