@@ -1385,17 +1385,30 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
         let cols = (((content_w + 12.0) / (760.0 + 12.0)).ceil() as i64).max(1) as usize;
         let tile_w = ((content_w - 12.0 * (cols.max(1) - 1) as f32) / cols as f32).max(180.0);
         let mut grid = col().key("series-episodes").w_full().gap(8.0);
-        let selected_id = s.selected_item_id().map(str::to_owned);
-        for (r, chunk) in page.episodes.chunks(cols).enumerate() {
+        let theme = *t;
+        let rows = page.episodes.len().div_ceil(cols);
+        let build = move |s: &State, r: usize| {
+            let Some(page) = s.series_page() else { return el() };
             let mut line = row().w_full().gap(12.0).items_start();
-            for (c, episode) in chunk.iter().enumerate() {
+            for index in r * cols..((r + 1) * cols).min(page.episodes.len()) {
+                let episode = &page.episodes[index];
                 let tile = episode_tile(
-                    s, t, dark, &page.server_id, episode, tile_w,
-                    selected_id.as_deref() == Some(episode.id.as_str()),
+                    s, &theme, dark, &page.server_id, episode, tile_w,
+                    s.selected_item_id() == Some(episode.id.as_str()),
                 );
-                line = line.child(observe_episode(tile, &episode.id, r * cols + c, false));
+                line = line.child(observe_episode(tile, &episode.id, index, false));
             }
-            grid = grid.child(line);
+            line
+        };
+        if rows <= 8 {
+            for r in 0..rows {
+                grid = grid.child(build(s, r));
+            }
+        } else {
+            grid = grid.growth(rune::GrowthSpec::default())
+                .virtual_rows(rows, EPISODE_TILE_HEIGHT,
+                    |_: &State, r| std::borrow::Cow::Owned(format!("series-row-{r}")), build)
+                .virtual_row_heights(|_: &State, _| EPISODE_TILE_HEIGHT);
         }
         root = root.child(grid);
     }
@@ -1417,6 +1430,8 @@ pub(super) fn observe_episode(tile: El, id: &str, index: usize, details: bool) -
         viewport.update(&unmounted, index, false);
     })
 }
+
+const EPISODE_TILE_HEIGHT: f32 = 113.0;
 
 /// One series-page episode tile (Dart `EpisodeTile`,
 /// series_page.dart:398-489): 6px padding, 176x99 16:9 thumb with
@@ -1531,7 +1546,7 @@ fn episode_tile(
         .focusable(true)
         .a11y_selected(selected)
         .w(width)
-        .h(113.0)
+        .h(EPISODE_TILE_HEIGHT)
         .padding(6.0)
         .gap(12.0)
         .items_start()

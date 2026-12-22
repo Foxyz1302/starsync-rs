@@ -32,7 +32,8 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
     let shown = s.details_shown().unwrap_or(&d.item).clone();
     let target = s.details_target();
     let subject = s.details_subject().unwrap_or_else(|| d.item.clone());
-    let action_target = s.details_action_target().unwrap_or_else(|| subject.clone());
+    let action_target = if is_series { target.clone() } else { s.details_action_target() }
+        .unwrap_or_else(|| subject.clone());
     let playable = if is_series {
         target.clone()
     } else if crate::state::library::is_playable(&d.item) {
@@ -485,9 +486,30 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
         if d.episodes.is_empty() && !d.loading {
             section = section.child(text("No episodes").font(type_::BODY).color(t.text_secondary));
         }
-        for (index, episode) in d.episodes.iter().enumerate() {
-            let tile = episode_row(s, t, dark, d, episode);
-            section = section.child(super::library::observe_episode(tile, &episode.id, index, true));
+        // Resolve the fallback once, even if it requires scanning the full season.
+        let selected = d.target_id.clone().or_else(|| target.map(|item| item.id));
+        let theme = *t;
+        let build = move |s: &State, index: usize| {
+            let Some(d) = &s.details else { return el() };
+            let Some(episode) = d.episodes.get(index) else { return el() };
+            let is_target = selected.as_deref() == Some(episode.id.as_str());
+            let tile = episode_row(s, &theme, dark, d, episode, is_target);
+            super::library::observe_episode(tile, &episode.id, index, true)
+        };
+        if d.episodes.len() <= 16 {
+            for index in 0..d.episodes.len() {
+                section = section.child(build(s, index));
+            }
+        } else {
+            section = section.child(
+                col().key("details-episodes").w_full().gap(8.0)
+                    .growth(rune::GrowthSpec::default())
+                    .virtual_rows(d.episodes.len(), 46.0, |s: &State, index| {
+                        let id = s.details.as_ref().and_then(|d| d.episodes.get(index))
+                            .map(|episode| episode.id.as_str()).unwrap_or_default();
+                        std::borrow::Cow::Owned(format!("details-episode-{id}"))
+                    }, build),
+            );
         }
         content = content.child(section);
     }
@@ -615,13 +637,11 @@ fn tracks_block(item: &starsync_core::JellyfinItem, t: &tok::Theme) -> Option<El
     Some(tracks)
 }
 
-fn episode_row(s: &State, t: &tok::Theme, _dark: bool, d: &DetailsState, episode: &starsync_core::JellyfinItem) -> El {
+fn episode_row(
+    s: &State, t: &tok::Theme, _dark: bool, d: &DetailsState,
+    episode: &starsync_core::JellyfinItem, is_target: bool,
+) -> El {
     let prim = primary(_dark);
-    let is_target = d
-        .target_id
-        .as_deref()
-        .is_some_and(|id| id == episode.id.as_str())
-        || (d.target_id.is_none() && s.details_target().is_some_and(|x| x.id == episode.id));
     let watching = s.watching(&d.server_id, &episode.id);
     let played = episode.user_data.played || watching == Some(true);
     let title = match episode.index_number {
