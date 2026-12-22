@@ -767,12 +767,12 @@ impl ConnectSettings {
 
     pub fn set_player_volume(&mut self, volume: f64) {
         self.player_volume = volume.clamp(0.0, PLAYER_VOLUME_MAX);
-        self.persist();
+        self.queue_save(true);
     }
 
     pub fn set_sub_scale(&mut self, value: f64) {
         self.sub_scale = value.clamp(SUB_SCALE_MIN, SUB_SCALE_MAX);
-        self.persist();
+        self.queue_save(true);
     }
 
     pub fn set_lift_subtitles(&mut self, on: bool) {
@@ -876,12 +876,12 @@ impl ConnectSettings {
 
     pub fn set_brb_hold(&mut self, ms: i64) {
         self.brb_hold_ms = ms.clamp(BRB_HOLD_RANGE.0, BRB_HOLD_RANGE.1);
-        self.persist();
+        self.queue_save(true);
     }
 
     pub fn set_continue_hold(&mut self, ms: i64) {
         self.continue_hold_ms = ms.clamp(CONTINUE_HOLD_RANGE.0, CONTINUE_HOLD_RANGE.1);
-        self.persist();
+        self.queue_save(true);
     }
 
     /// The Space gesture's timings from these settings (the tap/words
@@ -930,7 +930,7 @@ impl ConnectSettings {
 
     pub fn set_danmaku_style(&mut self, style: crate::danmaku::DanmakuStyle) {
         self.danmaku_style = style.to_json().to_string();
-        self.persist();
+        self.queue_save(true);
     }
 
     pub fn set_notify_style(&mut self, style: NotifyStyle) {
@@ -950,7 +950,7 @@ impl ConnectSettings {
 
     pub fn set_sound_volume(&mut self, value: f64) {
         self.sound_volume = value.clamp(0.0, 1.0);
-        self.persist();
+        self.queue_save(true);
     }
 
     pub fn set_sound_on(&mut self, kind: &str, on: bool) {
@@ -1116,7 +1116,7 @@ impl ConnectSettings {
             return false;
         }
         self.profile_color = cleaned;
-        self.persist();
+        self.queue_save(true);
         true
     }
 
@@ -1189,13 +1189,18 @@ impl ConnectSettings {
     }
 
     fn persist(&self) {
-        // Serialize here (in-memory), write on the persist worker:
-        // the fsync in the write was the measured 13 ms block on the
-        // recents-tap / Join handler. One FIFO thread preserves
-        // write order; `flush_persist_worker` drains it at exit.
-        let Some(path) = &self.path else { return };
-        let body = self.persist_body();
-        persist_sender().send(PersistJob { path: path.clone(), body, ack: None }).ok();
+        self.queue_save(false);
+    }
+
+    fn queue_save(&self, debounce: bool) {
+        if self.path.is_some() {
+            // The avatar is shared. Escape and serialize only the snapshot
+            // that survives a drag, on the worker that writes it.
+            let _ = persist_sender().send(PersistJob::Save {
+                settings: Box::new(self.clone()),
+                debounce,
+            });
+        }
     }
 
     fn persist_body(&self) -> String {
@@ -1321,11 +1326,44 @@ impl ConnectSettings {
     }
 }
 
-/// One queued settings write for the persist worker.
-struct PersistJob {
-    path: PathBuf,
-    body: String,
-    ack: Option<std::sync::mpsc::Sender<()>>,
+enum PersistJob {
+    Save { settings: Box<ConnectSettings>, debounce: bool },
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+fn persist_loop(
+    rx: std::sync::mpsc::Receiver<PersistJob>,
+    mut write: impl FnMut(&Path, &str),
+) {
+    use std::time::Duration;
+    let mut pending: Option<Box<ConnectSettings>> = None;
+    let mut save = |settings: Box<ConnectSettings>| {
+        if let Some(path) = &settings.path {
+            write(path, &settings.persist_body());
+        }
+    };
+    loop {
+        let waiting_for_drag = pending.is_some();
+        let job = if waiting_for_drag {
+            rx.recv_timeout(Duration::from_millis(400)).ok()
+        } else {
+            rx.recv().ok()
+        };
+        // Only a newer snapshot of the same profile supersedes a drag.
+        // Timeouts, shutdown, barriers and profile changes flush it first.
+        if let Some(old) = pending.take() {
+            if !matches!(&job, Some(PersistJob::Save { settings, .. }) if settings.path == old.path) {
+                save(old);
+            }
+        }
+        match job {
+            Some(PersistJob::Save { settings, debounce: true }) => pending = Some(settings),
+            Some(PersistJob::Save { settings, debounce: false }) => save(settings),
+            Some(PersistJob::Flush(ack)) => { let _ = ack.send(()); }
+            None if !waiting_for_drag => break,
+            None => {}
+        }
+    }
 }
 
 static PERSIST_SENDER: std::sync::OnceLock<std::sync::mpsc::Sender<PersistJob>> =
@@ -1338,14 +1376,7 @@ fn persist_sender() -> std::sync::mpsc::Sender<PersistJob> {
             let (tx, rx) = std::sync::mpsc::channel::<PersistJob>();
             let _ = std::thread::Builder::new()
                 .name("starsync-settings".to_owned())
-                .spawn(move || {
-                    for job in rx {
-                        write_settings_file(&job.path, &job.body);
-                        if let Some(ack) = job.ack {
-                            let _ = ack.send(());
-                        }
-                    }
-                });
+                .spawn(move || persist_loop(rx, write_settings_file));
             tx
         })
         .clone()
@@ -1356,8 +1387,7 @@ fn persist_sender() -> std::sync::mpsc::Sender<PersistJob> {
 /// reload the file.
 pub fn flush_persist_worker() {
     let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-    let path = std::env::temp_dir().join("starsync-persist-barrier");
-    if persist_sender().send(PersistJob { path, body: String::new(), ack: Some(ack_tx) }).is_ok() {
+    if persist_sender().send(PersistJob::Flush(ack_tx)).is_ok() {
         let _ = ack_rx.recv();
     }
 }
@@ -1365,9 +1395,6 @@ pub fn flush_persist_worker() {
 /// The atomic write itself (temp file + fsync + rename, unix 0600),
 /// now always on the persist worker thread.
 fn write_settings_file(path: &Path, body: &str) {
-    if body.is_empty() {
-        return; // flush barrier job
-    }
     let Some(parent) = path.parent() else { return };
     if std::fs::create_dir_all(parent).is_err() {
         return;
@@ -1738,6 +1765,29 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("starsync-settings-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn slider_writes_coalesce_per_profile_and_flush_in_order() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ack, received) = std::sync::mpsc::channel();
+        let mut settings = ConnectSettings::ephemeral();
+        let mut expected = Vec::new();
+        for (path, volume, debounce) in [("a", 1., true), ("a", 2., true),
+            ("b", 3., true), ("b", 4., false), ("a", 5., true)] {
+            settings.path = Some(path.into());
+            settings.player_volume = volume;
+            if matches!(volume, 2. | 4. | 5.) {
+                expected.push((PathBuf::from(path), settings.persist_body()));
+            }
+            tx.send(PersistJob::Save { settings: Box::new(settings.clone()), debounce }).unwrap();
+        }
+        tx.send(PersistJob::Flush(ack)).unwrap();
+        drop(tx);
+        let mut written = Vec::new();
+        persist_loop(rx, |path, body| written.push((path.to_owned(), body.to_owned())));
+        received.try_recv().unwrap();
+        assert_eq!(written, expected);
     }
 
     #[test]

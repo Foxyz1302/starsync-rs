@@ -3147,9 +3147,7 @@ pub(crate) fn adjust_volume(s: &mut State, delta: f64) {
         session.set_volume(s.volume);
     }
     // The video volume is kept (Dart `playerVolume`): every start
-    // begins there. Dart debounces the write 400 ms; here the write
-    // lands when the whole-percent value changes (a drag's
-    // sub-percent steps don't rewrite the file).
+    // begins there. The worker coalesces changes for 400 ms.
     if s.volume.round() != prev.round() {
         s.settings.set_player_volume(s.volume);
     }
