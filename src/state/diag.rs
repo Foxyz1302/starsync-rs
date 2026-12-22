@@ -11,6 +11,7 @@
 //! dependency), ASCII case-insensitive like the Dart patterns.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// Secret parameter names (logging.dart `_secretNames`), longest
 /// first so e.g. `client_secret` wins over `client`.
@@ -147,16 +148,27 @@ fn redact_url(url: &str) -> String {
 
 /// Dart `redactLog` (logging.dart:142-152), step for step.
 pub fn redact_log(s: &str) -> String {
-    if s.is_empty() {
-        return s.to_owned();
+    // Skip passes only when a required delimiter is absent. Check
+    // the result of the previous pass to preserve the original order.
+    let mut out = if s.contains("://") { redact_urls(s) } else { s.to_owned() };
+    if out.contains('/') {
+        out = redact_path_tokens(&out);
     }
-    let mut out = redact_urls(s);
-    out = redact_path_tokens(&out);
-    out = redact_json_secrets(&out);
-    out = redact_header_secrets(&out);
-    out = redact_pair_secrets(&out, true);
-    out = redact_pair_secrets(&out, false);
-    out = redact_bearer(&out);
+    if out.contains(':') {
+        if out.contains('"') {
+            out = redact_json_secrets(&out);
+        }
+        out = redact_header_secrets(&out);
+    }
+    if out.contains('=') {
+        if out.contains('"') {
+            out = redact_pair_secrets(&out, true);
+        }
+        out = redact_pair_secrets(&out, false);
+    }
+    if out.contains(['b', 'B']) {
+        out = redact_bearer(&out);
+    }
     out
 }
 
@@ -164,9 +176,12 @@ pub fn redact_log(s: &str) -> String {
 /// own belt-and-braces on top of the name rules (a password that
 /// happens to ride a bare value still goes).
 pub fn scrub_secrets(text: &str, secrets: &[String]) -> String {
-    let mut out = text.to_owned();
+    scrub_owned(text.to_owned(), secrets)
+}
+
+fn scrub_owned(mut out: String, secrets: &[String]) -> String {
     for secret in secrets {
-        if secret.len() >= 4 {
+        if secret.len() >= 4 && out.contains(secret.as_str()) {
             out = out.replace(secret.as_str(), "***");
         }
     }
@@ -421,7 +436,7 @@ impl DiagRing {
     }
 
     pub fn push(&mut self, line: &str, secrets: &[String]) -> String {
-        let clean = scrub_secrets(&redact_log(line), secrets);
+        let clean = scrub_owned(redact_log(line), secrets);
         let clean = clean.trim_end_matches(['\n', '\r']).to_owned();
         self.bytes += clean.len() + 1;
         self.lines.push_back(clean.clone());
@@ -465,6 +480,7 @@ impl DiagRing {
 #[derive(Debug)]
 pub struct DiagFile {
     path: Option<std::path::PathBuf>,
+    output: Option<std::fs::File>,
     size: u64,
 }
 
@@ -473,7 +489,7 @@ pub const DIAG_FILE_MAX_BYTES: u64 = 1024 * 1024;
 
 impl DiagFile {
     pub fn none() -> Self {
-        Self { path: None, size: 0 }
+        Self { path: None, output: None, size: 0 }
     }
 
     /// Open (creating the parent dir); failures leave logging to
@@ -483,7 +499,7 @@ impl DiagFile {
             let _ = std::fs::create_dir_all(parent);
         }
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        Self { path: Some(path), size }
+        Self { path: Some(path), output: None, size }
     }
 
     pub fn path(&self) -> Option<&std::path::Path> {
@@ -493,11 +509,12 @@ impl DiagFile {
     /// Append one clean line; rotates first past the cap. Errors
     /// are swallowed (a full disk must not take the app down).
     pub fn write_line(&mut self, line: &str) {
-        let Some(path) = self.path.clone() else { return };
+        let Some(path) = self.path.as_deref() else { return };
         if self.size > DIAG_FILE_MAX_BYTES {
-            let rotated = rotated_path(&path);
+            self.output = None;
+            let rotated = rotated_path(path);
             let _ = std::fs::remove_file(&rotated);
-            if std::fs::rename(&path, &rotated).is_ok() {
+            if std::fs::rename(path, &rotated).is_ok() {
                 self.size = 0;
             }
         }
@@ -505,9 +522,14 @@ impl DiagFile {
         let mut text = String::with_capacity(line.len() + 1);
         text.push_str(line);
         text.push('\n');
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        if self.output.is_none() {
+            self.output = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
+        }
+        if let Some(file) = &mut self.output {
             if file.write_all(text.as_bytes()).is_ok() {
                 self.size += text.len() as u64;
+            } else {
+                self.output = None;
             }
         }
     }
@@ -693,7 +715,7 @@ impl DiagUploader {
     pub fn end_session_marks(&mut self, inflight: Option<&mut PendingBatch>) {
         self.marks.clear();
         if let Some(batch) = inflight {
-            batch.marks.clear();
+            batch.marks = Arc::default();
         }
     }
 
@@ -715,39 +737,6 @@ impl DiagUploader {
         let clean: String = clean.chars().take(starsync_core::constants::MAX_PROBLEM_NOTE_LENGTH as usize).collect();
         self.marks.push(DiagMark { t_ms: now_ms, note: redact_log(&clean) });
         clean
-    }
-
-    fn batch_json(
-        &self,
-        target: &DiagTarget,
-        lines: &[DiagLine],
-        dropped: i64,
-        marks: &[DiagMark],
-        share: bool,
-    ) -> serde_json::Value {
-        let mut map = serde_json::Map::new();
-        if !self.version.is_empty() {
-            map.insert("v".to_owned(), serde_json::json!(self.version));
-        }
-        if !share {
-            map.insert("share".to_owned(), serde_json::json!(false));
-        }
-        if !lines.is_empty() {
-            map.insert(
-                "lines".to_owned(),
-                serde_json::Value::Array(lines.iter().map(|l| l.to_json(target.offset_ms)).collect()),
-            );
-        }
-        if dropped > 0 {
-            map.insert("dropped".to_owned(), serde_json::json!(dropped));
-        }
-        if !marks.is_empty() {
-            map.insert(
-                "marks".to_owned(),
-                serde_json::Value::Array(marks.iter().map(|m| m.to_json(target.offset_ms)).collect()),
-            );
-        }
-        serde_json::Value::Object(map)
     }
 
     /// Whether a flush is due: the interval has passed, or `force`
@@ -786,19 +775,18 @@ impl DiagUploader {
     /// this token off and no marks). Stamps the attempt time.
     pub fn take_batch(&mut self, now_ms: i64, target: &DiagTarget) -> Option<PendingBatch> {
         self.last_attempt_ms = Some(now_ms);
-        let url = target.post_url();
         if !self.share {
             if self.told_off.as_deref() == Some(target.token.as_str()) && self.marks.is_empty() {
                 return None;
             }
             let marks: Vec<DiagMark> = std::mem::take(&mut self.marks);
-            let batch = self.batch_json(target, &[], 0, &marks, false);
             return Some(PendingBatch {
-                url,
-                body: gzip_batch(&batch),
-                lines: Vec::new(),
+                url: target.post_url(),
+                offset_ms: target.offset_ms,
+                version: self.version.clone(),
+                lines: Arc::default(),
                 dropped: 0,
-                marks,
+                marks: Arc::new(marks),
                 share_off: true,
                 token: target.token.clone(),
             });
@@ -820,13 +808,13 @@ impl DiagUploader {
         let dropped = self.dropped;
         self.dropped = 0;
         let marks: Vec<DiagMark> = std::mem::take(&mut self.marks);
-        let batch = self.batch_json(target, &taken, dropped, &marks, true);
         Some(PendingBatch {
-            url,
-            body: gzip_batch(&batch),
-            lines: taken,
+            url: target.post_url(),
+            offset_ms: target.offset_ms,
+            version: self.version.clone(),
+            lines: Arc::new(taken),
             dropped,
-            marks,
+            marks: Arc::new(marks),
             share_off: false,
             token: target.token.clone(),
         })
@@ -842,7 +830,7 @@ impl DiagUploader {
             if ok {
                 self.told_off = Some(pending.token.clone());
             } else {
-                let mut restored = pending.marks;
+                let mut restored = Arc::unwrap_or_clone(pending.marks);
                 restored.extend(self.marks.drain(..));
                 self.marks = restored;
             }
@@ -851,12 +839,12 @@ impl DiagUploader {
         if ok {
             return true;
         }
-        for line in pending.lines.into_iter().rev() {
+        for line in Arc::unwrap_or_clone(pending.lines).into_iter().rev() {
             self.size += line.size();
             self.lines.push_front(line);
         }
         self.dropped += pending.dropped;
-        let mut restored = pending.marks;
+        let mut restored = Arc::unwrap_or_clone(pending.marks);
         restored.extend(self.marks.drain(..));
         self.marks = restored;
         self.trim();
@@ -879,7 +867,7 @@ impl DiagUploader {
             let Some(pending) = self.take_batch(now_ms, target) else {
                 break;
             };
-            let ok = poster(&pending.url, &pending.body);
+            let ok = poster(&pending.url, &pending.body());
             if !self.settle_batch(pending, ok) {
                 return false;
             }
@@ -888,17 +876,46 @@ impl DiagUploader {
     }
 }
 
-/// One batch in flight to the diag worker thread: the wire bytes
-/// plus everything `settle_batch` needs to restore it on refusal.
-#[derive(Debug)]
+/// Immutable lines and marks are shared with the worker until the
+/// POST settles. A room change can discard retry marks independently.
+#[derive(Debug, Clone)]
 pub struct PendingBatch {
-    pub url: String,
-    pub body: Vec<u8>,
-    lines: Vec<DiagLine>,
+    url: String,
+    version: String,
+    offset_ms: i64,
+    lines: Arc<Vec<DiagLine>>,
     dropped: i64,
-    marks: Vec<DiagMark>,
+    marks: Arc<Vec<DiagMark>>,
     share_off: bool,
     token: String,
+}
+
+impl PendingBatch {
+    fn body(&self) -> Vec<u8> {
+        let mut map = serde_json::Map::new();
+        if !self.version.is_empty() {
+            map.insert("v".to_owned(), serde_json::json!(self.version));
+        }
+        if self.share_off {
+            map.insert("share".to_owned(), serde_json::json!(false));
+        }
+        if !self.lines.is_empty() {
+            map.insert(
+                "lines".to_owned(),
+                serde_json::Value::Array(self.lines.iter().map(|l| l.to_json(self.offset_ms)).collect()),
+            );
+        }
+        if self.dropped > 0 {
+            map.insert("dropped".to_owned(), serde_json::json!(self.dropped));
+        }
+        if !self.marks.is_empty() {
+            map.insert(
+                "marks".to_owned(),
+                serde_json::Value::Array(self.marks.iter().map(|m| m.to_json(self.offset_ms)).collect()),
+            );
+        }
+        gzip_batch(&serde_json::Value::Object(map))
+    }
 }
 
 // -- diag worker thread ---------------------------------------------------
@@ -908,7 +925,7 @@ pub struct PendingBatch {
 /// both off the UI thread (they were the measured `poll` blocks:
 /// the 304 ms POST and per-line file opens in `diag_line`).
 pub enum DiagJob {
-    Post { url: String, body: Vec<u8> },
+    Post(PendingBatch),
     LogLine(String),
 }
 
@@ -942,8 +959,9 @@ impl DiagWorker {
                 };
                 while let Ok(job) = job_rx.recv() {
                     match job {
-                        DiagJob::Post { url, body } => {
-                            let ok = post_diag(&url, &body);
+                        DiagJob::Post(batch) => {
+                            let ok = post_diag(&batch.url, &batch.body());
+                            drop(batch);
                             if res_tx.send(ok).is_err() {
                                 return;
                             }
@@ -980,14 +998,14 @@ impl DiagWorker {
 
     /// Queue one batch POST (channel send only — never blocks on
     /// the network).
-    pub fn enqueue(&self, url: String, body: Vec<u8>) {
+    pub fn enqueue(&self, batch: &PendingBatch) {
         if let Some(fake) = &self.inner.fake_jobs {
-            fake.lock().unwrap_or_else(|e| e.into_inner()).push((url, body));
+            fake.lock().unwrap_or_else(|e| e.into_inner()).push((batch.url.clone(), batch.body()));
             return;
         }
         let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = &*guard {
-            let _ = tx.send(DiagJob::Post { url, body });
+            let _ = tx.send(DiagJob::Post(batch.clone()));
         }
     }
 
@@ -1092,6 +1110,28 @@ mod tests {
         assert_eq!(redact_log("Bearer abcdefgh1234 rest"), "Bearer *** rest");
         assert_eq!(redact_log("api_key=sekret"), "api_key=***");
         assert_eq!(redact_log("client=AbC123client"), "client=***");
+    }
+
+    #[test]
+    fn redact_delimiter_guards_match_full_pipeline() {
+        for sample in [
+            "plain Ω message",
+            "bAsIc\tdXNlcjpwYXNz",
+            "BEARER token",
+            "cookie : sensitive",
+            r#"{"token":"hidden"}"#,
+            r#"password = "hidden value" token=other"#,
+            "wss://user:pw@example.org/r/default/secret?token=abc",
+            "/r/default/secret",
+        ] {
+            let mut full = redact_urls(sample);
+            full = super::redact_path_tokens(&full);
+            full = redact_json_secrets(&full);
+            full = redact_header_secrets(&full);
+            full = redact_pair_secrets(&full, true);
+            full = redact_pair_secrets(&full, false);
+            assert_eq!(redact_log(sample), redact_bearer(&full));
+        }
     }
 
     #[test]
@@ -1241,7 +1281,18 @@ mod tests {
         // The UI-thread contract: enqueue is a channel send; the
         // fake records the job and performs no network IO.
         let worker = DiagWorker::fake();
-        worker.enqueue("http://127.0.0.1:9/l/default/tok".to_owned(), vec![1, 2, 3]);
+        let mut up = DiagUploader::new("v".to_owned());
+        up.add_line(line(1000, "queued"));
+        up.mark_problem("original room", 2000);
+        let mut batch = up.take_batch(3000, &target()).unwrap();
+        let queued = batch.clone();
+        assert!(Arc::ptr_eq(&batch.lines, &queued.lines));
+        up.end_session_marks(Some(&mut batch));
+        assert!(batch.marks.is_empty());
+        worker.enqueue(&queued);
+        let json: serde_json::Value = serde_json::from_str(&gunzip_batch(&worker.fake_jobs()[0].1)).unwrap();
+        assert_eq!(json["lines"][0]["t"], 1500);
+        assert_eq!(json["marks"][0]["note"], "original room");
         assert_eq!(worker.fake_jobs().len(), 1);
         assert!(worker.drain_results().is_empty(), "nothing lands until fed back");
         worker.fake_result(true);
@@ -1266,6 +1317,7 @@ mod tests {
         let tail = file.tail(1000);
         assert!(tail.len() <= 1000, "tail bounded: {}", tail.len());
         assert!(tail.contains("the last line"), "tail keeps the newest");
+        drop(file);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
