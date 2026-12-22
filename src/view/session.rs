@@ -1459,8 +1459,10 @@ fn timeline_canvas(s: &State, expanded: bool, accent: Color, model: BarModel) ->
     if !runs.is_empty() {
         let aligned = layout.is_some_and(|[x, y, _, _]| x.fract() == 0.0 && y.fract() == 0.0);
         let pixels = stripe_mask(s.render_scale, aligned);
+        // The parent handles the band collapse. Cache coverage must
+        // move in lockstep with the clipped vector endpoints.
         let mut layer = canvas_with(move |[w, h], _| base(Shape::with_capacity(2), w, h))
-            .w_full().h_full().a11y_hidden();
+            .w_full().h_full().a11y_hidden().instant_changes();
         for (i, &(_, left, right)) in runs.iter().enumerate() {
             let key = if i == 0 { "minimal-stripe-run".to_owned() } else { format!("minimal-stripe-run-{i}") };
             layer = layer.child(el().key(key).absolute(left, -1.0).size(right - left, 5.0)
