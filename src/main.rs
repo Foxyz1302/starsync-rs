@@ -14981,7 +14981,7 @@ mod tests {
         rt.update(|s, _| {
             schedule::demo(s);
             s.select_tab(state::ShellTab::Schedule);
-            s.schedule.chooser = Some(schedule::Chooser { index: 0, title: "Test".into(), hits: vec![] });
+            s.schedule.chooser = Some(schedule::Chooser { key: "series:1".into(), title: "Test".into(), hits: vec![] });
             s.schedule_open_menu(0, 10., 10.);
         });
         frames(&mut rt, 2);

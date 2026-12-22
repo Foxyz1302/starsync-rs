@@ -166,7 +166,7 @@ pub enum ActionMode {
 }
 
 pub struct Chooser {
-    pub index: usize,
+    pub key: String,
     pub title: String,
     pub hits: Vec<SearchHit>,
 }
@@ -227,7 +227,7 @@ pub struct Board {
     request: Option<(String, String, Receiver<Result<()>>)>,
     resolve: Option<ResolveJob>,
     series_search:
-        Option<(usize, String, Receiver<Result<(Option<SearchHit>, Vec<SearchHit>)>>)>,
+        Option<(String, String, Receiver<Result<(Option<SearchHit>, Vec<SearchHit>)>>)>,
     series_request: Option<(String, String, Receiver<Result<()>>)>,
     requests_load: Option<Receiver<Result<Vec<Request>>>>,
     requests_dirty: bool,
@@ -363,23 +363,30 @@ fn worker_job<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
 ) -> Receiver<T> {
     let (tx, rx) = mpsc::channel();
-    let _ = std::thread::Builder::new()
+    let notify = wake.clone();
+    let spawn = std::thread::Builder::new()
         .name("starsync-schedule".into())
         .spawn(move || {
-            if tx.send(job()).is_ok()
-                && let Some(wake) = wake
-            {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            match result {
+                Ok(value) => { let _ = tx.send(value); }
+                Err(_) => drop(tx),
+            }
+            if let Some(wake) = notify {
                 wake();
             }
         });
+    if spawn.is_err() && let Some(wake) = wake {
+        wake();
+    }
     rx
 }
 
-fn ready<T>(rx: &Receiver<T>) -> Option<T> {
+fn ready<T>(rx: &Receiver<Result<T>>) -> Option<Result<T>> {
     match rx.try_recv() {
         Ok(v) => Some(v),
         Err(mpsc::TryRecvError::Empty) => None,
-        Err(mpsc::TryRecvError::Disconnected) => None,
+        Err(mpsc::TryRecvError::Disconnected) => Some(Err("Schedule worker stopped".into())),
     }
 }
 
@@ -738,6 +745,7 @@ impl State {
         let jumped_before = self.schedule.jumped;
         {
             let b = &mut self.schedule;
+            b.menu = None; // Its row index belongs to the outgoing snapshot.
             b.snapshot = Some(snap);
             b.start = from;
             b.kept_at = kept_at;
@@ -1118,20 +1126,13 @@ impl State {
             }
             changed = true;
         }
-        if let Some((index, title, result)) = self
+        if let Some((key, title, result)) = self
             .schedule
             .series_search
             .as_ref()
-            .and_then(|(i, t, rx)| Some((*i, t.clone(), ready(rx)?)))
+            .and_then(|(i, t, rx)| Some((i.clone(), t.clone(), ready(rx)?)))
         {
             self.schedule.series_search = None;
-            let key = self
-                .schedule
-                .snapshot
-                .as_ref()
-                .and_then(|s| s.entries.get(index))
-                .map(Entry::request_key)
-                .unwrap_or_default();
             match result {
                 Ok((Some(hit), _)) => {
                     let wake2 = wake.clone();
@@ -1154,7 +1155,7 @@ impl State {
                 Ok((None, hits)) => {
                     self.schedule.busy.remove(&key);
                     self.schedule.chooser = Some(Chooser {
-                        index,
+                        key,
                         title,
                         hits,
                     });
@@ -1466,10 +1467,12 @@ impl State {
                     }
                     let Some(wake) = self.waker.clone() else { return };
                     let b = &mut self.schedule;
-                    if b.busy.contains(&key) || b.series_search.is_some() {
+                    if b.busy.contains(&key) || b.series_search.is_some()
+                        || b.series_request.is_some() || b.chooser.is_some()
+                    {
                         return;
                     }
-                    b.busy.insert(key);
+                    b.busy.insert(key.clone());
                     let env = self.schedule_env();
                     let airing = entry.airing.clone();
                     let rx = worker_job(Some(wake), move || {
@@ -1477,7 +1480,7 @@ impl State {
                         data::find_on_anidb(&client, &airing).map_err(|e| e.friendly())
                     });
                     self.schedule.series_search =
-                        Some((index, entry.airing.title.clone(), rx));
+                        Some((key, entry.airing.title.clone(), rx));
                 } else if kind == CardAction::Request {
                     if self.schedule.demo {
                         self.schedule.requested.insert(key);
@@ -1592,16 +1595,13 @@ impl State {
     }
 
     pub(crate) fn schedule_choose_hit(&mut self, anidb_id: i64, title: String) {
+        if self.schedule.series_request.is_some() {
+            return;
+        }
         let Some(chooser) = self.schedule.chooser.take() else {
             return;
         };
-        let key = self
-            .schedule
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.entries.get(chooser.index))
-            .map(Entry::request_key)
-            .unwrap_or_default();
+        let key = chooser.key;
         if self.schedule.demo {
             self.schedule.requested.insert(key);
             return;

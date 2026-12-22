@@ -3578,7 +3578,7 @@ fn schedule_wrap_keeps_filters_compact_actions_requests_and_menu() {
     assert!(rt.find("schedule-menu").is_none());
     rt.update(|s, _| {
         s.schedule.chooser = Some(Chooser {
-            index: 0,
+            key: s.schedule.snapshot.as_ref().unwrap().entries[0].request_key(),
             title: "The Midnight Observatory".into(),
             hits: vec![SearchHit {
                 anidb_id: 77,
@@ -3721,7 +3721,7 @@ fn schedule_chooser_menu_and_error_states() {
     let mut rt = schedule_runtime();
     rt.update(|s, _| {
         s.schedule.chooser = Some(Chooser {
-            index: 6,
+            key: s.schedule.snapshot.as_ref().unwrap().entries[6].request_key(),
             title: "City of Clouds".into(),
             hits: vec![SearchHit {
                 anidb_id: 77,
@@ -3739,7 +3739,7 @@ fn schedule_chooser_menu_and_error_states() {
     assert!(rt.find("anidb-choose").is_none(), "chooser closes on pick");
     rt.update(|s, _| {
         s.schedule.chooser = Some(Chooser {
-            index: 6,
+            key: s.schedule.snapshot.as_ref().unwrap().entries[6].request_key(),
             title: "City of Clouds".into(),
             hits: vec![],
         });
@@ -4720,4 +4720,36 @@ fn schedule_action_play_resolves_fresh_jellyfin_episode() {
 pub(crate) fn fixture(handler: impl Fn(&str, &str) -> Value + Send + Sync + 'static) -> (String, impl Drop) {
     let server = FakeServer::start(move |req| reply_json(200, handler(&req.path, &req.body)));
     (server.url.clone(), server)
+}
+
+
+#[test]
+fn disconnected_request_and_reordered_chooser() {
+    let (tx, rx) = mpsc::channel::<Result<()>>();
+    drop(tx);
+    assert!(matches!(ready(&rx), Some(Err(_))));
+    let mut rt = schedule_runtime();
+    rt.update(|s, _| {
+        s.schedule.chooser = Some(Chooser {
+            key: "series:7".into(), title: "Original".into(), hits: vec![],
+        });
+        s.schedule.snapshot.as_mut().unwrap().entries.reverse();
+        let (_tx, rx) = mpsc::channel();
+        s.schedule.series_request = Some(("other".into(), String::new(), rx));
+        s.schedule_choose_hit(1, "Original".into());
+        assert!(s.schedule.chooser.is_some());
+        s.schedule.series_request = None;
+        s.schedule_choose_hit(1, "Original".into());
+        assert!(s.schedule.requested.contains("series:7"));
+    });
+}
+
+#[test]
+fn schedule_menu_stays_inside_body_at_bottom_right() {
+    let mut rt = wrap_runtime(1280.0);
+    rt.update(|s, _| s.schedule_open_menu(0, 5000., 5000.));
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    let [x, y, w, h] = element_rect(&rt, "schedule-menu").unwrap();
+    let [bx, by, bw, bh] = element_rect(&rt, "schedule-main").unwrap();
+    assert!(x >= bx && y >= by && x + w <= bx + bw + 1. && y + h <= by + bh + 1.);
 }

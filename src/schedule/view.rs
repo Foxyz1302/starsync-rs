@@ -1706,15 +1706,15 @@ fn chooser_overlay(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
     )
 }
 
-fn menu_overlay(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
+fn menu_overlay(s: &State, t: &tok::Theme, width: f32, height: f32, body_top: f32) -> Option<El> {
     let menu = s.schedule.menu.as_ref()?;
-    let e = s.schedule.snapshot.as_ref()?.entries.get(menu.index)?;
+    s.schedule.snapshot.as_ref()?.entries.get(menu.index)?;
     let alone = s.sync.as_ref().is_none_or(|side| side.coord.is_alone());
     let index = menu.index;
     let play_label = if alone { "Play" } else { "Put it up" };
     let items = col()
         .key("schedule-menu")
-        .w(190.0)
+        .w(190.0_f32.min(width))
         .padding(4.0)
         .gap(2.0)
         .radius(10.0)
@@ -1747,8 +1747,9 @@ fn menu_overlay(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
                 s.schedule_action(index, ActionMode::PlayNext, tx.clock());
             },
         ));
-    let _ = (e, dark);
-    let top = (menu.y - 60.0).max(0.0);
+    let left = menu.x.clamp(0.0, (width - 190.0).max(0.0));
+    // Allow three rows plus padding and inter-row gaps.
+    let top = (menu.y - body_top).clamp(0.0, (height - 128.0).max(0.0));
     Some(
         el().key("schedule-menu-layer")
             .scrim_fade()
@@ -1764,12 +1765,12 @@ fn menu_overlay(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
             )
             .child(
                 items.pop_in_anchored(rune::Vec2::new(0.0, 0.0))
-                    .absolute(menu.x.max(0.0), top),
+                    .absolute(left, top),
             ),
     )
 }
 
-pub fn board(s: &State, dark: bool) -> El {
+pub fn board(s: &State, dark: bool, width: f32, height: f32, body_top: f32) -> El {
     let t = theme(dark);
     let b = &s.schedule;
     let sheet_showing = b.sheet_built && b.sheet && b.snapshot.as_ref().is_some_and(|s| s.me.is_some());
@@ -1800,7 +1801,7 @@ pub fn board(s: &State, dark: bool) -> El {
     if let Some(overlay) = chooser_overlay(s, &t, dark) {
         root = root.child(overlay);
     }
-    if let Some(overlay) = menu_overlay(s, &t, dark) {
+    if let Some(overlay) = menu_overlay(s, &t, width, height, body_top) {
         root = root.child(overlay);
     }
     root
