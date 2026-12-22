@@ -788,6 +788,7 @@ type OtherMediaCallback = Arc<dyn Fn(&ActiveRelay) + Send + Sync>;
 type MediaLogCallback = Arc<dyn Fn(&str, MediaLog) + Send + Sync>;
 
 enum OutFrame {
+    Ack { id: u64, n: u64 },
     Text(String),
     Close {
         code: u16,
@@ -1348,12 +1349,15 @@ impl ActiveRelay {
             let mut feeds: Vec<Arc<dyn RelayFeed>> = Vec::with_capacity(count);
             for index in 0..count {
                 let out = handle.out.clone();
+                let credits = out.clone();
                 let feed = ChannelRelayFeed::new(
                     move |text: &str| {
                         let _ = out.send(OutFrame::Text(text.to_string()));
                     },
                     if named { Some(index) } else { None },
-                );
+                ).with_ack(move |id, n| {
+                    let _ = credits.send(OutFrame::Ack { id, n });
+                });
                 feeds.push(Arc::new(feed));
             }
             state.channel_feeds = feeds.clone();
@@ -1806,9 +1810,28 @@ async fn channel_writer(
     let _ = ping.tick().await;
     let mut awaiting_pong = false;
     let mut last_pongs = 0u64;
+    let mut pending = None;
     loop {
         let (message, ack) = tokio::select! {
-            frame = out_rx.recv() => match frame {
+            frame = async {
+                match pending.take() {
+                    Some(frame) => Some(frame),
+                    None => out_rx.recv().await,
+                }
+            } => match frame {
+                Some(OutFrame::Ack { id, mut n }) => {
+                    // Never wait for a threshold: even a final short piece
+                    // must return credit. Stop at any control or other ID.
+                    for _ in 1..4 {
+                        match out_rx.try_recv() {
+                            Ok(OutFrame::Ack { id: next, n: bytes }) if next == id => n += bytes,
+                            Ok(other) => { pending = Some(other); break; }
+                            Err(_) => break,
+                        }
+                    }
+                    let text = format!(r#"{{"t":"ack","id":{id},"n":{n}}}"#);
+                    (Message::Text(Utf8Bytes::from(text)), None)
+                }
                 Some(OutFrame::Text(text)) => (Message::Text(Utf8Bytes::from(text)), None),
                 Some(OutFrame::Close { code, reason, ack }) => (
                     Message::Close(Some(CloseFrame { code, reason: Utf8Bytes::from(reason) })),
@@ -2463,6 +2486,35 @@ mod tests {
     use tokio::io::AsyncWrite;
 
     use crate::relay_buffer::RelayEnded;
+
+    #[tokio::test]
+    async fn ready_acks_preserve_pull_boundaries_controls_and_trailing_credit() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (sent, mut received) = mpsc::unbounded_channel();
+        let sink = Box::pin(futures_util::sink::unfold(sent, |tx, message: Message| async move {
+            tx.send(message).unwrap();
+            Ok::<_, ()>(tx)
+        }));
+        for (id, n) in [(1, 7), (1, 3), (2, 1)] {
+            tx.send(OutFrame::Ack { id, n }).unwrap();
+        }
+        tx.send(OutFrame::Text("control".into())).unwrap();
+        tx.send(OutFrame::Ack { id: 2, n: 5 }).unwrap();
+        let writer = tokio::spawn(channel_writer(
+            sink, Duration::from_secs(1), rx, watch::channel(false).0, Arc::new(AtomicU64::new(0)),
+        ));
+        for expected in [
+            r#"{"t":"ack","id":1,"n":10}"#,
+            r#"{"t":"ack","id":2,"n":1}"#,
+            "control",
+            r#"{"t":"ack","id":2,"n":5}"#,
+        ] {
+            let msg = tokio::time::timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
+            assert_eq!(msg.to_text().unwrap(), expected);
+        }
+        drop(tx);
+        writer.await.unwrap();
+    }
 
     #[tokio::test]
     async fn stalled_source_write_releases_reader_and_close_waiter() {

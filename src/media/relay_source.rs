@@ -257,6 +257,11 @@ impl RelayWindow {
             let dt = now.saturating_sub(first_at) as f64 / 1e6;
             if dt > 0.02 {
                 let rate = (st.acked_total - first_acked) as f64 / dt;
+                // Keep the two-second maximum at front. A newer higher
+                // sample dominates older, lower rates until they expire.
+                while st.rates.back().is_some_and(|&(_, r)| r <= rate) {
+                    st.rates.pop_back();
+                }
                 st.rates.push_back((now, rate));
                 while let Some((at, _)) = st.rates.front().copied() {
                     if now.saturating_sub(at) > 2_000_000 {
@@ -265,9 +270,7 @@ impl RelayWindow {
                         break;
                     }
                 }
-                if let Some(max_rate) = st.rates.iter().map(|(_, r)| *r).fold(None, |acc: Option<f64>, r| {
-                    Some(acc.map_or(r, |a: f64| a.max(r)))
-                }) {
+                if let Some(&(_, max_rate)) = st.rates.front() {
                     let want = 2.0 * max_rate * st.min_rtt_us as f64 / 1e6;
                     let lo = RELAY_MIN_WINDOW_BYTES as f64;
                     let hi = RELAY_MAX_WINDOW_BYTES as f64;

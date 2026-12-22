@@ -139,6 +139,7 @@ pub trait TrackBuffer: Send + Sync {
 /// A relay channel (`/r/.../source`) as a feed: `track` of the source's
 /// media (`None`: a single file, the pull names no track).
 pub struct ChannelRelayFeed {
+    ack: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
     send: Arc<dyn Fn(&str) + Send + Sync>,
     track: Option<usize>,
 }
@@ -147,8 +148,15 @@ impl ChannelRelayFeed {
     pub fn new(send: impl Fn(&str) + Send + Sync + 'static, track: Option<usize>) -> Self {
         Self {
             send: Arc::new(send),
+            ack: None,
             track,
         }
+    }
+
+    /// Defer formatting until the channel writer can combine ready credits.
+    pub(crate) fn with_ack(mut self, ack: impl Fn(u64, u64) + Send + Sync + 'static) -> Self {
+        self.ack = Some(Arc::new(ack));
+        self
     }
 
     fn send_object(&self, object: serde_json::Map<String, serde_json::Value>) {
@@ -189,6 +197,10 @@ impl RelayFeed for ChannelRelayFeed {
     }
 
     fn arrived(&self, id: u64, n: u64) {
+        if let Some(ack) = &self.ack {
+            ack(id, n);
+            return;
+        }
         let mut m = serde_json::Map::new();
         m.insert("t".to_string(), serde_json::Value::from("ack"));
         m.insert("id".to_string(), serde_json::Value::from(id));

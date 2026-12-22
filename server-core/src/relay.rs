@@ -1159,6 +1159,11 @@ impl RelayWindow {
             let dt = (now - first_time) as f64 / 1e6;
             if dt > 0.02 {
                 let rate = (state.acked - first_acked) as f64 / dt;
+                // A newer equal or higher rate outlives every lower
+                // sample it replaces. Keep the rolling maximum at front.
+                while state.rates.back().is_some_and(|&(_, r)| r <= rate) {
+                    state.rates.pop_back();
+                }
                 state.rates.push_back((now, rate));
                 while state
                     .rates
@@ -1167,11 +1172,7 @@ impl RelayWindow {
                 {
                     state.rates.pop_front();
                 }
-                let max_rate = state
-                    .rates
-                    .iter()
-                    .map(|r| r.1)
-                    .fold(f64::NEG_INFINITY, f64::max);
+                let max_rate = state.rates[0].1;
                 let min_window = RelayConstants::RELAY_MIN_WINDOW_BYTES as i64 as f64;
                 let max_window = RelayConstants::RELAY_MAX_WINDOW_BYTES as i64 as f64;
                 let target =
@@ -2003,8 +2004,9 @@ impl SourceInner {
                 let _ = sink.close().await;
                 break;
             }
+            // Do not prioritize a continuously ready outbound queue over
+            // inbound credit, cancellation or keepalive processing.
             let event = tokio::select! {
-                biased;
                 res = closed_rx.changed() => ConnEvent::ClosedChanged(res.is_ok()),
                 outbound = out_rx.recv() => ConnEvent::Outbound(outbound),
                 incoming = stream.next() => ConnEvent::Incoming(incoming),
@@ -2019,7 +2021,15 @@ impl SourceInner {
                 }
                 ConnEvent::Outbound(msg) => match msg {
                     Some(msg) => {
-                        if let Err(e) = sink.send(msg).await {
+                        let sent = async {
+                            sink.feed(msg).await?;
+                            for _ in 1..4 {
+                                let Ok(next) = out_rx.try_recv() else { break };
+                                sink.feed(next).await?;
+                            }
+                            sink.flush().await
+                        }.await;
+                        if let Err(e) = sent {
                             end.transport_err = Some(box_err(e));
                             break;
                         }
@@ -2431,6 +2441,19 @@ mod tests {
         }
         assert_eq!(w.min_rtt_us(), 1_000_000);
         assert_eq!(w.window(), RelayConstants::RELAY_MAX_WINDOW_BYTES as i64);
+    }
+
+    #[test]
+    fn window_discards_dominated_samples() {
+        let clock = Arc::new(ManualClock::new(0));
+        let w = RelayWindow::with_clock(Arc::clone(&clock));
+        for _ in 0..10 {
+            w.sent(1 << 20);
+            clock.advance_us(100_000);
+            w.acked(1 << 20);
+        }
+        assert_eq!(w.window(), 2 << 20);
+        assert_eq!(w.inner.lock().rates.len(), 1);
     }
 
     #[test]
