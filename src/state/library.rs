@@ -833,6 +833,43 @@ const IMAGE_CACHE_CAP: usize = 512;
 pub(crate) const IMAGE_BYTES_CAP: usize = 512;
 pub(crate) const IMAGE_BYTES_MAX: usize = 32 << 20;
 
+/// Share the compressed allocation with Rune and queue artwork workers.
+/// Only the entries still in this cache count towards the byte limit.
+#[derive(Default)]
+pub(crate) struct PosterBytes {
+    entries: HashMap<String, Arc<[u8]>>,
+    order: VecDeque<String>,
+    total: usize,
+}
+
+impl PosterBytes {
+    pub(crate) fn get(&self, url: &str) -> Option<&Arc<[u8]>> {
+        self.entries.get(url)
+    }
+
+    fn insert(&mut self, url: String, bytes: Arc<[u8]>) {
+        if bytes.len() > IMAGE_BYTES_MAX {
+            // A single uncacheable download must not flush the entire cache.
+            if let Some(old) = self.entries.remove(&url) {
+                self.total -= old.len();
+                self.order.retain(|key| key != &url);
+            }
+            return;
+        }
+        self.total += bytes.len();
+        if let Some(old) = self.entries.insert(url.clone(), bytes) {
+            self.total -= old.len();
+        } else {
+            self.order.push_back(url);
+        }
+        while self.entries.len() > IMAGE_BYTES_CAP || self.total > IMAGE_BYTES_MAX {
+            let key = self.order.pop_front().expect("cached poster has a key");
+            self.total -= self.entries.remove(&key).expect("queued poster exists").len();
+        }
+    }
+}
+
+
 /// One failed image fetch's retry bookkeeping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ImageFailure {
@@ -3748,7 +3785,8 @@ impl State {
         match result {
             Ok(bytes) => {
                 self.clear_image_failure(&url);
-                self.remember_image_bytes(url.clone(), bytes.clone());
+                let bytes: Arc<[u8]> = bytes.into();
+                self.image_bytes.insert(url.clone(), Arc::clone(&bytes));
                 if let Some(cache) = &self.image_cache {
                     let image = load_image_scaled(cache, bytes, box_, scale);
                     self.insert_image(url, image);
@@ -3761,22 +3799,6 @@ impl State {
                 let now_ms = crate::sync::now_ms();
                 self.record_image_failed(url, now_ms, error.status);
                 false
-            }
-        }
-    }
-
-    fn remember_image_bytes(&mut self, url: String, bytes: Vec<u8>) {
-        if !self.image_bytes.contains_key(&url) {
-            self.image_bytes_order.push_back(url.clone());
-        }
-        self.image_bytes.insert(url, bytes);
-        let mut total: usize = self.image_bytes.values().map(Vec::len).sum();
-        while self.image_bytes.len() > IMAGE_BYTES_CAP || total > IMAGE_BYTES_MAX {
-            let Some(old) = self.image_bytes_order.pop_front() else {
-                break;
-            };
-            if let Some(removed) = self.image_bytes.remove(&old) {
-                total = total.saturating_sub(removed.len());
             }
         }
     }
@@ -5429,6 +5451,25 @@ mod image_pipeline_tests {
     }
 
     #[test]
+    fn poster_bytes_share_allocations_and_track_replacements_and_evictions() {
+        let mut cache = PosterBytes::default();
+        let bytes: Arc<[u8]> = vec![0; 65536].into();
+        cache.insert("0".into(), vec![1].into());
+        for n in 0..IMAGE_BYTES_CAP {
+            cache.insert(n.to_string(), bytes.clone());
+        }
+        assert_eq!(cache.total, IMAGE_BYTES_MAX);
+        assert!(Arc::ptr_eq(cache.get("0").unwrap(), &bytes));
+        cache.insert("1".into(), vec![2; 65537].into());
+        assert!(cache.get("0").is_none());
+        assert_eq!(cache.total, IMAGE_BYTES_MAX - 65535);
+        cache.insert("another".into(), vec![3].into());
+        cache.insert("last".into(), vec![4].into());
+        assert!(cache.get("1").is_none());
+        assert_eq!(cache.total, (IMAGE_BYTES_CAP - 2) * bytes.len() + 2);
+    }
+
+    #[test]
     fn landed_images_survive_navigation_tabs_refresh_and_decode_eviction() {
         let stub = ImageStub::start(200);
         let item = test_item("m1", "tag1");
@@ -5440,7 +5481,7 @@ mod image_pipeline_tests {
         assert!(s.request_posters());
         wait_image_landed(&mut s, &service, &poster_url);
         assert_eq!(stub.image_hits.load(Ordering::SeqCst), 1, "poster fetched once");
-        assert!(s.image_bytes.contains_key(&poster_url));
+        assert!(s.image_bytes.get(&poster_url).is_some());
 
         // Open details for the same item: one banner URL (new width
         // step) is requested once; closing/reopening it refetches nothing.

@@ -12,17 +12,17 @@ impl WebArt {
     pub fn start(
         link: ProbedLink,
         url: String,
-        cached: Option<Vec<u8>>,
+        cached: Option<std::sync::Arc<[u8]>>,
         wake: Option<rune::Waker>,
     ) -> Self {
         let (send, result) = mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("starsync-queue-art".into())
             .spawn(move || {
-                let thumb = cached
-                    .or_else(|| fetch(&url))
-                    .and_then(|b| encode(&b))
-                    .unwrap_or_default();
+                let thumb = match cached {
+                    Some(bytes) => encode(&bytes),
+                    None => fetch(&url).as_deref().and_then(encode),
+                }.unwrap_or_default();
                 let _ = send.send(thumb);
                 if let Some(wake) = wake {
                     wake();
