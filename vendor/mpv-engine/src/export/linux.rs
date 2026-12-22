@@ -490,7 +490,9 @@ impl ExportBackend for GlContext {
     /// texture is always the render thread's to write. (Windows, whose
     /// exportable storage lives behind a `WGL_NV_DX_interop2` lock, is
     /// why the cross-platform seam has this call at all.)
-    fn begin_render(&self, _buffer: &SurfaceBuffer) {}
+    fn begin_render(&self, _buffer: &SurfaceBuffer) -> bool {
+        true
+    }
 
     /// Publish barrier before a DMA-BUF is consumed by another API.
     /// Unlike IOSurface's flush-coherency contract on macOS, a DMA-BUF
@@ -500,8 +502,9 @@ impl ExportBackend for GlContext {
     /// completion is guaranteed the blunt way: `glFinish` on this
     /// dedicated thread, so a published frame's pixels are already on
     /// the bus when the shell sees it and no consumer-side wait exists.
-    fn publish_barrier(&self, _buffer: &SurfaceBuffer) {
+    fn publish_barrier(&self, _buffer: &SurfaceBuffer) -> bool {
         unsafe { (self.fns.Finish)() };
+        true
     }
 
     fn proc_address(name: &str) -> *mut c_void {

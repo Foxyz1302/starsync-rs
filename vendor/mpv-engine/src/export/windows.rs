@@ -1056,8 +1056,8 @@ impl ExportBackend for GlContext {
     ///
     /// A no-op on macOS and Linux, whose exportable memory needs no
     /// handover.
-    fn begin_render(&self, buffer: &SurfaceBuffer) {
-        buffer.lock_for_gl(self);
+    fn begin_render(&self, buffer: &SurfaceBuffer) -> bool {
+        buffer.lock_for_gl(self)
     }
 
     /// Publish barrier before the shared texture is consumed by another
@@ -1070,10 +1070,13 @@ impl ExportBackend for GlContext {
     /// the copy that follows is legal. [`SurfaceBuffer::copy_to_shared`]
     /// then fills the export texture and flushes, which is what makes
     /// the handle's openers see finished pixels.
-    fn publish_barrier(&self, buffer: &SurfaceBuffer) {
+    fn publish_barrier(&self, buffer: &SurfaceBuffer) -> bool {
         unsafe { glFinish() };
-        buffer.unlock_from_gl(self);
+        if !buffer.unlock_from_gl(self) {
+            return false;
+        }
         buffer.copy_to_shared();
+        true
     }
 
     fn proc_address(name: &str) -> *mut c_void {
@@ -1206,7 +1209,10 @@ impl ExportBuffer for SurfaceBuffer {
         }
         // The registered texture only has storage while locked, so the
         // framebuffer is built and validated inside a lock.
-        buffer.lock_for_gl(gl);
+        if !buffer.lock_for_gl(gl) {
+            buffer.delete_gl(gl);
+            return Err(Error::ExportSetup("wglDXLockObjectsNV failed".into()));
+        }
         let status = unsafe {
             (f.GenFramebuffers)(1, &mut buffer.fbo);
             (f.BindFramebuffer)(GL_FRAMEBUFFER, buffer.fbo);
@@ -1225,7 +1231,10 @@ impl ExportBuffer for SurfaceBuffer {
             glBindTexture(GL_TEXTURE_2D, 0);
             status
         };
-        buffer.unlock_from_gl(gl);
+        if !buffer.unlock_from_gl(gl) {
+            buffer.delete_gl(gl);
+            return Err(Error::ExportSetup("wglDXUnlockObjectsNV failed".into()));
+        }
         if status != GL_FRAMEBUFFER_COMPLETE {
             buffer.delete_gl(gl);
             return Err(Error::ExportSetup(format!(
@@ -1251,7 +1260,10 @@ impl ExportBuffer for SurfaceBuffer {
     fn delete_gl(&mut self, gl: &GlContext) {
         // Unregistering a locked object is invalid, and a buffer can
         // reach here locked if mpv's render errored out mid-frame.
-        self.unlock_from_gl(gl);
+        if !self.unlock_from_gl(gl) {
+            // Leave registration cleanup to context teardown.
+            return;
+        }
         let f = &gl.fns;
         unsafe {
             if self.fbo != 0 {
@@ -1344,33 +1356,36 @@ impl SurfaceBuffer {
     /// Take the interop object for GL, idempotently — re-locking a
     /// locked object is an error in the extension, and the render path
     /// pairs lock/unlock across a *fallible* mpv render.
-    fn lock_for_gl(&self, gl: &GlContext) {
-        if self.dx_object.is_null() || self.locked.swap(true, Ordering::SeqCst) {
-            return;
+    fn lock_for_gl(&self, gl: &GlContext) -> bool {
+        if self.dx_object.is_null() {
+            return false;
         }
-        let mut object = self.dx_object;
-        // Under the immediate-context mutex: the ICD implements the lock
-        // by driving the D3D11 immediate context, which `copy_pixels`
-        // may be using from the shell's thread at this very moment (it
-        // runs on every acquired frame). Racing the two hangs the render
-        // thread inside the driver — see `D3d11::context`.
-        let _ctx = self.d3d.context.lock();
-        if unsafe { (gl.fns.DXLockObjects)(gl.dx_device, 1, &mut object) } == 0 {
-            tracing::warn!("export: wglDXLockObjectsNV failed; this frame may be stale");
-        }
+        super::transfer_gl_lock(&self.locked, true, || {
+            let mut object = self.dx_object;
+            // The ICD drives the immediate context. Serialize with copy_pixels.
+            let _ctx = self.d3d.context.lock();
+            if unsafe { (gl.fns.DXLockObjects)(gl.dx_device, 1, &mut object) } == 0 {
+                tracing::warn!("export: wglDXLockObjectsNV failed; skipping render");
+                return false;
+            }
+            true
+        })
     }
 
     /// Hand the interop object back to D3D, idempotently.
-    fn unlock_from_gl(&self, gl: &GlContext) {
-        if self.dx_object.is_null() || !self.locked.swap(false, Ordering::SeqCst) {
-            return;
+    fn unlock_from_gl(&self, gl: &GlContext) -> bool {
+        if self.dx_object.is_null() {
+            return true;
         }
-        let mut object = self.dx_object;
-        // Same immediate-context serialization as `lock_for_gl`.
-        let _ctx = self.d3d.context.lock();
-        if unsafe { (gl.fns.DXUnlockObjects)(gl.dx_device, 1, &mut object) } == 0 {
-            tracing::warn!("export: wglDXUnlockObjectsNV failed; this frame may be torn");
-        }
+        super::transfer_gl_lock(&self.locked, false, || {
+            let mut object = self.dx_object;
+            let _ctx = self.d3d.context.lock();
+            if unsafe { (gl.fns.DXUnlockObjects)(gl.dx_device, 1, &mut object) } == 0 {
+                tracing::warn!("export: wglDXUnlockObjectsNV failed; skipping publish");
+                return false;
+            }
+            true
+        })
     }
 
     /// Fill the export texture from the one GL just rendered into.
