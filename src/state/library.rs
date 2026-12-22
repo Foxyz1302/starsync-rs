@@ -129,6 +129,7 @@ pub(crate) fn time_left(item: &JellyfinItem) -> Option<String> {
 
 pub(crate) fn is_playable(item: &JellyfinItem) -> bool {
     match item.kind() {
+        ItemKind::Series | ItemKind::Season => false,
         ItemKind::Movie | ItemKind::Episode | ItemKind::Video => true,
         _ => !item.is_folder && item.media_type.as_deref() == Some("Video"),
     }
@@ -2572,8 +2573,7 @@ impl State {
                         played,
                     });
                 } else {
-                    let prev = item.user_data.clone();
-                    self.details_mark_pending = Some((item.clone(), prev));
+                    self.details_mark_pending = Some((item.clone(), HashMap::new()));
                     self.mark_item(server_id, item, played);
                 }
             }
@@ -2668,16 +2668,20 @@ impl State {
                     {
                         self.jf_marks.pop();
                     }
-                    self.revert_mark_local(&item, &prev);
+                    self.visit_loaded_items(|candidate| {
+                        if let Some(data) = prev.get(&candidate.id) {
+                            candidate.user_data = data.clone();
+                        }
+                    });
                     let message = if e.is_unauthorized() {
                         "Jellyfin sign-in expired".to_owned()
                     } else {
                         short_error(&e.message)
                     };
                     let action = if played {
-                        crate::state::menu::JellyfinAction::MarkUnwatched
-                    } else {
                         crate::state::menu::JellyfinAction::MarkWatched
+                    } else {
+                        crate::state::menu::JellyfinAction::MarkUnwatched
                     };
                     self.details_action_error = Some(message);
                     self.details_action_retry = Some((action, item));
@@ -2688,48 +2692,6 @@ impl State {
                     changed = true;
                 }
                 changed
-            }
-        }
-    }
-
-    fn revert_mark_local(&mut self, item: &JellyfinItem, prev: &JfUserData) {
-        self.apply_played_local(&item.id, prev);
-        let mut revert = |candidate: &mut JellyfinItem| {
-            if candidate.id == item.id {
-                return;
-            }
-            let matches = match item.kind() {
-                ItemKind::Series => candidate.series_id.as_deref() == Some(item.id.as_str()),
-                ItemKind::Season => candidate.season_id.as_deref() == Some(item.id.as_str()),
-                _ => false,
-            };
-            if matches {
-                candidate.user_data.played = prev.played;
-                candidate.user_data.unplayed_item_count = if prev.played { Some(0) } else { None };
-            }
-        };
-        if let Some(home) = &mut self.home {
-            home.resume.iter_mut().for_each(&mut revert);
-            home.next_up.iter_mut().for_each(&mut revert);
-            for (_, _, items) in &mut home.latest {
-                items.iter_mut().for_each(&mut revert);
-            }
-        }
-        self.search_results.iter_mut().for_each(&mut revert);
-        for route in &mut self.browse_stack {
-            if let BrowseRoute::Library(page) = route {
-                page.items.iter_mut().for_each(&mut revert);
-            }
-        }
-        if let Some(d) = &mut self.details {
-            revert(&mut d.item);
-            if let Some(series) = &mut d.series {
-                revert(series);
-            }
-            d.seasons.iter_mut().for_each(&mut revert);
-            d.episodes.iter_mut().for_each(&mut revert);
-            if let Some(next) = &mut d.next {
-                revert(next);
             }
         }
     }
@@ -2782,32 +2744,11 @@ impl State {
     }
 
     pub(crate) fn apply_played_local(&mut self, item_id: &str, user_data: &JfUserData) {
-        let mut set = |item: &mut JellyfinItem| {
+        self.visit_loaded_items(|item| {
             if item.id == item_id {
                 item.user_data = user_data.clone();
             }
-        };
-        if let Some(home) = &mut self.home {
-            home.resume.iter_mut().for_each(&mut set);
-            home.next_up.iter_mut().for_each(&mut set);
-            for (_, _, items) in &mut home.latest {
-                items.iter_mut().for_each(&mut set);
-            }
-        }
-        self.search_results.iter_mut().for_each(&mut set);
-        for route in &mut self.browse_stack {
-            if let BrowseRoute::Library(page) = route {
-                page.items.iter_mut().for_each(&mut set);
-            }
-        }
-        if let Some(d) = &mut self.details {
-            set(&mut d.item);
-            d.seasons.iter_mut().for_each(&mut set);
-            d.episodes.iter_mut().for_each(&mut set);
-            if let Some(n) = &mut d.next {
-                set(n);
-            }
-        }
+        });
     }
 
     // -- Link tab -----------------------------------------------------
