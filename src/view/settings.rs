@@ -302,6 +302,18 @@ pub(crate) fn text_field(
     edit_lens: fn(&mut State) -> &mut rune::TextEdit,
     on_submit: fn(&mut State, &mut Tx),
 ) -> El {
+    text_field_opt(key, placeholder, edit, secure, t, move |s| Some(edit_lens(s)), on_submit)
+}
+
+pub(crate) fn text_field_opt(
+    key: &'static str,
+    placeholder: &str,
+    edit: &rune::TextEdit,
+    secure: bool,
+    t: &tok::Theme,
+    edit_lens: impl Fn(&mut State) -> Option<&mut rune::TextEdit> + 'static,
+    on_submit: fn(&mut State, &mut Tx),
+) -> El {
     let mut input = text_input(edit, type_::BODY)
         .key(key)
         .w_full()
@@ -314,7 +326,7 @@ pub(crate) fn text_field(
         .radius(12.0)
         .fill(t.control_track)
         .single_line()
-        .on_edit(edit_lens)
+        .on_edit_opt(edit_lens)
         .on_submit(on_submit);
     if secure {
         input = input.secure();

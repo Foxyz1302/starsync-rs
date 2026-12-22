@@ -300,8 +300,8 @@ fn wrong_show_dialog(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .fill(t.control_track)
                         .color(t.text)
                         .single_line()
-                        .on_edit(|s: &mut State| {
-                            &mut s.identification.wrong_show.as_mut().expect("wrong show dialog").query
+                        .on_edit_opt(|s: &mut State| {
+                            Some(&mut s.identification.wrong_show.as_mut()?.query)
                         })
                         .on_submit(|s: &mut State, _tx: &mut Tx| s.search_wrong_show()),
                 )
@@ -490,14 +490,8 @@ fn episode_numbers_dialog(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .fill(t.control_track)
                         .color(t.text)
                         .single_line()
-                        .on_edit(move |s: &mut State| {
-                            &mut s
-                                .identification
-                                .episode_numbers
-                                .as_mut()
-                                .expect("episode numbers dialog")
-                                .rows[idx]
-                                .field
+                        .on_edit_opt(move |s: &mut State| {
+                            Some(&mut s.identification.episode_numbers.as_mut()?.rows.get_mut(idx)?.field)
                         }),
                 ),
         );

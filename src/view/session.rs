@@ -78,12 +78,9 @@ fn fmt_time(secs: f64) -> String {
 /// .dart:340-349). Esc closes the quick-chat box even with its field
 /// focused (the preview runs before the field sees the key).
 pub(crate) fn playback_preview(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.problem_open {
-        if matches!(key.key, Key::Escape) {
-            s.close_problem();
-            return true;
-        }
-        return false;
+    if crate::modal_dismiss(s).is_some() {
+        // Leave editing, paste and focus traversal to the dialog.
+        return matches!(key.key, Key::Escape) && crate::on_key(s, key, tx);
     }
     if matches!(key.key, Key::Escape) && s.quick_chat_open {
         s.close_quick_chat();
@@ -127,7 +124,11 @@ pub(crate) fn playback_preview(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bo
 /// hook): a tap lands here, holds already fired from `poll`.
 pub(crate) fn space_key_up(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(&key.key, Key::Text(text) if text == " ") && s.space.down() {
-        s.space_up(tx.clock());
+        if crate::modal_dismiss(s).is_some() {
+            s.space_cancel();
+        } else {
+            s.space_up(tx.clock());
+        }
         return true;
     }
     false
