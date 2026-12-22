@@ -2458,6 +2458,24 @@ fn schedule_runtime() -> rune::Runtime<crate::state::State> {
     rt
 }
 
+#[test]
+fn day_index_follows_snapshot_replacement_and_preserves_entry_indices() {
+    let mut s = State::default();
+    demo(&mut s);
+    let b = &mut s.schedule;
+    b.filter = Filter::All;
+    b.niche = true;
+    let mut snap = b.snapshot.clone().unwrap();
+    let day = snap.entries[0].airing.local_day();
+    assert_eq!(b.day_entries(day).next().unwrap().0, 0);
+    snap.entries[0].airing.time = at_local_day(day + Days::new(1), 12);
+    b.replace_snapshot(Some(snap));
+    assert!(b.day_entries(day).all(|(index, _)| index != 0));
+    assert_eq!(b.day_entries(day + Days::new(1)).next().unwrap().0, 0);
+    b.replace_snapshot(None);
+    assert_eq!(b.day_entries(day).count(), 0);
+}
+
 fn wrap_runtime(width: f32) -> rune::Runtime<crate::state::State> {
     wrap_runtime_with(width, |_| {})
 }
