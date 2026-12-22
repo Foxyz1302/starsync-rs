@@ -336,7 +336,7 @@ impl AccountsStore {
     pub fn client_info(&self) -> JellyfinClientInfo {
         JellyfinClientInfo {
             client: "Watch Together".to_owned(),
-            device: hostname(),
+            device: hostname().to_owned(),
             device_id: if self.device_id.is_empty() {
                 "unknown".to_owned()
             } else {
@@ -593,7 +593,12 @@ fn new_device_id() -> String {
 
 /// The device name sent to Jellyfin: the hostname, or "Desktop"
 /// (accounts.dart:230-237).
-fn hostname() -> String {
+fn hostname() -> &'static str {
+    static HOST: std::sync::LazyLock<String> = std::sync::LazyLock::new(read_hostname);
+    HOST.as_str()
+}
+
+fn read_hostname() -> String {
     // Bounded read: procfs files report size 0 and some never EOF
     // usefully; a hostname is one short line either way.
     let text = std::fs::File::open("/proc/sys/kernel/hostname").ok().and_then(|file| {
@@ -878,6 +883,8 @@ mod tests {
         assert_eq!(info.client, "Watch Together");
         assert_eq!(info.device_id, "unknown", "empty device id reads unknown");
         assert!(!info.device.is_empty());
+        assert_eq!(info.device, hostname());
+        assert!(std::ptr::eq(hostname(), hostname()));
         store.device_id = "abc123".to_owned();
         assert_eq!(store.client_info().device_id, "abc123");
     }

@@ -240,7 +240,7 @@ impl HttpRangeSource {
             if cancel.load(Ordering::Acquire) {
                 break;
             }
-            let Ok(response) = source.request("bytes=0-0") else { continue };
+            let Ok(response) = source.probe_response() else { continue };
             let status = response.status().as_u16();
             match status {
                 408 | 429 | 500..=599 => continue,
@@ -296,11 +296,13 @@ impl HttpRangeSource {
     /// cannot tell — the serving side then fails its start in
     /// plain words rather than guessing from dump metadata.
     pub(super) fn probe_len(&self, require_ranges: bool) -> Option<u64> {
-        let (status, headers) = self.open_head("bytes=0-0").ok()?;
+        let response = self.probe_response().ok()?;
+        let status = response.status().as_u16();
+        if !matches!(status, 200 | 206) { return None; }
         if require_ranges && status != 206 {
             return None;
         }
-        Self::response_len(status, headers)
+        Self::response_len(status, collect_headers(response.headers()))
     }
 
     fn response_len(status: u16, headers: Vec<(String, String)>) -> Option<u64> {
@@ -356,13 +358,18 @@ impl HttpRangeSource {
         })
     }
 
-    /// Status + lower-cased headers of one range GET (body unread).
-    fn open_head(&self, range: &str) -> Result<(u16, Vec<(String, String)>), String> {
-        let resp = self.request(range)?;
-        if resp.status().as_u16() != 200 && resp.status().as_u16() != 206 {
-            return Err(format!("upstream HTTP {}", resp.status().as_u16()));
+    /// Consume only a correctly framed one-byte range probe to return the
+    /// connection to the pool. A server ignoring Range can send a whole film.
+    fn probe_response(&self) -> Result<ureq::http::Response<ureq::Body>, String> {
+        let mut response = self.request("bytes=0-0")?;
+        if response.status().as_u16() == 206
+            && response.headers().get("content-length").is_some_and(|v| v == "1")
+            && !response.headers().contains_key("transfer-encoding")
+        {
+            let mut byte = [0u8; 1];
+            let _ = response.body_mut().as_reader().read_exact(&mut byte);
         }
-        Ok((resp.status().as_u16(), collect_headers(resp.headers())))
+        Ok(response)
     }
 }
 
@@ -675,6 +682,28 @@ mod tests {
         assert_eq!(header_value(&head, "accept-encoding"), Some("identity"));
         assert_eq!(src.read_range(0, 15).unwrap(), b"0123456789abcdef");
         let _ = stub.next_request();
+    }
+
+    #[test]
+    fn http_range_probe_releases_connection_for_first_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            for offset in [0, 1] {
+                let mut lines = BufReader::new(&stream).lines();
+                assert!(lines.next().unwrap().unwrap().starts_with("GET /v "));
+                for line in lines {
+                    if line.unwrap().is_empty() { break; }
+                }
+                write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {offset}-{offset}/2\r\nContent-Length: 1\r\n\r\n{offset}").unwrap();
+            }
+        });
+        let src = HttpRangeSource::new(url, vec![]);
+        assert_eq!(src.len(), Some(2));
+        assert_eq!(src.read_range(1, 1).unwrap(), b"1");
+        server.join().unwrap();
     }
 
     #[test]
