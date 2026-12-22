@@ -65,7 +65,7 @@ impl ClockSync {
     /// server's. `sent_ms` is the ping's `c` (the Dart caller passes
     /// `pong.clientMs` here). A negative round trip is ignored.
     pub fn add(&mut self, sent_ms: i64, server_ms: i64, received_ms: i64) {
-        let rtt = received_ms - sent_ms;
+        let Some(rtt) = received_ms.checked_sub(sent_ms) else { return };
         if rtt < 0 {
             return;
         }
@@ -87,7 +87,8 @@ impl ClockSync {
     /// The Dart original adds the offset as a `Duration` rounded to
     /// microseconds; here the result is rounded to whole milliseconds.
     pub fn server_now(&self, local_ms: i64) -> i64 {
-        local_ms + self.offset_ms().round() as i64
+        let server = i128::from(local_ms) + self.offset_ms().round() as i128;
+        server.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 
     fn best(&self) -> Option<&Sample> {
@@ -134,6 +135,19 @@ mod tests {
         c.add(0, 250, 100); // offset 250 - 50 = 200, rtt 100
         c.add(0, 250, 100); // offset 200; the first sample ages out
         assert_eq!(c.offset_ms(), 200.0);
+    }
+
+    #[test]
+    fn extreme_timestamps_never_wrap() {
+        let mut c = ClockSync::new();
+        c.add(i64::MIN, 0, i64::MAX);
+        c.add(i64::MAX, 0, i64::MIN);
+        assert!(!c.has_sample());
+        c.add(0, 10, 0);
+        assert_eq!(c.server_now(i64::MAX), i64::MAX);
+        c.reset();
+        c.add(0, -10, 0);
+        assert_eq!(c.server_now(i64::MIN), i64::MIN);
     }
 
     #[test]

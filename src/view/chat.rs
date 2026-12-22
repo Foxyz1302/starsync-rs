@@ -229,13 +229,14 @@ pub(crate) fn feed_clock(at: &str) -> String {
         let rem = ms.rem_euclid(86_400_000);
         return format!("{:02}:{:02}", rem.div_euclid(3_600_000), rem.rem_euclid(3_600_000).div_euclid(60_000));
     }
-    let digits: String = at.chars().skip_while(|c| *c != 'T').take(6).collect();
-    let b = digits.as_bytes();
-    if b.len() == 6 && b[0].is_ascii_digit() && b[1].is_ascii_digit() && b[2] == b':' && b[3].is_ascii_digit() && b[4].is_ascii_digit() {
-        digits[..5].to_owned()
-    } else {
-        "--:--".to_owned()
+    if let Some((_, time)) = at.split_once('T')
+        && let Some(clock) = time.get(..5)
+        && let [a, b, b':', c, d] = clock.as_bytes()
+        && [a, b, c, d].into_iter().all(u8::is_ascii_digit)
+    {
+        return clock.to_owned();
     }
+    "--:--".to_owned()
 }
 
 pub(crate) fn chat_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
@@ -552,6 +553,9 @@ mod tests {
         assert_eq!(s.len(), 5);
         assert_eq!(&s[2..3], ":");
         assert!(s.chars().take(2).all(|c| c.is_ascii_digit()));
+        assert_eq!(feed_clock("unknownT07:25"), "07:25");
+        assert_eq!(feed_clock("unknownT13:41:59Z"), "13:41");
+        assert_eq!(feed_clock("unknownT07:☃"), "--:--");
         assert_eq!(feed_clock("garbage"), "--:--");
         assert_eq!(feed_clock("2026-12-16 09:05:00"), "09:05", "literal fields for odd stamps");
     }
