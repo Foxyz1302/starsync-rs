@@ -94,6 +94,7 @@ fn rune_format(dxgi_format: u32) -> Result<Format, String> {
 /// One playing source. `poll` moves the newest exported frame into
 /// the `NativeSurface`; transport calls go straight to mpv.
 pub(crate) struct ExportSession {
+    pub(super) metadata: crate::meta::MetadataWatch,
     pub(super) engine: Arc<Engine>,
     surface: NativeSurface,
     /// Prototype shared textures per pool buffer (no `on_release`
@@ -209,6 +210,7 @@ impl ExportSession {
         .map_err(|_| "mpv load failed".to_owned())?;
 
         let mut session = Self {
+            metadata: crate::meta::MetadataWatch::new(&engine),
             engine,
             surface,
             buffers: HashMap::new(),
@@ -500,6 +502,7 @@ impl ExportSession {
     /// to the pool either way.
     pub fn poll(&mut self) -> bool {
         for event in self.engine.pump_events() {
+            self.metadata.event(&event);
             if matches!(event, mpv_engine::PlaybackEvent::Loaded) {
                 self.loaded = true;
                 self.source_size = Default::default();

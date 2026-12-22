@@ -147,3 +147,10 @@ The importer records an external ownership acquire from GENERAL into the
 shader-read layout through a wgpu command encoder. It holds the imported
 allocation and frame until both the acquire and texture use retire. AB30
 uses Rgb10a2Unorm. The Rune desktop uses its separate native surface path.
+
+## Change-only property observations
+
+`Engine::observe_changes` requests MPV_FORMAT_NONE so list changes can
+invalidate cached metadata without copying the list into events. Empty
+property notifications produce `PlaybackEvent::PropertyInvalidated`, also
+covering unavailable values. Remove once upstream exposes this observation mode.
