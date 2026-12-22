@@ -1136,6 +1136,13 @@ fn day_column(
             .w_full()
             .h_full()
             .min_h(0.0)
+            .on_scroll_offset({
+                let scroll = b.day_scroll.clone();
+                move |pos: rune::ScrollPos| {
+                    scroll.lock().unwrap_or_else(|e| e.into_inner())[index] =
+                        Some((day, pos.offset[1], pos.viewport[1]));
+                }
+            })
             .pl(CARD_PAD_X)
             .pr(CARD_PAD_X)
             .pb(DAY_BODY_PAD_BOTTOM)

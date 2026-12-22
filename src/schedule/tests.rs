@@ -3811,6 +3811,37 @@ fn schedule_wrap_recomputes_columns_on_resize() {
 }
 
 #[test]
+fn schedule_cover_prefetch_follows_vertical_scroll_and_handles_wrap() {
+    let mut rt = schedule_runtime();
+    let day = Local::now().date_naive();
+    let index = today_index(rt.state.schedule.start) as usize;
+    rt.update(|s, _| {
+        let mut snap = s.schedule.snapshot.clone().unwrap();
+        let first = snap.entries[0].clone();
+        snap.entries = (0..100).map(|i| {
+            let mut e = first.clone();
+            e.airing.anilist_id = 900 + i;
+            e.airing.time = at_local_day(day, 12);
+            e
+        }).collect();
+        s.schedule.replace_snapshot(Some(snap));
+    });
+    for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    let ids = |s: &State| s.schedule.poster_entries(index)
+        .map(|e| e.airing.anilist_id).collect::<Vec<_>>();
+    let first = ids(&rt.state);
+    assert_eq!(first.first(), Some(&900));
+    assert!(first.len() < 10);
+    rt.update(|_, tx| tx.scroll_to_instant(&day_cards_key(day), 0.0, 50000.0));
+    for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    let last = ids(&rt.state);
+    assert_eq!(last.last(), Some(&999));
+    assert!(last.len() < 10);
+    rt.update(|s, _| s.schedule.wrap = true);
+    assert_eq!(ids(&rt.state).len(), 100);
+}
+
+#[test]
 fn schedule_wrap_prefetch_uses_visible_day_range() {
     let mut rt = wrap_runtime(1280.0);
     rt.update(|_, tx| tx.scroll_to_instant("schedule-board", 0.0, 0.0));

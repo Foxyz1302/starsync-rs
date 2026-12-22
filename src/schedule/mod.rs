@@ -275,6 +275,9 @@ pub struct Board {
     pub niche: bool,
     pub wrap: bool,
     pub(super) board_h: f32,
+    // One slot per column, tagged with the date so a window shift cannot
+    // reuse another day's vertical offset.
+    day_scroll: Arc<Mutex<[Option<(NaiveDate, f32, f32)>; BOARD_COLUMNS]>>,
     prefs_loaded: bool,
     prefs_path: Option<PathBuf>,
     pub filter: Filter,
@@ -333,6 +336,7 @@ impl Default for Board {
             niche: false,
             wrap: false,
             board_h: 0.0,
+            day_scroll: Arc::new(Mutex::new([None; BOARD_COLUMNS])),
             prefs_loaded: false,
             prefs_path: None,
             filter: Filter::All,
@@ -386,6 +390,29 @@ impl Board {
             let e = entries.get(i)?;
             self.visible(e).then_some((i, e))
         })
+    }
+
+    fn poster_entries(&self, index: usize) -> impl Iterator<Item = &Entry> {
+        let day = self.start + Days::new(index as u64);
+        let (top, bottom) = if self.wrap {
+            (0.0, f32::INFINITY)
+        } else {
+            let slot = self.day_scroll.lock().unwrap_or_else(|e| e.into_inner())[index];
+            let (offset, height) = match slot {
+                Some((date, y, h)) if date == day && h > 0.0 => (y.max(0.0), h),
+                _ => (0.0, wrap_avail_h(if self.board_h > 0.0 {
+                    self.board_h
+                } else { WRAP_FALLBACK_VIEWPORT_H })),
+            };
+            let extra = card_height(self.compact, true) + card_gap(self.compact);
+            (offset - extra, offset + height + extra)
+        };
+        self.day_entries(day).scan(0.0, move |y, (_, entry)| {
+            if *y > bottom { return None; }
+            let end = *y + self.entry_height(entry);
+            *y = end + card_gap(self.compact);
+            Some((end >= top).then_some(entry))
+        }).flatten()
     }
 
     // Requested and disabled buttons occupy the same space as enabled
@@ -1415,9 +1442,9 @@ impl State {
                 crate::state::library::ImageBox::new(view::NORMAL_POSTER_W, view::NORMAL_POSTER_H)
             };
             let mut wanted: Vec<String> = Vec::new();
-            for (_, e) in cols.flat_map(|i| {
-                self.schedule.day_entries(self.schedule.start + Days::new(i as u64))
-            }) {
+            let slots = 6usize.saturating_sub(self.image_inflight.len());
+            for e in cols.flat_map(|i| self.schedule.poster_entries(i)) {
+                if wanted.len() == slots { break; }
                 let Some(url) = &e.airing.cover else { continue };
                 if self.images.contains_key(url)
                     || self.image_inflight.values().any(|(u, _)| u == url)
@@ -1431,25 +1458,15 @@ impl State {
                 ) {
                     continue;
                 }
+                if (self.schedule.posters.contains(url) && !self.image_failed_at.contains_key(url))
+                    || wanted.contains(url)
+                {
+                    continue;
+                }
                 wanted.push(url.clone());
             }
             let b = &mut self.schedule;
             for url in wanted {
-                if self.image_inflight.len() >= 6 {
-                    break;
-                }
-                if self.images.contains_key(&url)
-                    || self.image_inflight.values().any(|(u, _)| u == &url)
-                {
-                    continue;
-                }
-                if crate::state::library::image_backoff_active(
-                    &self.image_failed_at,
-                    &url,
-                    now_ms,
-                ) {
-                    continue;
-                }
                 if self.image_failed_at.contains_key(&url) {
                     b.posters.remove(&url);
                 }
