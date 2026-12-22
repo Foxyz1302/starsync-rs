@@ -771,26 +771,7 @@ impl HelloMedia {
     }
 
     pub fn to_json(&self) -> Value {
-        let mut map = Map::new();
-        map.insert("name".into(), self.name.clone().into());
-        map.insert("size".into(), self.size.into());
-        map.insert("duration".into(), self.duration.into());
-        if self.live {
-            map.insert("live".into(), true.into());
-        }
-        if let Some(url) = &self.url {
-            map.insert("url".into(), url.clone().into());
-        }
-        if let Some(jellyfin) = &self.jellyfin {
-            map.insert("jellyfin".into(), jellyfin.to_json());
-        }
-        if let Some(relay) = &self.relay {
-            map.insert("relay".into(), relay.to_json());
-        }
-        if let Some(r) = &self.r#ref {
-            map.insert("ref".into(), r.to_json());
-        }
-        Value::Object(map)
+        serde_json::to_value(self).expect("media serializes to JSON")
     }
 
     pub fn from_json<J: JsonObjectLike + ?Sized>(
@@ -2485,43 +2466,7 @@ impl MemberView {
     }
 
     pub fn to_json(&self) -> Value {
-        let mut map = Map::new();
-        map.insert("id".into(), self.id.clone().into());
-        map.insert("name".into(), self.name.clone().into());
-        if !self.avatar_hash.is_empty() {
-            map.insert("avatarHash".into(), self.avatar_hash.clone().into());
-        }
-        map.insert("ready".into(), Value::Bool(self.ready));
-        map.insert("inSet".into(), Value::Bool(self.in_set));
-        map.insert("buffered".into(), self.buffered.into());
-        map.insert("presence".into(), presence_wire(&self.presence).into());
-        let gone_since = if matches!(self.presence, Presence::Gone) {
-            self.gone_since.as_ref()
-        } else {
-            None
-        };
-        if let Some(gone_since) = gone_since {
-            map.insert("goneSince".into(), format_datetime(gone_since).into());
-        }
-        if !self.jf.is_empty() {
-            map.insert("jf".into(), jf_to_value(&self.jf));
-        }
-        if self.host {
-            map.insert("host".into(), Value::Bool(true));
-        }
-        if !self.error.is_empty() {
-            map.insert("error".into(), self.error.clone().into());
-        }
-        if self.rate > 0 {
-            map.insert("rate".into(), self.rate.into());
-        }
-        if !self.app.is_empty() {
-            map.insert("app".into(), self.app.clone().into());
-        }
-        if !self.caps.is_empty() {
-            map.insert("caps".into(), self.caps.to_json());
-        }
-        Value::Object(map)
+        serde_json::to_value(WireMember(self, None)).expect("member serializes to JSON")
     }
 
     pub fn from_json<J: JsonObjectLike + ?Sized>(
@@ -2860,6 +2805,142 @@ impl Default for StateBroadcast {
     }
 }
 
+// Serialize the final member shape directly. Group transport replaces
+// legacy readiness fields and presence without mutating a JSON tree.
+struct WireMember<'a>(
+    &'a MemberView,
+    Option<&'a crate::transport_v17::MemberState>,
+);
+
+impl serde::Serialize for WireMember<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        let m = self.0;
+        map.serialize_entry("id", &m.id)?;
+        map.serialize_entry("name", &m.name)?;
+        if !m.avatar_hash.is_empty() {
+            map.serialize_entry("avatarHash", &m.avatar_hash)?;
+        }
+        if let Some(view) = self.1 {
+            map.serialize_entry("presence", &view.standing)?;
+            if view.loading {
+                map.serialize_entry("loading", &true)?;
+            }
+            if let Some(since) = view.since {
+                map.serialize_entry("since", &since)?;
+            }
+            if let Some(color) = &view.color {
+                map.serialize_entry("color", color)?;
+            }
+        } else {
+            map.serialize_entry("ready", &m.ready)?;
+            map.serialize_entry("inSet", &m.in_set)?;
+            map.serialize_entry("presence", &presence_wire(&m.presence))?;
+        }
+        map.serialize_entry("buffered", &m.buffered)?;
+        if matches!(m.presence, Presence::Gone)
+            && let Some(since) = &m.gone_since
+        {
+            map.serialize_entry("goneSince", &format_datetime(since))?;
+        }
+        if !m.jf.is_empty() {
+            map.serialize_entry("jf", &m.jf)?;
+        }
+        if m.host {
+            map.serialize_entry("host", &true)?;
+        }
+        if !m.error.is_empty() {
+            map.serialize_entry("error", &m.error)?;
+        }
+        if m.rate > 0 {
+            map.serialize_entry("rate", &m.rate)?;
+        }
+        if !m.app.is_empty() {
+            map.serialize_entry("app", &m.app)?;
+        }
+        if !m.caps.is_empty() {
+            map.serialize_entry("caps", &m.caps)?;
+        }
+        map.end()
+    }
+}
+
+struct WireMembers<'a>(&'a StateBroadcast);
+
+impl serde::Serialize for WireMembers<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.members.iter().map(|member| {
+            WireMember(
+                member,
+                self.0
+                    .group
+                    .as_ref()
+                    .and_then(|g| g.members.get(&member.id)),
+            )
+        }))
+    }
+}
+
+pub(crate) struct WireState<'a, Q>(pub &'a StateBroadcast, pub Option<Q>);
+
+impl<Q: serde::Serialize> serde::Serialize for WireState<'_, Q> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let s = self.0;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("t", "state")?;
+        map.serialize_entry("eventId", &s.event_id)?;
+        map.serialize_entry("transport", &s.transport)?;
+        map.serialize_entry("position", &s.position)?;
+        map.serialize_entry("serverTime", &format_datetime(&s.server_time))?;
+        map.serialize_entry("mediaId", &s.media_id)?;
+        if let Some(media) = &s.media {
+            map.serialize_entry("media", media)?;
+        }
+        map.serialize_entry("members", &WireMembers(s))?;
+        if let Some(by) = &s.seek_by {
+            map.serialize_entry("seekBy", by)?;
+        }
+        if let Some(seq) = s.seek_seq {
+            map.serialize_entry("seekSeq", &seq)?;
+        }
+        if s.relay {
+            map.serialize_entry("relay", &true)?;
+        }
+        if s.relay_next {
+            map.serialize_entry("relayNext", &true)?;
+        }
+        if let Some(queue) = &self.1 {
+            map.serialize_entry("queue", queue)?;
+        }
+        if let Some(play) = &s.queue_play {
+            map.serialize_entry("queuePlay", play)?;
+        }
+        if let Some(group) = &s.group {
+            // Share the existing v17 field and omission rules. Members
+            // are handled above, so no member array is built here.
+            let mut extra = Map::new();
+            group.write(&mut extra);
+            for (key, value) in extra {
+                map.serialize_entry(&key, &value)?;
+            }
+        } else if let Some(hold) = &s.hold {
+            map.serialize_entry("hold", hold)?;
+        }
+        if let Some(advance) = &s.advance {
+            map.serialize_entry("advance", advance)?;
+        }
+        map.end()
+    }
+}
+
+impl serde::Serialize for StateBroadcast {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        WireState(self, (!self.queue.is_empty()).then_some(&self.queue)).serialize(serializer)
+    }
+}
+
 impl StateBroadcast {
     pub fn new(
         event_id: i64,
@@ -2910,55 +2991,7 @@ impl StateBroadcast {
     }
 
     pub fn to_json(&self) -> Value {
-        self.to_json_with_queue(self.queue.iter().map(QueueItem::to_json_value).collect())
-    }
-
-    pub(crate) fn to_json_with_queue(&self, queue: Vec<Value>) -> Value {
-        let mut map = Map::new();
-        map.insert("t".into(), "state".into());
-        map.insert("eventId".into(), self.event_id.into());
-        map.insert("transport".into(), self.transport.clone().into());
-        map.insert("position".into(), self.position.into());
-        map.insert(
-            "serverTime".into(),
-            format_datetime(&self.server_time).into(),
-        );
-        map.insert("mediaId".into(), self.media_id.into());
-        if let Some(media) = &self.media {
-            map.insert("media".into(), Value::Object(media.clone()));
-        }
-        map.insert(
-            "members".into(),
-            Value::Array(self.members.iter().map(MemberView::to_json).collect()),
-        );
-        if let Some(seek_by) = &self.seek_by {
-            map.insert("seekBy".into(), seek_by.clone().into());
-        }
-        if let Some(seek_seq) = self.seek_seq {
-            map.insert("seekSeq".into(), seek_seq.into());
-        }
-        if self.relay {
-            map.insert("relay".into(), Value::Bool(true));
-        }
-        if self.relay_next {
-            map.insert("relayNext".into(), Value::Bool(true));
-        }
-        if !queue.is_empty() {
-            map.insert("queue".into(), Value::Array(queue));
-        }
-        if let Some(queue_play) = &self.queue_play {
-            map.insert("queuePlay".into(), queue_play.clone().into());
-        }
-        if let Some(hold) = &self.hold {
-            map.insert("hold".into(), hold.to_json());
-        }
-        if let Some(advance) = &self.advance {
-            map.insert("advance".into(), advance.to_json());
-        }
-        if let Some(group) = &self.group {
-            group.write(&mut map);
-        }
-        Value::Object(map)
+        serde_json::to_value(self).expect("state serializes to JSON")
     }
 
     pub fn from_json<J: JsonObjectLike + ?Sized>(
@@ -3757,7 +3790,12 @@ impl_wire_serde_option!(HoldInfo, "not a hold info");
 impl_wire_serde_option!(QueueAdvance, "not a queue advance");
 impl_wire_serde_option!(MediaArt, "not a media art");
 impl_wire_serde_result_option!(MediaView, "not a media view");
-impl_wire_serde!(StateBroadcast);
+impl<'de> serde::Deserialize<'de> for StateBroadcast {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <Value as serde::Deserialize>::deserialize(deserializer)?;
+        Self::from_json(&value).map_err(|err| <D::Error as serde::de::Error>::custom(err.message))
+    }
+}
 impl_wire_serde!(FeedMessage);
 impl_wire_serde!(SyncEvent);
 
@@ -3766,7 +3804,27 @@ impl_wire_serde!(SyncEvent);
 // oversized ref still fail. See `hello_media_from_obj`.
 impl serde::Serialize for HelloMedia {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serde::Serialize::serialize(&self.to_json(), serializer)
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("name", &self.name)?;
+        map.serialize_entry("size", &self.size)?;
+        map.serialize_entry("duration", &self.duration)?;
+        if self.live {
+            map.serialize_entry("live", &true)?;
+        }
+        if let Some(url) = &self.url {
+            map.serialize_entry("url", url)?;
+        }
+        if let Some(jellyfin) = &self.jellyfin {
+            map.serialize_entry("jellyfin", jellyfin)?;
+        }
+        if let Some(relay) = &self.relay {
+            map.serialize_entry("relay", relay)?;
+        }
+        if let Some(reference) = &self.r#ref {
+            map.serialize_entry("ref", reference)?;
+        }
+        map.end()
     }
 }
 
@@ -5538,6 +5596,42 @@ mod tests {
         let plain = MediaView::new(media);
         assert!(!plain.to_json().as_object().unwrap().contains_key("swapBy"));
         assert!(!plain.to_json().as_object().unwrap().contains_key("art"));
+    }
+
+    #[test]
+    fn state_broadcast_streams_the_same_group_overrides_as_group_write() {
+        let mut state = StateBroadcast::default();
+        state
+            .members
+            .push(MemberView::new("m", "name", true, true, 1.0));
+        state
+            .members
+            .push(MemberView::new("n", "other", true, false, 0.0));
+        state.hold = Some(HoldInfo::new(HoldReason::Buffer));
+        let mut legacy = state.to_json();
+        let mut group = crate::transport_v17::GroupState {
+            wants_play: true,
+            behind: 3.0,
+            live_from: 4.0,
+            queue_pass: vec!["m".into()],
+            ..Default::default()
+        };
+        group.members.insert(
+            "m".into(),
+            crate::transport_v17::MemberState {
+                loading: true,
+                since: Some(state.server_time),
+                color: Some("#abcd00".into()),
+                ..Default::default()
+            },
+        );
+        group.write(legacy.as_object_mut().unwrap());
+        state.group = Some(group);
+        let streamed = serde_json::to_string(&state).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&streamed).unwrap(),
+            legacy
+        );
     }
 
     #[test]

@@ -1648,8 +1648,7 @@ impl ServerHub {
         if self.sockets.is_empty() {
             return;
         }
-        let state = self.engine.broadcast_json(&self.broadcast_options());
-        let raw = Utf8Bytes::from(json_string(&state));
+        let raw = Utf8Bytes::from(self.engine.broadcast_text(&self.broadcast_options()));
         for ws in self.sockets.values() {
             ws.broadcast(&raw, None);
         }

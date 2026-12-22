@@ -2190,9 +2190,32 @@ impl SyncEngine {
     /// Build the wire snapshot directly from queue references. Only the item
     /// with a temporary warm relay needs an owned copy for the overlay.
     pub fn broadcast_json(&self, options: &BroadcastOptions) -> Value {
+        self.serialize_broadcast(options, serde_json::value::Serializer)
+            .expect("state is JSON")
+    }
+
+    pub fn broadcast_text(&self, options: &BroadcastOptions) -> String {
+        let mut out = Vec::new();
+        self.serialize_broadcast(options, &mut serde_json::Serializer::new(&mut out))
+            .expect("state writes to memory");
+        String::from_utf8(out).expect("JSON is UTF-8")
+    }
+
+    fn serialize_broadcast<S: serde::Serializer>(
+        &self,
+        options: &BroadcastOptions,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        use serde::Serialize;
+        struct Queue<'a>(&'a SyncEngine, &'a BroadcastOptions);
+        impl Serialize for Queue<'_> {
+            fn serialize<T: serde::Serializer>(&self, serializer: T) -> Result<T::Ok, T::Error> {
+                serializer.collect_seq(self.0.broadcast_items(self.1))
+            }
+        }
         let state = self.broadcast_fields(options);
-        let queue = self.broadcast_items(options).map(|item| item.to_json_value()).collect();
-        state.to_json_with_queue(queue)
+        let queue = (!self.queue.is_empty()).then_some(Queue(self, options));
+        crate::protocol::WireState(&state, queue).serialize(serializer)
     }
 
     fn broadcast_items<'a>(
@@ -4229,6 +4252,10 @@ mod tests {
         assert_eq!(owned, [true, false, false]);
         let wire = h.engine.broadcast_json(&options);
         assert_eq!(wire, h.engine.broadcast_with(&options).to_json());
+        assert_eq!(
+            serde_json::from_str::<Value>(&h.engine.broadcast_text(&options)).unwrap(),
+            wire
+        );
         assert_eq!(wire["queue"][0]["media"]["relay"]["live"], true);
         assert_eq!(wire["queue"][2]["title"], "third");
         assert!(h.engine.queue.first().unwrap().media.relay.is_none());
