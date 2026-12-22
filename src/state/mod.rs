@@ -930,7 +930,7 @@ pub(crate) struct State {
     /// 300 ms deadline (`None` = no debounce armed).
     pub(crate) library_search_typed: String,
     pub(crate) library_search_debounce: Option<f64>,
-    pub(crate) home: Option<crate::jellyfin::HomeData>,
+    pub(crate) home: Option<library::CachedHome>,
     pub(crate) home_loading: bool,
     pub(crate) library_visible: bool,
     pub(crate) library_refresh_at: f64,

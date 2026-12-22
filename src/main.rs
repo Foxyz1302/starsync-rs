@@ -7663,7 +7663,7 @@ mod tests {
         let rec = RecordingLink::default();
         let mut rt = online_idle_runtime(&rec);
         rt.update(|s, _tx| {
-            s.home = Some(fake.home.clone());
+            s.home = Some(fake.home.clone().into());
             s.home_server = Some(String::new());
             s.library_fake = Some(std::sync::Arc::new(fake));
         });
@@ -7686,7 +7686,7 @@ mod tests {
         fake.home.resume = vec![];
         fake.home.latest = vec![("view1".to_owned(), "Shows".to_owned(), vec![fake.details.item.clone()])];
         rt.update(|s, _tx| {
-            s.home = Some(fake.home.clone());
+            s.home = Some(fake.home.clone().into());
             s.home_server = Some(String::new());
             s.library_fake = Some(std::sync::Arc::new(fake));
         });
@@ -8028,7 +8028,7 @@ mod tests {
 
         // Offline: "Can't reach <name>: <error>" + Retry.
         let mut s = account_state(false);
-        s.home = Some(s.library_fake.as_ref().unwrap().home.clone());
+        s.home = Some(s.library_fake.as_ref().unwrap().home.clone().into());
         s.home_server = Some("srv1".to_owned());
         s.library_offline_error = Some("connection refused".to_owned());
         let env = Env { system_dark: true, scale: 2.0 };
