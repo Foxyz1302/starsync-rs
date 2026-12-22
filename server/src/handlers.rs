@@ -107,7 +107,7 @@ pub fn handle_hello(
     raw: &str,
     options: &SyncRouteOptions,
 ) -> HandshakeOutcome {
-    match parse_hello(ws, raw) {
+    match parse_hello(ws, raw, |hello| valid_secret(hub, hello)) {
         Ok(parsed) => accept_parsed_hello(hub, ws, parsed, options),
         Err(outcome) => outcome,
     }
@@ -115,11 +115,31 @@ pub fn handle_hello(
 
 pub(crate) struct ParsedHello {
     hello: HelloMessage,
+    avatar: PreparedAvatar,
     proto: i64,
     captions: bool,
 }
 
-pub(crate) fn parse_hello(ws: &SocketHandle, raw: &str) -> Result<ParsedHello, HandshakeOutcome> {
+pub(crate) fn valid_secret(hub: &ServerHub, hello: &HelloMessage) -> bool {
+    let secret = &hub.session().secret;
+    secret.is_empty() || hello.secret == *secret || hub.is_host_key(&hello.host_key)
+}
+
+fn wrong_secret(ws: &SocketHandle, hello: &HelloMessage) -> HandshakeOutcome {
+    let name = clean_member_name(&hello.user.name);
+    refuse(
+        ws,
+        hello_error(ErrCode::Secret, "wrong secret"),
+        CloseCodes::SECRET,
+        format!("{name}: wrong secret"),
+    )
+}
+
+pub(crate) fn parse_hello(
+    ws: &SocketHandle,
+    raw: &str,
+    check_secret: impl FnOnce(&HelloMessage) -> bool,
+) -> Result<ParsedHello, HandshakeOutcome> {
     let value: Value = match serde_json::from_str::<Value>(raw) {
         Ok(value @ Value::Object(_)) => value,
         Ok(_) => {
@@ -170,7 +190,7 @@ pub(crate) fn parse_hello(ws: &SocketHandle, raw: &str) -> Result<ParsedHello, H
         ));
     };
 
-    let hello = match HelloMessage::from_json(&value) {
+    let mut hello = match HelloMessage::from_json(&value) {
         Ok(hello) => hello,
         Err(error) => {
             let message = format!("bad hello: {}", error.message);
@@ -183,36 +203,36 @@ pub(crate) fn parse_hello(ws: &SocketHandle, raw: &str) -> Result<ParsedHello, H
         }
     };
 
-    Ok(ParsedHello { hello, proto, captions: value["liveCaptions"] == true })
+    let captions = value["liveCaptions"] == true;
+    drop(value);
+    // Check credentials before spending work on a supplied picture. The
+    // callback releases the room lock before the size scan, decode and hash.
+    if !hello.user.avatar.is_empty() && !check_secret(&hello) {
+        return Err(wrong_secret(ws, &hello));
+    }
+    let encoded = std::mem::take(&mut hello.user.avatar);
+    if avatar_too_large(&encoded) {
+        let name = clean_member_name(&hello.user.name);
+        return Err(refuse(
+            ws,
+            hello_error(ErrCode::Rejected, "rejected: avatar too large"),
+            CloseCodes::REFUSED,
+            format!("{name}: avatar too large"),
+        ));
+    }
+    let avatar = PreparedAvatar::decode(&encoded);
+    Ok(ParsedHello { hello, avatar, proto, captions })
 }
 
 pub(crate) fn accept_parsed_hello(
     hub: &mut ServerHub,
     ws: &SocketHandle,
-    ParsedHello { hello, proto, captions }: ParsedHello,
+    ParsedHello { hello, avatar, proto, captions }: ParsedHello,
     options: &SyncRouteOptions,
 ) -> HandshakeOutcome {
-    let session_secret = hub.session().secret.clone();
-    if !session_secret.is_empty()
-        && hello.secret != session_secret
-        && !hub.is_host_key(&hello.host_key)
-    {
-        let name = clean_member_name(&hello.user.name);
-        return refuse(
-            ws,
-            hello_error(ErrCode::Secret, "wrong secret"),
-            CloseCodes::SECRET,
-            format!("{name}: wrong secret"),
-        );
-    }
-    if avatar_too_large(&hello.user.avatar) {
-        let name = clean_member_name(&hello.user.name);
-        return refuse(
-            ws,
-            hello_error(ErrCode::Rejected, "rejected: avatar too large"),
-            CloseCodes::REFUSED,
-            format!("{name}: avatar too large"),
-        );
+    // Credentials and the current socket may have changed during decoding.
+    if !valid_secret(hub, &hello) {
+        return wrong_secret(ws, &hello);
     }
     let known = hub.engine.by_client(&hello.client).map(|member| {
         (
@@ -276,11 +296,7 @@ pub(crate) fn accept_parsed_hello(
         if let Some(viewer) = hub.session_mut().tokens.get_mut(&token) {
             viewer.name = name.clone();
         }
-        hub.engine.apply_profile(
-            &token,
-            Some(name.as_str()),
-            Some(hello.user.avatar.as_str()),
-        );
+        hub.engine.apply_prepared_profile(&token, Some(name.as_str()), Some(avatar));
         let display_name = hub
             .engine
             .members
@@ -296,31 +312,17 @@ pub(crate) fn accept_parsed_hello(
         ));
         (token, known_id, true)
     } else {
-        let token = match hub
-            .session_mut()
-            .issue_token(&hello.user.name, &hello.user.avatar)
-        {
-            Ok(token) => token,
-            Err(error) => {
-                let message = format!("rejected: {}", error.message);
-                return refuse(
-                    ws,
-                    hello_error(ErrCode::Rejected, message.as_str()),
-                    CloseCodes::REFUSED,
-                    format!("{}: {}", clean_member_name(&hello.user.name), error.message),
-                );
-            }
-        };
+        let token = hub.session_mut().issue_checked_token(&hello.user.name);
         let cleaned_name = hub
             .session()
             .tokens
             .get(&token)
             .map(|viewer| viewer.name.clone())
             .unwrap_or_default();
-        let member_id = hub.engine.apply_join_with(
+        let member_id = hub.engine.apply_prepared_join(
             &token,
             &cleaned_name,
-            &hello.user.avatar,
+            avatar,
             JoinOptions {
                 client: hello.client.clone(),
                 seq: hello.seq,

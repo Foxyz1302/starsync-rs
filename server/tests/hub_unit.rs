@@ -415,6 +415,12 @@ fn hello_refusals_secret_version_avatar_and_bad_json() {
         None,
         None,
     );
+    // A bad secret still wins over an oversized picture.
+    let (_, wrong_handle) = MemorySocket::new_handle();
+    assert!(matches!(
+        handle_hello(&mut hub, &wrong_handle, &raw.replace("shh", "wrong"), &options),
+        HandshakeOutcome::Refused { close_code: CloseCodes::SECRET, .. }
+    ));
     match handle_hello(&mut hub, &handle, &raw, &options) {
         HandshakeOutcome::Refused { error, close_code } => {
             assert_eq!(error.code, Some(ErrCode::Rejected));
@@ -584,6 +590,36 @@ fn host_key_takeover_and_stale_hello() {
         1,
         "the takeover did not create a ghost"
     );
+}
+
+#[test]
+fn hello_avatar_survives_stale_socket_and_updates_on_takeover() {
+    let mut hub = hub_at("pw", base_time());
+    let options = SyncRouteOptions::new("127.0.0.1:8080");
+    let hash = starsync_core::sync_engine::avatar_hash_of(b"\x89PNG");
+    let hello = |seq, avatar: &str| {
+        hello_raw("pw", "alice", avatar, "takeoverInstall0001", seq, "", 17, None, None)
+    };
+    let (_, first) = MemorySocket::new_handle();
+    let HandshakeOutcome::Welcomed(joined) =
+        handle_hello(&mut hub, &first, &hello(5, "iVBORw=="), &options)
+    else { panic!("expected welcome") };
+    assert_eq!(hub.engine.avatar_for(&hash), Some(b"\x89PNG".as_slice()));
+
+    let (_, stale) = MemorySocket::new_handle();
+    assert!(matches!(
+        handle_hello(&mut hub, &stale, &hello(4, "bad!"), &options),
+        HandshakeOutcome::Refused { close_code: CloseCodes::STALE, .. }
+    ));
+    assert_eq!(hub.engine.avatar_for(&hash), Some(b"\x89PNG".as_slice()));
+
+    let (_, next) = MemorySocket::new_handle();
+    let HandshakeOutcome::Welcomed(rejoined) =
+        handle_hello(&mut hub, &next, &hello(6, "bad!"), &options)
+    else { panic!("expected takeover") };
+    assert!(rejoined.resumed);
+    assert_eq!(joined.token, rejoined.token);
+    assert!(hub.engine.avatar_for(&hash).is_none());
 }
 
 #[test]
