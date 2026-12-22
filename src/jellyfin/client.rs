@@ -128,6 +128,12 @@ fn agent_with_timeout(timeout: Duration) -> ureq::Agent {
         .new_agent()
 }
 
+// Keep the transport pool for the lifetime of the worker. Authentication
+// stays on each request and individual jobs retain their own timeout.
+thread_local! {
+    static REST_AGENT: ureq::Agent = agent_with_timeout(Duration::from_secs(20));
+}
+
 /// Jellyfin REST client for one server and (once signed in) one user
 /// (client.dart:176-199). Synchronous: callers run it on worker
 /// threads (see [`JellyfinService`]); the browse API is ready for the
@@ -139,6 +145,7 @@ pub struct JellyfinClient {
     pub access_token: Option<String>,
     pub user_id: Option<String>,
     agent: ureq::Agent,
+    timeout: Duration,
 }
 
 impl JellyfinClient {
@@ -160,7 +167,8 @@ impl JellyfinClient {
             client_info,
             access_token,
             user_id,
-            agent: agent_with_timeout(timeout),
+            agent: REST_AGENT.with(Clone::clone),
+            timeout,
         }
     }
 
@@ -186,6 +194,15 @@ impl JellyfinClient {
     }
 
     /// One JSON request (client.dart `_json`, :612-640).
+    fn timed<B>(&self, request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+        request.config()
+            .timeout_connect(Some(self.timeout))
+            .timeout_send_request(Some(self.timeout))
+            .timeout_recv_response(Some(self.timeout))
+            .timeout_recv_body(Some(self.timeout))
+            .build()
+    }
+
     fn request_json(
         &self,
         method: &str,
@@ -202,24 +219,18 @@ impl JellyfinClient {
         });
         let body_text = body.map(|b| serde_json::to_string(b).unwrap_or_default());
         let result = match method {
-            "GET" => self
-                .agent
-                .get(&url)
+            "GET" => self.timed(self.agent.get(&url))
                 .header("Authorization", &authorization)
                 .header("Accept", "application/json")
                 .call(),
-            "POST" => self
-                .agent
-                .post(&url)
+            "POST" => self.timed(self.agent.post(&url))
                 .header("Authorization", &authorization)
                 .header("Accept", "application/json")
                 .header("Content-Type", "application/json")
                 // Always a body, even empty: Content-Length rides
                 // along (http.dart:65-68).
                 .send(body_text.as_deref().unwrap_or("")),
-            "DELETE" => self
-                .agent
-                .delete(&url)
+            "DELETE" => self.timed(self.agent.delete(&url))
                 .header("Authorization", &authorization)
                 .header("Accept", "application/json")
                 .call(),
@@ -2488,6 +2499,32 @@ mod tests {
             .iter()
             .map(|(k, s, b)| (k.to_string(), (*s, b.to_string())))
             .collect()
+    }
+
+    #[test]
+    fn successive_rest_jobs_reuse_one_connection_with_distinct_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(stream);
+            for token in ["first", "second"] {
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut head).unwrap() > 0, "connection closed between jobs");
+                }
+                assert!(head.contains(&format!("Token=\"{token}\"")));
+                reader.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+            }
+        });
+        for (token, seconds) in [("first", 2), ("second", 3)] {
+            let client = JellyfinClient::with_auth(
+                &base, info(), Some(token.into()), Some(UID.into()), Duration::from_secs(seconds),
+            );
+            client.request_json("GET", "/Users/Me", &[], None, true).unwrap();
+        }
+        server.join().unwrap();
     }
 
     #[test]
