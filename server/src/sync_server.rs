@@ -1332,7 +1332,17 @@ async fn run_sync_socket(
             _ = shutdown_requested(&mut shutdown) => WsMessage::Close(None),
         };
         let closing = matches!(message, WsMessage::Close(_));
-        let sent = tokio::time::timeout(Duration::from_secs(5), sink.send(message)).await;
+        let sent = tokio::time::timeout(Duration::from_secs(5), async {
+            let batch = matches!(message, WsMessage::Text(_));
+            sink.feed(message).await?;
+            if batch {
+                for _ in 1..4 {
+                    let Some(text) = channel.try_text() else { break };
+                    sink.feed(WsMessage::Text(text)).await?;
+                }
+            }
+            sink.flush().await
+        }).await;
         if closing || !matches!(sent, Ok(Ok(()))) {
             break;
         }

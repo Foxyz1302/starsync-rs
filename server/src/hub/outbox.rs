@@ -67,6 +67,17 @@ impl ChannelSocket {
         true
     }
 
+    /// Drain ready text messages only. A close stays queued behind them.
+    pub(crate) fn try_text(&self) -> Option<Utf8Bytes> {
+        let mut q = self.queue.lock();
+        if !matches!(q.commands.front(), Some(SocketCommand::Text(..))) {
+            return None;
+        }
+        let Some(SocketCommand::Text(text, _)) = q.commands.pop_front() else { unreachable!() };
+        q.bytes -= text.len();
+        Some(text)
+    }
+
     /// One consumer. notify_one retains a permit across the check/await gap.
     pub async fn recv(&self) -> SocketCommand {
         loop {
@@ -114,6 +125,19 @@ impl HubSocket for ChannelSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn try_text_accounts_bytes_and_stops_at_close() {
+        let socket = ChannelSocket::default();
+        socket.send_text("one");
+        socket.send_text("two");
+        socket.close(1000, "done");
+        assert_eq!(socket.try_text().unwrap().as_str(), "one");
+        assert_eq!(socket.queue.lock().bytes, 3);
+        assert_eq!(socket.try_text().unwrap().as_str(), "two");
+        assert!(socket.try_text().is_none());
+        assert!(matches!(socket.recv().await, SocketCommand::Close { code: 1000, .. }));
+    }
 
     #[tokio::test]
     async fn coalesces_only_adjacent_snapshots_for_one_item() {
