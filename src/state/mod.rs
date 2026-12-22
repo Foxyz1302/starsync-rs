@@ -889,9 +889,8 @@ pub(crate) struct State {
     /// The stacked transient toasts (copy/join/chat feedback);
     /// see `state::toasts`.
     pub(crate) toasts: toasts::ToastStack,
-    /// The app-sound player holding the current cue (replaced per
-    /// cue; dropped when the next one plays).
-    pub(crate) sfx_player: Option<rune::AudioClipPlayer>,
+    /// Started lazily by the first audible cue.
+    pub(crate) sfx_player: Option<sfx::SoundWorker>,
     /// Clipboard copies with honest sizes, from `leaf-pasteboard`.
     pub(crate) pasteboard: Pasteboard<State>,
     // -- join popover -------------------------------------------------
