@@ -96,12 +96,17 @@ struct TranslationBuilder {
 impl TranslationBuilder {
     // A preview rewrites, reloads and potentially broadcasts the entire
     // track. For fast models, wait for meaningful growth as the file gets
-    // larger. Slow models keep publishing each batch. Completion bypasses
-    // this gate and always includes every translated cue.
+    // larger. Slow models publish each early batch, then require at
+    // least 1/64 growth. Even if every request takes seconds, the sum
+    // of full previews after warmup is bounded by 65 final tracks.
+    // Completion bypasses this gate and includes every translated cue.
     fn preview_due(&self, bytes: usize, elapsed: std::time::Duration) -> bool {
-        self.parsed == 0 || elapsed >= std::time::Duration::from_secs(2)
+        let growth = bytes.saturating_sub(self.parsed);
+        self.parsed == 0
+            || (elapsed >= std::time::Duration::from_secs(2)
+                && (self.parsed < 32 * 1024 || growth >= self.parsed.div_ceil(64)))
             || (elapsed >= std::time::Duration::from_millis(250)
-                && bytes.saturating_sub(self.parsed) >= self.parsed.div_ceil(8))
+                && growth >= self.parsed.div_ceil(8))
     }
 
 

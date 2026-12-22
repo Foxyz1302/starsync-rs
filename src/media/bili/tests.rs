@@ -304,3 +304,18 @@ fn translation_previews_require_growth_or_a_slow_batch() {
     assert!(!builder.preview_due(899, Duration::from_secs(1)));
     assert!(builder.preview_due(801, Duration::from_secs(2)));
 }
+
+#[test]
+fn slow_translation_has_linear_total_preview_bytes() {
+    let mut builder = TranslationBuilder::default();
+    let mut total = 0u64;
+    let size = 8 * 1024 * 1024;
+    for length in (512..=size).step_by(512) {
+        if builder.preview_due(length, Duration::from_secs(3)) {
+            builder.parsed = length;
+            total += length as u64;
+        }
+    }
+    assert!(total <= 65 * size as u64);
+    assert!(size - builder.parsed < size.div_ceil(64));
+}
