@@ -9454,6 +9454,28 @@ mod tests {
         assert_eq!(rt.state.party_hex.text, wire.trim_start_matches('#'));
     }
 
+    fn finish_picture_crop(rt: &mut Runtime<State>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while rt.state.picker_use_busy {
+            assert!(std::time::Instant::now() < deadline, "crop worker timed out");
+            std::thread::sleep(Duration::from_millis(2));
+            rt.frame(1.0 / 60.0);
+        }
+        frames(rt, 2);
+    }
+
+    #[test]
+    fn closing_picker_discards_pending_static_crop() {
+        let mut s = State::default();
+        s.open_picture_picker();
+        s.picker_load_bytes(sample_png());
+        s.picker_use(1.);
+        assert!(s.picker_use_busy);
+        s.close_picture_picker();
+        assert!(!s.poll_avatar_jobs());
+        assert!(s.settings.avatar_png_b64.is_empty());
+    }
+
     #[test]
     fn profile_card_animated_picture_picker_shrinks_on_worker_and_decodes_animated() {
         let rec = RecordingLink::default();
@@ -9483,14 +9505,7 @@ mod tests {
         assert!(preview.frame_count() >= 2, "picker preview has every frame");
         assert!(rt.find("picture-use").is_some());
         tap(&mut rt, "picture-use");
-        // Animated crop/encode runs on the worker; wait for poll to land it.
-        for _ in 0..400 {
-            rt.frame(1.0 / 60.0);
-            if !rt.state.picker_use_busy && !rt.state.picker_open {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        finish_picture_crop(&mut rt);
         assert!(!rt.state.picker_open, "worker result closed the picker");
         assert!(!rt.state.settings.avatar_png_b64.is_empty(), "animated avatar stored");
         let stored = state::settings::base64_decode(&rt.state.settings.avatar_png_b64).unwrap();
@@ -9613,7 +9628,7 @@ mod tests {
         frames(&mut rt, 2);
         assert!(rt.state.picker_pan.0 > 0.0 && rt.state.picker_pan.1 < 0.0, "drag pans: {:?}", rt.state.picker_pan);
         tap(&mut rt, "picture-use");
-        frames(&mut rt, 4);
+        finish_picture_crop(&mut rt);
         assert!(!rt.state.picker_open, "Use this closes the picker");
         assert!(!rt.state.settings.avatar_png_b64.is_empty(), "avatar stored");
         assert!(rt.find("profile-remove-picture").is_some(), "picture row appears");
@@ -14060,7 +14075,7 @@ mod tests {
             frames(&mut rt, 4);
             assert!(rt.find("picture-editor").is_some(), "picked picture loads into the crop editor");
             tap(&mut rt, "picture-use");
-            frames(&mut rt, 4);
+            finish_picture_crop(&mut rt);
             assert!(!rt.state.settings.avatar_png_b64.is_empty(), "avatar stored from the picked file");
             assert!(rt.find("profile-remove-picture").is_some(), "picture row now offers Remove");
         }
