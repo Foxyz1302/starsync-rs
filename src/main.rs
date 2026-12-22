@@ -6663,6 +6663,31 @@ mod tests {
     }
 
     #[test]
+    fn files_narrow_show_and_inspected_episode_target() {
+        let (root, fake) = files_fixture();
+        let mut rt = files_runtime(&root, fake);
+        rt.state.open_files_show("showa");
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut narrow = Runtime::new(std::mem::take(&mut rt.state), view::view, (600.0, 720.0), env);
+        frames(&mut narrow, 3);
+        assert!(narrow.find("showpage:showa").is_some());
+        assert_eq!(narrow.elements().iter().filter(|e| e.key.as_deref() == Some("files-chips")).count(), 1);
+
+        let s = &mut narrow.state;
+        s.local_open_fake = Some(Default::default());
+        s.play_file_path(&root.join("clip.mp4").to_string_lossy());
+        s.open_file_details(&root.join("ShowA/[Grp] ShowA - 01.mkv").to_string_lossy());
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut panel = Runtime::new(std::mem::take(s),
+            |s, _| view::details::file_details_panel(s, &view::theme(true), true, false),
+            (480.0, 720.0), env);
+        frames(&mut panel, 3);
+        tap(&mut panel, "file-details-next");
+        assert!(panel.state.local_play.as_ref().unwrap().path.ends_with("ShowA - 03.mkv"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn files_play_offline_is_local_only_and_checkpoints_watch() {
         let (root, fake) = files_fixture();
         let ep1 = root.join("ShowA/[Grp] ShowA - 01.mkv").to_string_lossy().into_owned();
@@ -12591,6 +12616,10 @@ mod tests {
         // inside it; drag within the middle band.
         rt.pointer_down(x + w * 0.25, y + h * 0.35);
         rt.frame(0.0);
+        rt.pointer_move(x + w * 0.5, y + h - 2.0);
+        rt.frame(0.0);
+        let ([_, badge_y, _, _], _) = rt.presented("shot-size").unwrap();
+        assert!(badge_y > y + h * 0.75 && badge_y < y + h - 2.0);
         rt.pointer_move(x + w * 0.5, y + h * 0.65);
         rt.frame(0.0);
         assert!(rt.state.shot.as_ref().unwrap().selection().is_some(), "drag draws a selection");
