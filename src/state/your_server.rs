@@ -543,6 +543,7 @@ impl State {
     /// by leave and by joining a friend from home). Returns whether a
     /// side was present.
     pub(crate) fn teardown_current_session(&mut self) -> bool {
+        self.cancel_jellyfin_link_swap();
         self.close_room_watch();
         self.room_captions = Default::default();
         self.page_request = Default::default();
@@ -1182,6 +1183,28 @@ mod tests {
     use rune::{Env, Runtime};
     use tungstenite::protocol::{Message, WebSocket};
     use tungstenite::protocol::CloseFrame;
+
+    #[test]
+    fn teardown_discards_a_pending_jellyfin_link_without_reusing_its_generation() {
+        let mut state = State::default();
+        state.jf_link_seq = 7;
+        state.jf_link_pending = Some(crate::state::JfLinkPending {
+            generation: 7,
+            url: "https://example.invalid/item".into(),
+            server_id: None,
+            link: starsync_core::JellyfinLink {
+                base_url: "https://example.invalid".into(),
+                item_id: "ep1".into(),
+                server_id: None,
+            },
+        });
+        state.link_busy = true;
+        state.probe_from_library = true;
+        state.teardown_current_session();
+        assert!(state.jf_link_pending.is_none());
+        assert!(!state.link_busy && !state.probe_from_library);
+        assert_eq!(state.jf_link_seq, 7);
+    }
 
     fn own_state(name: &str) -> (tempfile::TempDir, State, Waker) {
         let dir = tempfile::tempdir().unwrap();

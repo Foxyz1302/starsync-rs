@@ -2320,6 +2320,7 @@ impl State {
         link: Box<dyn Link>,
         waker: Waker,
     ) {
+        self.cancel_jellyfin_link_swap();
         // Joining a room ends any local-only playback (checkpointed).
         if self.local_play.is_some() {
             self.checkpoint_local();
@@ -2466,6 +2467,7 @@ impl State {
     /// Cancel while connecting: drop the socket and the sync side; when
     /// the own server is running, go back home; else a clean home form.
     pub(crate) fn cancel_connect(&mut self) {
+        self.cancel_jellyfin_link_swap();
         let had_side = self.sync.is_some();
         self.stop_source();
         if let Some(mut side) = self.sync.take() {
@@ -4143,6 +4145,14 @@ impl State {
         self.probe_seq += 1;
         self.probe_url = Some(url.to_owned());
         side.opener.start_probe(url, self.probe_seq);
+    }
+
+    fn cancel_jellyfin_link_swap(&mut self) {
+        if self.jf_link_pending.take().is_some() && self.probe_from_library {
+            self.probe_from_library = false;
+            self.link_busy = false;
+            self.link_open_pending = None;
+        }
     }
 
     /// Start a Jellyfin-link swap: ServerId from the link when it
