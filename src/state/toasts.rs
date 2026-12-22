@@ -265,7 +265,7 @@ mod tests {
 
     fn shot() -> Shot {
         Shot {
-            clean: crate::state::screenshots::FrameData { width: 1, height: 1, rgba: vec![0, 0, 0, 255] },
+            clean: crate::state::screenshots::FrameData { width: 1, height: 1, rgba: vec![0, 0, 0, 255].into() },
             subs: None,
             name: "x".to_owned(),
         }

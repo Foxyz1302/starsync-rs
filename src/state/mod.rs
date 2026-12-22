@@ -1200,17 +1200,10 @@ pub(crate) struct State {
     /// yt-dlp as found at startup (Web links panel).
     pub(crate) ytdlp_path: Option<String>,
     pub(crate) ytdlp_version: Option<String>,
-    /// A yt-dlp probe running on its thread (`--version` subprocess
-    /// must not block a press handler); lands via `poll_ytdlp_probe`.
-    pub(crate) ytdlp_probe_rx: Option<std::sync::mpsc::Receiver<(Option<String>, Option<String>)>>,
-    /// Managed yt-dlp download in flight (its outcome lands here).
-    pub(crate) ytdlp_download_rx: Option<std::sync::mpsc::Receiver<crate::media::ytdlp_download::DownloadOutcome>>,
-    pub(crate) ytdlp_downloading: bool,
+    /// A single worker publishes the located binary, then any update.
+    ytdlp_download_rx: Option<std::sync::mpsc::Receiver<crate::media::ytdlp_download::UpdateEvent>>,
     pub(crate) ytdlp_last_error: Option<String>,
     pub(crate) ytdlp_update_toast_pending: bool,
-    /// The Web links "Update now" press toasts the probe's result
-    /// when it lands.
-    pub(crate) ytdlp_probe_toast_pending: bool,
     /// Where the yt-dlp cookie store lives (`<data>/yt-dlp`; set in
     /// `setup`, tests point it at a temp dir).
     pub(crate) cookies_dir: Option<std::path::PathBuf>,
@@ -1684,12 +1677,9 @@ impl Default for State {
             signout_confirm: None,
             ytdlp_path: None,
             ytdlp_version: None,
-            ytdlp_probe_rx: None,
             ytdlp_download_rx: None,
-            ytdlp_downloading: false,
             ytdlp_last_error: None,
             ytdlp_update_toast_pending: false,
-            ytdlp_probe_toast_pending: false,
             cookies_dir: None,
             cookies_summary: String::new(),
             cookies_error: None,
@@ -1744,30 +1734,6 @@ impl Default for State {
             quick_chat_idle_at: 0.0,
             quick_chat_draft_seen: String::new(),
         }
-    }
-}
-
-/// Resolve the system yt-dlp and read its `--version` first line
-/// (`(path, version)`; both `None` when absent). Runs on the probe
-/// thread — the subprocess blocks until it exits.
-fn probe_ytdlp() -> (Option<String>, Option<String>) {
-    // Precedence: env > managed > PATH (media::ytdlp::locate_binary).
-    let exe = crate::media::ytdlp::locate_binary();
-    match exe {
-        Some(exe) => {
-            let path = exe.to_string_lossy().into_owned();
-            let version = std::process::Command::new(&exe)
-                .arg("--version")
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-                .ok()
-                .and_then(|out| String::from_utf8(out.stdout).ok())
-                .map(|text| text.trim().lines().next().unwrap_or("").trim().to_owned())
-                .filter(|v| !v.is_empty());
-            (Some(path), version)
-        }
-        None => (None, None),
     }
 }
 
@@ -5257,155 +5223,106 @@ impl State {
         self.refresh_cookies_summary();
     }
 
-    /// (Re)probe the located yt-dlp for the Web links panel
-    /// (env > managed > PATH, `--version` first line).
-    pub(crate) fn refresh_ytdlp_probe(&mut self) {
-        // The `--version` subprocess runs on its own thread (it was
-        // a blocking `output()` inside the Update-now press); the
-        // result lands in `poll_ytdlp_probe`. A failed spawn falls
-        // back to the synchronous probe.
-        let (tx, rx) = std::sync::mpsc::channel();
-        let waker = self.waker.clone();
-        let spawned = std::thread::Builder::new()
-            .name("starsync-ytdlp-probe".to_owned())
-            .spawn(move || {
-                let result = probe_ytdlp();
-                let _ = tx.send(result);
-                if let Some(wake) = waker {
-                    wake();
-                }
-            })
-            .is_ok();
-        if spawned {
-            self.ytdlp_probe_rx = Some(rx);
-        } else {
-            let (path, version) = probe_ytdlp();
-            self.ytdlp_path = path;
-            self.ytdlp_version = version;
-        }
-    }
-
-    /// Land a finished yt-dlp probe (called from `poll`).
-    pub(crate) fn poll_ytdlp_probe(&mut self, now: f64) -> bool {
-        let Some(rx) = &self.ytdlp_probe_rx else { return false };
-        let landed = rx.try_recv();
-        match landed {
-            Ok((path, version)) => {
-                self.ytdlp_probe_rx = None;
-                self.ytdlp_path = path;
-                self.ytdlp_version = version;
-                if std::mem::take(&mut self.ytdlp_probe_toast_pending) {
-                    let text = match &self.ytdlp_version {
-                        Some(v) => format!("yt-dlp {v}"),
-                        None => crate::media::ytdlp::NOT_FOUND_TEXT.to_owned(),
-                    };
-                    self.show_toast_at(now, text);
-                }
-                true
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.ytdlp_probe_rx = None;
-                true
-            }
-        }
-    }
-
-    /// Start the managed yt-dlp download/update worker (Dart
-    /// `YtDlp.ensure`/`update`): a non-forced run respects the daily
-    /// stamp. With `STARSYNC_YTDLP` set the env binary is the app's
-    /// and nothing downloads.
     pub(crate) fn start_ytdlp_update(&mut self, force: bool) {
-        if self.ytdlp_downloading {
+        if self.ytdlp_download_rx.is_some() {
             return;
         }
-        if std::env::var("STARSYNC_YTDLP").ok().is_some_and(|v| !v.trim().is_empty()) {
-            self.refresh_ytdlp_probe();
-            return;
-        }
-        let Some(cfg) = crate::media::ytdlp_download::production_config() else {
-            return;
-        };
         let (tx, rx) = std::sync::mpsc::channel();
         let waker = self.waker.clone();
         let spawned = std::thread::Builder::new()
             .name("starsync-ytdlp-download".to_owned())
             .spawn(move || {
-                let outcome = crate::media::ytdlp_download::run_download(
-                    &cfg,
-                    force,
-                    crate::sync::now_ms(),
-                    &|path: &std::path::Path| {
+                use crate::media::{ytdlp, ytdlp_download};
+                let override_set = std::env::var("STARSYNC_YTDLP")
+                    .ok().is_some_and(|v| !v.trim().is_empty());
+                let config = if override_set { None } else { ytdlp_download::production_config() };
+                ytdlp_download::probe_and_update(
+                    ytdlp::locate_binary(), config.as_ref(), force, crate::sync::now_ms(),
+                    &|path| {
                         std::process::Command::new(path)
                             .arg("--version")
                             .stdin(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
-                            .output()
-                            .ok()
+                            .output().ok()
                             .filter(|out| out.status.success())
                             .and_then(|out| String::from_utf8(out.stdout).ok())
                             .map(|text| text.trim().lines().next().unwrap_or("").trim().to_owned())
                             .filter(|v| !v.is_empty())
                     },
+                    |event| {
+                        let _ = tx.send(event);
+                        if let Some(wake) = &waker { wake(); }
+                    },
                 );
-                let _ = tx.send(outcome);
-                if let Some(wake) = waker {
-                    wake();
-                }
-            })
-            .is_ok();
-        if spawned {
+            });
+        if spawned.is_ok() {
             self.ytdlp_download_rx = Some(rx);
-            self.ytdlp_downloading = true;
+        } else {
+            self.ytdlp_update_toast_pending = false;
+            self.ytdlp_last_error = Some("Could not start yt-dlp update worker".into());
         }
     }
 
-    /// Land a finished yt-dlp download (called from `poll`): a fresh
-    /// managed binary invalidates the resolvers' cached paths.
     pub(crate) fn poll_ytdlp_download(&mut self, now: f64) -> bool {
-        let Some(rx) = &self.ytdlp_download_rx else { return false };
-        match rx.try_recv() {
-            Ok(outcome) => {
-                self.ytdlp_download_rx = None;
-                self.ytdlp_downloading = false;
-                use crate::media::ytdlp_download::DownloadOutcome;
-                match outcome {
-                    DownloadOutcome::Ready { version, path } => {
-                        self.ytdlp_last_error = None;
-                        self.ytdlp_version = Some(version.clone());
-                        self.ytdlp_path = Some(path.to_string_lossy().into_owned());
-                        self.invalidate_ytdlp_binaries();
-                        self.refresh_resolve_capability();
-                        self.diag(&format!("yt-dlp {version} ready"));
-                        if std::mem::take(&mut self.ytdlp_update_toast_pending) {
-                            self.show_toast_at(now, format!("yt-dlp {version}"));
-                        }
-                    }
-                    DownloadOutcome::UpToDate { version } => {
-                        self.ytdlp_last_error = None;
-                        self.ytdlp_version = Some(version.clone());
-                        if std::mem::take(&mut self.ytdlp_update_toast_pending) {
-                            self.show_toast_at(now, format!("yt-dlp {version}"));
-                        }
-                    }
-                    DownloadOutcome::Failed(error) => {
-                        self.ytdlp_last_error = Some(error.clone());
-                        self.diag(&format!("yt-dlp download: {error}"));
-                        if std::mem::take(&mut self.ytdlp_update_toast_pending) {
-                            self.show_toast_at(now, error);
-                        }
-                        self.refresh_ytdlp_probe();
+        use crate::media::ytdlp_download::{DownloadOutcome, UpdateEvent};
+        let mut changed = false;
+        // Probe and completion may arrive together under one coalesced wake.
+        while let Some(rx) = &self.ytdlp_download_rx {
+            match rx.try_recv() {
+                Ok(UpdateEvent::Located { path, version, checking }) => {
+                    self.ytdlp_path = path.map(|p| p.to_string_lossy().into_owned());
+                    self.ytdlp_version = version;
+                    changed = true;
+                    if checking { continue; }
+                    self.ytdlp_download_rx = None;
+                    if std::mem::take(&mut self.ytdlp_update_toast_pending) {
+                        let text = match &self.ytdlp_version {
+                            Some(v) => format!("yt-dlp {v}"),
+                            None => crate::media::ytdlp::NOT_FOUND_TEXT.to_owned(),
+                        };
+                        self.show_toast_at(now, text);
                     }
                 }
-                true
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.ytdlp_download_rx = None;
-                self.ytdlp_downloading = false;
-                true
+                Ok(UpdateEvent::Finished(outcome)) => {
+                    self.ytdlp_download_rx = None;
+                    changed = true;
+                    match outcome {
+                        DownloadOutcome::Ready { version, path } => {
+                            self.ytdlp_last_error = None;
+                            self.ytdlp_version = Some(version.clone());
+                            self.ytdlp_path = Some(path.to_string_lossy().into_owned());
+                            self.invalidate_ytdlp_binaries();
+                            self.refresh_resolve_capability();
+                            self.diag(&format!("yt-dlp {version} ready"));
+                            if std::mem::take(&mut self.ytdlp_update_toast_pending) {
+                                self.show_toast_at(now, format!("yt-dlp {version}"));
+                            }
+                        }
+                        DownloadOutcome::UpToDate { version } => {
+                            self.ytdlp_last_error = None;
+                            self.ytdlp_version = Some(version.clone());
+                            if std::mem::take(&mut self.ytdlp_update_toast_pending) {
+                                self.show_toast_at(now, format!("yt-dlp {version}"));
+                            }
+                        }
+                        DownloadOutcome::Failed(error) => {
+                            self.ytdlp_last_error = Some(error.clone());
+                            self.diag(&format!("yt-dlp download: {error}"));
+                            if std::mem::take(&mut self.ytdlp_update_toast_pending) {
+                                self.show_toast_at(now, error);
+                            }
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ytdlp_download_rx = None;
+                    self.ytdlp_update_toast_pending = false;
+                    changed = true;
+                }
             }
         }
+        changed
     }
 
     /// Remember members' names by id (Dart `MemberNames.observe`):
@@ -7094,6 +7011,24 @@ fn cookies_summary_for_source(source: Option<&starsync_core::cookies::CookieSour
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ytdlp_coalesced_wake_keeps_newly_installed_version() {
+        use crate::media::ytdlp_download::{DownloadOutcome, UpdateEvent};
+        let mut state = State::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.ytdlp_download_rx = Some(rx);
+        tx.send(UpdateEvent::Located {
+            path: Some("old".into()), version: Some("1".into()), checking: true,
+        }).unwrap();
+        tx.send(UpdateEvent::Finished(DownloadOutcome::Ready {
+            path: "new".into(), version: "2".into(),
+        })).unwrap();
+        assert!(state.poll_ytdlp_download(0.));
+        assert_eq!(state.ytdlp_version.as_deref(), Some("2"));
+        assert_eq!(state.ytdlp_path.as_deref(), Some("new"));
+        assert!(state.ytdlp_download_rx.is_none());
+    }
 
     #[test]
     fn cookies_summary_sources() {

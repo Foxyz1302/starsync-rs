@@ -184,7 +184,6 @@ fn setup(s: &mut State, waker: Waker) {
     s.ensure_preview_opener();
     // Managed yt-dlp: probe what's here, download if missing,
     // daily-check if present (Dart `warmUp`).
-    s.refresh_ytdlp_probe();
     s.start_ytdlp_update(false);
     s.pasteboard.set_waker(waker.clone());
     s.health_prober = state::HealthProber::start(waker.clone());
@@ -229,8 +228,6 @@ fn setup(s: &mut State, waker: Waker) {
     s.cookies_dir = Some(platform::paths::data_dir_current().join("yt-dlp"));
     s.migrate_legacy_cookies();
     s.refresh_cookies_summary();
-    // Web links: which yt-dlp this build will run (path + version).
-    s.refresh_ytdlp_probe();
     s.watch_store = files::WatchStore::load_default();
     // Headless-proof seed (like the env auto-join): point the Files
     // tab at a folder and scan it synchronously at startup, so a
@@ -423,9 +420,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // A new image landed or became ready: this poll commit is unprompted,
         // so mark it animated for the fade-in and swap crossfade.
         tx.animated();
-        changed = true;
-    }
-    if s.poll_ytdlp_probe(now) {
         changed = true;
     }
     if s.poll_ytdlp_download(now) {
@@ -11541,7 +11535,7 @@ mod tests {
         let mut rt = session_runtime();
         frames(&mut rt, 2);
         let shot = Shot {
-            clean: FrameData { width: 4, height: 2, rgba: vec![200u8; 4 * 2 * 4] },
+            clean: FrameData { width: 4, height: 2, rgba: vec![200u8; 4 * 2 * 4].into() },
             subs: None,
             name: "x".to_owned(),
         };
