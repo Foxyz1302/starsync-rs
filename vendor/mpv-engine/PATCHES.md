@@ -139,3 +139,11 @@ Flutter app) needs to observe them, so:
 Consumers that ignore the variant are unaffected. Removal condition:
 upstream surfaces log messages (or a shader-failure property) itself.
 
+
+## Optional Linux wgpu import
+
+Linux callers pass the matching queue to `into_wgpu_texture(&device, &queue)`.
+The importer records an external ownership acquire from GENERAL into the
+shader-read layout through a wgpu command encoder. It holds the imported
+allocation and frame until both the acquire and texture use retire. AB30
+uses Rgb10a2Unorm. The Rune desktop uses its separate native surface path.

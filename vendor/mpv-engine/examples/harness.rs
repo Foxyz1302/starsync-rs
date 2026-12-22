@@ -804,7 +804,7 @@ mod harness {
                     pane.held.push(frame);
                     continue;
                 }
-                match frame.into_wgpu_texture(&self.gfx.device) {
+                match frame.into_wgpu_texture(&self.gfx.device, #[cfg(target_os = "linux")] &self.gfx.queue) {
                     Ok(texture) => {
                         pane.last_size = Some((texture.width(), texture.height()));
                         pane.last = Some(texture);

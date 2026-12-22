@@ -16,14 +16,14 @@
 //! the Windows `ReleaseKeeper` path. `TextureMemory::External` keeps the
 //! image and imported memory ours to destroy in the callback.
 //!
-//! The consumer-facing contract is unchanged and identical across
-//! platforms: drop the texture whenever you're done encoding with it.
+//! Linux requires the matching queue for the initial Vulkan acquire.
 //!
 //! No semaphore machinery: the backend's publish barrier is a `glFinish`
 //! (see the platform module), so a frame's pixels are complete before the
 //! shell can ever see the frame. The roadmap's sync-fd tier is what would
 //! put `add_wait_semaphore` back on the table here.
 
+use ash::vk;
 use std::os::fd::IntoRawFd;
 use std::sync::Arc;
 
@@ -31,9 +31,29 @@ use crate::error::{Error, Result};
 
 use super::{ExportedFrame, platform};
 
+// The acquire submission is raw Vulkan work invisible to wgpu's resource
+// tracker. Hold the import until BOTH that submission and the texture retire.
+struct Import {
+    device: ash::Device,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    _frame: ExportedFrame,
+}
+
+impl Drop for Import {
+    fn drop(&mut self) {
+        // SAFETY: the last owner has retired. The frame returns to its
+        // producer pool after the image and imported memory are destroyed.
+        unsafe {
+            self.device.destroy_image(self.image, None);
+            self.device.free_memory(self.memory, None);
+        }
+    }
+}
+
 impl ExportedFrame {
     /// Import this frame into `device` as a zero-copy [`wgpu::Texture`]
-    /// (`Bgra8Unorm`, `TEXTURE_BINDING | COPY_SRC`), consuming the
+    /// (`Bgra8Unorm` or `Rgb10a2Unorm`, `TEXTURE_BINDING | COPY_SRC`), consuming the
     /// frame: the texture's memory *is* the frame's DMA-BUF, imported
     /// into Vulkan, and wgpu releases it only after the GPU has
     /// finished all work using the texture. Unlike the raw
@@ -52,9 +72,15 @@ impl ExportedFrame {
     /// consumed either way (its buffer returns to the pool on the error
     /// path).
     ///
+    /// Pass the queue returned with this device for the initial Vulkan acquire.
+    ///
     /// On an `XR24` frame (see [`fourcc`](Self::fourcc)) the texture is
     /// still `Bgra8Unorm`; treat its alpha channel as undefined.
-    pub fn into_wgpu_texture(mut self, device: &wgpu::Device) -> Result<wgpu::Texture> {
+    pub fn into_wgpu_texture(
+        self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<wgpu::Texture> {
         let (width, height) = (self.width(), self.height());
         if !device
             .features()
@@ -68,11 +94,20 @@ impl ExportedFrame {
             ));
         }
         let fourcc = self.fourcc();
-        if fourcc != platform::FOURCC_ARGB8888 && fourcc != platform::FOURCC_XRGB8888 {
-            return Err(Error::WgpuImport(format!(
-                "unsupported DRM fourcc {fourcc:#010x} (expected AR24/XR24)"
-            )));
-        }
+        let (format, vk_format) = match fourcc {
+            platform::FOURCC_ARGB8888 | platform::FOURCC_XRGB8888 => {
+                (wgpu::TextureFormat::Bgra8Unorm, vk::Format::B8G8R8A8_UNORM)
+            }
+            platform::AB30 => (
+                wgpu::TextureFormat::Rgb10a2Unorm,
+                vk::Format::A2B10G10R10_UNORM_PACK32,
+            ),
+            _ => {
+                return Err(Error::WgpuImport(format!(
+                    "unsupported DRM fourcc {fourcc:#010x}"
+                )));
+            }
+        };
         // Vulkan takes ownership of the fd it imports, so hand it a
         // duplicate; the frame's own fd stays with the pool buffer.
         let fd = self
@@ -91,7 +126,7 @@ impl ExportedFrame {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+            format,
             usage: wgpu::TextureUses::RESOURCE | wgpu::TextureUses::COPY_SRC,
             memory_flags: wgpu_hal::MemoryFlags::empty(),
             view_formats: vec![],
@@ -106,9 +141,7 @@ impl ExportedFrame {
         // only once every submission using it has retired, exactly when the
         // pool may recycle, so the buffer is **returned**, not retired, the
         // same as the macOS/Metal drop-callback path.
-        use ash::vk;
-
-        let hal_texture = {
+        let (import, family, external) = {
             // Read-only guard on the hal device; dropped before the
             // `create_texture_from_hal` wgpu-core call below. The cloned
             // `ash::Device` moved into the callback keeps working afterwards.
@@ -119,6 +152,12 @@ impl ExportedFrame {
                 ));
             };
             let raw_device = hal_device.raw_device().clone();
+            // SAFETY: inspect only the handle identity while the guard is live.
+            let same_device = unsafe { queue.as_hal::<wgpu_hal::api::Vulkan>() }
+                .is_some_and(|q| q.raw_device().handle() == raw_device.handle());
+            if !same_device {
+                return Err(Error::WgpuImport("queue belongs to another device".into()));
+            }
             let phys = hal_device.raw_physical_device();
             let instance = hal_device.shared_instance().raw_instance();
             let ext_fd = ash::khr::external_memory_fd::Device::new(instance, &raw_device);
@@ -140,7 +179,7 @@ impl ExportedFrame {
                 .plane_layouts(core::slice::from_ref(&plane));
             let image_info = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
-                .format(vk::Format::B8G8R8A8_UNORM)
+                .format(vk_format)
                 .extent(vk::Extent3D {
                     width,
                     height,
@@ -230,46 +269,80 @@ impl ExportedFrame {
                 )));
             }
 
-            // Fully imported: move the pool buffer into the drop callback.
-            // With `TextureMemory::External` + `Some(cb)`, wgpu-hal frees
-            // neither the image nor the memory — the callback is the sole
-            // owner of teardown, and it fires when wgpu is done with the
-            // texture, the safe moment to recycle the buffer.
-            let buffer = self
-                .buffer
-                .take()
-                .expect("buffer present until drop/presented");
-            let shared = Arc::clone(&self.shared);
-            let cb_device = raw_device.clone();
-            let drop_cb: wgpu_hal::DropCallback = Box::new(move || {
-                // SAFETY: fires after wgpu destroyed the texture, i.e. after
-                // every GPU submission using it retired; `image`/`memory` are
-                // ours (External) and no longer referenced.
-                unsafe {
-                    cb_device.destroy_image(image, None);
-                    cb_device.free_memory(memory, None);
-                }
-                super::return_buffer(&shared, buffer);
-            });
-
-            // SAFETY: `image` matches `hal_desc`, is backed by `memory`, and
-            // both stay valid until the callback runs (External).
-            unsafe {
-                hal_device.texture_from_raw(
+            let external = if hal_device
+                .enabled_device_extensions()
+                .contains(&vk::EXT_QUEUE_FAMILY_FOREIGN_NAME)
+            {
+                vk::QUEUE_FAMILY_FOREIGN_EXT
+            } else {
+                vk::QUEUE_FAMILY_EXTERNAL
+            };
+            (
+                Arc::new(Import {
+                    device: raw_device,
                     image,
-                    &hal_desc,
-                    Some(drop_cb),
-                    wgpu_hal::vulkan::TextureMemory::External,
-                )
-            }
+                    memory,
+                    _frame: self,
+                }),
+                hal_device.queue_family_index(),
+                external,
+            )
         };
 
-        let desc = super::exported_texture_desc(width, height);
-        // SAFETY: hal texture and descriptor agree, and the content is fully
-        // initialized (RESOURCE = shader-readable) — mpv rendered and
-        // glFinish'd before publish. The image is created with the frame's
-        // real DRM modifier and plane layout, so the first transition to
-        // RESOURCE describes the same memory the GL side wrote.
+        // Acquire from the external producer in GENERAL. An UNDEFINED
+        // transition here would allow the driver to discard the GL pixels.
+        let barrier = vk::ImageMemoryBarrier::default()
+            .image(import.image)
+            .src_queue_family_index(external)
+            .dst_queue_family_index(family)
+            .old_layout(vk::ImageLayout::GENERAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(1),
+            );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        // SAFETY: record only into the active encoder for this device.
+        // Queue submission through wgpu preserves ordering with consumers.
+        unsafe {
+            encoder.as_hal_mut::<wgpu_hal::api::Vulkan, _, _>(|encoder| {
+                let encoder =
+                    encoder.ok_or_else(|| Error::WgpuImport("no Vulkan encoder".into()))?;
+                import.device.cmd_pipeline_barrier(
+                    encoder.raw_handle(),
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier],
+                );
+                Ok::<(), Error>(())
+            })?;
+        }
+        let acquire = Arc::clone(&import);
+        encoder.on_submitted_work_done(move || drop(acquire));
+        queue.submit([encoder.finish()]);
+
+        // SAFETY: the image matches hal_desc, and both the command and
+        // the texture keep the backing allocation alive independently.
+        let hal_texture = unsafe {
+            let hal = device
+                .as_hal::<wgpu_hal::api::Vulkan>()
+                .ok_or_else(|| Error::WgpuImport("Vulkan device lost".into()))?;
+            hal.texture_from_raw(
+                import.image,
+                &hal_desc,
+                Some(Box::new(move || drop(import))),
+                wgpu_hal::vulkan::TextureMemory::External,
+            )
+        };
+        let mut desc = super::exported_texture_desc(width, height);
+        desc.format = format;
+        // SAFETY: RESOURCE matches the shader-read layout queued above.
         Ok(unsafe {
             device.create_texture_from_hal::<wgpu_hal::api::Vulkan>(
                 hal_texture,

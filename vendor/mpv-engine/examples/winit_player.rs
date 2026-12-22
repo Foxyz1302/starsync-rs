@@ -116,7 +116,7 @@ mod player {
             // a wakeup that carries no new video (mpv pokes us for many
             // reasons) doesn't acquire a swapchain image at all.
             match engine.acquire_frame() {
-                Ok(Some(frame)) => match frame.into_wgpu_texture(&gfx.device) {
+                Ok(Some(frame)) => match frame.into_wgpu_texture(&gfx.device, #[cfg(target_os = "linux")] &gfx.queue) {
                     Ok(texture) => gfx.last = Some(texture),
                     Err(e) => eprintln!("frame import failed: {e}"),
                 },
