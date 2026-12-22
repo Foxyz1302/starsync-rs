@@ -17,7 +17,7 @@ pub(super) enum PreviewSource {
 }
 
 pub(super) struct Preview {
-    pub raw: Vec<u8>,
+    pub raw: std::sync::Arc<[u8]>,
     pub pixels: (u32, u32, u32, u32, Vec<u8>),
     pub animated: Option<PictureAnimation>,
 }
@@ -41,7 +41,7 @@ impl PreviewSource {
         }
         let pixels = picture_preview_rgba(&raw)?;
         let animated = animated_upload_kind(&raw);
-        Ok(Preview { raw, pixels, animated })
+        Ok(Preview { raw: raw.into(), pixels, animated })
     }
 }
 

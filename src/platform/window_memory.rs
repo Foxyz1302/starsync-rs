@@ -394,25 +394,20 @@ impl WindowMemory {
         restore_plan(self.saved.as_ref(), displays, self.can_place)
     }
 
-    /// Computes and writes the bounds for `snapshot`; returns whether
-    /// something was written. Fullscreen/minimized snapshots write
-    /// nothing.
+    /// Update placement immediately and queue changed bounds for disk.
+    /// Fullscreen and minimized snapshots leave normal placement alone.
     pub fn save_snapshot(&mut self, snapshot: WindowSnapshot) -> bool {
         let Some(saved) = compute_saved_from(self.saved.as_ref(), snapshot, self.can_place) else {
             return false;
         };
-        let changed = self.saved.as_ref() != Some(&saved);
-        self.saved = Some(saved.clone());
-        if !changed {
+        if self.saved.as_ref() == Some(&saved) {
             return true;
         }
-        if let Err(error) = save_file(&self.path, &saved) {
-            eprintln!(
-                "starsync: window memory: cannot write {}: {error}",
-                self.path.display()
-            );
+        if !crate::state::settings::persist_bounds(self.path.clone(), saved.clone()) {
+            eprintln!("starsync: window memory: persistence worker unavailable");
             return false;
         }
+        self.saved = Some(saved);
         true
     }
 
@@ -586,7 +581,7 @@ impl RuntimeWindowMemory {
         WindowPoll::Saved
     }
 
-    /// Write now (app close): cancels any pending debounce.
+    /// Queue the final snapshot on close, bypassing any pending debounce.
     pub fn save_now(&mut self, snapshot: WindowSnapshot) {
         self.pending = None;
         self.last_snapshot = Some(snapshot);
@@ -597,6 +592,7 @@ impl RuntimeWindowMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::settings::flush_persist_worker;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -903,6 +899,7 @@ mod tests {
                 maximized: false,
             })
         );
+        flush_persist_worker();
         // Reloading from disk gives the same memory.
         let reloaded = WindowMemory::new(path.clone(), true);
         assert_eq!(reloaded.saved(), memory.saved());
@@ -917,6 +914,7 @@ mod tests {
         assert_eq!(startup.size, (900.0, 500.0));
         assert!(startup.placement.unwrap().maximized);
 
+        flush_persist_worker();
         // Wayland memory keeps size+max, drops position and centres.
         let wayland = WindowMemory::with_saved(path, false, Some(bounds(900.0, 500.0, 11.0, 22.0, true)));
         let startup = wayland.startup();
@@ -942,6 +940,7 @@ mod tests {
         }
         assert!(!path.exists(), "not written before the debounce");
         assert_eq!(runtime.poll(1.61), WindowPoll::Saved);
+        flush_persist_worker();
         assert_eq!(load_file(&path).unwrap().w, Some(500.0));
         assert_eq!(load_file(&path).unwrap().x, Some(3.0));
         assert_eq!(runtime.poll(2.0), WindowPoll::Idle);
@@ -949,14 +948,18 @@ mod tests {
         // Maximized save keeps the normal bounds.
         runtime.note_snapshot(snapshot(false, false, true, 0.0, 0.0, 1920.0, 1080.0), 2.0);
         assert_eq!(runtime.poll(2.41), WindowPoll::Saved);
+        flush_persist_worker();
         let saved = load_file(&path).unwrap();
         assert!(saved.max);
         assert_eq!(saved.w, Some(500.0));
 
-        // save_now cancels pending and writes immediately.
+        // Close supersedes an already queued resize and cancels the pending one.
+        runtime.note_snapshot(snapshot(false, false, false, 2.0, 3.0, 600.0, 400.0), 2.5);
+        assert_eq!(runtime.poll(2.91), WindowPoll::Saved);
         runtime.note_snapshot(snapshot(false, false, false, 4.0, 5.0, 640.0, 480.0), 3.0);
         runtime.save_now(snapshot(false, false, false, 4.0, 5.0, 640.0, 480.0));
         assert_eq!(runtime.poll(10.0), WindowPoll::Idle);
+        flush_persist_worker();
         assert_eq!(load_file(&path).unwrap().w, Some(640.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -977,6 +980,7 @@ mod tests {
             other => panic!("expected wait, got {other:?}"),
         }
         assert_eq!(runtime.poll(1.41), WindowPoll::Saved);
+        flush_persist_worker();
         let saved = load_file(&path).unwrap();
         assert_eq!((saved.w, saved.h), (Some(1280.0), Some(720.0)));
         assert!(saved.x.is_none() && saved.y.is_none());

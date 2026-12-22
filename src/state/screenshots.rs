@@ -455,6 +455,70 @@ impl ShotOverlayState {
     }
 }
 
+struct SaveRequest {
+    shot: Shot,
+    subtitles: bool,
+    crop: Option<PixelRect>,
+    folder: Option<PathBuf>,
+}
+
+struct SavedShot {
+    shot: Shot,
+    png: Vec<u8>,
+    thumb: Vec<u8>,
+    saved: Option<String>,
+    crop: Option<PixelRect>,
+}
+
+impl SaveRequest {
+    fn write(self) -> Result<SavedShot, String> {
+        let Self { shot, subtitles, crop, folder } = self;
+        let (png, thumb) = encode_shot(shot.frame(subtitles), crop)?;
+        let folder = folder.unwrap_or_else(screenshot_folder);
+        // A failed disk write still allows the clipboard copy.
+        let saved = std::fs::create_dir_all(&folder).ok().and_then(|_| {
+            let dir = folder.to_string_lossy();
+            let path = unique_path(&dir, &shot.name, "png", &|p| std::path::Path::new(p).exists());
+            std::fs::write(&path, &png).ok().map(|_| path)
+        });
+        Ok(SavedShot { shot, png, thumb, saved, crop })
+    }
+}
+
+/// Serialize file naming and writes. Count both queued and completed
+/// frames against the limit so a stalled UI cannot accumulate 4K images.
+pub(crate) struct ShotWriter {
+    jobs: Option<std::sync::mpsc::Sender<SaveRequest>>,
+    results: std::sync::mpsc::Receiver<Result<SavedShot, String>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    pub(crate) pending: usize,
+}
+
+impl ShotWriter {
+    fn start(waker: Option<rune::Waker>) -> Option<Self> {
+        let (jobs, rx) = std::sync::mpsc::channel::<SaveRequest>();
+        let (tx, results) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new().name("starsync-screenshot".into())
+            .spawn(move || {
+                while let Ok(request) = rx.recv() {
+                    let _ = tx.send(request.write());
+                    if let Some(wake) = &waker { wake(); }
+                }
+            }).ok()?;
+        Some(Self { jobs: Some(jobs), results, worker: Some(worker), pending: 0 })
+    }
+}
+
+impl Drop for ShotWriter {
+    fn drop(&mut self) {
+        // Finish accepted saves even if the window closes immediately.
+        self.jobs.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 impl State {
     /// Capture the frame on screen now (Dart `Screenshots.capture`):
     /// clean + with-subs (when a subtitle track is selected),
@@ -538,6 +602,7 @@ impl State {
         if self.shot.is_some() {
             return;
         }
+        if !self.can_save_shot(tx) { return; }
         match self.capture_shot() {
             Some(shot) => {
                 let subs = shot.has_subs();
@@ -547,29 +612,57 @@ impl State {
         }
     }
 
-    /// Save `shot` (subtitles on/off, cropped or whole) as a new
-    /// file under Pictures/Starsync and copy its PNG; the toast
-    /// says what worked (Dart `Screenshots.save`).
-    pub(crate) fn save_shot(&mut self, tx: &mut Tx, shot: Shot, subtitles: bool, crop: Option<PixelRect>) {
-        let (png, thumb) = match encode_shot(shot.frame(subtitles), crop) {
-            Ok(out) => out,
-            Err(_) => {
-                self.show_toast_at(tx.clock(), "Couldn't take the screenshot");
-                return;
-            }
-        };
-        let folder = self.shot_folder_override.clone().unwrap_or_else(screenshot_folder);
-        let saved: Option<String> = match std::fs::create_dir_all(&folder) {
-            Ok(()) => {
-                let dir = folder.to_string_lossy().into_owned();
-                let path = unique_path(&dir, &shot.name, "png", &|p| std::path::Path::new(p).exists());
-                match std::fs::write(&path, &png) {
-                    Ok(()) => Some(path),
-                    Err(_) => None,
+    fn can_save_shot(&mut self, tx: &mut Tx) -> bool {
+        if self.shot_writer.as_ref().is_some_and(|writer| writer.pending >= 2) {
+            self.show_toast_at(tx.clock(), "Still saving screenshots. Try again shortly.");
+            return false;
+        }
+        true
+    }
+
+    fn save_shot(&mut self, tx: &mut Tx, shot: Shot, subtitles: bool, crop: Option<PixelRect>) {
+        if self.shot_writer.is_none() {
+            self.shot_writer = ShotWriter::start(self.waker.clone());
+        }
+        let request = SaveRequest { shot, subtitles, crop, folder: self.shot_folder_override.clone() };
+        if let Some(writer) = &mut self.shot_writer
+            && let Some(jobs) = &writer.jobs
+            && jobs.send(request).is_ok()
+        {
+            writer.pending += 1;
+            return;
+        }
+        self.shot_writer = None;
+        self.show_toast_at(tx.clock(), "Couldn't take the screenshot");
+    }
+
+    pub(crate) fn poll_shot_saves(&mut self, tx: &mut Tx) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let mut changed = false;
+        while let Some(writer) = &mut self.shot_writer {
+            if writer.pending == 0 { break; }
+            match writer.results.try_recv() {
+                Ok(result) => {
+                    writer.pending -= 1;
+                    match result {
+                        Ok(saved) => self.copy_saved_shot(tx, saved),
+                        Err(_) => self.show_toast_at(tx.clock(), "Couldn't take the screenshot"),
+                    }
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.shot_writer = None;
+                    self.show_toast_at(tx.clock(), "Couldn't take the screenshot");
+                    return true;
                 }
             }
-            Err(_) => None,
-        };
+        }
+        changed
+    }
+
+    fn copy_saved_shot(&mut self, tx: &mut Tx, result: SavedShot) {
+        let SavedShot { shot, png, thumb, saved, crop } = result;
         let crop_note = crop.map(|c| format!(" ({}x{})", c.width, c.height)).unwrap_or_default();
         self.diag(&format!(
             "screenshot: {}{}",
@@ -651,6 +744,7 @@ impl State {
 
     /// Pick the selection (or the whole frame): close and save.
     pub(crate) fn shot_pick(&mut self, tx: &mut Tx) {
+        if !self.can_save_shot(tx) { return; }
         let Some(mut overlay) = self.shot.take() else { return };
         if overlay.done {
             return;
@@ -869,6 +963,25 @@ mod tests {
         assert_eq!((whole.width(), whole.height()), (4, 2));
         // Out-of-bounds crop is an error, not a panic.
         assert!(encode_shot(&frame, Some(PixelRect { x: 3, y: 0, width: 2, height: 2 })).is_err());
+    }
+
+    #[test]
+    fn closing_writer_finishes_both_saves_with_distinct_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ShotWriter::start(None).unwrap();
+        for value in [10, 20] {
+            let clean = FrameData { width: 1, height: 1, rgba: vec![value, 0, 0, 255].into() };
+            writer.jobs.as_ref().unwrap().send(SaveRequest {
+                shot: Shot { clean, subs: None, name: "frame".into() },
+                subtitles: false, crop: None, folder: Some(dir.path().to_owned()),
+            }).unwrap();
+        }
+        drop(writer);
+        let mut values: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| {
+            image::open(entry.unwrap().path()).unwrap().to_rgb8().get_pixel(0, 0)[0]
+        }).collect();
+        values.sort();
+        assert_eq!(values, [10, 20]);
     }
 
     #[test]
