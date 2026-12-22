@@ -1032,16 +1032,18 @@ impl DiagWorker {
 /// true on 204/200/413 (Dart `_post`; 413 drops the batch, 429
 /// keeps it for the next attempt — the caller's poster contract).
 pub fn post_diag(url: &str, body: &[u8]) -> bool {
-    let agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(std::time::Duration::from_secs(2)))
-        .timeout_send_request(Some(std::time::Duration::from_secs(2)))
-        .timeout_recv_response(Some(std::time::Duration::from_secs(2)))
-        .timeout_recv_body(Some(std::time::Duration::from_secs(2)))
-        .http_status_as_error(false)
-        .user_agent("Starsync/0.1")
-        .build()
-        .new_agent();
-    match agent.post(url).header("content-type", "application/gzip").send(body) {
+    static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(std::time::Duration::from_secs(2)))
+            .timeout_send_request(Some(std::time::Duration::from_secs(2)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(2)))
+            .timeout_recv_body(Some(std::time::Duration::from_secs(2)))
+            .http_status_as_error(false)
+            .user_agent("Starsync/0.1")
+            .build()
+            .new_agent()
+    });
+    match AGENT.post(url).header("content-type", "application/gzip").send(body) {
         Ok(resp) => matches!(resp.status().as_u16(), 204 | 200 | 413),
         Err(_) => false,
     }

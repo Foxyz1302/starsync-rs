@@ -371,14 +371,16 @@ const EACH_SERVICE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) type TextGet<'a> = &'a dyn Fn(&str) -> Result<String, String>;
 
 fn default_text_get(url: &str) -> Result<String, String> {
-    let agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(3)
-        .timeout_global(Some(EACH_SERVICE_TIMEOUT))
-        .user_agent("Starsync")
-        .build()
-        .new_agent();
-    let mut res = agent.get(url).call().map_err(|e| e.to_string())?;
+    static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+        ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(3)
+            .timeout_global(Some(EACH_SERVICE_TIMEOUT))
+            .user_agent("Starsync")
+            .build()
+            .new_agent()
+    });
+    let mut res = AGENT.get(url).call().map_err(|e| e.to_string())?;
     let status = res.status().as_u16();
     if status != 200 {
         return Err(format!("status {status}"));

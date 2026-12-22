@@ -89,13 +89,13 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn jellyfin(account: AccountSnap, id: &str) -> Pictures {
-    let timeout = Duration::from_secs(5);
+    const TIMEOUT: Duration = Duration::from_secs(5);
     let client = JellyfinClient::with_auth(
         &account.base_url,
         account.client_info,
         Some(account.token),
         Some(account.user_id),
-        timeout,
+        TIMEOUT,
     );
     let Some(item) = client.item(id).ok().filter(|i| i.id == id) else {
         return Pictures::default();
@@ -121,17 +121,19 @@ fn jellyfin(account: AccountSnap, id: &str) -> Pictures {
             .or_else(|| series.own_image(ImageType::Banner, 0));
     }
     // Only authenticate requests built for this account's own server.
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .max_redirects(0)
-        .build()
-        .new_agent();
+    static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(TIMEOUT))
+            .max_redirects(0)
+            .build()
+            .new_agent()
+    });
     let fetch = |r: ImageRef, wide: bool| {
         if !valid_id(&r.item_id) {
             return None;
         }
         let url = client.image_url(&r, wide.then_some(2560), (!wide).then_some(960), 85);
-        let mut req = agent.get(&url);
+        let mut req = AGENT.get(&url);
         for (name, value) in client.auth_headers() {
             req = req.header(name, value);
         }

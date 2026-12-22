@@ -888,16 +888,18 @@ impl FlowClient {
         body: Option<&[u8]>,
         if_none_match: Option<&str>,
     ) -> Result<Sent, FlowError> {
-        let agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(20)))
-            .http_status_as_error(false)
-            .user_agent(format!("Starsync/{}", env!("CARGO_PKG_VERSION")))
-            .build()
-            .new_agent();
+        static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+            ureq::Agent::config_builder()
+                .max_redirects(0)
+                .timeout_global(Some(Duration::from_secs(20)))
+                .http_status_as_error(false)
+                .user_agent(format!("Starsync/{}", env!("CARGO_PKG_VERSION")))
+                .build()
+                .new_agent()
+        });
         let response = match method {
             "GET" => {
-                let mut req = agent
+                let mut req = AGENT
                     .get(url)
                     .header("Accept", "application/json")
                     .header("X-Emby-Token", token);
@@ -907,7 +909,7 @@ impl FlowClient {
                 req.call()
             }
             "POST" => {
-                let mut req = agent
+                let mut req = AGENT
                     .post(url)
                     .header("Accept", "application/json")
                     .header("X-Emby-Token", token);
@@ -920,7 +922,7 @@ impl FlowClient {
                 }
             }
             "PUT" => {
-                let mut req = agent
+                let mut req = AGENT
                     .put(url)
                     .header("Accept", "application/json")
                     .header("X-Emby-Token", token);

@@ -40,12 +40,14 @@ fn fetch(url: &str) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(3)))
-        .user_agent("Starsync/0.1")
-        .build()
-        .new_agent();
-    crate::state::avatars::fetch(&agent, address.as_str()).ok()
+    static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(3)))
+            .user_agent("Starsync/0.1")
+            .build()
+            .new_agent()
+    });
+    crate::state::avatars::fetch(&AGENT, address.as_str()).ok()
 }
 
 fn encode(bytes: &[u8]) -> Option<String> {
