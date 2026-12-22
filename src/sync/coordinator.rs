@@ -179,15 +179,14 @@ pub trait PlayerSink {
     fn live_load(&self) -> Option<(String, Vec<(String, String)>)> {
         None
     }
-    /// Read the live playlist at [url] (a master playlist's first
-    /// variant): its window, or `None` when it has none / cannot be
-    /// read (Dart `LiveWindow.read`'s fetch).
-    fn fetch_live_window(
+    /// Start a playlist read without blocking playback. Dropping the
+    /// sender counts as a failed read.
+    fn start_live_window_read(
         &mut self,
-        _url: &str,
-        _headers: &[(String, String)],
-    ) -> Option<starsync_core::HlsWindow> {
-        None
+        _url: String,
+        _headers: Vec<(String, String)>,
+        _reply: std::sync::mpsc::Sender<Option<starsync_core::HlsWindow>>,
+    ) {
     }
     /// The media about to open is (or is not) a live stream: the
     /// backend opens it live (Dart pins the live-start option on the
@@ -352,6 +351,7 @@ pub struct Coordinator {
     /// How far back this player can rewind the live stream (Dart
     /// `playback.liveWindow`).
     live_window: starsync_core::LiveWindow,
+    live_read: Option<std::sync::mpsc::Receiver<Option<starsync_core::HlsWindow>>>,
     /// The open media's length keeps growing like a live stream's
     /// (Dart `PlaybackController.growing`); sampled here per tick.
     growing: bool,
@@ -452,6 +452,7 @@ impl Coordinator {
             live_seek_sent_at: None,
             live_start: None,
             live_window: starsync_core::LiveWindow::new(),
+            live_read: None,
             growing: false,
             lengths: Vec::new(),
             lengths_for: -1,
@@ -583,6 +584,7 @@ impl Coordinator {
         self.live_seek_sent_at = None;
         self.live_start = None;
         self.live_window = starsync_core::LiveWindow::new();
+        self.live_read = None;
         self.growing = false;
         self.lengths.clear();
         self.lengths_for = -1;
@@ -2651,8 +2653,20 @@ impl Coordinator {
         };
         let url = starsync_core::playlist_url_of(&url);
         if self.live_window.needs_read(&url) {
-            let window = sink.fetch_live_window(&url, &headers);
-            self.live_window.note_read(&url, window);
+            // Invalidate the previous window immediately. Replacing the receiver
+            // discards late answers, including after switching back to a URL.
+            self.live_window.note_read(&url, None);
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.live_read = Some(rx);
+            sink.start_live_window_read(url.clone(), headers, tx);
+        }
+        if let Some(rx) = &self.live_read {
+            match rx.try_recv() {
+                Ok(window) => self.live_window.note_read(&url, window),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+            self.live_read = None;
         }
     }
 
@@ -3101,8 +3115,9 @@ pub struct FakePlayer {
         pub completed_v: bool,
         pub cached_v: starsync_core::CachedRanges,
         pub live_load_v: Option<(String, Vec<(String, String)>)>,
-        /// Scripted playlist-window answer for `fetch_live_window`.
+        /// Scripted playlist-window answer for `start_live_window_read`.
         pub window_v: Option<starsync_core::HlsWindow>,
+        pub delayed_reads: Option<Vec<std::sync::mpsc::Sender<Option<starsync_core::HlsWindow>>>>,
         /// Segments handed to `reopen_live`, in order.
         pub reopened: Vec<i64>,
         pub reloads: usize,
@@ -3199,12 +3214,17 @@ impl PlayerSink for FakePlayer {
         fn live_load(&self) -> Option<(String, Vec<(String, String)>)> {
             self.live_load_v.clone()
         }
-        fn fetch_live_window(
+        fn start_live_window_read(
             &mut self,
-            _url: &str,
-            _headers: &[(String, String)],
-        ) -> Option<starsync_core::HlsWindow> {
-            self.window_v
+            _url: String,
+            _headers: Vec<(String, String)>,
+            reply: std::sync::mpsc::Sender<Option<starsync_core::HlsWindow>>,
+        ) {
+            if let Some(reads) = &mut self.delayed_reads {
+                reads.push(reply);
+            } else {
+                let _ = reply.send(self.window_v);
+            }
         }
         fn set_live_hint(&mut self, live: bool) {
             self.live_hints.push(live);
@@ -5843,6 +5863,36 @@ mod tests {
         assert_eq!(r.duration, None, "a live player never sends its growing length");
         assert_eq!(r.from, None, "no window read: it cannot rewind");
         assert_eq!(r.media_id, Some(3));
+    }
+
+    #[test]
+    fn live_window_polls_once_and_discards_superseded_reads() {
+        let mut c = welcomed();
+        let mut sink = live_sink();
+        sink.delayed_reads = Some(Vec::new());
+        sink.live_load_v = Some(("https://cdn/a.m3u8".to_owned(), Vec::new()));
+        c.live_window.note_edge(1040., 1039., 0.);
+        c.live_window_maybe_read(&mut sink);
+        c.live_window_maybe_read(&mut sink);
+        let reads = sink.delayed_reads.as_mut().unwrap();
+        assert_eq!(reads.len(), 1);
+        let window = starsync_core::HlsWindow { secs: 900., count: 450 };
+        reads.pop().unwrap().send(Some(window)).unwrap();
+        c.live_window_maybe_read(&mut sink);
+        assert!(c.live_window.from_at(0.).is_some());
+
+        sink.live_load_v = Some(("https://cdn/b.m3u8".to_owned(), Vec::new()));
+        c.live_window_maybe_read(&mut sink);
+        assert!(c.live_window.from_at(0.).is_none());
+        sink.live_load_v = Some(("https://cdn/c.m3u8".to_owned(), Vec::new()));
+        c.live_window_maybe_read(&mut sink);
+        let reads = sink.delayed_reads.take().unwrap();
+        assert_eq!(reads.len(), 2);
+        assert!(reads[0].send(Some(window)).is_err());
+        drop(reads);
+        c.live_window_maybe_read(&mut sink);
+        assert!(c.live_read.is_none());
+        assert!(c.live_window.from_at(0.).is_none());
     }
 
     #[test]
