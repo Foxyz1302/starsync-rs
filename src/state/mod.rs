@@ -932,6 +932,9 @@ pub(crate) struct State {
     pub(crate) library_search_debounce: Option<f64>,
     pub(crate) home: Option<crate::jellyfin::HomeData>,
     pub(crate) home_loading: bool,
+    pub(crate) library_visible: bool,
+    pub(crate) library_refresh_at: f64,
+    pub(crate) library_dirty: bool,
     pub(crate) home_error: Option<String>,
     /// Server the loaded/loading home belongs to.
     pub(crate) home_server: Option<String>,
@@ -1549,6 +1552,9 @@ impl Default for State {
             library_search_debounce: None,
             home: None,
             home_loading: false,
+            library_visible: false,
+            library_refresh_at: 0.,
+            library_dirty: false,
             home_error: None,
             home_server: None,
             details: None,
@@ -6208,6 +6214,9 @@ impl State {
     pub(crate) fn window_activity_at(&mut self, activity: starsync_core::WindowActivity, now_ms: i64) {
         self.afk_ensure(now_ms);
         self.afk.window(activity, now_ms);
+        if activity == starsync_core::WindowActivity::Focused && self.window_activity != activity {
+            self.library_dirty = true;
+        }
         self.window_activity = activity;
     }
 

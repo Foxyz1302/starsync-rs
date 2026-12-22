@@ -575,6 +575,7 @@ impl State {
                     aid,
                     sid,
                 });
+                for stop in jf.take_stops() { self.apply_library_stop(stop); }
             }
             for msg in side.coord.leave() {
                 side.link.send(&msg);
