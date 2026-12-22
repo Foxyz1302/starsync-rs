@@ -877,9 +877,9 @@ impl JellyfinClient {
 }
 
 // ---------------------------------------------------------------------------
-// The worker service. One thread runs blocking ureq jobs FIFO (the
-// progress reporter's chain semantics fall out of the ordering);
-// results land on per-kind channels the app drains without blocking,
+// The worker service. One FIFO handles playback, reports and account changes.
+// A second, lazy FIFO handles library reads without delaying playback.
+// Results land on per-kind channels the app drains without blocking,
 // waking the UI through the Rune Waker as they arrive — the same
 // shape as the yt-dlp resolver (src/media/ytdlp.rs).
 
@@ -1337,9 +1337,8 @@ struct Inner {
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// The app's Jellyfin worker: blocking HTTP off the UI thread, FIFO.
-/// Cloneable (shared into the player sink); dropping the last clone
-/// joins the thread.
+/// Blocking HTTP runs off the UI thread. Dropping the last service
+/// clone joins the workers, including any outstanding library read.
 #[derive(Clone)]
 pub struct JellyfinService {
     inner: Arc<Inner>,
@@ -1459,7 +1458,7 @@ impl JellyfinService {
     }
 
     /// Queue one progress report (Playing/Progress/Stopped/mark/
-    /// clear). FIFO with every other job, so a Stopped queued before
+    /// clear). FIFO with playback jobs, so a Stopped queued before
     /// a later resolve still goes out first.
     pub fn enqueue_report(&self, account: AccountSnap, kind: ReportKind, report: PlaybackReport) -> u64 {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -2013,18 +2012,55 @@ struct JobOut {
 }
 
 fn worker_loop(cmd_rx: mpsc::Receiver<Job>, out: JobOut, waker: Waker, shutdown: Arc<AtomicBool>) {
-    while !shutdown.load(Ordering::Acquire) {
-        match cmd_rx.recv() {
-            Ok(job) => {
-                run_job(job, &out);
-                if shutdown.load(Ordering::Acquire) {
-                    break;
-                }
-                waker();
-            }
-            Err(_) => break,
+    let execute = |job| {
+        run_job(job, &out);
+        if !shutdown.load(Ordering::Acquire) {
+            waker();
         }
-    }
+    };
+    std::thread::scope(|scope| {
+        let mut browse = None;
+        while !shutdown.load(Ordering::Acquire) {
+            let Ok(mut job) = cmd_rx.recv() else { break };
+            // Dispatch here, not from the UI. A read submitted after a mark
+            // or Stopped report must wait for the write to finish. Playback
+            // never waits behind an already dispatched library read.
+            if matches!(job, Job::BrowseHome { .. } | Job::BrowseSearch { .. }
+                | Job::BrowseDetails { .. } | Job::BrowseEpisodes { .. }
+                | Job::BrowseSeries { .. } | Job::BrowseSeriesEpisodes { .. }
+                | Job::BrowseLibrary { .. })
+            {
+                if browse.is_none() {
+                    let (tx, rx) = mpsc::channel();
+                    let execute = &execute;
+                    let shutdown = &shutdown;
+                    browse = std::thread::Builder::new()
+                        .name("starsync-jellyfin-browse".into())
+                        .spawn_scoped(scope, move || {
+                            while let Ok(job) = rx.recv() {
+                                if shutdown.load(Ordering::Acquire) { break; }
+                                execute(job);
+                            }
+                        })
+                        .ok().map(|worker| (tx, worker));
+                }
+                if let Some((tx, _)) = &browse {
+                    match tx.send(job) {
+                        Ok(()) => continue,
+                        Err(err) => job = err.0,
+                    }
+                }
+                // Fall back to the original worker if spawning failed.
+            } else if matches!(job, Job::Logout { .. }) {
+                // Do not let queued reads use a token after revocation.
+                if let Some((tx, worker)) = browse.take() {
+                    drop(tx);
+                    let _ = worker.join();
+                }
+            }
+            execute(job);
+        }
+    });
 }
 
 fn run_job(job: Job, out: &JobOut) {
@@ -2852,6 +2888,57 @@ mod tests {
             assert_eq!(user.playback_position_ticks, ticks);
             assert_eq!(user.played, requests == 3);
             assert_eq!(stub.requests.try_iter().count(), requests);
+        }
+    }
+
+    #[test]
+    fn blocked_search_allows_stop_then_resolve_in_order() {
+        let slow = TcpListener::bind("127.0.0.1:0").unwrap();
+        slow.set_nonblocking(true).unwrap();
+        let stub = make_stub(routes(&[
+            ("POST /Sessions/Playing/Stopped", 204, ""),
+            ("POST /Items/ep1/PlaybackInfo", 200,
+                r#"{"PlaySessionId":"ps9","MediaSources":[{"Id":"ep1","SupportsDirectPlay":true}]}"#),
+            ("GET /Items/ep1", 200,
+                r#"{"Id":"ep1","UserData":{"Played":false,"PlaybackPositionTicks":5}}"#),
+        ]));
+        let service = JellyfinService::new(Arc::new(|| {}));
+        let account = home_account(&stub.base);
+        service.start_search(1, home_account(&format!("http://{}", slow.local_addr().unwrap())), "show");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            if let Ok((stream, _)) = slow.accept() { break stream; }
+            assert!(Instant::now() < deadline, "search did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        for line in BufReader::new(&stream).lines() {
+            if line.unwrap().is_empty() { break; }
+        }
+        service.enqueue_report(account.clone(), ReportKind::Stopped, PlaybackReport::new("ep1", "ep1", "old"));
+        service.start_resolve(2, account, "ep1", None);
+        loop {
+            if let Some(ResolveEvent::Resolved { generation, result }) = service.poll_resolves().pop() {
+                assert_eq!(generation, 2);
+                assert_eq!(result.unwrap().play_session_id, "ps9");
+                break;
+            }
+            assert!(Instant::now() < deadline, "playback blocked by search");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(stub.next().0.starts_with("POST /Sessions/Playing/Stopped"));
+        assert!(stub.next().0.starts_with("POST /Items/ep1/PlaybackInfo"));
+        assert!(service.poll_browse().is_empty());
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{{\"Items\":[]}}").unwrap();
+        loop {
+            if let Some(BrowseEvent::Search { generation, result }) = service.poll_browse().pop() {
+                assert_eq!(generation, 1);
+                assert!(result.unwrap().is_empty());
+                break;
+            }
+            assert!(Instant::now() < deadline, "search did not finish");
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
