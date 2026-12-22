@@ -283,21 +283,29 @@ fn setup(s: &mut State, waker: Waker) {
             "starsync: audio={audio} (headless_tooling={headless}, STARSYNC_NO_AUDIO={no_audio_env})"
         );
         let options = SessionOptions { audio, ..Default::default() };
-        match Session::open_exported(source, Vec::new(), target, waker.clone(), options) {
-            Ok(mut session) => {
-                s.shader_open_problem = state::configure_video(&mut session, &s.settings);
-                session.set_volume(s.volume);
-                session.set_muted(s.muted);
-                session.set_rate(s.rate);
-                if s.paused {
-                    session.pause();
+        // Deterministic tooling and mixed clip + invite launches need
+        // their initial session before the first frame or room dial.
+        if !headless && plan.auto_join.is_none() && plan.offer.is_none() {
+            s.local_clip_mode = true;
+            s.status = "opening…".to_owned();
+            s.stage_local_open(source, target, waker.clone(), options);
+        } else {
+            match Session::open_exported(source, Vec::new(), target, waker.clone(), options) {
+                Ok(mut session) => {
+                    s.shader_open_problem = state::configure_video(&mut session, &s.settings);
+                    session.set_volume(s.volume);
+                    session.set_muted(s.muted);
+                    session.set_rate(s.rate);
+                    if s.paused {
+                        session.pause();
+                    }
+                    s.session = Some(session);
+                    s.status = "opening…".to_owned();
                 }
-                s.session = Some(session);
-                s.status = "opening…".to_owned();
-            }
-            Err(error) => {
-                s.error = Some(error);
-                refresh_status(s);
+                Err(error) => {
+                    s.error = Some(error);
+                    refresh_status(s);
+                }
             }
         }
         if s.session.is_some() && plan.auto_join.is_none() && plan.offer.is_none() {
@@ -629,7 +637,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     // Local-only watch tracking rides the same ~4 Hz sample.
-    if s.local_play.is_some() {
+    if s.local_play.is_some() && !s.local_opening.pending() {
         let (pos, dur, paused) = (s.position, s.duration, s.paused);
         s.local_watch_sample(pos, dur, !paused);
     }

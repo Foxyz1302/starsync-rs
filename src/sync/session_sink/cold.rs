@@ -31,11 +31,11 @@ impl<T> Default for Opening<T> {
 }
 
 impl<T> Opening<T> {
-    pub(super) fn pending(&self) -> bool {
+    pub(crate) fn pending(&self) -> bool {
         self.pending
     }
 
-    pub(super) fn cancel(&mut self) {
+    pub(crate) fn cancel(&mut self) {
         if self.pending {
             self.pending = false;
             let shared = self.shared.as_ref().unwrap();
@@ -46,7 +46,7 @@ impl<T> Opening<T> {
         }
     }
 
-    pub(super) fn poll(&mut self) -> Option<Result<T, String>> {
+    pub(crate) fn poll(&mut self) -> Option<Result<T, String>> {
         if !self.pending {
             return None;
         }
@@ -65,7 +65,7 @@ impl<T> Opening<T> {
 }
 
 impl<T: Send + 'static> Opening<T> {
-    pub(super) fn start(
+    pub(crate) fn start(
         &mut self,
         wake: Waker,
         job: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -85,7 +85,7 @@ impl<T: Send + 'static> Opening<T> {
         if !slot.running {
             let worker = shared.clone();
             std::thread::Builder::new()
-                .name("room-player-open".into())
+                .name("player-open".into())
                 .spawn(move || run(worker))
                 .map_err(|error| format!("Could not start player worker: {error}"))?;
             slot.running = true;

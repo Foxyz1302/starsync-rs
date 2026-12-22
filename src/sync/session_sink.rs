@@ -25,7 +25,7 @@
 //! media extension is not handed to yt-dlp.
 
 mod cold;
-use cold::Opening;
+pub(crate) use cold::Opening;
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;

@@ -1089,6 +1089,7 @@ pub(crate) struct State {
     pub(crate) local_play: Option<files::LocalPlay>,
     /// A local mpv open queued for the next poll.
     pub(crate) pending_local_open: Option<String>,
+    pub(crate) local_opening: crate::sync::session_sink::Opening<Session>,
     /// Test seam: record local opens instead of opening mpv.
     pub(crate) local_open_fake: Option<Arc<std::sync::Mutex<Vec<String>>>>,
     /// This install's own file currently put up (tile playing state).
@@ -1627,6 +1628,7 @@ impl Default for State {
             file_details_path: None,
             local_play: None,
             pending_local_open: None,
+            local_opening: Default::default(),
             local_open_fake: None,
             now_playing_file: None,
             files_starting: None,
@@ -2307,6 +2309,10 @@ impl State {
     ) {
         self.reset_room_requests();
         // Joining a room ends any local-only playback (checkpointed).
+        if self.local_opening.pending() {
+            self.local_opening.cancel();
+            self.local_clip_mode = false;
+        }
         if self.local_play.is_some() {
             self.checkpoint_local();
             self.reset_playback_surface();
@@ -3239,6 +3245,10 @@ impl State {
             self.send_msgs(msgs);
         } else if let Some(session) = &self.session {
             session.seek(position);
+        } else if (self.pending_local_open.is_some() || self.local_opening.pending())
+            && let Some(local) = &mut self.local_play
+        {
+            local.resume_pending = Some(position);
         }
         self.position = position;
         refresh_status(self);
