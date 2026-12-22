@@ -725,10 +725,12 @@ fn forward_frames(
         if n == 0 {
             return if remaining.is_some() { Err(early_eof.into()) } else { Ok(()) };
         }
-        frame.truncate(header.len() + n);
-        let outgoing = if frame.len() < frame.capacity() / 2 {
-            frame.clone()
+        let used = header.len() + n;
+        let outgoing = if used < frame.capacity() / 2 {
+            // Keep the scratch space initialized across short HTTP reads.
+            frame[..used].to_vec()
         } else {
+            frame.truncate(used);
             std::mem::take(&mut frame)
         };
         emit(outgoing, n as u64)?;
