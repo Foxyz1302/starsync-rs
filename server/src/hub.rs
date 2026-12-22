@@ -1042,7 +1042,6 @@ impl ServerHub {
     pub fn next_jellyfin_ref(&self) -> Option<JellyfinRef> {
         self.engine
             .queue
-            .items()
             .first()
             .and_then(|item| item.media.jellyfin.clone())
     }
@@ -1192,10 +1191,10 @@ impl ServerHub {
     /// and the server's login does not cover (the first member with an
     /// account feeds it). Called on every change; anything else drops it.
     pub fn sync_warm(&mut self) {
-        let first = self.engine.queue.items().into_iter().next();
+        let first = self.engine.queue.first();
         let mut drop_warm = false;
         if let Some(warm) = &self.warm {
-            drop_warm = match &first {
+            drop_warm = match first {
                 None => true,
                 Some(item) => {
                     warm.queue_id().as_deref() != Some(item.id.as_str())
@@ -1207,7 +1206,7 @@ impl ServerHub {
             self.set_warm(None);
         }
         if self.warm.is_none()
-            && let Some(item) = &first
+            && let Some(item) = self.engine.queue.first()
             && let Some(created) = self.new_warm(item)
         {
             self.set_warm(Some(created));

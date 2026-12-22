@@ -578,6 +578,11 @@ impl EngineQueue {
         self.entries.iter().position(|e| e.item.auto)
     }
 
+    /// The current head, without materializing the rest of the queue.
+    pub fn first(&self) -> Option<&QueueItem> {
+        self.entries.first().map(|entry| &entry.item)
+    }
+
     /// The items in order.
     pub fn items(&self) -> Vec<QueueItem> {
         self.entries.iter().map(|e| e.item.clone()).collect()
@@ -942,7 +947,7 @@ impl SyncEngine {
             return false;
         }
         let target = if id.is_empty() {
-            self.queue.items().first().map(|q| q.id.clone())
+            self.queue.first().map(|q| q.id.clone())
         } else {
             Some(id.to_string())
         };
