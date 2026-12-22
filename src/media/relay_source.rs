@@ -33,8 +33,10 @@
 //! `_onText` ignores one (relay.dart:473-475).
 
 use std::collections::{HashMap, VecDeque};
-use std::io::ErrorKind;
-use std::net::TcpStream;
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::mpsc as channel;
+use tokio::time::timeout;
+use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -51,10 +53,6 @@ use starsync_core::relay::{
 };
 use starsync_core::constants::CloseCodes;
 use starsync_core::SourceFrame;
-use tungstenite::client::IntoClientRequest;
-use tungstenite::handshake::client::ClientHandshake;
-use tungstenite::protocol::{CloseFrame, Message, WebSocket};
-
 use super::source::ByteSource;
 
 /// How often the source loop pings the server (`pingIntervalSecs`,
@@ -159,6 +157,7 @@ pub enum SourceEvent {
 enum SourceCmd {
     Start(ServeSpec),
     Stop,
+    Shutdown,
 }
 
 enum Out {
@@ -322,10 +321,9 @@ impl PullState {
 
 /// The app's handle on the source thread (mirrors `WsLink`).
 pub struct RelaySourceHandle {
-    cmd_tx: mpsc::Sender<SourceCmd>,
+    cmd_tx: channel::UnboundedSender<SourceCmd>,
     event_rx: mpsc::Receiver<SourceEvent>,
     serving: bool,
-    shutdown: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -337,21 +335,33 @@ impl RelaySourceHandle {
     /// Shortened keepalive timings (tests: the silent-peer case in
     /// milliseconds instead of waiting out 5 s/15 s).
     fn new_inner(waker: Waker, ping_interval: Duration, silence: Duration) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<SourceCmd>();
+        let (cmd_tx, cmd_rx) = channel::unbounded_channel::<SourceCmd>();
         let (event_tx, event_rx) = mpsc::channel::<SourceEvent>();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let thread_shutdown = Arc::clone(&shutdown);
         let join = std::thread::Builder::new()
             .name("starsync-relay-source".to_owned())
             .spawn(move || {
-                source_thread(cmd_rx, event_tx, waker, thread_shutdown, ping_interval, silence)
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => {
+                        runtime.block_on(source_thread(
+                            cmd_rx,
+                            event_tx,
+                            waker,
+                            ping_interval,
+                            silence,
+                        ));
+                        runtime.shutdown_background();
+                    }
+                    Err(e) => emit(&event_tx, &waker, SourceEvent::Failed(e.to_string())),
+                }
             })
             .ok();
         Self {
             cmd_tx,
             event_rx,
             serving: false,
-            shutdown,
             join,
         }
     }
@@ -391,18 +401,20 @@ impl RelaySourceHandle {
 
 impl Drop for RelaySourceHandle {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        let _ = self.cmd_tx.send(SourceCmd::Shutdown);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
     }
 }
 
-type Socket = WebSocket<TcpStream>;
+type Socket = WebSocketStream<tokio::net::TcpStream>;
+const WRITE_LIMIT: Duration = Duration::from_secs(5);
 
 struct Active {
     spec: ServeSpec,
     info_text: String,
+    sizes: Vec<u64>,
     /// Bytes framed to the server (Dart `bytesSent`).
     bytes_sent: Arc<AtomicU64>,
     attempt: i64,
@@ -427,298 +439,193 @@ fn stop_detail(code: i64) -> String {
     }
 }
 
-fn source_thread(
-    cmd_rx: mpsc::Receiver<SourceCmd>,
-    event_tx: mpsc::Sender<SourceEvent>,
+async fn source_thread(
+    mut commands: channel::UnboundedReceiver<SourceCmd>,
+    events: mpsc::Sender<SourceEvent>,
     waker: Waker,
-    shutdown: Arc<AtomicBool>,
     ping_interval: Duration,
-    silence_window: Duration,
+    silence: Duration,
 ) {
-    let (mut out_tx, mut out_rx) = mpsc::channel::<Out>();
-    let mut window = Arc::new(RelayWindow::new());
-    let mut pulls: HashMap<u32, Arc<PullState>> = HashMap::new();
-    let mut active: Option<Active> = None;
-    let mut socket: Option<Socket> = None;
-    let mut reconnect_at: Option<Instant> = None;
-    // Keepalive (connected branch only): last inbound frame and
-    // the next outbound Ping instant.
-    let mut last_rx: Option<Instant> = None;
-    let mut next_ping: Option<Instant> = None;
-
-    // All Starts (idle, connected, or backing off) supersede the
-    // previous source before probing or serializing the new one.
-    macro_rules! apply_cmd {
-        ($cmd:expr) => {{
-            cancel_all(&mut pulls, &window);
-            if let Some(mut sock) = socket.take() {
-                let _ = sock.close(None);
-            }
-            reconnect_at = None;
-            active = match $cmd {
-                SourceCmd::Stop => None,
-                SourceCmd::Start(spec) => {
-                    window = Arc::new(RelayWindow::new());
-                    match spec.info().and_then(|info| info.to_json_text()) {
-                        Ok(info_text) => Some(Active {
-                            spec,
-                            info_text,
-                            bytes_sent: Arc::new(AtomicU64::new(0)),
-                            attempt: 0,
-                        }),
-                        Err(e) => {
-                            emit(&event_tx, &waker, SourceEvent::Failed(e));
-                            None
-                        }
-                    }
-                }
-            };
-        }};
-    }
-
-    while !shutdown.load(Ordering::Acquire) {
-        let wait = if active.is_none() {
-            Duration::from_millis(100)
-        } else {
-            reconnect_at.map_or(Duration::ZERO, |at| {
-                at.saturating_duration_since(Instant::now()).min(Duration::from_millis(100))
-            })
-        };
-        match cmd_rx.recv_timeout(wait) {
-            Ok(cmd) => apply_cmd!(cmd),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-        if active.is_none() {
-            continue;
-        }
-        if socket.is_none() {
-            if reconnect_at.is_some_and(|at| at > Instant::now()) {
+    let mut next = commands.recv().await;
+    while let Some(command) = next {
+        let spec = match command {
+            SourceCmd::Shutdown => break,
+            SourceCmd::Stop => {
+                next = commands.recv().await;
                 continue;
             }
-            reconnect_at = None;
-            // Dial (handshake by hand, like WsLink: our own stream
-            // with a short read timeout for the command loop), then
-            // info FIRST (relay.dart:423).
-            let act = active.as_mut().expect("checked above");
-            let url = act.spec.channel_url();
-            match dial(&url) {
-                Ok(mut sock) => {
-                    let info = act.info_text.clone();
-                    match sock.write(Message::Text(info.into())).and_then(|_| sock.flush()) {
-                        Ok(()) => {
-                            let act = active.as_mut().expect("checked above");
-                            if act.attempt > 0 {
-                                eprintln!(
-                                    "starsync: relay channel up again (after {} retries)",
-                                    act.attempt
-                                );
-                            }
-                            act.attempt = 0;
-                            // Never replay queued frames from the previous connection.
-                            (out_tx, out_rx) = mpsc::channel();
-                            socket = Some(sock);
-                            let now = Instant::now();
-                            last_rx = Some(now);
-                            next_ping = Some(now + ping_interval);
-                            emit(&event_tx, &waker, SourceEvent::Serving);
-                        }
-                        Err(e) => {
-                            eprintln!("starsync: relay channel info failed: {e}");
-                            schedule_reconnect(active.as_mut(), &mut reconnect_at);
-                        }
-                    }
-                }
-                Err(detail) => {
-                    let attempt = active.as_ref().expect("checked above").attempt;
-                    if attempt < 3 {
-                        eprintln!("starsync: relay channel connection failed: {detail}");
-                    }
-                    schedule_reconnect(active.as_mut(), &mut reconnect_at);
-                }
-            }
-            continue;
-        }
-
-        // Revisit commands, cancellations and pings even when producers
-        // continuously refill the window. Count discarded frames too.
-        const BURST: usize = 4;
-        let mut dropped = false;
-        let mut sent = 0;
-        for out in out_rx.try_iter().take(BURST) {
-            sent += 1;
-            let sock = socket.as_mut().expect("checked above");
-            let result = match out {
-                Out::Text(text) => sock.write(Message::Text(text.into())),
-                Out::Frame(pull, _) if pull.cancelled.load(Ordering::Acquire) => continue,
-                Out::Frame(_, message) => sock.write(message),
-            };
-            match result.and_then(|_| socket.as_mut().expect("checked").flush()) {
-                Ok(()) => {}
-                Err(e) => {
-                    eprintln!("starsync: relay channel send failed: {e}");
-                    dropped = true;
-                    break;
-                }
-            }
-        }
-        if dropped {
-            drop_socket(&mut socket, &mut pulls, &window, &mut active, &mut reconnect_at);
-            continue;
-        }
-
-        // …commands, then one read (≤50 ms on the TCP timeout).
-        match cmd_rx.try_recv() {
-            Ok(cmd) => apply_cmd!(cmd),
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => break,
-        }
-        if active.is_none() || socket.is_none() {
-            continue;
-        }
-        // Keepalive (relay.dart:418-420): a peer that has sent
-        // nothing — no frame, no Pong — for the silence window is
-        // half-open: close and redial instead of waiting forever.
-        let now = Instant::now();
-        if last_rx.is_some_and(|t| now.duration_since(t) > silence_window) {
-            eprintln!(
-                "starsync: relay channel silent for {:?}; reconnecting",
-                now.duration_since(last_rx.expect("checked above"))
-            );
-            drop_socket(&mut socket, &mut pulls, &window, &mut active, &mut reconnect_at);
-            continue;
-        }
-        if next_ping.is_some_and(|t| now >= t) {
-            let sock = socket.as_mut().expect("checked above");
-            match sock
-                .write(Message::Ping(Vec::new().into()))
-                .and_then(|_| sock.flush())
-            {
-                Ok(()) => next_ping = Some(now + ping_interval),
-                Err(e) => {
-                    eprintln!("starsync: relay channel ping failed: {e}; reconnecting");
-                    drop_socket(&mut socket, &mut pulls, &window, &mut active, &mut reconnect_at);
-                    continue;
-                }
-            }
-        }
-        // A full burst may have more data waiting. Poll once without
-        // charging the idle 50 ms read timeout to each burst.
-        let sock = socket.as_mut().expect("checked above");
-        let polling = sent == BURST && sock.get_ref().set_nonblocking(true).is_ok();
-        let outcome = sock.read();
-        if polling && sock.get_ref().set_nonblocking(false).is_err() {
-            drop_socket(&mut socket, &mut pulls, &window, &mut active, &mut reconnect_at);
-            continue;
-        }
-        if matches!(outcome, Ok(_)) {
-            last_rx = Some(Instant::now());
-        }
-        match outcome {
-            Ok(Message::Text(text)) => {
-                handle_text(
-                    &text,
-                    &active,
-                    &mut pulls,
-                    &window,
-                    &out_tx,
-                );
-            }
-            Ok(Message::Ping(_)) => {
-                // tungstenite already queued the matching Pong. A manual
-                // write can leave it buffered until our next 5 s heartbeat,
-                // racing the Dart server's 5 s deadline on idle channels.
-                if socket.as_mut().expect("checked").flush().is_err() {
-                    drop_socket(&mut socket, &mut pulls, &window, &mut active, &mut reconnect_at);
-                }
-            }
-            Ok(Message::Pong(_)) | Ok(Message::Binary(_)) | Ok(Message::Frame(_)) => {}
-            Ok(Message::Close(frame)) => {
-                let code = frame.as_ref().map(|f| i64::from(u16::from(f.code)));
-                if let Some(code) = code.filter(|c| is_relay_stop_code(*c)) {
-                    let sent = active
-                        .as_ref()
-                        .map(|a| a.bytes_sent.load(Ordering::Relaxed))
-                        .unwrap_or(0);
-                    eprintln!(
-                        "starsync: relay channel: {}, stopping (sent {sent} bytes)",
-                        stop_detail(code)
-                    );
-                    cancel_all(&mut pulls, &window);
-                    socket = None;
-                    active = None;
-                    reconnect_at = None;
-                    emit(
-                        &event_tx,
-                        &waker,
-                        SourceEvent::Stopped {
-                            code,
-                            detail: stop_detail(code),
-                        },
-                    );
-                } else {
-                    eprintln!(
-                        "starsync: relay channel down (code {}); reconnecting",
-                        code.map_or_else(|| "-".to_owned(), |c| c.to_string())
-                    );
-                    drop_socket(&mut socket, &mut pulls, &window, &mut active, &mut reconnect_at);
-                }
-            }
-            Err(tungstenite::Error::Io(e))
-                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(tungstenite::Error::ConnectionClosed) => {
-                drop_socket(&mut socket, &mut pulls, &window, &mut active, &mut reconnect_at);
-            }
-            Err(e) => {
-                eprintln!("starsync: relay channel read failed: {e}; reconnecting");
-                drop_socket(&mut socket, &mut pulls, &window, &mut active, &mut reconnect_at);
-            }
-        }
-        pulls.retain(|_, p| !p.settled());
-    }
-    cancel_all(&mut pulls, &window);
-}
-
-fn cancel_all(pulls: &mut HashMap<u32, Arc<PullState>>, window: &RelayWindow) {
-    for (_, pull) in pulls.drain() {
-        window.cancel(&pull);
+            SourceCmd::Start(spec) => spec,
+        };
+        // A replacement also interrupts a dial, a blocked write or backoff.
+        next = tokio::select! {
+            biased;
+            cmd = commands.recv() => cmd,
+            () = serve_source(spec, &events, &waker, ping_interval, silence) => commands.recv().await,
+        };
     }
 }
 
-fn schedule_reconnect(active: Option<&mut Active>, reconnect_at: &mut Option<Instant>) {
-    if let Some(act) = active {
-        // Dart: `backoff(attempt++)` (relay.dart:440) — wait on the
-        // current attempt, then count the failure.
-        let wait = relay_backoff_ms(act.attempt).max(0) as u64;
-        act.attempt += 1;
-        *reconnect_at = Some(Instant::now() + Duration::from_millis(wait));
-    }
-}
-
-fn drop_socket(
-    socket: &mut Option<Socket>,
-    pulls: &mut HashMap<u32, Arc<PullState>>,
-    window: &RelayWindow,
-    active: &mut Option<Active>,
-    reconnect_at: &mut Option<Instant>,
+async fn serve_source(
+    spec: ServeSpec,
+    events: &mpsc::Sender<SourceEvent>,
+    waker: &Waker,
+    ping_interval: Duration,
+    silence: Duration,
 ) {
-    if let Some(mut sock) = socket.take() {
-        let _ = sock.close(None);
+    // Size probes may use a blocking HTTP client with its own runtime.
+    // Keep the announced sizes for pull validation on this connection.
+    let probe = tokio::task::spawn_blocking(move || -> Result<Active, String> {
+        let info = spec.info()?;
+        let sizes = info.tracks.iter().map(|track| track.size).collect();
+        Ok(Active {
+            spec,
+            sizes,
+            info_text: info.to_json_text()?,
+            bytes_sent: Arc::new(AtomicU64::new(0)),
+            attempt: 0,
+        })
+    });
+    let mut active = match probe.await {
+        Ok(Ok(active)) => active,
+        Ok(Err(e)) => return emit(events, waker, SourceEvent::Failed(e)),
+        Err(_) => {
+            return emit(
+                events,
+                waker,
+                SourceEvent::Failed("source probe failed".into()),
+            );
+        }
+    };
+    loop {
+        match connected(&mut active, events, waker, ping_interval, silence).await {
+            Ok(code) => {
+                eprintln!(
+                    "starsync: relay channel stopped ({code}), sent {} bytes",
+                    active.bytes_sent.load(Ordering::Relaxed)
+                );
+                emit(
+                    events,
+                    waker,
+                    SourceEvent::Stopped {
+                        code,
+                        detail: stop_detail(code),
+                    },
+                );
+                return;
+            }
+            Err(error) if active.attempt < 3 => eprintln!("starsync: relay channel down: {error}"),
+            Err(_) => {}
+        }
+        let wait = relay_backoff_ms(active.attempt).max(0) as u64;
+        active.attempt += 1;
+        tokio::time::sleep(Duration::from_millis(wait)).await;
     }
-    cancel_all(pulls, window);
-    schedule_reconnect(active.as_mut(), reconnect_at);
+}
+
+// Never replay queued frames or leave a reader waiting for credit when a
+// connection ends, including when the command loop cancels this future.
+struct ConnectionPulls {
+    pulls: HashMap<u32, Arc<PullState>>,
+    window: Arc<RelayWindow>,
+}
+
+impl Drop for ConnectionPulls {
+    fn drop(&mut self) {
+        for pull in self.pulls.values() {
+            self.window.cancel(pull);
+        }
+    }
+}
+
+async fn connected(
+    active: &mut Active,
+    events: &mpsc::Sender<SourceEvent>,
+    waker: &Waker,
+    ping_interval: Duration,
+    silence: Duration,
+) -> Result<i64, String> {
+    let mut sock = dial(
+        &active.spec.host,
+        active.spec.port,
+        &active.spec.channel_url(),
+    )
+    .await?;
+    timeout(
+        WRITE_LIMIT,
+        sock.send(Message::Text(active.info_text.clone().into())),
+    )
+    .await
+    .map_err(|_| "info timed out")?
+    .map_err(|e| e.to_string())?;
+    active.attempt = 0;
+    emit(events, waker, SourceEvent::Serving);
+    let mut state = ConnectionPulls {
+        pulls: HashMap::new(),
+        window: Arc::new(RelayWindow::new()),
+    };
+    let (out_tx, mut out_rx) = channel::unbounded_channel::<Out>();
+    let mut next_ping = tokio::time::Instant::now() + ping_interval;
+    let mut deadline = tokio::time::Instant::now() + silence;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return Err("silent peer".into()),
+            _ = tokio::time::sleep_until(next_ping) => {
+                timeout(WRITE_LIMIT, sock.send(Message::Ping(Default::default())))
+                    .await.map_err(|_| "ping timed out")?.map_err(|e| e.to_string())?;
+                next_ping = tokio::time::Instant::now() + ping_interval;
+            }
+            incoming = sock.next() => {
+                let msg = incoming.ok_or("connection closed")?.map_err(|e| e.to_string())?;
+                deadline = tokio::time::Instant::now() + silence;
+                match msg {
+                    Message::Text(text) => {
+                        handle_text(&text, active, &mut state.pulls, &state.window, &out_tx);
+                    }
+                    Message::Ping(_) => {
+                        // Tungstenite queued the matching Pong.
+                        timeout(WRITE_LIMIT, sock.flush())
+                            .await.map_err(|_| "pong timed out")?.map_err(|e| e.to_string())?;
+                    }
+                    Message::Close(frame) => {
+                        let code = frame.map(|f| i64::from(u16::from(f.code)));
+                        if let Some(code) = code.filter(|c| is_relay_stop_code(*c)) {
+                            return Ok(code);
+                        }
+                        return Err("peer closed".into());
+                    }
+                    _ => {}
+                }
+            }
+            Some(first) = out_rx.recv() => {
+                // Drain at most four ready frames before servicing reads and
+                // commands again. A partial burst never waits for another frame.
+                timeout(WRITE_LIMIT, async {
+                    let ready = std::iter::once(first).chain(std::iter::from_fn(|| out_rx.try_recv().ok()));
+                    for out in ready.take(4) {
+                        let message = match out {
+                            Out::Text(text) => Message::Text(text.into()),
+                            Out::Frame(pull, _) if pull.cancelled.load(Ordering::Acquire) => continue,
+                            Out::Frame(_, message) => message,
+                        };
+                        sock.feed(message).await?;
+                    }
+                    sock.flush().await
+                }).await.map_err(|_| "upload timed out")?.map_err(|e| e.to_string())?;
+            }
+        }
+        state.pulls.retain(|_, p| !p.settled());
+    }
 }
 
 /// A server text frame: pull / ack / cancel (Dart `_onText`,
 /// relay.dart:458-495).
 fn handle_text(
     text: &str,
-    active: &Option<Active>,
+    act: &Active,
     pulls: &mut HashMap<u32, Arc<PullState>>,
     window: &Arc<RelayWindow>,
-    out_tx: &mpsc::Sender<Out>,
+    out_tx: &channel::UnboundedSender<Out>,
 ) {
-    let Some(act) = active.as_ref() else { return };
     let Some(frame) = parse_source_frame(text) else { return };
     let id = match &frame {
         SourceFrame::Pull { id, .. } => *id,
@@ -741,7 +648,8 @@ fn handle_text(
             if piece.is_some() != matches!(serve_track.source, TrackSource::Pieces(_)) {
                 return;
             }
-            if let TrackSource::Bytes(source) = &serve_track.source && let Some(len) = source.len() {
+            if matches!(serve_track.source, TrackSource::Bytes(_)) {
+                let len = act.sizes[track];
                 if len == 0 || start >= len {
                     let _ = out_tx.send(Out::Text(
                         source_frame_text(&SourceFrame::Fail {
@@ -803,7 +711,7 @@ fn serve_pull(
     start: u64,
     end: u64,
     piece: Option<i64>,
-    out_tx: mpsc::Sender<Out>,
+    out_tx: channel::UnboundedSender<Out>,
     window: Arc<RelayWindow>,
     bytes_sent: Arc<AtomicU64>,
 ) {
@@ -856,68 +764,43 @@ fn serve_pull(
     pull.finished.store(true, Ordering::Release);
 }
 
-/// Our own TCP stream (50 ms read timeout for the command loop),
-/// handshake by hand — `WsLink`'s dial, minus the health gate and
-/// hello (the source channel's first frame is `info`).
-fn dial(url: &str) -> Result<Socket, String> {
-    let request = url
-        .into_client_request()
-        .map_err(|e| format!("bad address: {e}"))?;
-    let parsed = parse_ws_authority(url).ok_or_else(|| format!("bad address: {url}"))?;
-    let tcp = crate::sync::connect_resolved((parsed.as_str(), request_port(url)), Duration::from_secs(10))
-        .map_err(|e| format!("connect failed: {e}"))?;
-    // The polling interval is too short for a remote HTTP upgrade.
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = tcp.set_nodelay(true);
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-    let mid = ClientHandshake::<TcpStream>::start(tcp, request, None)
-        .map_err(|e| format!("connect failed: {e}"))?;
-    match mid.handshake() {
-        Ok((sock, _response)) => {
-            let _ = sock.get_ref().set_read_timeout(Some(Duration::from_millis(50)));
-            Ok(sock)
+async fn dial(host: &str, port: u16, url: &str) -> Result<Socket, String> {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let connect = async {
+        let addrs: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
+        let start = Instant::now();
+        let mut last = std::io::Error::from(std::io::ErrorKind::AddrNotAvailable);
+        // Preserve connect_resolved's fallback budget for dual-stack hosts.
+        for (i, addr) in addrs.iter().enumerate() {
+            let remaining = Duration::from_secs(10).saturating_sub(start.elapsed());
+            let budget = remaining / (addrs.len() - i) as u32;
+            match timeout(budget, tokio::net::TcpStream::connect(addr)).await {
+                Ok(Ok(tcp)) => return Ok(tcp),
+                Ok(Err(e)) => last = e,
+                Err(_) => last = std::io::ErrorKind::TimedOut.into(),
+            }
         }
-        Err(e) => Err(format!("connect failed: {e}")),
-    }
-}
-
-/// `host` (unbracketed) of a `ws://host:port/...` URL.
-fn parse_ws_authority(url: &str) -> Option<String> {
-    let rest = url.split_once("://")?.1;
-    let authority = rest.rsplit('@').next().unwrap_or(rest);
-    let authority = authority.split('/').next().unwrap_or(authority);
-    if let Some(v6) = authority.strip_prefix('[') {
-        return v6.split(']').next().map(str::to_owned);
-    }
-    Some(
-        authority
-            .rsplit_once(':')
-            .map(|(h, _)| h.to_owned())
-            .unwrap_or_else(|| authority.to_owned()),
-    )
-}
-
-fn request_port(url: &str) -> u16 {
-    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    let authority = rest.rsplit('@').next().unwrap_or(rest);
-    let authority = authority.split('/').next().unwrap_or(authority);
-    if let Some(v6) = authority.strip_prefix('[') {
-        if let Some(after) = v6.split(']').nth(1) {
-            return after.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(80);
-        }
-        return 80;
-    }
-    authority
-        .rsplit_once(':')
-        .and_then(|(_, p)| p.parse().ok())
-        .unwrap_or(80)
+        Err(last)
+    };
+    let tcp = timeout(Duration::from_secs(10), connect)
+        .await
+        .map_err(|_| "connect timed out")?
+        .map_err(|e| e.to_string())?;
+    tcp.set_nodelay(true).map_err(|e| e.to_string())?;
+    let (socket, _) = timeout(Duration::from_secs(5), client_async(url, tcp))
+        .await
+        .map_err(|_| "upgrade timed out")?
+        .map_err(|_| "relay upgrade failed")?;
+    Ok(socket)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::net::TcpListener;
+    use std::io::ErrorKind;
+    use std::net::{TcpListener, TcpStream};
+    use tungstenite::protocol::{CloseFrame, Message, WebSocket};
     use std::sync::atomic::AtomicUsize;
 
     fn waker() -> Waker {
@@ -1072,16 +955,17 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    #[test]
-    fn delayed_upgrade_is_not_limited_by_socket_poll_interval() {
+    #[tokio::test]
+    async fn delayed_upgrade_is_not_limited_by_socket_poll_interval() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("ws://localhost:{}/source", listener.local_addr().unwrap().port());
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("ws://localhost:{port}/source");
         let server = std::thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
             std::thread::sleep(Duration::from_millis(150));
             tungstenite::accept(tcp).unwrap()
         });
-        let _client = dial(&url).unwrap();
+        let _client = dial("localhost", port, &url).await.unwrap();
         let _peer = server.join().unwrap();
     }
 
@@ -1134,6 +1018,30 @@ mod tests {
         }
         assert_eq!(bytes, b"headtail");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn replacement_interrupts_a_stalled_upgrade() {
+        let (path, _) = temp_bytes("stalled-upgrade", 256);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted, ready) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = accepted.send(listener.accept().unwrap().0);
+        });
+        let mut handle = RelaySourceHandle::new(waker());
+        handle.start(file_spec(port, &path, "old"));
+        let _stalled = ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        let relay = fake_relay();
+        handle.start(file_spec(relay.port, &path, "replacement"));
+        assert!(matches!(
+            handle.event_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(SourceEvent::Serving)
+        ));
+        let mut ws = next_conn(&relay);
+        assert!(read_text(&mut ws, "info").contains("replacement"));
+        handle.stop();
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
