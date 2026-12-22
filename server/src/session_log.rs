@@ -74,6 +74,10 @@ struct Noted {
 #[derive(Default)]
 struct LogState {
     pending: Vec<Entry>,
+    // One full queue may be waiting for disk or being written. Keep it
+    // visible to recent(), flush_all() and close() until a writer takes it.
+    flood: Vec<Entry>,
+    flood_scheduled: bool,
     seq: u64,
     noted: HashMap<String, Noted>,
 }
@@ -205,21 +209,21 @@ impl SessionLog {
 }
 
 impl LogInner {
-    fn add(&self, t: i64, who: &str, level: &str, logger: &str, message: &str) {
+    fn add(self: &Arc<Self>, t: i64, who: &str, level: &str, logger: &str, message: &str) {
         let text = format_record(who, level, logger, message);
         let mut st = self.state.lock();
         self.push(&mut st, t, text);
         self.flush_if_full(st);
     }
 
-    fn mark(&self, t: i64, who: &str, name: &str, note: &str) {
+    fn mark(self: &Arc<Self>, t: i64, who: &str, name: &str, note: &str) {
         let text = format_mark(who, name, note);
         let mut st = self.state.lock();
         self.push(&mut st, t, text);
         self.flush_if_full(st);
     }
 
-    fn note(&self, message: &str) {
+    fn note(self: &Arc<Self>, message: &str) {
         self.add(
             (self.now)().timestamp_millis(),
             "server",
@@ -229,7 +233,7 @@ impl LogInner {
         );
     }
 
-    fn take_batch(&self, token: &str, who: &str, name: &str, batch: &DiagBatch) {
+    fn take_batch(self: &Arc<Self>, token: &str, who: &str, name: &str, batch: &DiagBatch) {
         let version = clean(&batch.version, MAX_VERSION_CHARS).replace('\n', " ");
         // Redact the batch before locking the pending queue shared with room logs.
         let mut records = Vec::new();
@@ -312,19 +316,49 @@ impl LogInner {
         st.pending.push(Entry { t, seq, text });
     }
 
-    fn flush_if_full(&self, st: parking_lot::MutexGuard<'_, LogState>) {
-        if st.pending.len() > FLOOD_PENDING {
+    fn flush_if_full(self: &Arc<Self>, mut st: parking_lot::MutexGuard<'_, LogState>) {
+        if st.pending.len() <= FLOOD_PENDING {
+            return;
+        }
+        if st.flood_scheduled {
+            // A sustained flood has filled a second queue before the first
+            // finished. Apply backpressure rather than dropping records or
+            // accumulating more batches and workers.
             drop(st);
             self.flush(true);
+            return;
         }
+        st.flood_scheduled = true;
+        st.flood = std::mem::take(&mut st.pending);
+        drop(st);
+        let log = self.clone();
+        if std::thread::Builder::new()
+            .name("starsync-log-flood".into())
+            .spawn(move || log.drain_flood())
+            .is_err()
+        {
+            self.drain_flood();
+        }
+    }
+
+    fn drain_flood(&self) {
+        let _disk = self.disk.lock();
+        let flood = std::mem::take(&mut self.state.lock().flood);
+        self.write_flood(flood);
+        self.state.lock().flood_scheduled = false;
+    }
+
+    // Called only with the disk lock held. Another flush (including close)
+    // can reach the queue before the flood worker and must write it first.
+    fn write_flood(&self, mut ready: Vec<Entry>) {
+        ready.sort_unstable_by_key(|e| (e.t, e.seq));
+        self.write_entries(ready);
     }
 
     fn flush(&self, all: bool) {
         let _disk = self.disk.lock();
         let mut st = self.state.lock();
-        if st.pending.is_empty() {
-            return;
-        }
+        let flood = std::mem::take(&mut st.flood);
         let until = if all {
             None
         } else {
@@ -337,6 +371,11 @@ impl LogInner {
             .partition_point(|e| until.is_none_or(|u| e.t <= u));
         let ready: Vec<_> = st.pending.drain(..n).collect();
         drop(st);
+        self.write_flood(flood);
+        self.write_entries(ready);
+    }
+
+    fn write_entries(&self, ready: Vec<Entry>) {
         for e in ready {
             let at = local_from_ms(e.t);
             self.files
@@ -396,12 +435,13 @@ impl LogInner {
             }
         }
         let from_ms = now.timestamp_millis() - since.as_millis() as i64;
-        let mut waiting: Vec<Entry> = {
+        let (mut flood, mut waiting) = {
             let st = self.state.lock();
-            st.pending.clone()
+            (st.flood.clone(), st.pending.clone())
         };
-        waiting.sort_by(|a, b| a.t.cmp(&b.t).then(a.seq.cmp(&b.seq)));
-        for e in waiting {
+        flood.sort_unstable_by_key(|e| (e.t, e.seq));
+        waiting.sort_unstable_by_key(|e| (e.t, e.seq));
+        for e in flood.into_iter().chain(waiting) {
             if e.t >= from_ms {
                 out.push(format!("{} {}", clock_of(local_from_ms(e.t)), e.text));
             }
@@ -588,4 +628,41 @@ fn local_from_ms(ms: i64) -> DateTime<Local> {
     DateTime::from_timestamp_millis(ms)
         .map(|u| u.with_timezone(&Local))
         .unwrap_or_else(Local::now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flood_does_not_wait_for_disk_and_close_drains_both_queues() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = SessionLog::open(dir.path().to_string_lossy()).unwrap();
+        let disk = log.inner.disk.lock();
+        let now = Local::now().timestamp_millis();
+        {
+            let mut st = log.inner.state.lock();
+            for _ in 0..FLOOD_PENDING {
+                log.inner.push(&mut st, now, "queued".into());
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let producer = log.clone();
+        let handle = std::thread::spawn(move || {
+            producer.add(now - 1, "server", "INFO", "test", "earlier");
+            producer.add(now, "server", "INFO", "test", "later");
+            tx.send(()).unwrap();
+        });
+        let done = rx.recv_timeout(Duration::from_secs(3));
+        drop(disk);
+        handle.join().unwrap();
+        done.expect("a flood must not wait for disk");
+        let read = || log.recent(Duration::from_secs(60));
+        let before = read();
+        log.close();
+        assert_eq!(read(), before);
+        assert_eq!(before.lines().count(), FLOOD_PENDING + 2);
+        assert!(before.lines().next().unwrap().ends_with("earlier"));
+        assert!(before.lines().last().unwrap().ends_with("later"));
+    }
 }

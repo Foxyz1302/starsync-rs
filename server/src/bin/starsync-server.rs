@@ -44,7 +44,7 @@ use starsync_core::config::{AppConfig, ConfigMap, JellyfinCredential, parse_port
 use starsync_core::constants::RelayConstants;
 use starsync_core::cookies::{CookiesError, YtDlpCookies};
 use starsync_core::errors::ConfigException;
-use starsync_core::logging::{Level, create_logger, init_logging, start_log_files_with};
+use starsync_core::logging::{Level, create_logger, init_logging, start_log_files_with, start_log_writer};
 use starsync_core::updater::{APP_VERSION, UpgradeOptions, run_upgrade};
 
 // ---------------------------------------------------------------------------
@@ -667,6 +667,7 @@ async fn run(args: &[String]) -> i32 {
     if let Some(files) = &files {
         println!("logs: {}", files.dir);
     }
+    let _log_writer = start_log_writer();
     create_logger("server").info(format!(
         "starsync-server {APP_VERSION} (proto {}) on {} {}, pid {}",
         RelayConstants::PROTO_VERSION,

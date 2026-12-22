@@ -279,6 +279,7 @@ struct GlobalLogging {
     listeners: RwLock<Vec<(u64, Listener)>>,
     next_listener_id: AtomicU64,
     routing_installed: AtomicBool,
+    writer: RwLock<Option<std::sync::mpsc::SyncSender<LogRecord>>>,
 }
 
 fn global() -> &'static GlobalLogging {
@@ -292,6 +293,7 @@ fn global() -> &'static GlobalLogging {
         listeners: RwLock::new(Vec::new()),
         next_listener_id: AtomicU64::new(0),
         routing_installed: AtomicBool::new(false),
+        writer: RwLock::new(None),
     })
 }
 
@@ -315,15 +317,61 @@ pub fn init_logging(level: Level, console: bool) {
         return;
     }
     let _ = Logger::on_record(Arc::new(|r: &LogRecord| {
-        write_log_line(&format_log_line(
-            r.time,
-            r.level.name(),
-            &r.logger,
-            &r.message,
-            r.error.as_deref(),
-            r.stack.as_deref(),
-        ));
+        if let Some(tx) = global().writer.read().as_ref() {
+            if tx.send(r.clone()).is_ok() {
+                return;
+            }
+        }
+        write_record(r);
     }));
+}
+
+fn write_record(r: &LogRecord) {
+    write_log_line(&format_log_line(
+        r.time,
+        r.level.name(),
+        &r.logger,
+        &r.message,
+        r.error.as_deref(),
+        r.stack.as_deref(),
+    ));
+}
+
+/// Keeps the dedicated server's log worker alive. Dropping the guard
+/// drains its FIFO before later records resume synchronous routing.
+#[must_use]
+pub struct LogWriter(Option<std::thread::JoinHandle<()>>);
+
+impl Drop for LogWriter {
+    fn drop(&mut self) {
+        let mut writer = global().writer.write();
+        drop(writer.take());
+        if let Some(handle) = self.0.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Move formatting, redaction, console output and rotating file writes
+/// off the room lock. Other subscribers still receive records inline.
+/// A full queue backpressures producers rather than dropping diagnostics.
+/// If startup fails or another writer is active, leave routing unchanged.
+pub fn start_log_writer() -> Option<LogWriter> {
+    let mut writer = global().writer.write();
+    if writer.is_some() {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<LogRecord>(128);
+    let handle = std::thread::Builder::new()
+        .name("server-log".to_owned())
+        .spawn(move || {
+            for record in rx {
+                write_record(&record);
+            }
+        })
+        .ok()?;
+    *writer = Some(tx);
+    Some(LogWriter(Some(handle)))
 }
 
 /// Dart `startLogFiles(dir, {prefix})`: writes the files in `dir` from now
@@ -1607,6 +1655,44 @@ mod tests {
         *g.level.write() = Level::Info;
         *g.files.write() = None;
         f.close();
+    }
+
+    #[test]
+    fn log_writer_drains_redacted_records_in_order_without_waiting_for_disk() {
+        let _serial = test_support::test_lock().lock();
+        let g = global();
+        *g.files.write() = None;
+        g.early.lock().clear();
+        init_logging(Level::Info, false);
+        let (_tmp, dir) = logfiles_test_dir();
+        let files = start_log_files(&dir).unwrap();
+        let writer = start_log_writer().unwrap();
+        assert!(start_log_writer().is_none());
+
+        // Simulate a stalled file write. A normal producer should still
+        // finish enqueueing both lines while the file lock is held.
+        let stalled = files.state.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            let logger = Logger::new("async-test");
+            logger.info("first api_key=fixture-secret");
+            logger.warning("second pw=fixture-secret");
+            let _ = tx.send(());
+        });
+        let result = rx.recv_timeout(Duration::from_secs(3));
+        drop(stalled);
+        producer.join().unwrap();
+        drop(writer);
+        Logger::new("async-test").info("third");
+        let recent = files.recent(Duration::from_secs(60));
+        *g.files.write() = None;
+        files.close();
+        assert!(result.is_ok());
+        let first = recent.find("async-test: first api_key=***").unwrap();
+        let second = recent.find("async-test: second pw=***").unwrap();
+        let third = recent.find("async-test: third").unwrap();
+        assert!(first < second && second < third);
+        assert!(!recent.contains("fixture-secret"));
     }
 
     #[test]
