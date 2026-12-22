@@ -1126,7 +1126,7 @@ fn day_column(
         }
         body = body.child(grid);
     } else {
-        let mut list = col()
+        let list = col()
             .key(format!(
                 "schedule-cards-{}-{}-{}",
                 day.year(),
@@ -1139,12 +1139,38 @@ fn day_column(
             .pl(CARD_PAD_X)
             .pr(CARD_PAD_X)
             .pb(DAY_BODY_PAD_BOTTOM)
-            .gap(card_gap(b.compact))
             .scroll(ScrollSpec { stick_bottom: false });
-        for (idx, e) in items {
-            list = list.child(card(s, t, dark, idx, e, now));
-        }
-        body = body.child(list);
+        // Keep the day viewport (and its scroll key) stable. Rune can mount
+        // new rows on a scroll-only frame, so retain snapshot indices rather
+        // than cloning entries or looking up the nth filtered card each time.
+        let rows: Arc<[_]> = items.into_iter()
+            .map(|(index, e)| (index, e.airing.anilist_id, e.airing.episode, b.entry_height(e)))
+            .collect();
+        let keys = rows.clone();
+        let heights = rows.clone();
+        let theme = *t;
+        let cards = col()
+            .key(format!("schedule-rows-{day}"))
+            .w_full()
+            .growth(rune::GrowthSpec::default())
+            .gap(card_gap(b.compact))
+            .virtual_rows(
+                rows.len(),
+                card_height(b.compact, false),
+                move |_: &State, pos| {
+                    let (_, id, episode, _) = keys[pos];
+                    Cow::Owned(format!("card-{id}-{episode}"))
+                },
+                move |s: &State, pos| {
+                    let (index, id, episode, _) = rows[pos];
+                    let Some(e) = s.schedule.snapshot.as_ref().and_then(|snap| snap.entries.get(index))
+                        .filter(|e| e.airing.anilist_id == id && e.airing.episode == episode)
+                    else { return el() };
+                    card(s, &theme, dark, index, e, now)
+                },
+            )
+            .virtual_row_heights(move |_: &State, pos| heights[pos].3);
+        body = body.child(list.child(cards));
     }
     column.child(body)
 }
