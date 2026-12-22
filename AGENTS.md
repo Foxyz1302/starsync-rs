@@ -28,7 +28,7 @@ scratch worktree.
   implementation for Rune desktop+Android wiring, video, gestures and
   perf tooling. Its `AGENTS.md` and `docs/21-MPV-ANDROID-EXPERIMENT.md`,
   `docs/25-VIDEO-ZERO-COPY.md` are the deep lore. Reuse runebooru's
-  machinery by extracting it into this repo's `shared/` crates (owner
+  machinery by extracting it into the shared `leaf-rune-stuff` crates (owner
   decision, 2026-12-16 — supersedes "wait for a second consumer");
   don't copy-paste app code wholesale, and don't modify the sibling.
 - Friend's parallel port (poland4000): zip at
@@ -131,8 +131,7 @@ as "complete" when handlers/rows/pages of that surface are absent.
 
 - Workspace: the Rune app (root package) + `core/` (`starsync-core`:
   protocol/clock/presence/sync rules, serde only, no UI or socket
-  types) + `shared/` crates + `vendor/mpv-engine` (runebooru's patched
-  copy). The pin rev
+  types) + the pinned `leaf-rune-stuff` crates. The pin rev
   lives in `Cargo.toml`. Start pin: `f1e6c9abc` (current dev tip when
   this project was created; runebooru compiles/tests green on desktop
   at it).
@@ -154,7 +153,7 @@ as "complete" when handlers/rows/pages of that surface are absent.
   blank render) and only keep an app-side workaround when truly
   blocked, marked with its removal condition.
 - Wayland HDR10 PQ is in the upstream Rune pin (#10171, `wayland-hdr10`
-  feature): `shared/mpv-session` negotiates linear AB30
+  feature): `mpv-session` negotiates linear AB30
   (`DRM_FORMAT_ABGR2101010`) DMA-BUF export/import, sets mpv
   BT.2020/PQ targets, marks frames `Transfer::Pq`/`ColorGamut::Bt2020`
   and retires incompatible pool buffers; HLG stays tone-mapped SDR and
@@ -244,8 +243,8 @@ around workarounds.
   commit.
 - Testing: `Runtime::new(state, view, size, Env)` + `rt.find("key")` +
   pointer events + `rt.frame(dt)` — see the test in `src/main.rs`.
-- Desktop video: mpv via `vendor/mpv-engine` — GPU-exported
-  DMA-BUF → Rune `NativeSurface` (primary, `shared/mpv-session`),
+- Desktop video: mpv via `mpv-engine` — GPU-exported
+  DMA-BUF → Rune `NativeSurface` (primary, `mpv-session`),
   software frames → `Pixels` (fallback). There is **no
   `DynamicTexture` at this pin** (pin audit 2026-12-16; that API is
   GPUI-era docs): paint via `El::native_surface(..)` /
@@ -414,17 +413,13 @@ Workspace (pin rev lives in the root `Cargo.toml`):
   Cargo dependency key. Attribution headers + `NOTICE.md` in both
   server crates; `server/tests/wire_fixtures.rs` gates protocol 17
   against `fixtures/wire`.
-- `shared/` — reusable crates, derived from runebooru's
-  implementations (keep runebooru's crate names where they exist so a
-  future common home is a path change, not a rewrite; don't modify
-  the sibling repo):
-  - `shared/mpv-session` — the libmpv session facade both apps'
-    players need: engine config, render backends (GPU-export
-    primary, software fallback), frame mailbox/sizing, transport
-    queries (position/duration/buffered/hwdec). No app types
-    (no `Shell`, no sync state).
-  - `shared/leaf-ui`, `shared/leaf-pasteboard` — toasts/pill and
-    clipboard copies, extracted from runebooru's `rune/` workspace
-    crates when the app first needs them (don't vendor ahead of use).
-- `vendor/mpv-engine` — runebooru's patched copy (see its
-  `PATCHES.md`); patch addenda are documented there.
+- `shared/captions.rs` stays app-specific. Reusable crates live in
+  [leaf-rune-stuff](https://github.com/Foxyz1302/leaf-rune-stuff).
+  Keep its Rune revision aligned with this app. Pin the three direct
+  dependencies to the same commit and regenerate Cargo.lock together.
+  - `mpv-session` owns engine configuration, render backends, sizing,
+    metadata and transport. Main sessions use fixed export, including
+    promoted previews. Unpromoted previews follow the destination.
+  - `leaf-ui` and `leaf-pasteboard` provide reusable UI and clipboard code.
+  - `mpv-engine` is the patched toolkit-independent libmpv backend.
+    See its PATCHES.md. Run crate-specific tests in the shared checkout.
