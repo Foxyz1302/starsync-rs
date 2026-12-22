@@ -78,25 +78,22 @@ pub(crate) fn health_key(host: &str, port: u16) -> String {
 type Job = Vec<(String, String, u16)>;
 type Answer = (String, Result<Health, HealthFail>);
 
-/// The probing worker. `Default` is unstarted (no thread; probes
-/// queue nowhere) for `State::default`/tests — `setup` replaces it
-/// with a started one via [`HealthProber::start`]. Tests inject
-/// answers through the state's fake seam instead of this worker.
+/// Inert for tests. Production supplies a waker at setup but only
+/// creates the channel pair and worker on the first real probe.
+#[derive(Default)]
 pub(crate) struct HealthProber {
+    waker: Option<Waker>,
     cmd: Option<mpsc::Sender<Job>>,
-    rx: mpsc::Receiver<Answer>,
-    started: bool,
-}
-
-impl Default for HealthProber {
-    fn default() -> Self {
-        let (_tx, rx) = mpsc::channel();
-        Self { cmd: None, rx, started: false }
-    }
+    rx: Option<mpsc::Receiver<Answer>>,
 }
 
 impl HealthProber {
-    pub(crate) fn start(waker: Waker) -> Self {
+    pub(crate) fn new(waker: Waker) -> Self {
+        Self { waker: Some(waker), ..Self::default() }
+    }
+
+    pub(crate) fn ensure_started(&mut self) -> bool {
+        let Some(waker) = self.waker.take() else { return self.cmd.is_some() };
         let (cmd_tx, cmd_rx) = mpsc::channel::<Job>();
         let (ans_tx, ans_rx) = mpsc::channel::<Answer>();
         let spawned = std::thread::Builder::new()
@@ -113,15 +110,11 @@ impl HealthProber {
                 }
             })
             .is_ok();
-        Self {
-            cmd: spawned.then_some(cmd_tx),
-            rx: ans_rx,
-            started: spawned,
+        if spawned {
+            self.cmd = Some(cmd_tx);
+            self.rx = Some(ans_rx);
         }
-    }
-
-    pub(crate) fn is_started(&self) -> bool {
-        self.started
+        spawned
     }
 
     /// Queue one round of probes `(key, host, port)`.
@@ -132,8 +125,9 @@ impl HealthProber {
     }
 
     pub(crate) fn drain(&self) -> Vec<Answer> {
+        let Some(rx) = &self.rx else { return Vec::new() };
         let mut out = Vec::new();
-        while let Ok(answer) = self.rx.try_recv() {
+        while let Ok(answer) = rx.try_recv() {
             out.push(answer);
         }
         out
@@ -156,6 +150,19 @@ pub(crate) fn fake_health(map: &[(&str, Result<Health, HealthFail>)]) -> FakeHea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_polling_only_starts_one_worker_on_demand() {
+        let mut inert = HealthProber::default();
+        assert!(!inert.ensure_started());
+        let mut prober = HealthProber::new(std::sync::Arc::new(|| {}));
+        assert!(prober.drain().is_empty());
+        assert!(prober.cmd.is_none() && prober.rx.is_none());
+        assert!(prober.ensure_started());
+        assert!(prober.waker.is_none());
+        assert!(prober.ensure_started());
+        assert!(prober.cmd.is_some() && prober.rx.is_some());
+    }
 
     #[test]
     fn health_shapes_match_dart_words() {

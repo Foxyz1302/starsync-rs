@@ -186,7 +186,7 @@ fn setup(s: &mut State, waker: Waker) {
     // daily-check if present (Dart `warmUp`).
     s.start_ytdlp_update(false);
     s.pasteboard.set_waker(waker.clone());
-    s.health_prober = state::HealthProber::start(waker.clone());
+    s.health_prober = state::HealthProber::new(waker.clone());
     s.image_cache = Some(rune::ImageCache::new(waker.clone()));
     // The only place audio turns on: windowed runs without the
     // headless/no-audio gates (`State::default` stays false, and
