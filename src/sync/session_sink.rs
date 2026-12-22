@@ -196,32 +196,26 @@ impl SessionBackend for RealBackend<'_> {
         // Raw destination: the session fits its render size itself
         // (capped, or screen-size when sharp video is on).
         let target = self.target;
-        // Room playback opens paused: the coordinator's diff/just-opened
-        // sync owns transport, so a join into a paused or held room can
-        // never start mpv before that sync lands (Dart opens through the
-        // sync-driven player too). Live keeps its own start path.
-        let options = SessionOptions { audio: self.audio, live: self.live, start_paused: !self.live, fixed_export: true };
-        let prepared = self.preload.promote(load, headers, self.live);
-        let opened = match prepared {
-            Some(mut session) => {
-                session.set_fixed_export(true);
-                session.set_target(target);
-                Ok(session)
-            }
-            None if !self.live => {
-                let load = load.to_owned();
-                let headers = headers.to_vec();
-                let wake = self.waker.clone();
-                return stage.start(wake.clone(), move || {
-                    Session::open_exported(load, headers, target, wake, options)
-                });
-            }
-            None => Session::open_exported(
-                load.to_owned(), headers.to_vec(), target, self.waker.clone(), options,
-            ),
+        if let Some(mut session) = self.preload.promote(load, headers, self.live) {
+            session.set_fixed_export(true);
+            session.set_target(target);
+            self.install(session);
+            return Ok(());
+        }
+        // The coordinator owns transport. Even live opens must stay silent
+        // if the room moves on before the worker can hand the player over.
+        let options = SessionOptions {
+            audio: self.audio,
+            live: self.live,
+            start_paused: true,
+            fixed_export: true,
         };
-        self.install(opened?);
-        Ok(())
+        let load = load.to_owned();
+        let headers = headers.to_vec();
+        let wake = self.waker.clone();
+        stage.start(wake.clone(), move || {
+            Session::open_exported(load, headers, target, wake, options)
+        })
     }
 
     fn install(&mut self, mut session: Session) {
@@ -1257,7 +1251,9 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
     }
 
     fn take_just_opened(&mut self) -> bool {
-        if !self.page.just_opened || !self.backend.ready_to_seek() {
+        // Live starts before its first stream timestamp is known. Only
+        // the VOD landing attempts a seek and must wait for a position.
+        if !self.page.just_opened || (!self.live_hint && !self.backend.ready_to_seek()) {
             return false;
         }
         self.page.just_opened = false;

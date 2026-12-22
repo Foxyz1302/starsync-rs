@@ -103,10 +103,9 @@ pub trait PlayerSink {
     /// Drop the current media.
     fn stop(&mut self);
     fn take_error(&mut self) -> Option<String>;
-    /// Apply a finished page resolution, if any (the app sink opens
-    /// the resolved media; fakes and direct players have none).
+    /// Apply finished resolutions and install a completed player, if any.
     fn poll_pending(&mut self) {}
-    /// A page resolution opened since the last tick: the tick
+    /// A player opened asynchronously since the last tick: the tick
     /// resyncs this player to the group's moment at once.
     fn take_just_opened(&mut self) -> bool {
         false
@@ -1692,17 +1691,23 @@ impl Coordinator {
 
         if let Some(state) = self.last_state.as_ref() {
             let server_now = self.clock.server_now(now_ms);
-            // Live positions are stream time; the player-time retry
-            // and just-opened landings below are VOD only (a live
-            // open lands through the follow step).
+            // Live positions use stream time. Only VOD retries player-time seeks.
             let live = is_live_state(state);
             let holds = self.opened_media_id == Some(state.media_id);
             let target = server_position_at(state, server_now);
-            // A page resolution just opened (after the coordinator's
-            // own open+seek): land at the group's moment at once;
-            // the next state diff keeps transport from there.
+            // A worker opened after the first state diff. Live starts
+            // before its stream clock is known. A hold at zero needs
+            // playback to establish the room's first live point.
             let just_opened = sink.take_just_opened();
-            if holds && just_opened && !live {
+            if holds && just_opened && live {
+                let play = state.transport == "playing"
+                    || (state.transport != "finished" && state.position <= 0.0);
+                if play && !sink.completed() {
+                    sink.play();
+                } else {
+                    sink.pause();
+                }
+            } else if holds && just_opened {
                 sink.seek(target);
                 // The fresh player may have opened playing; the room's
                 // transport decides both ways (the first diff ran
@@ -6037,6 +6042,27 @@ mod tests {
             msgs,
             vec![ClientMsg::Seek(SeekIntent { position: 3180.0, seq: 0, extra: Default::default() })]
         );
+    }
+
+    #[test]
+    fn cold_live_open_obeys_current_transport_without_a_player_time_seek() {
+        for (transport, position, play) in [
+            ("playing", 1010., true),
+            ("held", 0., true),
+            ("held", 1010., false),
+            ("finished", 0., false),
+        ] {
+            let mut c = welcomed();
+            let mut sink = FakePlayer::default();
+            c.on_server_msg(&ServerMsg::State(live_state(1, "playing", 1010., 0., 0.)), t0(), &mut sink);
+            c.on_server_msg(&ServerMsg::State(live_state(2, transport, position, 0., 0.)), t0() + 10, &mut sink);
+            sink.playing = false;
+            sink.just_opened = true;
+            sink.seeks.clear();
+            c.tick(t0() + 20, &mut sink);
+            assert_eq!(sink.is_playing(), play, "{transport} at {position}");
+            assert!(sink.seeks.is_empty() && !sink.just_opened);
+        }
     }
 
     #[test]
