@@ -1312,20 +1312,20 @@ fn timeline_canvas(s: &State, expanded: bool, accent: Color, model: BarModel) ->
     let visibility = if expanded { 1.0_f32 } else { 0.0_f32 };
     canvas_with(move |size, _scale| {
         let (w, h) = (size[0], size[1]);
-        let mut shape = Shape::new().fill(
-            vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]],
-            band_color(),
-        );
+        // Up to hundreds of diagonals at 4K. Keep their points inline in
+        // Rune's segment primitives and reserve the operation array once.
+        let period = 7.0;
+        let stripes = uncached.iter().map(|(a, b)| {
+            (((b - a) * w + h) / period).ceil() as usize + 2
+        }).sum::<usize>();
+        let mut shape = Shape::with_capacity(4 + stripes + 3 * chapter_fracs.len())
+            .rect([0.0, 0.0, w, h], band_color());
         let lw = 2.0;
         let line_x = (w * frac).clamp(lw / 2.0, (w - lw / 2.0).max(lw / 2.0));
         if line_x > 0.0 {
-            shape = shape.fill(
-                vec![[0.0, 0.0], [line_x, 0.0], [line_x, h], [0.0, h]],
-                accent.alpha(0.4),
-            );
+            shape = shape.rect([0.0, 0.0, line_x, h], accent.alpha(0.4));
         }
         // Stripes on one 7 px grid over the uncached parts.
-        let period = 7.0;
         let stripe_alpha = 0.12 + 0.22 * (1.0 - visibility);
         let stripe_color = WHITE.alpha(stripe_alpha);
         for &(from, to) in &uncached {
@@ -1337,7 +1337,7 @@ fn timeline_canvas(s: &State, expanded: bool, accent: Color, model: BarModel) ->
             let mut c = (ax / period).floor() * period - h;
             while c <= bx {
                 if let Some((a, b)) = stripe_segment(c, h, ax, bx) {
-                    shape = shape.line(a, b, 1.5, rune::LineCap::Butt, stripe_color);
+                    shape = shape.segment(a, b, 1.5, rune::LineCap::Butt, stripe_color);
                 }
                 c += period;
             }
@@ -1348,7 +1348,7 @@ fn timeline_canvas(s: &State, expanded: bool, accent: Color, model: BarModel) ->
                 continue;
             }
             let cx = w * f;
-            shape = shape.line(
+            shape = shape.segment(
                 [cx, 0.0],
                 [cx, h],
                 1.0,
@@ -1408,7 +1408,7 @@ fn timeline_canvas(s: &State, expanded: bool, accent: Color, model: BarModel) ->
         if let Some(hf) = hover_fraction {
             if hovered_chapter.is_none() {
                 let hx = w * hf;
-                shape = shape.line(
+                shape = shape.segment(
                     [hx, 0.0],
                     [hx, h],
                     1.0,
