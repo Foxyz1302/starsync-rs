@@ -3079,6 +3079,36 @@ fn schedule_board_drag_from_compact_request_icon_scrolls_without_requesting() {
 }
 
 #[test]
+fn wrapped_day_reuses_packing_until_geometry_filter_or_snapshot_changes() {
+    let mut s = State::default();
+    demo(&mut s);
+    demo_today_entries(&mut s, 5);
+    s.schedule.filter = Filter::All;
+    s.schedule.niche = true;
+    s.schedule.board_h = 250.0;
+    let index = today_index(s.schedule.start) as usize;
+    let first = s.wrapped_day(index);
+    assert_eq!(first.columns.len(), 5);
+    assert_eq!(s.schedule_wrap_day_width(index), wrap_day_width(5));
+    assert!(Arc::ptr_eq(&first, &s.wrapped_day(index)));
+    s.schedule.board_h = 2000.0;
+    let tall = s.wrapped_day(index);
+    assert_eq!(tall.columns.len(), 1);
+    s.schedule.compact = !s.schedule.compact;
+    let compact = s.wrapped_day(index);
+    assert!(!Arc::ptr_eq(&tall, &compact));
+    s.schedule.niche = false;
+    let popular = s.wrapped_day(index);
+    assert!(!Arc::ptr_eq(&compact, &popular));
+    s.schedule.filter = Filter::Jellyfin;
+    let filtered = s.wrapped_day(index);
+    assert!(!Arc::ptr_eq(&popular, &filtered));
+    assert_eq!(s.schedule.wrapped.borrow().len(), 1);
+    s.schedule.replace_snapshot(None);
+    assert!(s.wrapped_day(index).columns.is_empty());
+}
+
+#[test]
 fn schedule_wrap_packs_day_cards_into_columns_without_inner_scroll() {
     let mut rt = wrap_runtime_with(1280.0, |s| demo_today_entries(s, 5));
     let today = Local::now().date_naive();

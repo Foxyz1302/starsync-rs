@@ -117,6 +117,7 @@ pub(super) fn wrap_columns(heights: &[f32], gap: f32, avail_h: f32) -> Vec<Vec<u
     cols
 }
 
+#[cfg(test)]
 pub(super) fn wrap_day_columns(heights: &[f32], compact: bool, avail_h: f32) -> usize {
     if heights.is_empty() {
         return 1;
@@ -195,6 +196,20 @@ pub struct FlowCardState {
     load: Option<Receiver<(u64, std::result::Result<Me, FlowError>)>>,
 }
 
+#[derive(PartialEq)]
+struct WrapKey {
+    day: NaiveDate,
+    available: f32,
+    compact: bool,
+    filter: Filter,
+    niche: bool,
+}
+
+struct WrappedDay {
+    key: WrapKey,
+    columns: Vec<Vec<usize>>,
+}
+
 pub struct Board {
     /// Displayed window start (`snapshot.from` when one is shown).
     pub(super) start: NaiveDate,
@@ -202,6 +217,7 @@ pub struct Board {
     window_start: NaiveDate,
     snapshot: Option<Snapshot>,
     day_rows: OnceLock<HashMap<NaiveDate, Vec<usize>>>,
+    wrapped: std::cell::RefCell<HashMap<usize, Arc<WrappedDay>>>,
     load: Option<Receiver<Result<Snapshot>>>,
     kept_load: Option<(String, Receiver<Option<store::KeptSchedule>>)>,
     pub(super) cache_dir: Option<PathBuf>,
@@ -259,6 +275,7 @@ impl Default for Board {
             window_start: start,
             snapshot: None,
             day_rows: OnceLock::new(),
+            wrapped: Default::default(),
             load: None,
             kept_load: None,
             cache_dir: None,
@@ -311,6 +328,7 @@ impl Default for Board {
 impl Board {
     fn replace_snapshot(&mut self, snapshot: Option<Snapshot>) {
         self.day_rows.take();
+        self.wrapped.get_mut().clear();
         self.snapshot = snapshot;
     }
 
@@ -685,20 +703,29 @@ impl State {
         }
     }
 
-    fn schedule_wrap_day_heights(&self, day_index: usize) -> Vec<f32> {
+    // Scrolling, virtual row sizing and painting share the same packing.
+    // Retain only the latest geometry per board slot, including empty days.
+    fn wrapped_day(&self, index: usize) -> Arc<WrappedDay> {
         let b = &self.schedule;
-        let day = b.start + Days::new(day_index as u64);
-        b.day_entries(day).map(|(_, e)| b.entry_height(e)).collect()
+        let key = WrapKey {
+            day: b.start + Days::new(index as u64),
+            available: wrap_avail_h(self.wrap_viewport_h()),
+            compact: b.compact,
+            filter: b.filter,
+            niche: b.niche,
+        };
+        if let Some(layout) = b.wrapped.borrow().get(&index).filter(|l| l.key == key) {
+            return layout.clone();
+        }
+        let heights: Vec<_> = b.day_entries(key.day).map(|(_, e)| b.entry_height(e)).collect();
+        let columns = wrap_columns(&heights, card_gap(key.compact), key.available);
+        let layout = Arc::new(WrappedDay { key, columns });
+        b.wrapped.borrow_mut().insert(index, layout.clone());
+        layout
     }
 
     pub(super) fn schedule_wrap_day_width(&self, day_index: usize) -> f32 {
-        let heights = self.schedule_wrap_day_heights(day_index);
-        let cols = wrap_day_columns(
-            &heights,
-            self.schedule.compact,
-            wrap_avail_h(self.wrap_viewport_h()),
-        );
-        wrap_day_width(cols)
+        wrap_day_width(self.wrapped_day(day_index).columns.len())
     }
 
     pub(super) fn schedule_board_content_width(&self) -> f32 {
