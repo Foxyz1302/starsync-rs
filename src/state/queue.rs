@@ -405,8 +405,8 @@ impl State {
             }
         }
         self.queue_web_art = None;
-        self.queue_add_seq += 1;
-        let generation = self.queue_add_seq;
+        self.next_probe_id += 1;
+        let generation = self.next_probe_id;
         self.queue_add_pending = Some((generation, url.to_owned(), next, mode));
         self.queue_add_note = None;
         if let Some(side) = &mut self.sync {
@@ -538,7 +538,11 @@ impl State {
     }
 
     /// Land finished queue-add probes (called from poll).
-    pub(crate) fn poll_queue_probes(&mut self, now_s: f64) -> bool {
+    pub(crate) fn poll_queue_probes(
+        &mut self,
+        now_s: f64,
+        probe: Option<(u64, crate::media::ProbeOutcome)>,
+    ) -> bool {
         let Some((generation, url, next, mode)) = self.queue_add_pending.clone() else {
             return false;
         };
@@ -555,12 +559,9 @@ impl State {
             }
             ProbeOutcome::Probed(job.link)
         } else {
-            let Some(side) = &mut self.sync else { return false };
-            self.probe_stash.extend(side.opener.poll_probes());
-            let Some(index) = self.probe_stash.iter().position(|(g, _)| *g == generation) else {
+            let Some((_, outcome)) = probe.filter(|(id, _)| *id == generation) else {
                 return false;
             };
-            let (_, outcome) = self.probe_stash.remove(index);
             if let ProbeOutcome::Probed(link) = &outcome
                 && let Some(url) = link.thumbnail.as_ref().filter(|u| !u.is_empty())
             {

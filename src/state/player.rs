@@ -895,6 +895,38 @@ impl State {
         self.settings.set_player_toggles(auto, sharp, remaining);
     }
 
+    /// Forget per-source presentation state after the last watch sample.
+    /// Volume, picture settings and saved track preferences stay local.
+    pub(super) fn reset_playback_surface(&mut self) {
+        self.close_player_overlays();
+        self.space_cancel();
+        self.quick_chat_open = false;
+        self.queue_drop = None;
+        self.queue_add_typing = false;
+        self.radial = None;
+        self.shot = None;
+        self.mini_dragging = false;
+        self.mini_pos = None;
+        self.mini_snap_from = None;
+        self.scrub_pos = None;
+        self.scrub_last_seek = None;
+        self.live_scrub = None;
+        self.timeline_hover = None;
+        self.volume_flash_at = None;
+        self.pending_track_pick = None;
+        self.tracks.clear();
+        self.chapters.clear();
+        self.cached_ranges = Default::default();
+        self.position = 0.0;
+        self.duration = 0.0;
+        self.buffered = 0.0;
+        self.last_sample = 0.0;
+        self.paused = false;
+        self.hwdec.clear();
+        self.ao.clear();
+        self.error = None;
+    }
+
     /// Close every Minimal overlay menu/panel.
     pub(crate) fn close_player_overlays(&mut self) {
         self.queue_preview = Default::default();

@@ -721,6 +721,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
             }
             if opened {
+                s.error = None;
                 if let Some(session) = session_slot.as_mut() {
                     session.set_volume(s.volume);
                     session.set_muted(s.muted);
@@ -773,12 +774,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // coordinator's serve/stop actions drive the source
         // channel; its events ride the status note.
         s.put_up_file_if_ready();
-        s.poll_link_probes();
+        let queue_probe = s.poll_link_probes();
         s.poll_jellyfin_link();
         if s.poll_jellyfin_queue(clock_now) {
             changed = true;
         }
-        if s.poll_queue_probes(clock_now) {
+        if s.poll_queue_probes(clock_now, queue_probe) {
             changed = true;
         }
         if s.poll_queue_continuation() {
@@ -5735,6 +5736,39 @@ mod tests {
     }
 
     #[test]
+    fn room_probe_results_only_reach_current_requests() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        let s = &mut rt.state;
+        s.sync.as_mut().unwrap().opener = Box::new(media::FakeOpener::new()
+            .outcome_probe_failed("https://example.org/latest", "current swap")
+            .outcome_probe_failed("https://example.org/queue", "current queue"));
+        for i in 0..32 {
+            s.swap_url_text = rune::TextEdit::new(&format!("https://example.org/{i}"));
+            s.submit_swap();
+        }
+        s.add_link_to_queue("https://example.org/queue", 0.).unwrap();
+        s.swap_url_text = rune::TextEdit::new("https://example.org/latest");
+        s.submit_swap();
+        let queue = s.poll_link_probes();
+        assert!(s.poll_queue_probes(0., queue));
+        assert_eq!(s.queue_add_note.as_deref(), Some("current queue"));
+        assert!(s.source_note.as_deref().unwrap().contains("current swap"));
+        assert!(s.poll_link_probes().is_none());
+        s.link_busy = true;
+        s.link_open_pending = Some("https://example.org/old".into());
+        s.error = Some("old error".into());
+        s.player_panel_open = true;
+        s.queue_panel_open = true;
+        s.pending_track_pick = Some((Some(2), None, false));
+        s.chapters.push(mpv_session::Chapter { title: "old".into(), time: 1. });
+        s.volume = 45.;
+        assert!(s.teardown_current_session());
+        assert!(!s.link_busy && s.link_open_pending.is_none() && s.error.is_none());
+        assert!(!s.any_overlay_open() && s.pending_track_pick.is_none() && s.chapters.is_empty());
+        assert_eq!(s.volume, 45.);
+    }
+
+    #[test]
     fn link_tab_busy_probe_gate_retry_and_thumbnails() {
         use media::{ProbedLink, ProbedTrack};
         use starsync_core::ClientMsg;
@@ -6728,6 +6762,7 @@ mod tests {
         let rec = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut rt = files_runtime(&root, fake);
         rt.state.local_open_fake = Some(rec.clone());
+        rt.state.error = Some("previous media".into());
         // Tap on a file row plays it (Dart files tap = play).
         tap(&mut rt, "showcard:showa");
         tap(&mut rt, &format!("filerow:{ep1}"));
@@ -6738,6 +6773,7 @@ mod tests {
             "local session opened (fake sink)"
         );
         assert!(rt.state.local_play.is_some(), "local-only playback");
+        assert!(rt.state.error.is_none());
         assert!(rt.find("session-screen").is_some(), "player body");
         assert!(
             rt.state.status.contains("local file — not in a room"),

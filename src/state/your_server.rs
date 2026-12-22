@@ -543,68 +543,59 @@ impl State {
     /// by leave and by joining a friend from home). Returns whether a
     /// side was present.
     pub(crate) fn teardown_current_session(&mut self) -> bool {
-        self.cancel_jellyfin_link_swap();
+        self.reset_room_requests();
         self.close_room_watch();
         self.room_captions = Default::default();
         self.page_request = Default::default();
-        self.jf_queue = Default::default();
-        self.jf_playable.clear();
-        if self.link_queue_pending {
-            self.link_queue_pending = false;
-            self.link_busy = false;
-        }
         // Session-log upload: what waits goes now (best effort).
         self.flush_diag_now();
         self.close_problem();
         self.diag_uploader.end_session_marks(self.diag_inflight.as_mut());
         self.stop_source();
         self.preload = Default::default();
-        self.queue_web_art = None;
-        self.queue_add_pending = None;
         if self.local_play.is_some() {
             self.checkpoint_local();
             self.local_play = None;
             self.pending_local_open = None;
         }
         self.now_playing_file = None;
-        let Some(mut side) = self.sync.take() else {
-            self.local_clip_mode = false;
-            self.media_opened = false;
-            self.tab = crate::state::ShellTab::Library;
-            return false;
-        };
-        // The Jellyfin reporter's Stopped goes out on leave (Dart
-        // stops it on swap/leave/close): enqueue it from the
-        // sampled position before the side drops.
-        if let Some(jf) = &mut side.jellyfin {
-            let (aid, sid) = self
-                .session
-                .as_ref()
-                .map_or((None, None), |s| s.current_track_ids());
-            jf.stop_for_leave(crate::jellyfin::PlayerSnapshot {
-                position: self.position,
-                paused: self.paused,
-                aid,
-                sid,
-            });
+        let side = self.sync.take();
+        let had_side = side.is_some();
+        if let Some(mut side) = side {
+            // The Jellyfin reporter's Stopped goes out on leave (Dart
+            // stops it on swap/leave/close): enqueue it from the
+            // sampled position before the side drops.
+            if let Some(jf) = &mut side.jellyfin {
+                let (aid, sid) = self
+                    .session
+                    .as_ref()
+                    .map_or((None, None), |s| s.current_track_ids());
+                jf.stop_for_leave(crate::jellyfin::PlayerSnapshot {
+                    position: self.position,
+                    paused: self.paused,
+                    aid,
+                    sid,
+                });
+            }
+            for msg in side.coord.leave() {
+                side.link.send(&msg);
+            }
+            for intent in side.conn.cancel() {
+                crate::state::apply_conn_intent(&mut side, intent);
+            }
+            self.identity = Some(side.conn.identity().clone());
+            if let Some(params) = side.conn.params() {
+                let address = if params.host.contains(':') {
+                    format!("[{}]:{}", params.host, params.port)
+                } else {
+                    format!("{}:{}", params.host, params.port)
+                };
+                self.home_address = rune::TextEdit::new(&address);
+                self.home_password = rune::TextEdit::new(&params.secret);
+                self.home_name = rune::TextEdit::new(&params.name);
+            }
         }
-        for msg in side.coord.leave() {
-            side.link.send(&msg);
-        }
-        for intent in side.conn.cancel() {
-            crate::state::apply_conn_intent(&mut side, intent);
-        }
-        self.identity = Some(side.conn.identity().clone());
-        if let Some(params) = side.conn.params() {
-            let address = if params.host.contains(':') {
-                format!("[{}]:{}", params.host, params.port)
-            } else {
-                format!("{}:{}", params.host, params.port)
-            };
-            self.home_address = rune::TextEdit::new(&address);
-            self.home_password = rune::TextEdit::new(&params.secret);
-            self.home_name = rune::TextEdit::new(&params.name);
-        }
+        self.reset_playback_surface();
         self.pending_out.clear();
         self.session = None;
         self.chat_count = 0;
@@ -617,14 +608,12 @@ impl State {
         self.picture_view = None;
         self.close_picture_picker();
         self.swap_open = false;
-        self.scrub_pos = None;
-        self.space_cancel();
         self.local_clip_mode = false;
         self.media_opened = false;
         self.details = None;
         self.tab = crate::state::ShellTab::Library;
         self.join_open = false;
-        true
+        had_side
     }
 
     /// Closing the join card after a refused join (or a join cancelled by
