@@ -194,7 +194,11 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32, body_
             .on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
                 if !drag.cancelled() && drag.w > 0.0 && s.effective_duration() > 0.0 {
                     let target = f64::from((drag.x / drag.w).clamp(0.0, 1.0)) * s.effective_duration();
-                    s.user_seek_to(target, tx.scale());
+                    if matches!(drag.phase, Phase::Down) { s.seek_origin = s.position; }
+                    s.scrub_to(target, tx.scale());
+                    if matches!(drag.phase, Phase::Up) {
+                        s.local_seek_notice(s.seek_origin, target, crate::state::seek_notice::Kind::Absolute);
+                    }
                 }
             })
             .child(

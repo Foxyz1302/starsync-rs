@@ -1571,7 +1571,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                         return;
                     }
                     s.scrub_last_seek = Some(offset);
-                    s.seek_live_to(bar.stream_time(offset), scale);
+                    s.scrub_live_to(bar.stream_time(offset), scale);
                     // `seek_live_to` clears the scrub preview
                     // (release path); keep it while dragging.
                     s.live_scrub = Some(offset);
@@ -1579,6 +1579,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                 match drag.phase {
                     Phase::Down => {
                         let offset = to_offset(drag.x);
+                        s.seek_origin = s.live_seek_now_cached.unwrap_or_default();
                         s.scrub_last_seek = None;
                         s.live_scrub = Some(offset);
                         if !standard {
@@ -1601,8 +1602,9 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                                 .scrub_last_seek
                                 .is_some_and(|last| (last - offset).abs() < 1e-9);
                             if !same {
-                                s.seek_live_to(bar.stream_time(offset), scale);
+                                s.scrub_live_to(bar.stream_time(offset), scale);
                             }
+                            s.live_seek_notice(Some(s.seek_origin), bar.stream_time(offset));
                             s.live_scrub = None;
                         }
                         s.scrub_last_seek = None;
@@ -1653,10 +1655,11 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                     return;
                 }
                 s.scrub_last_seek = Some(target);
-                s.user_seek_to(target, scale);
+                s.scrub_to(target, scale);
             };
             match drag.phase {
                 Phase::Down => {
+                    s.seek_origin = s.position;
                     let target = to_time(drag.x);
                     s.scrub_pos = Some(target);
                     // Dart Standard ChapterSeekBar seeks on move/up;
@@ -1686,6 +1689,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                     s.scrub_pos = None;
                     if let Some(target) = target {
                         send(s, target);
+                        s.local_seek_notice(s.seek_origin, target, crate::state::seek_notice::Kind::Absolute);
                     }
                     s.scrub_last_seek = None;
                 }

@@ -82,6 +82,8 @@ struct LogInner {
     files: LogFiles,
     window: Duration,
     now: NowFn,
+    // Serialize disk snapshots and drains. Always acquire before state.
+    disk: Mutex<()>,
     state: Mutex<LogState>,
     own: Mutex<Option<LogSubscription>>,
 }
@@ -207,12 +209,14 @@ impl LogInner {
         let text = format_record(who, level, logger, message);
         let mut st = self.state.lock();
         self.push(&mut st, t, text);
+        self.flush_if_full(st);
     }
 
     fn mark(&self, t: i64, who: &str, name: &str, note: &str) {
         let text = format_mark(who, name, note);
         let mut st = self.state.lock();
         self.push(&mut st, t, text);
+        self.flush_if_full(st);
     }
 
     fn note(&self, message: &str) {
@@ -227,6 +231,35 @@ impl LogInner {
 
     fn take_batch(&self, token: &str, who: &str, name: &str, batch: &DiagBatch) {
         let version = clean(&batch.version, MAX_VERSION_CHARS).replace('\n', " ");
+        // Redact the batch before locking the pending queue shared with room logs.
+        let mut records = Vec::new();
+        if batch.share {
+            for l in &batch.lines {
+                records.push((l.t, format_record(who, &l.level, &l.logger, &l.message)));
+            }
+            if batch.dropped > 0 {
+                let t = batch
+                    .lines
+                    .first()
+                    .map(|l| l.t)
+                    .unwrap_or_else(|| (self.now)().timestamp_millis());
+                records.push((
+                    t,
+                    format_record(
+                        who,
+                        "WARNING",
+                        "diag",
+                        &format!(
+                            "{} lines dropped (the app could not send them in time)",
+                            batch.dropped
+                        ),
+                    ),
+                ));
+            }
+        }
+        for m in &batch.marks {
+            records.push((m.t, format_mark(who, name, &m.note)));
+        }
         let mut st = self.state.lock();
         let before = st.noted.get(token).cloned();
         if before
@@ -253,55 +286,15 @@ impl LogInner {
                 self.note_locked(&mut st, &format!("{who} now runs {version}"));
             }
         }
-        if batch.share {
-            for l in &batch.lines {
-                self.add_locked(&mut st, l.t, who, &l.level, &l.logger, &l.message);
-            }
-            if batch.dropped > 0 {
-                let t = batch
-                    .lines
-                    .first()
-                    .map(|l| l.t)
-                    .unwrap_or_else(|| (self.now)().timestamp_millis());
-                self.add_locked(
-                    &mut st,
-                    t,
-                    who,
-                    "WARNING",
-                    "diag",
-                    &format!(
-                        "{} lines dropped (the app could not send them in time)",
-                        batch.dropped
-                    ),
-                );
-            }
+        for (t, text) in records {
+            self.push(&mut st, t, text);
         }
-        for m in &batch.marks {
-            self.mark_locked(&mut st, m.t, who, name, &m.note);
-        }
+        self.flush_if_full(st);
     }
 
     fn note_locked(&self, st: &mut LogState, message: &str) {
         let t = (self.now)().timestamp_millis();
         let text = format_record("server", "INFO", "diag", message);
-        self.push(st, t, text);
-    }
-
-    fn add_locked(
-        &self,
-        st: &mut LogState,
-        t: i64,
-        who: &str,
-        level: &str,
-        logger: &str,
-        message: &str,
-    ) {
-        let text = format_record(who, level, logger, message);
-        self.push(st, t, text);
-    }
-
-    fn mark_locked(&self, st: &mut LogState, t: i64, who: &str, name: &str, note: &str) {
-        let text = format_mark(who, name, note);
         self.push(st, t, text);
     }
 
@@ -317,19 +310,18 @@ impl LogInner {
         let seq = st.seq;
         st.seq += 1;
         st.pending.push(Entry { t, seq, text });
-        // A flood must not grow the wait without bound: write early.
+    }
+
+    fn flush_if_full(&self, st: parking_lot::MutexGuard<'_, LogState>) {
         if st.pending.len() > FLOOD_PENDING {
-            self.flush_locked(st, true);
+            drop(st);
+            self.flush(true);
         }
     }
 
     fn flush(&self, all: bool) {
+        let _disk = self.disk.lock();
         let mut st = self.state.lock();
-        self.flush_locked(&mut st, all);
-    }
-
-    /// Writes the lines older than the window (`all`: every one), in order.
-    fn flush_locked(&self, st: &mut LogState, all: bool) {
         if st.pending.is_empty() {
             return;
         }
@@ -340,22 +332,23 @@ impl LogInner {
         };
         st.pending
             .sort_by(|a, b| a.t.cmp(&b.t).then(a.seq.cmp(&b.seq)));
-        let mut n = 0usize;
-        for e in &st.pending {
-            if until.is_some_and(|u| e.t > u) {
-                break;
-            }
+        let n = st
+            .pending
+            .partition_point(|e| until.is_none_or(|u| e.t <= u));
+        let ready: Vec<_> = st.pending.drain(..n).collect();
+        drop(st);
+        for e in ready {
             let at = local_from_ms(e.t);
             self.files
                 .write_at(&format!("{} {}", clock_of(at), e.text), Some(at));
-            n += 1;
         }
-        st.pending.drain(..n);
     }
 
     /// The lines of the last `since`, written and waiting, oldest first; at
     /// most about `max_bytes`, the newest kept.
     fn recent_with_max(&self, since: Duration, max_bytes: usize) -> String {
+        // A drain cannot move entries from memory to disk midway through a scan.
+        let _disk = self.disk.lock();
         static HEAD: OnceLock<Regex> = OnceLock::new();
         let head = HEAD.get_or_init(|| Regex::new(r"^(\d{2}):(\d{2}):(\d{2})\.(\d{3}) ").unwrap());
         let now = (self.now)();
@@ -495,6 +488,7 @@ impl SessionLogBuilder {
                 files,
                 window: self.window,
                 now: self.now,
+                disk: Mutex::new(()),
                 state: Mutex::new(LogState::default()),
                 own: Mutex::new(None),
             }),

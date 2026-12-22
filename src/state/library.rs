@@ -85,6 +85,7 @@ impl Default for HomeData {
             recently_played: Vec::new(),
             latest: Vec::new(),
             series_created: HashMap::new(),
+            series_remaining: HashMap::new(),
         }
     }
 }
@@ -544,6 +545,7 @@ pub(crate) fn library_shape(folder: &JellyfinItem) -> (Vec<String>, bool) {
 #[derive(Debug, Clone)]
 pub(crate) struct BrowsePageState {
     pub folder: JellyfinItem,
+    replacing: bool,
     pub sort: LibrarySort,
     pub descending: bool,
     pub unplayed: bool,
@@ -560,6 +562,7 @@ impl BrowsePageState {
     pub(crate) fn new(folder: JellyfinItem, sort: LibrarySort) -> Self {
         Self {
             folder,
+            replacing: false,
             sort,
             descending: sort.natural_descending(),
             unplayed: false,
@@ -1595,6 +1598,10 @@ impl State {
     /// list is not for that season yet (Dart `_EpisodeList` per
     /// season key, memoized under `episodes:<series>:<season>`).
     fn ensure_series_episodes(&mut self) {
+        self.request_series_episodes(false);
+    }
+
+    fn request_series_episodes(&mut self, refresh: bool) {
         let Some(page) = self.series_page().cloned() else { return };
         let Some(season_id) = page.season_id.clone() else {
             if let Some(p) = self.series_page_mut() {
@@ -1604,7 +1611,7 @@ impl State {
             }
             return;
         };
-        if page.episodes_season.as_deref() == Some(season_id.as_str())
+        if !refresh && page.episodes_season.as_deref() == Some(season_id.as_str())
             && (page.episodes_loading || !page.episodes.is_empty() || page.episodes_error.is_none())
         {
             return;
@@ -1625,7 +1632,7 @@ impl State {
         let generation = self.jf_series_episodes_gen;
         if let Some(p) = self.series_page_mut() {
             p.episodes_generation = generation;
-            p.episodes.clear();
+            if p.episodes_season.as_deref() != Some(&season_id) { p.episodes.clear(); }
             p.episodes_loading = true;
             p.episodes_error = None;
             p.episodes_season = Some(season_id.clone());
@@ -2043,19 +2050,26 @@ impl State {
 
     /// Load the next page of the top browse page (fake or worker).
     fn load_browse_page(&mut self) {
+        self.request_browse_page(false);
+    }
+
+    fn request_browse_page(&mut self, replacing: bool) {
         let Some(page) = self.browse_page() else { return };
         if page.loading {
             return;
         }
-        let start = page.items.len() as i64;
-        let query = browse_query(page, start);
+        let start = if replacing { 0 } else { page.items.len() as i64 };
+        let mut query = browse_query(page, start);
+        let limit = if replacing { (page.items.len() as i64).max(LIBRARY_PAGE_SIZE) } else { LIBRARY_PAGE_SIZE };
+        query.limit = Some(limit);
         let fake_result = self.library_fake.as_ref().map(|fake| {
-            fake_browse_page(&fake.browse, page, start, LIBRARY_PAGE_SIZE)
+            fake_browse_page(&fake.browse, page, start, limit)
         });
         self.jf_browse_gen += 1;
         let generation = self.jf_browse_gen;
         if let Some(page) = self.browse_page_mut() {
             page.loading = true;
+            page.replacing = replacing;
             page.error = None;
             page.generation = generation;
         }
@@ -2087,6 +2101,7 @@ impl State {
         match result {
             Ok(result) => {
                 let empty = result.items.is_empty();
+                if page.replacing { page.items.clear(); }
                 page.items.extend(result.items);
                 page.total = Some(if empty { page.items.len() as i64 } else { result.total_record_count });
             }
@@ -3382,6 +3397,86 @@ impl State {
 
     // -- polling -------------------------------------------------------
 
+    pub(crate) fn watching(&self, server: &str, item: &str) -> Option<bool> {
+        self.sync.as_ref()?.jellyfin.as_ref()?.watching(server, item)
+    }
+
+    pub(crate) fn watching_progress(&self, item: &JellyfinItem) -> f64 {
+        let runtime = item.run_time_secs().filter(|d| *d > 0.).unwrap_or(self.duration);
+        if runtime > 0. { (self.position / runtime).clamp(0., 1.) } else { 0. }
+    }
+
+    pub(crate) fn continue_subtitle(&self, item: &JellyfinItem) -> String {
+        let mut line = card_subtitle(item, false);
+        if item.kind() == ItemKind::Episode {
+            if let Some(count) = item.series_id.as_ref()
+                .and_then(|id| self.home.as_ref()?.series_remaining.get(id))
+            {
+                let after = count.saturating_sub(i64::from(!item.user_data.played)).max(0);
+                let unit = if after == 1 { "ep" } else { "eps" };
+                if !line.is_empty() { line.push_str(" · "); }
+                line.push_str(&format!("{after} {unit} after"));
+            }
+        }
+        line
+    }
+
+    pub(crate) fn apply_library_stop(&mut self, stop: crate::sync::session_sink::LibraryStop) {
+        if let Some(service) = &self.jellyfin_service { service.invalidate_cache(&stop.server); }
+        if self.home_server.as_deref() != Some(stop.server.as_str()) { return; }
+        // A home response requested before Stopped must not undo the verdict.
+        self.jf_home_gen += 1;
+        self.home_loading = false;
+        self.library_dirty = true;
+        let now = crate::sync::now_ms();
+        let mut updated = None;
+        let mut completed_series = None;
+        self.visit_loaded_items(|item| {
+            if item.id == stop.item {
+                if !item.user_data.played && stop.ticks.is_none() {
+                    completed_series = item.series_id.clone();
+                }
+                item.user_data.played = stop.ticks.is_none();
+                item.user_data.playback_position_ticks = stop.ticks.unwrap_or(0);
+                item.user_data.last_played_date_ms = Some(now);
+                updated = Some(item.clone());
+            }
+        });
+        if let Some(home) = &mut self.home {
+            if let Some(count) = completed_series.and_then(|id| home.series_remaining.get_mut(&id)) {
+                *count = count.saturating_sub(1).max(0);
+            }
+            home.resume.retain(|i| i.id != stop.item);
+            home.next_up.retain(|i| i.id != stop.item);
+            if let Some(item) = updated {
+                if stop.ticks.is_some() {
+                    home.resume.insert(0, item);
+                } else {
+                    home.recently_played.retain(|i| i.id != stop.item);
+                    home.recently_played.insert(0, item);
+                    home.recently_played.truncate(150);
+                }
+            }
+        }
+    }
+
+    fn revalidate_library(&mut self, now: f64) -> bool {
+        if self.home_loading { return false; }
+        let Some(id) = self.home_server.clone() else { return false };
+        self.library_refresh_at = now + 180.;
+        self.library_dirty = false;
+        if let Some(service) = &self.jellyfin_service { service.invalidate_cache(&id); }
+        // Keep all mounted rows until their generation-matched replacement lands.
+        if !self.ensure_home(true) { return false; }
+        if self.browse_page().is_some_and(|p| !p.loading && !p.items.is_empty()) {
+            self.request_browse_page(true);
+        } else if self.series_page().is_some_and(|p| !p.loading && !p.episodes_loading) {
+            self.load_series_top();
+            self.request_series_episodes(true);
+        }
+        true
+    }
+
     /// Per-frame library work: home load/kick, browse/search/
     /// details/marks/image landings, poster requests. Returns true
     /// on any visible change.
@@ -3403,8 +3498,33 @@ impl State {
         let browsing = self.tab == crate::state::ShellTab::Library
             && self.library_source == LibrarySource::Jellyfin
             && self.player_mode() != crate::state::PlayerMode::Full;
+        let stops = self.sync.as_mut().and_then(|side| side.jellyfin.as_mut())
+            .map(|jf| jf.take_stops()).unwrap_or_default();
+        for stop in stops {
+            self.apply_library_stop(stop);
+            changed = true;
+        }
+        if browsing && !self.library_visible && self.home_server.is_some() {
+            if self.library_refresh_at == 0. {
+                // A restored snapshot is being displayed for the first time.
+                // Keep any offline warning and its explicit Retry action.
+                self.library_refresh_at = now + 180.;
+            } else {
+                self.library_dirty = true;
+            }
+        }
+        self.library_visible = browsing;
         if browsing {
-            changed |= self.ensure_home();
+            if self.home_server.is_some() && (self.library_dirty || now >= self.library_refresh_at) {
+                changed |= self.revalidate_library(now);
+            } else if self.ensure_home(false) {
+                self.library_dirty = false;
+                self.library_refresh_at = now + 180.;
+                changed = true;
+            }
+            if self.home_server.is_some() && self.library_refresh_at > now {
+                tx.wake_after(std::time::Duration::from_secs_f64(self.library_refresh_at - now));
+            }
             changed |= self.poll_browse_page();
         }
         if let Some(service) = self.jellyfin_service.clone() {
@@ -3443,7 +3563,7 @@ impl State {
         changed
     }
 
-    fn ensure_home(&mut self) -> bool {
+    fn ensure_home(&mut self, refresh: bool) -> bool {
         let server_id = match self.library_account_id() {
             Some(id) => id,
             None => {
@@ -3458,7 +3578,7 @@ impl State {
                 return false;
             }
         };
-        if self.home_server.as_deref() == Some(server_id.as_str()) || self.home_loading {
+        if self.home_loading || (!refresh && self.home_server.as_deref() == Some(server_id.as_str())) {
             return false;
         }
         if let Some(fake) = &self.library_fake {
@@ -3489,6 +3609,7 @@ impl State {
                     return false;
                 }
                 self.home_loading = false;
+                self.library_refresh_at = self.ui_clock + 180.;
                 match result {
                     Ok(data) => {
                         self.home = Some(data.into());
@@ -4218,6 +4339,7 @@ pub(crate) fn demo_fake_library() -> LibraryFake {
                 ("view1".to_owned(), "Shows".to_owned(), vec![ep.clone(), series.clone()]),
             ],
             series_created: HashMap::new(),
+            series_remaining: HashMap::new(),
         },
         details: DetailsData { item: series.clone(), series: None, seasons: vec![season], next: Some(ep.clone()) },
         episodes: vec![ep, ep2],
@@ -4466,6 +4588,47 @@ mod continue_tests {
     const NOW: i64 = 10_000_000_000;
 
     #[test]
+    fn continue_count_tracks_unplayed_episodes_only_when_known() {
+        let mut s = State::default();
+        let mut item = ep("e", "show", NOW);
+        let mut home = HomeData::default();
+        assert!(!s.continue_subtitle(&item).contains("after"));
+        home.series_remaining.insert("show".into(), 8);
+        s.home = Some(home);
+        assert!(s.continue_subtitle(&item).ends_with("7 eps after"));
+        item.user_data.played = true;
+        assert!(s.continue_subtitle(&item).ends_with("8 eps after"));
+        item.item_type = "Movie".into();
+        assert!(!s.continue_subtitle(&item).contains("after"));
+    }
+
+    #[test]
+    fn stopped_episode_reconciles_resume_and_rejects_old_home() {
+        use crate::sync::session_sink::LibraryStop;
+        let mut s = State::default();
+        let mut home = HomeData::default();
+        let first = ep("one", "show", NOW);
+        home.resume.push(first.clone());
+        home.next_up.push(ep("two", "show", NOW));
+        home.latest.push(("tv".into(), "TV".into(), vec![first]));
+        s.home = Some(home.clone());
+        s.home_server = Some("srv".into());
+        let stop = |server: &str, ticks| LibraryStop { server: server.into(), item: "one".into(), ticks };
+        s.apply_library_stop(stop("other", None));
+        assert_eq!(s.home.as_ref().unwrap().resume.len(), 1);
+        s.apply_library_stop(stop("srv", Some(123)));
+        assert_eq!(s.home.as_ref().unwrap().resume[0].user_data.playback_position_ticks, 123);
+        let generation = s.jf_home_gen;
+        s.home_loading = true;
+        s.apply_library_stop(stop("srv", None));
+        assert!(!s.apply_browse_event(BrowseEvent::Home { generation, result: Ok(home) }));
+        assert!(s.home.as_ref().unwrap().resume.is_empty());
+        assert!(s.home.as_ref().unwrap().latest[0].2[0].user_data.played);
+        assert_eq!(s.continue_items()[0].id, "two");
+        assert!(s.library_dirty && !s.home_loading);
+    }
+
+    #[test]
     fn recently_played_picks_next_up_and_orders() {
         // home_rows.dart: the resume point was the last thing played
         // in the series → its card; a later finish → the next-up card.
@@ -4547,6 +4710,7 @@ mod continue_tests {
             recently_played: vec![],
             latest: vec![],
             series_created: HashMap::new(),
+            series_remaining: HashMap::new(),
         };
         fake.details = DetailsData { item: series, series: None, seasons: vec![], next: Some(resume_ep) };
         let mut s = State::default();
@@ -5187,6 +5351,7 @@ mod image_pipeline_tests {
             recently_played: vec![],
             latest: vec![("lib1".to_owned(), "Movies".to_owned(), items)],
             series_created: HashMap::new(),
+            series_remaining: HashMap::new(),
         }
     }
 
@@ -5211,6 +5376,26 @@ mod image_pipeline_tests {
         s.home_server = Some("srv1".to_owned());
         s.render_scale = 1.0;
         (s, service)
+    }
+
+    #[test]
+    fn revalidation_keeps_home_and_ignores_out_of_order_replies() {
+        let (mut s, _service) = test_state("http://127.0.0.1:1", test_home(Vec::new()));
+        assert!(s.revalidate_library(10.));
+        assert!(s.home_loading && s.home.is_some());
+        let generation = s.jf_home_gen;
+        assert!(!s.revalidate_library(11.));
+        assert_eq!(s.jf_home_gen, generation);
+        assert!(!s.apply_browse_event(BrowseEvent::Home {
+            generation: generation - 1, result: Ok(HomeData::default()),
+        }));
+        assert_eq!(s.home.as_ref().unwrap().latest.len(), 1);
+        s.ui_clock = 12.;
+        assert!(s.apply_browse_event(BrowseEvent::Home {
+            generation, result: Ok(HomeData::default()),
+        }));
+        assert!(s.home.as_ref().unwrap().latest.is_empty());
+        assert_eq!(s.library_refresh_at, 192.);
     }
 
     fn pump_images(s: &mut State, service: &crate::jellyfin::JellyfinService) {

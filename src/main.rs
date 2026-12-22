@@ -854,7 +854,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // announce, jellyfin neighbourhood) ride every frame.
     s.refresh_countdown(sync::now_ms());
     s.poll_live(sync::now_ms());
+    let was_started = s.start_started;
     s.poll_start_card();
+    changed |= s.start_started != was_started;
+    if !s.start_started && s.start_media_id.is_some() && s.start_art_until > now {
+        tx.wake_after(Duration::from_secs_f64(s.start_art_until - now));
+    }
     changed |= s.poll_skip_announce(now);
     if s.poll_jf_adjacent() {
         changed = true;
@@ -5434,6 +5439,7 @@ mod tests {
             recently_played: vec![ep.clone()],
             latest: vec![("view1".to_owned(), "Shows".to_owned(), vec![ep.clone(), movie])],
             series_created: std::collections::HashMap::new(),
+            series_remaining: Default::default(),
         };
         fake.details = crate::jellyfin::DetailsData {
             item: series,
@@ -12677,15 +12683,18 @@ mod tests {
         let mut rt = online_runtime(&rec);
         let ([x, y, w, h], _) = rt.presented("seek-bar").expect("seek bar presented");
         assert!(w > 100.0, "seek bar has width {w}");
+        let before = rt.state.toasts.seq();
         rt.pointer_down(x + w * 0.5, y + h * 0.5);
         rt.frame(0.0);
         rt.pointer_move(x + w * 0.75, y + h * 0.5);
         rt.frame(0.0);
         let preview = rt.state.scrub_pos.expect("scrub preview");
+        assert_eq!(rt.state.toasts.seq(), before, "no intermediate seek notices");
         assert!((preview - 75.0).abs() < 5.0, "preview at {preview}");
         rt.pointer_up(x + w * 0.75, y + h * 0.5);
         rt.frame(0.0);
         assert!(rt.state.scrub_pos.is_none(), "preview cleared on release");
+        assert_eq!(rt.state.toasts.seq(), before + 1, "one notice on release");
         // The gate settles after 300 ms of quiet (wall clock in poll).
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
         while std::time::Instant::now() < deadline

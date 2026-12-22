@@ -87,6 +87,8 @@ struct DiagState {
     hub: Arc<dyn DiagHub>,
     session_log: DiagLogSource,
     rates: Mutex<HashMap<String, DiagRate>>,
+    exports: Arc<tokio::sync::Semaphore>,
+    uploads: Arc<tokio::sync::Semaphore>,
     now: NowFn,
 }
 
@@ -107,6 +109,10 @@ pub fn mount_session_log_routes_with_now(
         hub,
         session_log,
         rates: Mutex::new(HashMap::new()),
+        // A scan can read the whole retained log. Bound concurrent work even
+        // when clients disconnect while a blocking task is still running.
+        exports: Arc::new(tokio::sync::Semaphore::new(1)),
+        uploads: Arc::new(tokio::sync::Semaphore::new(4)),
         now,
     });
     Router::new()
@@ -137,9 +143,19 @@ async fn post_diag_batch(
         Ok(body) => body,
         Err(()) => return status_response(StatusCode::PAYLOAD_TOO_LARGE, None),
     };
+    let permit = st.uploads.clone().acquire_owned().await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        process_batch(&st, viewer, &body)
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn process_batch(st: &DiagState, viewer: DiagMember, body: &[u8]) -> Response {
     // Dart `DiagBatch.decode(body)` with its default cap: at most
     // DIAG_DECODED_BYTES unpacked (`decode` itself is `decode_with_max`).
-    let batch = match DiagBatch::decode_with_max(&body, DIAG_DECODED_BYTES) {
+    let batch = match DiagBatch::decode_with_max(body, DIAG_DECODED_BYTES) {
         Ok(batch) => batch,
         Err(e) => {
             let code = if e.message == "too large" {
@@ -195,6 +211,7 @@ async fn get_session_log(
     Path((sid, token)): Path<(String, String)>,
     uri: Uri,
 ) -> Response {
+    let permit = st.exports.clone().acquire_owned().await.unwrap();
     if st.hub.member(&sid, &token).is_none() {
         return status_response(StatusCode::UNAUTHORIZED, None);
     }
@@ -205,8 +222,15 @@ async fn get_session_log(
         );
     };
     let hours = query_hours(&uri);
-    let text = log.recent(Duration::from_secs(hours as u64 * 3600));
-    let gz = gzip_bytes(text.as_bytes());
+    let Ok(gz) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let text = log.recent(Duration::from_secs(hours as u64 * 3600));
+        gzip_bytes(text.as_bytes())
+    })
+    .await
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
     (
         StatusCode::OK,
         [

@@ -83,10 +83,11 @@ fn check_player(native: bool, ollama: bool) {
     let (tx, result) = mpsc::channel();
     p.job = Some(Job {
         progress: Arc::default(),
+        preview: Arc::default(),
         result,
     });
     p.cancel();
-    assert!(tx.send(Ok((translation(EN).unwrap(), true))).is_err());
+    assert!(tx.send(translation(EN)).is_err());
     if ollama {
         p.cache_path = None;
         p.start_for_room();
@@ -94,9 +95,9 @@ fn check_player(native: bool, ollama: bool) {
         let (tx, result) = mpsc::channel();
         p.job = Some(Job {
             progress: Arc::default(),
+            preview: Arc::new(Mutex::new(Some(translation(EN).unwrap()))),
             result,
         });
-        tx.send(Ok((translation(EN).unwrap(), false))).unwrap();
         while session.external_subtitle_ids().len() < 3 || session.subtitles_pending() {
             session.poll();
             p.poll(&mut session);
@@ -110,11 +111,8 @@ fn check_player(native: bool, ollama: bool) {
                 .iter()
                 .any(|t| t.selected && t.title == "Translated from Chinese")
         );
-        tx.send(Ok((
-            translation(&format!("{EN}2\n00:00:12,000 --> 00:00:14,000\nBye!\n\n")).unwrap(),
-            true,
-        )))
-        .unwrap();
+        tx.send(translation(&format!("{EN}2\n00:00:12,000 --> 00:00:14,000\nBye!\n\n")))
+            .unwrap();
     }
     wait(&mut p, &mut session);
     assert!(p.item().is_none(), "{:?}", p.item());
@@ -264,4 +262,34 @@ fn snapshot_accepts_spaced_and_dotted_srt_times() {
     let captions = snapshot(1, srt).unwrap();
     assert_eq!(captions.cues, vec![(1100, 2200, "Hello".into()), (3000, 4000, "Bye".into())]);
     assert!(snapshot(1, "1\n00:00:01,000.5 --> 00:00:02,000\nBad").is_none());
+}
+
+#[test]
+fn completed_translation_supersedes_unread_preview_and_includes_skipped_batches() {
+    let mut builder = TranslationBuilder::default();
+    let preview = builder.prepare(EN, false).unwrap();
+    let text = format!(
+        "{EN}2\n00:00:12,000 --> 00:00:14,000\nTwo\n\n3\n00:00:14,000 --> 00:00:16,000\nThree\n\n"
+    );
+    let (tx, result) = mpsc::channel();
+    let job = Job {
+        progress: Arc::default(),
+        preview: Arc::new(Mutex::new(Some(preview))),
+        result,
+    };
+    tx.send(builder.prepare(&text, true)).unwrap();
+    let (update, done) = job.next().unwrap().unwrap();
+    assert!(done);
+    assert_eq!(update.snapshot, snapshot(0, &text));
+    assert_eq!(std::fs::read_to_string(update.file.path()).unwrap(), text);
+}
+
+#[test]
+fn invalid_later_cue_keeps_the_whole_track_private() {
+    let mut builder = TranslationBuilder::default();
+    assert!(builder.prepare(EN, false).unwrap().snapshot.is_some());
+    let bad = format!("{EN}2\n00:00:12,000 --> 00:00:11,000\nInvalid\n\n");
+    assert!(builder.prepare(&bad, false).unwrap().snapshot.is_none());
+    let final_text = format!("{bad}{EN}");
+    assert!(builder.prepare(&final_text, true).unwrap().snapshot.is_none());
 }

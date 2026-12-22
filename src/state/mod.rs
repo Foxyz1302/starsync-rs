@@ -126,6 +126,7 @@ pub(crate) mod avatars;
 pub(crate) mod image_lab;
 pub(crate) mod diag;
 pub(crate) mod notify;
+pub(crate) mod seek_notice;
 pub(crate) mod screenshots;
 pub(crate) mod toasts;
 pub(crate) mod sfx;
@@ -792,6 +793,8 @@ pub(crate) struct State {
     /// Start-card state: media id + whether playback started on it.
     pub(crate) start_media_id: Option<i64>,
     pub(crate) start_started: bool,
+    pub(crate) start_art_until: f64,
+    pub(crate) sent_art: Option<(i64, std::collections::HashMap<String, Vec<u8>>)>,
     /// Skip-pill announce: kind seen last + 5 s window end (Tx clock).
     pub(crate) skip_kind_seen: Option<starsync_core::SkipKind>,
     pub(crate) skip_announce_until: f64,
@@ -930,6 +933,9 @@ pub(crate) struct State {
     pub(crate) library_search_debounce: Option<f64>,
     pub(crate) home: Option<library::CachedHome>,
     pub(crate) home_loading: bool,
+    pub(crate) library_visible: bool,
+    pub(crate) library_refresh_at: f64,
+    pub(crate) library_dirty: bool,
     pub(crate) home_error: Option<String>,
     /// Server the loaded/loading home belongs to.
     pub(crate) home_server: Option<String>,
@@ -1273,6 +1279,8 @@ pub(crate) struct State {
     /// Member errors already toasted (Dart `_memberErrors`).
     pub(crate) notice_member_errors: std::collections::HashMap<String, String>,
     /// Media ids seen held (PlaybackStarted needs held → playing).
+    pub(crate) seek_sample: Option<seek_notice::Sample>,
+    pub(crate) seek_origin: f64,
     pub(crate) notice_seen_held: Vec<i64>,
     /// Media ids whose start already toasted.
     pub(crate) notice_started: Vec<i64>,
@@ -1481,6 +1489,8 @@ impl Default for State {
             countdown_secs: None,
             start_media_id: None,
             start_started: false,
+            start_art_until: 0.0,
+            sent_art: None,
             skip_kind_seen: None,
             skip_announce_until: 0.0,
             next_prompt_seen: None,
@@ -1545,6 +1555,9 @@ impl Default for State {
             library_search_debounce: None,
             home: None,
             home_loading: false,
+            library_visible: false,
+            library_refresh_at: 0.,
+            library_dirty: false,
             home_error: None,
             home_server: None,
             details: None,
@@ -1710,6 +1723,8 @@ impl Default for State {
             window_activity: starsync_core::WindowActivity::Focused,
             window_visible_track: None,
             notice_member_errors: std::collections::HashMap::new(),
+            seek_sample: None,
+            seek_origin: 0.,
             notice_seen_held: Vec::new(),
             notice_started: Vec::new(),
             system_pacer: crate::state::notify::SystemNotePacer::default(),
@@ -2409,6 +2424,8 @@ impl State {
         self.leave_confirm_open = false;
         // StatusWatch reset (Dart `reset` on a new session).
         self.notice_seen_held.clear();
+        self.seek_sample = None;
+        self.toasts.clear_seeks();
         self.notice_started.clear();
         self.notice_member_errors.clear();
         self.sync = Some(side);
@@ -3231,9 +3248,18 @@ impl State {
     /// `_userSeek` returns on live; live seeks go through
     /// `seek_live_to`/`keyboard_seek`'s nudge).
     pub(crate) fn user_seek_to(&mut self, position: f64, scale: f32) {
-        if self.sync.is_some() && self.is_live() {
-            return;
-        }
+        self.seek_with_notice(position, scale, seek_notice::Kind::Absolute);
+    }
+
+    fn seek_with_notice(&mut self, position: f64, scale: f32, kind: seek_notice::Kind) {
+        if self.is_live() { return; }
+        let from = self.position;
+        self.scrub_to(position, scale);
+        self.local_seek_notice(from, self.position, kind);
+    }
+
+    pub(crate) fn scrub_to(&mut self, position: f64, scale: f32) {
+        if self.sync.is_some() && self.is_live() { return; }
         let position = position.max(0.0);
         let duration = self.effective_duration();
         let position = if duration > 0.0 {
@@ -3257,6 +3283,13 @@ impl State {
     /// once; the sampled position follows next poll.
     pub(crate) fn seek_live_to(&mut self, stream_secs: f64, scale: f32) {
         if self.sync.is_some() {
+            self.live_seek_notice(self.live_seek_now_cached, stream_secs);
+            self.scrub_live_to(stream_secs, scale);
+        }
+    }
+
+    pub(crate) fn scrub_live_to(&mut self, stream_secs: f64, scale: f32) {
+        if self.sync.is_some() {
             let msgs = self.run_sync_seek(SyncSeek::Live(stream_secs), scale);
             self.send_msgs(msgs);
         }
@@ -3267,6 +3300,9 @@ impl State {
     /// Go live: the group back to the live point (Dart `goLive`).
     pub(crate) fn go_live_now(&mut self, scale: f32) {
         if self.sync.is_some() {
+            if self.is_live() {
+                self.local_seek_notice(0., self.live_behind_cached, seek_notice::Kind::Live);
+            }
             let msgs = self.run_sync_seek(SyncSeek::GoLive, scale);
             self.send_msgs(msgs);
         }
@@ -3315,12 +3351,15 @@ impl State {
     /// point (or a seek still in flight), clamped into the window.
     pub(crate) fn keyboard_seek(&mut self, delta: f64, scale: f32) {
         if self.sync.is_some() && self.is_live() {
+            if let Some(from) = self.live_seek_now_cached {
+                self.live_seek_notice(Some(from), from + delta);
+            }
             let msgs = self.run_sync_seek(SyncSeek::Nudge(delta), scale);
             self.send_msgs(msgs);
             return;
         }
         let target = self.display_position() + delta;
-        self.user_seek_to(target, scale);
+        self.seek_with_notice(target, scale, seek_notice::Kind::Relative);
     }
 
     /// Shift+→ "Skip 1:30" (Dart `skipForward`, `session_coordinator.dart`
@@ -3340,7 +3379,7 @@ impl State {
             return;
         }
         let target = (self.display_position() + 90.0).min(duration);
-        self.user_seek_to(target, scale);
+        self.seek_with_notice(target, scale, seek_notice::Kind::Relative);
     }
 
     pub(crate) fn set_volume_to(&mut self, volume: f64) {
@@ -4164,6 +4203,7 @@ impl State {
         self.pending_art = None;
         self.art_send_jobs.clear();
         self.art_send_accum.clear();
+        self.sent_art = None;
         self.jf_art_fetch = None;
         self.jf_art_handled = None;
         self.system_pacer = Default::default();
@@ -6203,6 +6243,9 @@ impl State {
     pub(crate) fn window_activity_at(&mut self, activity: starsync_core::WindowActivity, now_ms: i64) {
         self.afk_ensure(now_ms);
         self.afk.window(activity, now_ms);
+        if activity == starsync_core::WindowActivity::Focused && self.window_activity != activity {
+            self.library_dirty = true;
+        }
         self.window_activity = activity;
     }
 

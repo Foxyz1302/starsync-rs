@@ -555,7 +555,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                 cards = cards.child(el().w(start as f32 * 272.0 - lib_vis::CARD_GAP).h(1.0).a11y_hidden());
             }
             for (offset, item) in continue_items[start..end].iter().enumerate() {
-                let card = card_el(s, t, dark, item, item, None, true, &server_id);
+                let card = card_el(s, t, dark, item, item, Some(s.continue_subtitle(item)), true, &server_id);
                 cards = cards.child(if offset == 0 {
                     observe_row_content(card, row_key)
                 } else {
@@ -1434,13 +1434,15 @@ fn episode_tile(
 ) -> El {
     use crate::state::library::{format_runtime_secs, progress_of, time_left};
     let prim = primary(dark);
-    let played = episode.user_data.played;
-    let progress = progress_of(episode);
+    let watching = s.watching(server_id, &episode.id);
+    let played = episode.user_data.played || watching == Some(true);
+    let progress = watching.map_or_else(|| progress_of(episode), |_| s.watching_progress(episode));
     let title = match episode.index_number {
         Some(n) => format!("{n}. {}", episode.name),
         None => episode.name.clone(),
     };
     let mut meta_parts: Vec<String> = Vec::new();
+    if watching.is_some() { meta_parts.push("Watching".into()); }
     if let Some(label) = episode.episode_label() {
         meta_parts.push(label);
     }
@@ -1672,7 +1674,8 @@ fn card_el(
     let selected = s.details.as_ref().is_some_and(|d| d.item.id == item.id);
     let url = s.card_image_url(server_id, display, thumb);
     let poster_img = url.as_deref().and_then(|u| s.poster(u));
-    let progress = crate::state::library::progress_of(item);
+    let watching = s.watching(server_id, &item.id);
+    let progress = watching.map_or_else(|| crate::state::library::progress_of(item), |_| s.watching_progress(item));
     let mut poster = el()
         .w(w)
         .h(h)
@@ -1706,7 +1709,11 @@ fn card_el(
         );
     }
     let title = crate::state::library::card_title(display, thumb);
-    let sub = subtitle.unwrap_or_else(|| crate::state::library::card_subtitle(item, false));
+    let mut sub = subtitle.unwrap_or_else(|| crate::state::library::card_subtitle(item, false));
+    if let Some(played) = watching {
+        let status = if played { "Watching ✓" } else { "Watching" };
+        sub = format!("{status} · {sub}");
+    }
     let item_full = item.clone();
     let item_menu = item.clone();
     let server = server_id.to_owned();
@@ -3904,11 +3911,17 @@ fn file_row(
     let prim = primary(dark);
     let path = e.path().to_owned();
     let starting = s.files_starting.as_deref() == Some(e.path());
-    let playing = !starting && s.now_playing_file.as_deref() == Some(e.path());
+    let local = s.local_play.as_ref().filter(|lp| lp.path == e.path());
+    let playing = !starting && (local.is_some() || s.now_playing_file.as_deref() == Some(e.path()));
     let duration_ms = s.thumb_duration_ms(e.path());
     let runtime = duration_ms.map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
-    let progress = s.watch_store.progress_of(e.path(), runtime);
-    let played = s.watch_store.is_played(e.path());
+    let progress = if playing && s.duration > 0. {
+        (s.position / s.duration).clamp(0., 1.)
+    } else { s.watch_store.progress_of(e.path(), runtime) };
+    let played = s.watch_store.is_played(e.path()) || local.is_some_and(|lp| {
+        let ending = starsync_core::ending_range(&[], &s.marked_chapters()).map(|r| r.start);
+        lp.watch.verdict(lp.runtime.max(s.duration), ending).watched()
+    });
 
     let mut thumb = el()
         .key(format!("row-thumb:{path}"))
