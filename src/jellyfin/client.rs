@@ -1287,9 +1287,40 @@ impl RequestMemo {
     }
 }
 
+struct ImagePool {
+    jobs: mpsc::Sender<ImageJob>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl ImagePool {
+    fn start(inner: &Inner) -> Self {
+        let (jobs, img_job_rx) = mpsc::channel::<ImageJob>();
+        const IMAGE_WORKERS: usize = 4;
+        let img_rx = Arc::new(Mutex::new(img_job_rx));
+        let image_agent = agent_with_timeout(Duration::from_secs(10));
+        let mut image_joins = Vec::new();
+        for index in 0..IMAGE_WORKERS {
+            let rx = Arc::clone(&img_rx);
+            let agent = image_agent.clone();
+            let tx = inner.image_results.clone();
+            let waker = inner.waker.clone();
+            let shutdown = Arc::clone(&inner.shutdown);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("starsync-jf-img-{index}"))
+                .spawn(move || image_worker_loop(rx, agent, tx, waker, shutdown))
+            {
+                image_joins.push(handle);
+            }
+        }
+        Self { jobs, workers: image_joins }
+    }
+}
+
 struct Inner {
     cmd_tx: Mutex<Option<mpsc::Sender<Job>>>,
-    image_tx: Mutex<Option<mpsc::Sender<ImageJob>>>,
+    images: std::sync::OnceLock<ImagePool>,
+    image_results: mpsc::Sender<(u64, Result<Vec<u8>, JellyfinError>)>,
+    waker: Waker,
     memo: Arc<Mutex<RequestMemo>>,
     auth_rx: Mutex<mpsc::Receiver<AuthEvent>>,
     signin_rx: Mutex<mpsc::Receiver<SignInEvent>>,
@@ -1302,7 +1333,6 @@ struct Inner {
     mark_rx: Mutex<mpsc::Receiver<(String, bool, Result<UserData, JellyfinError>)>>,
     shutdown: Arc<AtomicBool>,
     join: Mutex<Option<JoinHandle<()>>>,
-    image_join: Mutex<Vec<JoinHandle<()>>>,
 }
 
 /// The app's Jellyfin worker: blocking HTTP off the UI thread, FIFO.
@@ -1325,12 +1355,10 @@ impl JellyfinService {
         let (browse_tx, browse_rx) = mpsc::channel::<BrowseEvent>();
         let (image_tx, image_rx) = mpsc::channel::<(u64, Result<Vec<u8>, JellyfinError>)>();
         let (mark_tx, mark_rx) = mpsc::channel::<(String, bool, Result<UserData, JellyfinError>)>();
-        let (img_job_tx, img_job_rx) = mpsc::channel::<ImageJob>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let memo = Arc::new(Mutex::new(RequestMemo::default()));
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_memo = Arc::clone(&memo);
-        let img_result_tx = image_tx.clone();
         let worker_waker = waker.clone();
         let join = std::thread::Builder::new()
             .name("starsync-jellyfin".to_owned())
@@ -1345,7 +1373,6 @@ impl JellyfinService {
                         item_tx,
                         report_tx,
                         browse_tx,
-                        image_tx,
                         mark_tx,
                         memo: thread_memo,
                     },
@@ -1354,30 +1381,12 @@ impl JellyfinService {
                 )
             })
             .ok();
-        // Dedicated parallel image pool: 4 workers sharing one ureq
-        // Agent (keep-alive connection reuse) and one bounded job
-        // queue, so N visible images overlap (audit §3.3 fixes 1-2).
-        const IMAGE_WORKERS: usize = 4;
-        let img_rx = Arc::new(Mutex::new(img_job_rx));
-        let image_agent = agent_with_timeout(Duration::from_secs(10));
-        let mut image_joins = Vec::new();
-        for index in 0..IMAGE_WORKERS {
-            let rx = Arc::clone(&img_rx);
-            let agent = image_agent.clone();
-            let tx = img_result_tx.clone();
-            let waker = waker.clone();
-            let shutdown = Arc::clone(&shutdown);
-            if let Ok(handle) = std::thread::Builder::new()
-                .name(format!("starsync-jf-img-{index}"))
-                .spawn(move || image_worker_loop(rx, agent, tx, waker, shutdown))
-            {
-                image_joins.push(handle);
-            }
-        }
         Self {
             inner: Arc::new(Inner {
                 cmd_tx: Mutex::new((join.is_some()).then_some(cmd_tx)),
-                image_tx: Mutex::new(Some(img_job_tx)),
+                images: std::sync::OnceLock::new(),
+                image_results: image_tx,
+                waker,
                 memo,
                 auth_rx: Mutex::new(auth_rx),
                 signin_rx: Mutex::new(signin_rx),
@@ -1390,7 +1399,6 @@ impl JellyfinService {
                 mark_rx: Mutex::new(mark_rx),
                 shutdown,
                 join: Mutex::new(join),
-                image_join: Mutex::new(image_joins),
             }),
         }
     }
@@ -1612,12 +1620,12 @@ impl JellyfinService {
     }
 
     pub fn start_image(&self, generation: u64, url: &str) {
-        let guard = self.inner.image_tx.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tx) = &*guard {
-            let _ = tx.send(ImageJob {
-                generation,
-                url: url.to_owned(),
-            });
+        let pool = self.inner.images.get_or_init(|| ImagePool::start(&self.inner));
+        if pool.jobs.send(ImageJob { generation, url: url.to_owned() }).is_err() {
+            // Don't leave this URL in flight if no worker could start.
+            let error = JellyfinError::new("image worker unavailable", None);
+            let _ = self.inner.image_results.send((generation, Err(error)));
+            (self.inner.waker)();
         }
     }
 
@@ -1955,21 +1963,16 @@ fn fetch_image_with_agent(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, Jel
 impl Drop for Inner {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        if let Ok(mut tx) = self.cmd_tx.lock() {
-            tx.take();
-        }
-        if let Ok(mut tx) = self.image_tx.lock() {
-            tx.take();
-        }
+        self.cmd_tx.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        // Disconnect both queues before joining their blocking receivers.
+        let workers = self.images.take().map(|pool| pool.workers).unwrap_or_default();
         if let Ok(mut join) = self.join.lock() {
             if let Some(join) = join.take() {
                 let _ = join.join();
             }
         }
-        if let Ok(mut joins) = self.image_join.lock() {
-            for join in joins.drain(..) {
-                let _ = join.join();
-            }
+        for worker in workers {
+            let _ = worker.join();
         }
     }
 }
@@ -1991,14 +1994,13 @@ struct JobOut {
     item_tx: mpsc::Sender<(u64, Result<JellyfinItem, JellyfinError>)>,
     report_tx: mpsc::Sender<ReportEvent>,
     browse_tx: mpsc::Sender<BrowseEvent>,
-    image_tx: mpsc::Sender<(u64, Result<Vec<u8>, JellyfinError>)>,
     mark_tx: mpsc::Sender<(String, bool, Result<UserData, JellyfinError>)>,
     memo: Arc<Mutex<RequestMemo>>,
 }
 
 fn worker_loop(cmd_rx: mpsc::Receiver<Job>, out: JobOut, waker: Waker, shutdown: Arc<AtomicBool>) {
     while !shutdown.load(Ordering::Acquire) {
-        match cmd_rx.recv_timeout(Duration::from_millis(100)) {
+        match cmd_rx.recv() {
             Ok(job) => {
                 run_job(job, &out);
                 if shutdown.load(Ordering::Acquire) {
@@ -2006,8 +2008,7 @@ fn worker_loop(cmd_rx: mpsc::Receiver<Job>, out: JobOut, waker: Waker, shutdown:
                 }
                 waker();
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(_) => break,
         }
     }
 }
@@ -2269,7 +2270,7 @@ fn image_worker_loop(
     while !shutdown.load(Ordering::Acquire) {
         let job = {
             let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
-            guard.recv_timeout(Duration::from_millis(100))
+            guard.recv()
         };
         match job {
             Ok(ImageJob { generation, url }) => {
@@ -2280,8 +2281,7 @@ fn image_worker_loop(
                 }
                 waker();
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(_) => break,
         }
     }
 }
@@ -3309,6 +3309,9 @@ mod memo_and_image_pool_tests {
             }
         });
         let service = JellyfinService::new(Arc::new(|| {}));
+        assert!(service.inner.images.get().is_none());
+        assert!(service.poll_images().is_empty());
+        assert!(service.inner.images.get().is_none());
         let start = Instant::now();
         for i in 0..8u64 {
             service.start_image(i, &format!("http://{addr}/Items/x{i}/Images/Primary"));
@@ -3322,6 +3325,7 @@ mod memo_and_image_pool_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let elapsed = start.elapsed();
+        assert_eq!(service.inner.images.get().unwrap().workers.len(), 4);
         assert_eq!(results, 8, "all eight image results landed");
         assert!(
             elapsed < Duration::from_millis(900),
