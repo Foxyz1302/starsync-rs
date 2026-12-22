@@ -202,20 +202,20 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // never lays out against the full window behind the chat panel.
     let body_w = (win_w - if s.chat_open && s.sync.is_some() { chat::CHAT_PANEL_WIDTH } else { 0.0 }).max(1.0);
     let mode = s.player_mode();
-    let (body_key, body): (&str, El) = if mode == crate::state::PlayerMode::Full {
-        ("player", session::session_view(s, cx, dark))
-    } else {
-        match s.tab {
-            ShellTab::Library => ("library", library::library_view(s, dark, body_w)),
-            ShellTab::Schedule => ("schedule", crate::schedule::view::board(s, dark)),
-            ShellTab::Settings => ("settings", settings::settings_view(s, dark, body_w)),
-        }
-    };
     // Dart AppShell: `if (!_fullscreen) PartyStrip(...)`, and the
     // strip is the 60 pt band above the body — fullscreen hands the
     // whole window to the body (session_player fills it).
     let body_top = if s.fullscreen { 0.0 } else { 60.0 + band_h };
     let body_h = (win_h - body_top).max(1.0);
+    let (body_key, body): (&str, El) = if mode == crate::state::PlayerMode::Full {
+        ("player", session::session_view(s, cx, dark))
+    } else {
+        match s.tab {
+            ShellTab::Library => ("library", library::library_view(s, dark, body_w)),
+            ShellTab::Schedule => ("schedule", crate::schedule::view::board(s, dark, body_w, body_h, body_top)),
+            ShellTab::Settings => ("settings", settings::settings_view(s, dark, body_w)),
+        }
+    };
     // Fade-through approximation: 360 ms fade + 0.985 scale, keyed by
     // what the body shows (motion.dart:20-54; two-phase dead-time not
     // replicable at this pin).
