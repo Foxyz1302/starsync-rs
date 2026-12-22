@@ -11839,15 +11839,20 @@ mod tests {
             s.last_pointer_at = Some(tx.clock() - 4.0);
             s.transport_visible = false;
             s.paused = false;
+            s.position = 0.0;
             s.duration = 100.0;
             s.buffered = 5.0;
         });
         frames(&mut rt, 15);
         rt.update(|s, _| s.buffered = 10.0);
-        rt.frame(0.0);
+        frames(&mut rt, 15);
+        let ([origin, _, viewport, _], _) = rt.presented("seek-bar").unwrap();
         let ([left, _, width, _], _) = rt.presented("minimal-stripe-run").expect("tiled stripe run");
-        assert!((96.0..103.0).contains(&left));
-        assert!(left + width <= 960.0);
+        let expected = origin + (viewport * 0.1).floor();
+        assert!((expected..expected + 7.0).contains(&left),
+            "stripe left={left}, width={width}, viewport={viewport}, origin={origin}, expected={expected}, position={}, buffered={}",
+            rt.state.position, rt.state.buffered);
+        assert!(left + width <= origin + viewport);
         rt.update(|s, tx| {
             s.last_pointer_at = Some(tx.clock());
             s.transport_visible = true;
