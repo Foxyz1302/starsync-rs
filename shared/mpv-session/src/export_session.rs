@@ -508,11 +508,14 @@ impl ExportSession {
     // flight retain their fourcc and are retired on the render thread.
     fn accept_output(&mut self, fourcc: u32) -> bool {
         if self.hdr_capable.is_none() && import_target().is_some() {
-            self.hdr_capable = Some(
-                std::env::var_os("WAYLAND_DISPLAY").is_some()
-                    && std::env::var("STARSYNC_HDR").as_deref() != Ok("0")
-                    && import_formats().contains(&(DRM_FORMAT_ABGR2101010, DRM_FORMAT_MOD_LINEAR)),
-            );
+            let formats = import_formats();
+            let capable = std::env::var_os("WAYLAND_DISPLAY").is_some()
+                && std::env::var("STARSYNC_HDR").as_deref() != Ok("0")
+                && formats.contains(&(DRM_FORMAT_ABGR2101010, DRM_FORMAT_MOD_LINEAR));
+            if capable {
+                self.engine.configure_ab30_modifiers(tiled_ab30(&formats));
+            }
+            self.hdr_capable = Some(capable);
         }
         let gamma = if self.hdr_capable == Some(true) {
             self.engine
@@ -756,6 +759,23 @@ impl Drop for ExportSession {
         self.surface.clear();
         self.engine.detach_render();
     }
+}
+
+// Rune advertises explicit format/modifier pairs for the render GPU.
+// A layout for a different fourcc says nothing about AB30 import support.
+fn tiled_ab30(formats: &[(u32, u64)]) -> Vec<u64> {
+    formats.iter().filter_map(|&(format, modifier)| {
+        (format == DRM_FORMAT_ABGR2101010 && modifier != DRM_FORMAT_MOD_LINEAR)
+            .then_some(modifier)
+    }).collect()
+}
+
+#[test]
+fn ab30_uses_only_matching_non_linear_imports() {
+    let ab30 = DRM_FORMAT_ABGR2101010;
+    let tiled = 0x0300_0000_004f_e014;
+    assert!(tiled_ab30(&[(ab30, DRM_FORMAT_MOD_LINEAR), (0, tiled)]).is_empty());
+    assert_eq!(tiled_ab30(&[(ab30, tiled), (0, 7)]), vec![tiled]);
 }
 
 fn is_sdr(gamma: Option<&str>) -> bool {

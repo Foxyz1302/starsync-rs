@@ -1347,6 +1347,16 @@ impl Engine {
         }
     }
 
+    /// Optionally supply the importer's non-linear AB30 layouts once per
+    /// export backend, before requesting 10-bit frames. Linear remains the
+    /// fallback and must also be supported by the importer.
+    #[cfg(all(export_backend, target_os = "linux"))]
+    pub fn configure_ab30_modifiers(&self, modifiers: Vec<u64>) {
+        if let Some(RenderBackend::Exported(r)) = self.render.lock().as_ref() {
+            let _ = r.shared().ab30_modifiers.set(modifiers);
+        }
+    }
+
     /// Request Linux AB30 output. Returns false if GBM rejected the format.
     #[cfg(all(export_backend, target_os = "linux"))]
     pub fn set_export_10bit(&self, enable: bool) -> bool {

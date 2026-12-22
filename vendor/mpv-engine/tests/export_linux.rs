@@ -115,3 +115,37 @@ fn outstanding_frame_survives_detach() {
     drop(engine);
     drop(frame);
 }
+
+#[test]
+fn ten_bit_layout_is_advertised_or_linear() {
+    let Some((engine, first, rx)) = engine_with_frame() else {
+        return;
+    };
+    // Simulate an importer offering one explicit tiled layout even when
+    // the SDR allocation was linear. Other drivers must safely fall back.
+    let offered = match first.modifier() {
+        0 => 0x0200_0000_0008_2305, // single-plane AB30 on RADV GFX1201
+        modifier => modifier,
+    };
+    drop(first);
+    engine.configure_ab30_modifiers(vec![offered]);
+    assert!(engine.set_export_10bit(true));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        assert!(Instant::now() < deadline, "AB30 switch stalled");
+        let _ = rx.recv_timeout(Duration::from_millis(100));
+        let Some(frame) = engine.acquire_frame().expect("acquire") else {
+            continue;
+        };
+        if frame.fourcc() == u32::from_le_bytes(*b"AB30") {
+            eprintln!("AB30 offered={offered:#x} exported={:#x}", frame.modifier());
+            assert!(frame.modifier() == 0 || frame.modifier() == offered);
+            break;
+        }
+        if !engine.set_export_10bit(true) {
+            eprintln!("AB30 unavailable on this device, SDR fallback");
+            break;
+        }
+    }
+    engine.detach_render();
+}

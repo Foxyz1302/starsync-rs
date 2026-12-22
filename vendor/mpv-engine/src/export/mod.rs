@@ -249,6 +249,8 @@ pub(crate) struct ExportShared {
     ten_bit: AtomicBool,
     #[cfg(target_os = "linux")]
     ten_bit_failed: AtomicBool,
+    #[cfg(target_os = "linux")]
+    pub(crate) ab30_modifiers: std::sync::OnceLock<Vec<u64>>,
     pool_size: usize,
 }
 
@@ -351,6 +353,8 @@ impl ExportedRender {
             ten_bit: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             ten_bit_failed: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            ab30_modifiers: std::sync::OnceLock::new(),
             target_size: AtomicU64::new(pack_size(options.width, options.height)),
             pool_size: options.pool_size.max(2),
         });
@@ -618,7 +622,8 @@ fn render_one(
                 #[cfg(target_os = "linux")]
                 let allocate = || {
                     if ten_bit {
-                        SurfaceBuffer::new_10bit(gl, width, height).or_else(|err| {
+                        let tiled = shared.ab30_modifiers.get().map(Vec::as_slice).unwrap_or_default();
+                        SurfaceBuffer::new_10bit(gl, width, height, tiled).or_else(|err| {
                             tracing::warn!("AB30 unavailable: {err}");
                             shared.ten_bit_failed.store(true, Ordering::SeqCst);
                             shared.ten_bit.store(false, Ordering::SeqCst);

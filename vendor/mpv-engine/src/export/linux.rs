@@ -598,8 +598,9 @@ fn create_bo(
     width: u32,
     height: u32,
     force_linear: bool,
-    ten_bit: bool,
+    ab30: Option<&[u64]>,
 ) -> Result<GbmAlloc> {
+    let ten_bit = ab30.is_some();
     let formats: &[u32] = if ten_bit {
         &[AB30]
     } else {
@@ -611,7 +612,7 @@ fn create_bo(
         // layout of an implicit buffer. Keep the flag path for drivers
         // without modifier allocation support.
         // SAFETY: the device lives through pool teardown and GBM consumes
-        // the single modifier synchronously.
+        // the modifier array synchronously.
         let bo = unsafe {
             if force_linear {
                 let linear = gbm_bo_create_with_modifiers(
@@ -622,6 +623,10 @@ fn create_bo(
                 } else {
                     linear
                 }
+            } else if let Some(modifiers) = ab30 {
+                gbm_bo_create_with_modifiers(
+                    gbm, width, height, fourcc, modifiers.as_ptr(), modifiers.len() as u32,
+                )
             } else {
                 gbm_bo_create(gbm, width, height, fourcc, GBM_USE_RENDERING | GBM_USE_SCANOUT)
             }
@@ -633,7 +638,9 @@ fn create_bo(
         // only reads its layout.
         let modifier = unsafe { gbm_bo_get_modifier(bo) };
         let plane_count = unsafe { gbm_bo_get_plane_count(bo) };
-        if !exportable_layout(modifier, plane_count, force_linear) {
+        if !exportable_layout(modifier, plane_count, force_linear)
+            || (!force_linear && ab30.is_some_and(|allowed| !allowed.contains(&modifier)))
+        {
             unsafe { gbm_bo_destroy(bo) };
             continue;
         }
@@ -692,8 +699,19 @@ impl SurfaceBuffer {
     pub(super) fn is_10bit(&self) -> bool {
         self.fourcc == AB30
     }
-    pub(super) fn new_10bit(gl: &GlContext, width: u32, height: u32) -> Result<Self> {
-        Self::try_new(gl, width, height, true, true)
+    pub(super) fn new_10bit(
+        gl: &GlContext,
+        width: u32,
+        height: u32,
+        tiled: &[u64],
+    ) -> Result<Self> {
+        if !tiled.is_empty() {
+            match Self::try_new(gl, width, height, false, Some(tiled)) {
+                Ok(buffer) => return Ok(buffer),
+                Err(error) => tracing::debug!("export: tiled AB30 unavailable ({error}), retrying linear"),
+            }
+        }
+        Self::try_new(gl, width, height, true, Some(&[]))
     }
     /// One buffer setup attempt on the render thread with its GL context current.
     fn try_new(
@@ -701,9 +719,9 @@ impl SurfaceBuffer {
         width: u32,
         height: u32,
         force_linear: bool,
-        ten_bit: bool,
+        ab30: Option<&[u64]>,
     ) -> Result<Self> {
-        let alloc = create_bo(gl.gbm.0, width, height, force_linear, ten_bit)?;
+        let alloc = create_bo(gl.gbm.0, width, height, force_linear, ab30)?;
         let GbmAlloc {
             bo,
             fourcc,
@@ -861,13 +879,13 @@ impl ExportBuffer for SurfaceBuffer {
     /// fails — some drivers cannot create or import a non-linear
     /// renderable bo.
     fn new(gl: &GlContext, width: u32, height: u32) -> Result<Self> {
-        match Self::try_new(gl, width, height, false, false) {
+        match Self::try_new(gl, width, height, false, None) {
             Ok(buffer) => Ok(buffer),
             Err(error) => {
                 tracing::debug!(
                     "export: driver-chosen buffer setup failed ({error}); retrying with a linear allocation"
                 );
-                Self::try_new(gl, width, height, true, false)
+                Self::try_new(gl, width, height, true, None)
             }
         }
     }

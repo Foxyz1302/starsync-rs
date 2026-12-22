@@ -170,3 +170,11 @@ section. Retire when the upstream pool uses equivalent synchronization.
 invalidate cached metadata without copying the list into events. Empty
 property notifications produce `PlaybackEvent::PropertyInvalidated`, also
 covering unavailable values. Remove once upstream exposes this observation mode.
+
+## Linux AB30 import layouts
+
+The consumer may configure supported non-linear AB30 modifiers before
+the first 10-bit request. GBM selects from those layouts. Reject implicit
+or multi-plane buffers and retry with explicit linear storage if allocation
+or EGL setup fails. Consumers without a list retain linear AB30. Remove
+when upstream supports importer-provided layouts for 10-bit exports.
