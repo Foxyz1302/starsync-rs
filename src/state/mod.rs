@@ -5533,7 +5533,7 @@ impl State {
         };
         if let Some(batch) = self.diag_uploader.take_batch(now_ms, &target) {
             self.diag_force_flush = false;
-            worker.enqueue(batch.url.clone(), batch.body.clone());
+            worker.enqueue(&batch);
             self.diag_inflight = Some(batch);
             changed = true;
         }
@@ -5561,7 +5561,7 @@ impl State {
         };
         if let Some(batch) = self.diag_uploader.take_batch(now_ms, &target) {
             self.diag_force_flush = false;
-            worker.enqueue(batch.url.clone(), batch.body.clone());
+            worker.enqueue(&batch);
             self.diag_inflight = Some(batch);
         }
     }
