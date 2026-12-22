@@ -613,11 +613,13 @@ impl JellyfinClient {
     }
 
     /// One series request supplies both player navigation and Up next.
-    fn neighbourhood(&self, episode: &JellyfinItem) -> JResult<(Option<JellyfinItem>, Vec<JellyfinItem>)> {
+    fn neighbourhood(&self, episode: &JellyfinItem, ctx: &MemoCtx<'_>) -> JResult<(Option<JellyfinItem>, Vec<JellyfinItem>)> {
         let Some(series_id) = &episode.series_id else {
             return Ok((None, Vec::new()));
         };
-        let list = self.episodes(series_id, None, false)?;
+        let list = ctx.shared_items(self, &format!("episodes:{series_id}"), |client| {
+            client.episodes(series_id, None, false)
+        })?;
         let previous = episode_before(&list, &episode.id).cloned();
         let mut following = Vec::new();
         let mut cursor = episode.id.as_str();
@@ -1224,7 +1226,7 @@ struct ImageJob {
 #[derive(Debug, Clone)]
 pub enum MemoValue {
     Item(JellyfinItem),
-    Items(Vec<JellyfinItem>),
+    Items(Arc<Vec<JellyfinItem>>),
     Page(ItemPage),
     SeriesInfo(Option<i64>, Option<i64>),
 }
@@ -1716,10 +1718,21 @@ impl<'a> MemoCtx<'a> {
         key: &str,
         load: impl FnOnce(&JellyfinClient) -> JResult<Vec<JellyfinItem>>,
     ) -> JResult<Vec<JellyfinItem>> {
+        self.shared_items(client, key, load).map(|items| items.as_ref().clone())
+    }
+
+    // Navigation needs at most five entries from a potentially large series.
+    // Only clone the handle under the memo lock.
+    fn shared_items(
+        &self,
+        client: &JellyfinClient,
+        key: &str,
+        load: impl FnOnce(&JellyfinClient) -> JResult<Vec<JellyfinItem>>,
+    ) -> JResult<Arc<Vec<JellyfinItem>>> {
         if let Some(MemoValue::Items(items)) = self.get(key) {
             return Ok(items);
         }
-        let items = load(client)?;
+        let items = Arc::new(load(client)?);
         self.store(key, MemoValue::Items(items.clone()));
         Ok(items)
     }
@@ -1916,10 +1929,11 @@ fn run_playable(
     Ok(eps.iter().find(|e| !e.user_data.played).cloned().or_else(|| eps.first().cloned()))
 }
 
-fn run_adjacent(account: &AccountSnap, item_id: &str) -> Result<AdjacentData, JellyfinError> {
+fn run_adjacent(account: &AccountSnap, item_id: &str, memo: &Arc<Mutex<RequestMemo>>) -> Result<AdjacentData, JellyfinError> {
     let client = browse_client(account);
-    let item = client.item(item_id)?;
-    let (previous, following) = client.neighbourhood(&item).unwrap_or_default();
+    let ctx = MemoCtx::new(memo, &account.server_id);
+    let item = ctx.item(&client, &format!("item:{item_id}"), |c| c.item(item_id))?;
+    let (previous, following) = client.neighbourhood(&item, &ctx).unwrap_or_default();
     let mut following = following.into_iter();
     let next = following.next();
     let further = following.collect();
@@ -2161,7 +2175,7 @@ fn run_job(job: Job, out: &JobOut) {
             account,
             item_id,
         } => {
-            let result = run_adjacent(&account, &item_id);
+            let result = run_adjacent(&account, &item_id, &out.memo);
             let _ = out.browse_tx.send(BrowseEvent::Adjacent { generation, result });
         }
         Job::BrowseLibrary {
@@ -3147,13 +3161,24 @@ mod memo_and_image_pool_tests {
             user_id: "u1".to_owned(),
             client_info: JellyfinClientInfo { client: "Watch Together".into(), device: "T".into(), device_id: "d".into(), version: "1".into() },
         };
-        let data = run_adjacent(&account, "ep1").unwrap();
+        let memo = Arc::new(Mutex::new(RequestMemo::default()));
+        let data = run_adjacent(&account, "ep1", &memo).unwrap();
+        let again = run_adjacent(&account, "ep1", &memo).unwrap();
+        assert_eq!(again.next.as_ref().unwrap().id, "ep2");
+        {
+            let hits = hits.lock().unwrap();
+            assert_eq!(hits.iter().filter(|p| *p == "/Items/ep1").count(), 1);
+            assert_eq!(hits.iter().filter(|p| *p == "/Shows/show1/Episodes").count(), 1);
+            assert_eq!(hits.iter().filter(|p| *p == "/MediaSegments/ep1").count(), 2);
+        }
+        memo.lock().unwrap().invalidate_server("srv1");
+        run_adjacent(&account, "ep1", &memo).unwrap();
         assert_eq!(data.previous.as_ref().map(|i| i.id.as_str()), Some("ep0"));
         assert_eq!(data.next.as_ref().map(|i| i.id.as_str()), Some("ep2"));
         assert!(data.segments.is_empty());
         let hits = hits.lock().unwrap().clone();
-        assert!(hits.iter().any(|p| p == "/Items/ep1"), "item fetched: {hits:?}");
-        assert!(hits.iter().any(|p| p == "/Shows/show1/Episodes"), "episodes fetched: {hits:?}");
+        assert_eq!(hits.iter().filter(|p| *p == "/Items/ep1").count(), 2);
+        assert_eq!(hits.iter().filter(|p| *p == "/Shows/show1/Episodes").count(), 2);
         assert!(
             !hits.iter().any(|p| p.contains("/Images/")),
             "adjacent lookup fetches no cover/still art: {hits:?}"
