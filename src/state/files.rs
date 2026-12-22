@@ -1020,6 +1020,7 @@ impl State {
                 if !self.paused {
                     session.play();
                 }
+                self.local_meter_deadline = Some(self.ui_clock + 0.25);
                 self.session = Some(session);
             }
             Err(error) => {

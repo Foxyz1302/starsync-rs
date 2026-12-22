@@ -515,6 +515,8 @@ pub(crate) struct State {
     pub(crate) video_size: (f32, f32),
     pub(crate) render_target_settle: RenderTargetSettle,
     pub(crate) last_sample: f64,
+    /// Bound the wait for the first local video frame before reading mpv properties.
+    pub(crate) local_meter_deadline: Option<f64>,
     pub(crate) sync: Option<SyncSide>,
     /// Which server this app's client is in (Dart `Navigation.place`):
     /// home on its own server, a friend's joined from Join, or none.
@@ -1341,6 +1343,7 @@ impl Default for State {
             video_size: (0.0, 0.0),
             render_target_settle: Default::default(),
             last_sample: 0.0,
+            local_meter_deadline: None,
             sync: None,
             place: Place::None,
             your_server: your_server::OwnServer::default(),
@@ -2308,6 +2311,7 @@ impl State {
         waker: Waker,
     ) {
         self.reset_room_requests();
+        self.local_meter_deadline = None;
         // Joining a room ends any local-only playback (checkpointed).
         if self.local_opening.pending() {
             self.local_opening.cancel();
