@@ -231,7 +231,10 @@ fn cookies_from_json(text: &str) -> Result<Vec<NetscapeCookie>, CookiesError> {
         let (Some(name), Some(value), Some(domain)) = (name, value, domain) else {
             continue;
         };
-        if domain.is_empty() {
+        if domain.trim_matches('.').is_empty()
+            || domain.contains(char::is_whitespace)
+            || domain.trim_start_matches('.').starts_with('#')
+        {
             continue;
         }
         let host_only = json_flag(map, "hostOnly");
@@ -245,6 +248,11 @@ fn cookies_from_json(text: &str) -> Result<Vec<NetscapeCookie>, CookiesError> {
             Some(p) if !p.is_empty() => p.to_string(),
             _ => "/".to_string(),
         };
+        // JSON strings may contain delimiters that become new Netscape
+        // columns or records when exported. Skip only the malformed item.
+        if [domain, name, value, path.as_str()].iter().any(|s| s.contains(char::is_control)) {
+            continue;
+        }
         let domain_field = if host_only {
             domain.strip_prefix('.').unwrap_or(domain).to_string()
         } else if domain.starts_with('.') {
@@ -541,6 +549,22 @@ mod tests {
         let again = parse_cookies(&netscape_cookies_text(&cookies)).expect("round trip");
         let again_lines: Vec<String> = again.iter().map(NetscapeCookie::to_line).collect();
         assert_eq!(again_lines, lines);
+    }
+
+    #[test]
+    fn json_cookies_cannot_create_extra_rows_or_columns() {
+        let cookies = parse_cookies(r#"[
+            {"domain":".","hostOnly":true,"name":"a","value":"x"},
+            {"domain":"  ","name":"a","value":"x"},
+            {"domain":"bad\nsite","name":"a","value":"x"},
+            {"domain":"site","name":"a\tb","value":"x"},
+            {"domain":"site","name":"a","value":"x\rnext"},
+            {"domain":"site","name":"a","value":"x","path":"/\t"},
+            {"domain":"site","name":"ok","value":"x"}
+        ]"#).unwrap();
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(cookies[0].name, "ok");
+        assert_eq!(cookies[0].to_line().split('\t').count(), 7);
     }
 
     #[test]

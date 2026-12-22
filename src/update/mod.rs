@@ -918,53 +918,33 @@ impl State {
         tx.quit();
     }
 
+    // Done is terminal. The worker may still own its sender when its
+    // wake reaches the UI, and dropping it does not issue another wake.
+    fn poll_check_result(&mut self) -> bool {
+        let Some((generation, rx)) = self.updater.check_rx.take() else {
+            return false;
+        };
+        if generation != self.updater.generation {
+            return false;
+        }
+        match rx.try_recv() {
+            Ok(CheckEvent::Done { channel, result }) => self.apply_check_event(channel, result),
+            Err(TryRecvError::Empty) => {
+                self.updater.check_rx = Some((generation, rx));
+                return false;
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.updater.last_check = Some("Update check failed: the update worker stopped.".into());
+            }
+        }
+        self.updater.check_state = UpdateCheckState::Done;
+        true
+    }
+
     /// Drain update worker events, the automatic timer, the due What's new
     /// card and the update dialog. Called every frame near the updater poll.
     pub(crate) fn poll_updater(&mut self, now: f64, tx: &mut Tx) -> bool {
-        let mut changed = false;
-
-        // -- check results -------------------------------------------------
-        let mut check_events = Vec::new();
-        let mut check_closed = false;
-        if let Some((generation, rx)) = self.updater.check_rx.take() {
-            loop {
-                match rx.try_recv() {
-                    Ok(event) => check_events.push((generation, event)),
-                    Err(TryRecvError::Empty) => {
-                        self.updater.check_rx = Some((generation, rx));
-                        break;
-                    }
-                    Err(TryRecvError::Disconnected) => {
-                        check_closed = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if !check_events.is_empty() || check_closed {
-            for (generation, event) in check_events {
-                if generation != self.updater.generation {
-                    continue;
-                }
-                match event {
-                    CheckEvent::Done { channel, result } => {
-                        self.apply_check_event(channel, result);
-                        changed = true;
-                    }
-                }
-            }
-            if self.updater.check_rx.is_none() {
-                if self.updater.check_state == UpdateCheckState::Checking {
-                    if self.updater.last_check.is_none() {
-                        self.updater.last_check = Some(
-                            "Update check failed: the update worker stopped.".to_owned(),
-                        );
-                    }
-                    self.updater.check_state = UpdateCheckState::Done;
-                }
-                changed = true;
-            }
-        }
+        let mut changed = self.poll_check_result();
 
         // -- stable-to-go-back-to results ----------------------------------
         let mut stable_result: Option<Option<Release>> = None;
@@ -1208,6 +1188,22 @@ mod tests {
         assert_eq!(updater.status_line(), "Update refused: bad checksum");
         updater.status.refused = false;
         assert_eq!(updater.status_line(), "Update to v2.0.0 failed");
+    }
+
+    #[test]
+    fn done_finishes_check_while_sender_is_still_alive() {
+        let mut state = State::default();
+        let (tx, rx) = mpsc::channel();
+        state.updater.check_rx = Some((state.updater.generation, rx));
+        state.updater.check_state = UpdateCheckState::Checking;
+        assert!(!state.poll_check_result());
+        tx.send(CheckEvent::Done {
+            channel: UpdateChannel::Stable,
+            result: Err("fixture"),
+        }).unwrap();
+        assert!(state.poll_check_result());
+        assert!(!state.updater.checking());
+        drop(tx);
     }
 
     #[test]

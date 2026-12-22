@@ -331,7 +331,13 @@ fn play_url(f: &serde_json::Map<String, Value>) -> Option<String> {
     let protocol = f.get("protocol").and_then(Value::as_str).unwrap_or("https");
     if protocol.starts_with("http_dash") {
         let manifest = f.get("manifest_url")?.as_str()?;
-        return manifest.starts_with("http").then(|| manifest.to_owned());
+        if manifest.contains(char::is_control) {
+            return None;
+        }
+        let parsed = url::Url::parse(manifest).ok()?;
+        return (matches!(parsed.scheme(), "http" | "https") && parsed.has_host()
+            && manifest.get(parsed.scheme().len()..)?.starts_with("://"))
+            .then(|| manifest.to_owned());
     }
     let url = f.get("url")?.as_str()?;
     if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -1005,6 +1011,14 @@ mod tests {
         assert_eq!(pick(&["avc1.640033", "vp09.00.40.08", "av01.0.08M.08", "hvc1.1.6.L12"]), "v3");
         assert_eq!(pick(&["avc1.640033", "vp09.00.40.08", "av01.0.08M.08"]), "v2");
         assert_eq!(pick(&["avc1.640033", "vp09.00.40.08"]), "v1");
+    }
+
+    #[test]
+    fn dash_manifest_requires_a_web_url() {
+        for url in ["httpx://host", "http", "http:relative", "https://", "https://bad host"] {
+            let format = serde_json::json!({"protocol":"http_dash_segments","manifest_url":url});
+            assert!(play_url(format.as_object().unwrap()).is_none());
+        }
     }
 
     #[test]
