@@ -967,20 +967,6 @@ mod tests {
     use super::*;
     use starsync_core::library::{LocalFile, read_local_file};
     #[test]
-    fn successive_lookups_reuse_a_worker() {
-        let mut jobs = LookupWorkers::default();
-        let (tx, rx) = mpsc::channel();
-        for _ in 0..3 {
-            let tx = tx.clone();
-            jobs.submit(1, move || tx.send(std::thread::current().id()).unwrap());
-        }
-        let first = rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        for _ in 0..2 {
-            assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), first);
-        }
-    }
-
-    #[test]
     fn anilist_matches_loaded_after_scan_queue_both_images_once() {
         let mut s = State::default();
         crate::scene_files_demo(&mut s);
@@ -997,6 +983,20 @@ mod tests {
         s.queue_library_art();
         s.queue_library_art();
         assert_eq!(s.identification.wanted.len(), 2);
+    }
+
+    #[test]
+    fn successive_lookups_reuse_a_worker() {
+        let mut jobs = LookupWorkers::default();
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..3 {
+            let tx = tx.clone();
+            jobs.submit(1, move || tx.send(std::thread::current().id()).unwrap());
+        }
+        let first = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        for _ in 0..2 {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), first);
+        }
     }
 
     #[test]
