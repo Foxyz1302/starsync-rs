@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+mod client_runtime;
 mod danmaku;
 mod files;
 mod schedule;
