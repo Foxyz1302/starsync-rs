@@ -3878,6 +3878,70 @@ fn schedule_cover_prefetch_follows_vertical_scroll_and_handles_wrap() {
 }
 
 #[test]
+fn schedule_refetches_evicted_cover_when_scrolled_back_into_view() {
+    let server = FakeServer::start(|_| reply_empty(200));
+    let url = format!("{}/cover.jpg", server.url);
+    let day = Local::now().date_naive();
+    let mut rt = schedule_runtime();
+    rt.update(|s, _| {
+        let mut snap = s.schedule.snapshot.clone().unwrap();
+        let first = snap.entries[0].clone();
+        snap.entries = (0..40).map(|i| {
+            let mut e = first.clone();
+            e.airing.anilist_id = 900 + i;
+            e.airing.time = at_local_day(day, 12);
+            e.airing.cover = (i < 2).then(|| url.clone());
+            e
+        }).collect();
+        s.schedule.replace_snapshot(Some(snap));
+        // Poll the real board without starting a schedule refresh.
+        s.schedule.demo = false;
+        s.schedule.initialized = true;
+        let env = s.schedule_env();
+        s.schedule.configured = env.configured();
+        s.schedule.flow_address = env.address.trim().to_owned();
+        s.schedule.window_start = data::window(day);
+        s.schedule.next = 3600.0;
+        s.waker = Some(Arc::new(|| {}));
+        s.jellyfin_service = Some(crate::jellyfin::JellyfinService::new(Arc::new(|| {})));
+    });
+    let scroll = |rt: &mut rune::Runtime<State>, y| {
+        rt.update(|_, tx| tx.scroll_to_instant(&day_cards_key(day), 0.0, y));
+        for _ in 0..4 { rt.frame(1.0 / 60.0); }
+        rt.update(|s, tx| { s.poll_schedule(1.0, tx); });
+    };
+    scroll(&mut rt, 0.0);
+    assert_eq!(rt.state.image_inflight.len(), 1, "shared cover requested once");
+    let generation = rt.state.jf_image_gen;
+    assert_eq!(rt.state.image_inflight[&generation].0, url);
+    // Supply a successful landing without depending on worker timing.
+    let png = crate::demo_bright_art_png("cover");
+    assert!(rt.state.apply_image_result(generation, Ok(png.clone()), 1.0));
+    scroll(&mut rt, 0.0);
+    assert!(rt.state.image_inflight.is_empty(), "already cached");
+
+    scroll(&mut rt, 50000.0);
+    let image = rt.state.image_cache.as_ref().unwrap().load_scaled(png, 100.0, 1.0);
+    for i in 0..512 {
+        rt.state.insert_image(format!("other-{i}"), image.clone());
+    }
+    assert!(!rt.state.images.contains_key(&url));
+    scroll(&mut rt, 50000.0);
+    assert!(rt.state.image_inflight.is_empty(), "still off screen");
+    scroll(&mut rt, 0.0);
+    assert_eq!(rt.state.image_inflight.len(), 1, "evicted cover requested again");
+    assert_eq!(rt.state.image_inflight[&rt.state.jf_image_gen].0, url);
+    let retry = rt.state.jf_image_gen;
+    scroll(&mut rt, 0.0);
+    assert_eq!(rt.state.jf_image_gen, retry, "no duplicate while in flight");
+
+    rt.state.image_inflight.remove(&retry);
+    rt.state.record_image_failed(url, crate::sync::now_ms(), Some(503));
+    scroll(&mut rt, 0.0);
+    assert!(rt.state.image_inflight.is_empty(), "respect failure backoff");
+}
+
+#[test]
 fn schedule_wrap_prefetch_uses_visible_day_range() {
     let mut rt = wrap_runtime(1280.0);
     rt.update(|_, tx| tx.scroll_to_instant("schedule-board", 0.0, 0.0));
@@ -4333,47 +4397,15 @@ fn schedule_poll_drops_kept_read_from_previous_account() {
 }
 
 #[test]
-fn board_snapshot_apply_prunes_posters_and_jumps_or_shifts() {
+fn board_snapshot_apply_jumps_or_shifts() {
     let mut rt = schedule_runtime();
     rt.update(|s, tx| {
-        s.schedule.posters.insert("https://s4.anilist.co/a.jpg".into());
-        s.schedule.posters.insert("https://s4.anilist.co/old.jpg".into());
-        let mut a = airing(1, 1, Utc::now());
-        a.cover = Some("https://s4.anilist.co/a.jpg".into());
-        let e = Entry {
-            airing: a,
-            kind: StatusKind::Available,
-            progress: None,
-            reason: None,
-            last_searched: None,
-            tracked: true,
-            series_id: None,
-            season: None,
-            jellyfin_episode: None,
-            jellyfin_series_id: None,
-            jellyfin_server_id: None,
-            number_guessed: false,
-            watch: None,
-        };
-        let from = data::window(Local::now().date_naive());
-        s.schedule_show_snapshot(
-            Snapshot {
-                from,
-                to: from + Days::new(28),
-                entries: vec![e],
-                ani_list_error: None,
-                ani_list_stale_since: None,
-                anime_flow_error: None,
-                anime_flow_exception: None,
-                me: None,
-            },
-            None,
-            tx,
-        );
+        s.schedule.jumped = false;
+        s.schedule.pending_jump = false;
+        let snap = s.schedule.snapshot.clone().unwrap();
+        s.schedule_show_snapshot(snap, None, tx);
     });
-    rt.frame(0.0);
-    assert!(rt.state.schedule.posters.contains("https://s4.anilist.co/a.jpg"));
-    assert!(!rt.state.schedule.posters.contains("https://s4.anilist.co/old.jpg"));
+    assert!(rt.state.schedule.pending_jump);
 
     // Window moves a week later: the board shifts to keep the same days on screen.
     let mut rt = schedule_runtime();

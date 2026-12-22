@@ -315,7 +315,6 @@ pub struct Board {
     pub menu: Option<Menu>,
     jumped: bool,
     pending_jump: bool,
-    posters: HashSet<String>,
     pub demo: bool,
     caches: Arc<ScheduleCaches>,
     pub(super) flow_card: FlowCardState,
@@ -373,7 +372,6 @@ impl Default for Board {
             menu: None,
             jumped: false,
             pending_jump: false,
-            posters: HashSet::new(),
             demo: false,
             caches: Arc::new(ScheduleCaches::default()),
             flow_card: FlowCardState::default(),
@@ -862,11 +860,6 @@ impl State {
         let nonempty = !snap.entries.is_empty();
         let followed = snap.me.is_some() || snap.entries.iter().any(Entry::on_jellyfin);
         let old_from = self.schedule.snapshot.as_ref().map(|s| s.from);
-        let keep_urls: HashSet<String> = snap
-            .entries
-            .iter()
-            .filter_map(|e| e.airing.cover.clone())
-            .collect();
         let jumped_before = self.schedule.jumped;
         {
             let b = &mut self.schedule;
@@ -882,7 +875,6 @@ impl State {
                     Filter::All
                 };
             }
-            b.posters.retain(|u| keep_urls.contains(u));
         }
         if !jumped_before && nonempty {
             self.schedule.jumped = true;
@@ -1130,7 +1122,6 @@ impl State {
                 b.req_busy.clear();
                 b.jumped = false;
                 b.pending_jump = false;
-                b.posters.clear();
                 b.chooser = None;
                 b.menu = None;
                 b.filter_picked = false;
@@ -1491,21 +1482,13 @@ impl State {
                 ) {
                     continue;
                 }
-                if (self.schedule.posters.contains(url) && !self.image_failed_at.contains_key(url))
-                    || wanted.contains(url)
-                {
-                    continue;
+                // Deduplicate only this batch. Once a cover leaves the shared
+                // cache it must be eligible again when its card comes back.
+                if !wanted.contains(url) {
+                    wanted.push(url.clone());
                 }
-                wanted.push(url.clone());
             }
-            let b = &mut self.schedule;
             for url in wanted {
-                if self.image_failed_at.contains_key(&url) {
-                    b.posters.remove(&url);
-                }
-                if !b.posters.insert(url.clone()) {
-                    continue;
-                }
                 self.jf_image_gen += 1;
                 self.image_inflight
                     .insert(self.jf_image_gen, (url.clone(), poster_box));
