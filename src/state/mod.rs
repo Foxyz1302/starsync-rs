@@ -1254,6 +1254,7 @@ pub(crate) struct State {
     // -- screenshots (8b) ----------------------------------------------
     /// The area-selection overlay over its frozen frame, if up.
     pub(crate) shot: Option<screenshots::ShotOverlayState>,
+    pub(crate) shot_writer: Option<screenshots::ShotWriter>,
     /// Test seam: fixed frames `capture_shot` hands out instead of
     /// grabbing from mpv.
     pub(crate) shot_fake: Option<(screenshots::FrameData, Option<screenshots::FrameData>)>,
@@ -1711,6 +1712,7 @@ impl Default for State {
             about_licenses_open: false,
             last_conn_diag_label: String::new(),
             shot: None,
+            shot_writer: None,
             shot_fake: None,
             shot_seq: 0,
             shot_folder_override: None,

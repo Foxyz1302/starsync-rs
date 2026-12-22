@@ -368,6 +368,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.poll_toasts(now, tx) {
         changed = true;
     }
+    changed |= s.poll_shot_saves(tx);
     if s.poll_pasteboard(tx) {
         changed = true;
     }
@@ -12862,6 +12863,16 @@ mod tests {
         assert!(!rt.state.chat_open, "Esc closes chat");
     }
 
+    fn wait_for_shot_copy(rt: &mut Runtime<State>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while rt.state.shot_writer.as_ref().is_some_and(|writer| writer.pending > 0) {
+            assert!(std::time::Instant::now() < deadline, "screenshot writer stalled");
+            std::thread::sleep(Duration::from_millis(2));
+            rt.frame(0.0);
+        }
+        frames(rt, 2);
+    }
+
     #[test]
     fn screenshot_overlay_drag_pick_saves_and_copies() {
         use state::screenshots::FrameData;
@@ -12916,7 +12927,7 @@ mod tests {
         rt.pointer_up(x + w * 0.5, y + h * 0.65);
         rt.frame(0.0);
         assert!(rt.state.shot.is_none(), "release picks and closes the overlay");
-        frames(&mut rt, 2);
+        wait_for_shot_copy(&mut rt);
         let write = rt.take_copy_request().expect("the PNG is queued for the clipboard");
         let content = write.content().clone();
         let png = content.image().expect("copied as an image").png().to_vec();
@@ -12945,7 +12956,7 @@ mod tests {
         rt.key(rune::KeyEvent::from(rune::Key::Enter));
         rt.frame(0.0);
         assert!(rt.state.shot.is_none(), "Enter picks");
-        frames(&mut rt, 2);
+        wait_for_shot_copy(&mut rt);
         let write = rt.take_copy_request().expect("whole-frame copy queued");
         let id = write.id().expect("completion id");
         assert!(rt.complete_copy(id, Err(rune::CopyError::Failed("no clipboard".to_owned()))));
@@ -15044,6 +15055,7 @@ mod tests {
         rt.key(shift_s);
         rt.frame(0.0);
         assert!(rt.state.shot.is_none(), "Shift+S saves at once (no overlay)");
+        wait_for_shot_copy(&mut rt);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "whole frame saved");
         let _ = std::fs::remove_dir_all(&dir);
     }
