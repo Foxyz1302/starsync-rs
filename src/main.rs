@@ -339,13 +339,6 @@ fn progress_pixel_changed(before: f64, after: f64, duration: f64, width: u32) ->
     pixel(before) != pixel(after)
 }
 
-// A hidden live band is blank in both skins. Keep the meter sampling
-// for room and live-edge calculations without scheduling a UI animation.
-fn position_ui(s: &State) -> (bool, bool) {
-    let smooth = s.transport_visible || s.player_mode() == state::PlayerMode::Mini;
-    (smooth, s.settings.progress_line && !s.is_live())
-}
-
 /// Per-frame: take new frames, resize the render target to the video area,
 /// sample position at display cadence for visible controls and keep
 /// background playback bookkeeping on the slower meter.
@@ -878,6 +871,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed
+}
+
+// A hidden live band is blank in both skins. Keep the meter sampling
+// for room and live-edge calculations without scheduling a UI animation.
+fn position_ui(s: &State) -> (bool, bool) {
+    let smooth = s.transport_visible || s.player_mode() == state::PlayerMode::Mini;
+    (smooth, s.settings.progress_line && !s.is_live())
 }
 
 /// Rune delivers native primary shortcuts as Command, but a modified
