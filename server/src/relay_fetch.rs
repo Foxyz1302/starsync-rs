@@ -820,6 +820,9 @@ impl ServerFetch {
         }
         let mut feeds = Vec::new();
         let st = self.state.read();
+        if st.disposed {
+            return;
+        }
         for (index, buffer) in st.buffers.iter().enumerate() {
             let (Some(track), Some(info)) = (tracks.get(index), infos.get(index)) else {
                 break;
@@ -840,8 +843,10 @@ impl ServerFetch {
             }
             feeds.push(feed);
         }
-        drop(st);
+        // Match dispose's state -> local lock order so it cannot drain
+        // the feeds between attachment and publication.
         *self.local.lock() = feeds;
+        drop(st);
     }
 
     /// Drops the buffers, wakes `when_known` waiters, and closes the local

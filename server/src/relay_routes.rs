@@ -59,7 +59,7 @@ use axum::routing::get;
 use bytes::Bytes;
 use chrono::Utc;
 use futures_util::SinkExt;
-use futures_util::stream::{self, SplitSink, Stream, StreamExt};
+use futures_util::stream::{self, Stream, StreamExt};
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
@@ -1296,8 +1296,15 @@ impl ActiveRelay {
         }
     }
 
-    fn set_local(&self, local: Vec<Arc<LocalTrackFeed>>) {
-        self.inner.lock().local = local;
+    // Publish before attaching. Until then the feeds have no running pulls
+    // and can simply be dropped if disposal won the race.
+    fn try_set_local(&self, local: Vec<Arc<LocalTrackFeed>>) -> bool {
+        let mut state = self.inner.lock();
+        if state.disposed {
+            return false;
+        }
+        state.local = local;
+        true
     }
 
     /// The source's first `info` on this relay: a later channel (the source
@@ -1528,13 +1535,17 @@ async fn fetch_link_task(relay: Arc<ActiveRelay>, media: Arc<dyn RelayMedia>, na
                     )));
                 }
             }
-            relay.set_local(local.clone());
+            if !relay.try_set_local(local.clone()) {
+                return;
+            }
             let feeds: Vec<Arc<dyn RelayFeed>> = local
                 .into_iter()
                 .map(|feed| feed as Arc<dyn RelayFeed>)
                 .collect();
             relay.attach_all(feeds, &infos);
-            relay.notify_live_changed();
+            if !relay.is_disposed() {
+                relay.notify_live_changed();
+            }
         }
         Err(reason) => {
             log_warning(&format!(
@@ -1778,7 +1789,8 @@ async fn close_channel(handle: &ChannelHandle, code: u16, reason: &str) {
 }
 
 async fn channel_writer(
-    mut sink: SplitSink<WebSocket, Message>,
+    mut sink: impl futures_util::Sink<Message> + Unpin,
+    write_timeout: Duration,
     mut out_rx: mpsc::UnboundedReceiver<OutFrame>,
     closed_tx: watch::Sender<bool>,
     pong_count: Arc<AtomicU64>,
@@ -1790,51 +1802,44 @@ async fn channel_writer(
     let mut awaiting_pong = false;
     let mut last_pongs = 0u64;
     loop {
-        tokio::select! {
-            biased;
-            frame = out_rx.recv() => {
-                match frame {
-                    Some(OutFrame::Text(text)) => {
-                        if sink.send(Message::Text(Utf8Bytes::from(text))).await.is_err() {
-                            let _ = closed_tx.send_replace(true);
-                            break;
-                        }
-                    }
-                    Some(OutFrame::Close { code, reason, ack }) => {
-                        let close = Message::Close(Some(CloseFrame {
-                            code,
-                            reason: Utf8Bytes::from(reason),
-                        }));
-                        let _ = sink.send(close).await;
-                        if let Some(ack) = ack {
-                            let _ = ack.send(());
-                        }
-                        break;
-                    }
-                    None => {
-                        let _ = sink.send(Message::Close(None)).await;
-                        break;
-                    }
-                }
-            }
+        let (message, ack) = tokio::select! {
+            frame = out_rx.recv() => match frame {
+                Some(OutFrame::Text(text)) => (Message::Text(Utf8Bytes::from(text)), None),
+                Some(OutFrame::Close { code, reason, ack }) => (
+                    Message::Close(Some(CloseFrame { code, reason: Utf8Bytes::from(reason) })),
+                    ack,
+                ),
+                None => (Message::Close(None), None),
+            },
             _ = ping.tick() => {
-                if awaiting_pong && pong_count.load(Ordering::Relaxed) == last_pongs {
-                    let close = Message::Close(Some(CloseFrame {
+                let pongs = pong_count.load(Ordering::Relaxed);
+                if awaiting_pong && pongs == last_pongs {
+                    (Message::Close(Some(CloseFrame {
                         code: 1001,
                         reason: Utf8Bytes::from_static("ping timeout"),
-                    }));
-                    let _ = sink.send(close).await;
-                    let _ = closed_tx.send_replace(true);
-                    break;
+                    })), None)
+                } else {
+                    last_pongs = pongs;
+                    awaiting_pong = true;
+                    (Message::Ping(Bytes::new()), None)
                 }
-                let now_pongs = pong_count.load(Ordering::Relaxed);
-                if sink.send(Message::Ping(Bytes::new())).await.is_err() {
-                    let _ = closed_tx.send_replace(true);
-                    break;
-                }
-                awaiting_pong = true;
-                last_pongs = now_pongs;
             }
+        };
+        // Detach the reader before a best-effort close can block on the peer.
+        let closing = matches!(message, Message::Close(_));
+        if closing {
+            closed_tx.send_replace(true);
+        }
+        let sent = tokio::time::timeout(write_timeout, sink.send(message)).await;
+        if let Some(ack) = ack {
+            let _ = ack.send(());
+        }
+        if closing {
+            break;
+        }
+        if !matches!(sent, Ok(Ok(()))) {
+            closed_tx.send_replace(true);
+            break;
         }
     }
 }
@@ -1870,6 +1875,7 @@ async fn source_channel(
     let pong_count = Arc::new(AtomicU64::new(0));
     tokio::spawn(channel_writer(
         sink,
+        Duration::from_secs(2),
         out_rx,
         closed_tx.clone(),
         Arc::clone(&pong_count),
@@ -2467,6 +2473,31 @@ mod tests {
 
     use crate::relay_buffer::RelayEnded;
 
+    #[tokio::test]
+    async fn stalled_source_write_releases_reader_and_close_waiter() {
+        for close in [false, true] {
+            let sink = Box::pin(futures_util::sink::unfold((), |(), _: Message| {
+                std::future::pending::<Result<(), ()>>()
+            }));
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (closed, reader) = watch::channel(false);
+            let (ack, waiter) = oneshot::channel();
+            tx.send(if close {
+                OutFrame::Close { code: 1001, reason: String::new(), ack: Some(ack) }
+            } else {
+                OutFrame::Text("pull".into())
+            }).unwrap();
+            let writer = channel_writer(
+                sink, Duration::from_millis(10), rx, closed, Arc::new(AtomicU64::new(0)),
+            );
+            tokio::time::timeout(Duration::from_secs(1), writer).await.unwrap();
+            assert!(*reader.borrow());
+            if close {
+                waiter.await.unwrap();
+            }
+        }
+    }
+
     fn map_of(value: Value) -> Map<String, Value> {
         value.as_object().expect("object").clone()
     }
@@ -2874,6 +2905,17 @@ mod tests {
             &pieces_first,
             &source_info(missing.as_object().unwrap(), pieces_two)
         ));
+    }
+
+    #[test]
+    fn disposed_relay_drops_late_local_feeds() {
+        let relay = ActiveRelay::from_member(1, "x", "t", Vec::new(), "m1", |_| {});
+        let track = RelayTrack { kind: String::new(), bytes: None, pieces: None };
+        let feed = Arc::new(LocalTrackFeed::new(Arc::new(track), relay.buffers()[0].clone()));
+        let weak = Arc::downgrade(&feed);
+        relay.dispose();
+        assert!(!relay.try_set_local(vec![feed]));
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
