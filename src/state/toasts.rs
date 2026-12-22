@@ -244,6 +244,7 @@ impl State {
         match item.action {
             Some(ToastAction::EditShot(shot)) => {
                 if self.shot.is_none() {
+                    self.shot_preview = None;
                     self.shot = Some(ShotOverlayState::new(shot));
                 }
             }
