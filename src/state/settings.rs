@@ -353,6 +353,11 @@ impl ConnectSettings {
                 // Split composite records before decoding escaped tabs. Empty
                 // trailing fields are significant, even for title-only previews.
                 let value = match key {
+                    // Files imported by older builds escaped the whole
+                    // composite, leaving %09 separators instead of tabs.
+                    "recent" | "link" | "linkpreview" if !raw_value.contains('\t') => {
+                        raw_value.replace("%09", "\t")
+                    }
                     "recent" | "link" | "linkpreview" => raw_value.to_owned(),
                     _ => unescape(raw_value.trim()),
                 };

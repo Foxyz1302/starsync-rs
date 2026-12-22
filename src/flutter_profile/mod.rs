@@ -247,7 +247,8 @@ fn settings_text(s: &Value, form: &Value, files: &Value, sign_ins: bool) -> Stri
             }
         }
     }
-    // The loader splits composite values on tabs after unescaping.
+    // Composite records escape per field, like the native writer; the
+    // loader splits on real tabs before decoding.
     let field = |v: &Value| text(v).replace('\t', " ");
     for row in decoded(&form["recents"]).as_array().into_iter().flatten() {
         if row["hosted"] == true {
@@ -255,14 +256,12 @@ fn settings_text(s: &Value, form: &Value, files: &Value, sign_ins: bool) -> Stri
         }
         if let Some(addr) = address(row) {
             let secret = if sign_ins { text(&row["secret"]) } else { "" };
-            put(
-                "recent",
-                &format!(
-                    "{}\t{}\t{secret}",
-                    field(&form["name"]),
-                    addr.replace('\t', " ")
-                ),
-            );
+            body.push_str(&format!(
+                "recent={}\t{}\t{}\n",
+                escape(&field(&form["name"])),
+                escape(&addr.replace('\t', " ")),
+                escape(&secret),
+            ));
         }
     }
     for row in decoded(&form["recentLinks"])
@@ -270,33 +269,27 @@ fn settings_text(s: &Value, form: &Value, files: &Value, sign_ins: bool) -> Stri
         .into_iter()
         .flatten()
     {
-        put(
-            "link",
-            &format!(
-                "{}\t{}\t{}\t{}\t{}",
-                field(&row["url"]),
-                field(&row["title"]),
-                field(&row["thumb"]),
-                field(&row["sub"]),
-                row["at"].as_i64().unwrap_or_default()
-            ),
-        );
+        body.push_str(&format!(
+            "link={}\t{}\t{}\t{}\t{}\n",
+            escape(&field(&row["url"])),
+            escape(&field(&row["title"])),
+            escape(&field(&row["thumb"])),
+            escape(&field(&row["sub"])),
+            row["at"].as_i64().unwrap_or_default()
+        ));
     }
     if let Some(map) = decoded(&form["linkPreviews"]).as_object() {
         let mut previews: Vec<_> = map.iter().collect();
         previews.sort_by_key(|(_, row)| std::cmp::Reverse(row["at"].as_i64()));
         for (url, row) in previews.into_iter().take(LINK_PREVIEW_CAP) {
-            put(
-                "linkpreview",
-                &format!(
-                    "{}\t{}\t{}\t{}\t{}",
-                    url.replace('\t', " "),
-                    row["at"].as_i64().unwrap_or_default(),
-                    field(&row["title"]),
-                    field(&row["sub"]),
-                    field(&row["thumb"])
-                ),
-            );
+            body.push_str(&format!(
+                "linkpreview={}\t{}\t{}\t{}\t{}\n",
+                escape(&url.replace('\t', " ")),
+                row["at"].as_i64().unwrap_or_default(),
+                escape(&field(&row["title"])),
+                escape(&field(&row["sub"])),
+                escape(&field(&row["thumb"]))
+            ));
         }
     }
     body
