@@ -6364,26 +6364,17 @@ impl State {
         self.show_toast_at(now, message);
     }
 
-    /// Apply the player's settings to the live session (Dart's
-    /// `applyShaders(announce: true)` plus the sub-scale/hwdec/lift
-    /// live applies): subtitle size, decoder, then the shader
-    /// choice with read-back verification. A problem (missing file,
-    /// separator in a path, no custom files, unpack failure, or mpv
-    /// not taking the list) turns shaders off — saved — with a
-    /// toast; success announces `Shaders: <label>`. With no player
-    /// the choice is only stored (Dart's early return), and the
-    /// open-time check reports a bad saved choice once media opens.
-    pub(crate) fn apply_player_settings_live(&mut self, now: f64) {
+    /// Apply only the changed shader chain. The decoder and subtitle
+    /// controls have independent setters and must survive shader edits.
+    /// Keep read-back verification and the open-time failure toast.
+    fn apply_shaders_live(&mut self, now: f64) {
         let Some(session) = &self.session else { return };
-        session.set_sub_scale(self.settings.sub_scale);
-        session.set_hwdec(&self.settings.effective_hwdec());
         let label = starsync_core::settings_schema::shader_label(
             self.settings.shader_preset,
             self.settings.shader_quality,
         );
         self.shader_open_problem = None;
         let problem = install_shaders(&self.settings, |value| session.set_glsl_shaders(value));
-        self.apply_sub_pos_to(session);
         match problem {
             Some(problem) => {
                 self.turn_shaders_off(now, format!("{label} failed: {problem} — turned off"))
@@ -6579,12 +6570,12 @@ impl State {
     /// file toast when the custom files are gone).
     pub(crate) fn set_shader_preset_live(&mut self, preset: starsync_core::ShaderPreset, now: f64) {
         self.settings.set_shader_preset(preset);
-        self.apply_player_settings_live(now);
+        self.apply_shaders_live(now);
     }
 
     pub(crate) fn set_shader_quality_live(&mut self, quality: starsync_core::ShaderQuality, now: f64) {
         self.settings.set_shader_quality(quality);
-        self.apply_player_settings_live(now);
+        self.apply_shaders_live(now);
     }
 
     /// Custom shader files picked (Dart `CustomShaderFiles._addFiles`):
@@ -6592,14 +6583,14 @@ impl State {
     pub(crate) fn add_custom_shader_files(&mut self, paths: Vec<String>, now: f64) {
         self.settings.add_custom_shaders(&paths);
         if self.settings.shader_preset == starsync_core::ShaderPreset::Custom {
-            self.apply_player_settings_live(now);
+            self.apply_shaders_live(now);
         }
     }
 
     pub(crate) fn remove_custom_shader_live(&mut self, index: usize, now: f64) {
         self.settings.remove_custom_shader(index);
         if self.settings.shader_preset == starsync_core::ShaderPreset::Custom {
-            self.apply_player_settings_live(now);
+            self.apply_shaders_live(now);
         }
     }
 
