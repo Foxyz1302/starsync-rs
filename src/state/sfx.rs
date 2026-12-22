@@ -11,7 +11,7 @@
 //! enveloped quantity matches.
 //!
 //! Playback goes through Rune's pin audio path
-//! (`AudioClip::from_pcm_f32` + `AudioClipPlayer::open`). Tests
+//! (cached PCM pushed to a shared `AudioOutput`). Tests
 //! never open a device (`cfg(test)` gate in `play_sfx`/
 //! `preview_sfx` — intent is recorded in `sfx_test_intents`), and
 //! production requires `audio_flag`, which only the windowed
@@ -983,15 +983,43 @@ impl SoundWorker {
     }
 
     fn open() -> Option<Self> {
-        let mut current = None;
+        let mut output = None;
         Self::start(move |clip, gain| {
-            if let Ok(player) = rune::AudioClipPlayer::open(clip) {
-                player.set_volume(gain);
-                player.play();
-                drop(current.replace(player));
-            }
+            play_cue(&mut output, &clip, gain, rune::AudioOutput::open);
         })
     }
+}
+
+// Keep the same mono PCM format as the synth. Buffer one entire cue so
+// the worker can wait for another notification while the device drains.
+fn output_spec() -> rune::AudioOutputSpec {
+    rune::AudioOutputSpec::new(rune::SampleFormat::F32, SFX_SAMPLE_RATE, 1)
+        .buffer_duration(std::time::Duration::from_secs(4))
+        .target_latency(std::time::Duration::from_millis(10))
+}
+
+fn play_cue(
+    output: &mut Option<rune::AudioOutput>,
+    clip: &rune::AudioClip,
+    gain: f32,
+    open: impl FnOnce(rune::AudioOutputSpec) -> Result<rune::AudioOutput, rune::AudioOutputError>,
+) {
+    if output.as_ref().is_none_or(|o| matches!(o.state(), rune::AudioOutputState::DeviceLost(_))) {
+        *output = open(output_spec()).ok();
+    }
+    let Some(stream) = output.as_ref() else { return };
+    // New notifications replace the previous sound, including its
+    // device-buffered tail. Reset gain before making new audio audible.
+    stream.pause();
+    stream.flush();
+    let _ = stream.take_events();
+    stream.set_volume(gain);
+    if !matches!(stream.push_f32(clip.samples()), Ok(n) if n == clip.samples().len()) {
+        *output = None;
+        return;
+    }
+    stream.finish();
+    stream.play();
 }
 
 impl State {
@@ -1032,6 +1060,28 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cues_reuse_one_silent_stream_and_replace_an_unfinished_tail() {
+        let mut output = None;
+        let mut opens = 0;
+        for (frames, gain) in [(132_300, 0.25), (441, 0.75)] {
+            let clip = rune::AudioClip::from_pcm_f32(SFX_SAMPLE_RATE, 1, vec![0.01; frames]).unwrap();
+            play_cue(&mut output, &clip, gain, |spec| {
+                opens += 1;
+                rune::AudioOutput::open_silent(spec)
+            });
+            assert_eq!(output.as_ref().unwrap().volume(), gain);
+        }
+        assert_eq!(opens, 1);
+        let stream = output.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !matches!(stream.state(), rune::AudioOutputState::Ended) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(stream.heard_frames(), 441);
+    }
 
     #[test]
     fn worker_prepares_cues_off_thread_and_applies_gain_per_play() {
@@ -1078,6 +1128,7 @@ mod tests {
                     spec.peak_db
                 );
                 assert!(got <= 0.145, "{preset}/{kind} never loud: {got}");
+                assert!(pcm.len() <= 4 * SFX_SAMPLE_RATE as usize, "cue fits the output ring");
                 let expect_len = (spec.length() * SR).ceil() as usize;
                 assert_eq!(pcm.len(), expect_len, "{preset}/{kind} length");
                 assert!(pcm.iter().all(|s| s.is_finite()), "{preset}/{kind} finite");
