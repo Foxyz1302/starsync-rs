@@ -624,8 +624,8 @@ fn dispatch_frame(
             // once per room instead of once per viewer. Loading, errors,
             // access changes, new durations and live windows need prompt updates.
             let engine = &mut hub.engine;
-            let routine = engine.transport == Transport::Playing
-                && intent.event_id == engine.event_id
+            let transport = engine.transport;
+            let routine = intent.event_id == engine.event_id
                 && intent.media_id == engine.media_id
                 && !engine.live()
                 && intent.edge <= 0.
@@ -635,10 +635,17 @@ fn dispatch_frame(
                     intent.jf.as_ref().is_none_or(|jf| jf == &member.jf)
                         && engine.group.as_ref()
                             .and_then(|group| group.viewers.get(&member.id))
-                            .is_some_and(|view| !view.loading)
+                            .is_some_and(|view| {
+                                // A paused viewer can keep sending exactly the
+                                // same sample for hours. Preserve immediate hold
+                                // changes as other viewers catch up.
+                                !view.loading && (transport == Transport::Playing
+                                    || (view.buffered == intent.buffered
+                                        && view.spot == Some(intent.position)))
+                            })
                 });
             engine.receive_report(token, &intent);
-            if !routine || engine.event_id != intent.event_id || engine.transport != Transport::Playing {
+            if !routine || engine.event_id != intent.event_id || engine.transport != transport {
                 hub.changed();
             }
         }

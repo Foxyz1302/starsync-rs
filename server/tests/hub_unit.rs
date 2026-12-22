@@ -1099,4 +1099,15 @@ fn heartbeat_coalesces_playing_reports_but_buffer_holds_are_immediate() {
     report(&mut hub, &mut bob, &bh, 0.);
     assert_eq!(hub.engine.transport, Transport::Held);
     assert_eq!(last_of_type(&a.frames(), "state").unwrap()["transport"], "held");
+
+    // A repeated stationary sample still refreshes liveness but does
+    // not fan out another identical room state to every viewer.
+    a.clear();
+    b.clear();
+    report(&mut hub, &mut bob, &bh, 0.);
+    report(&mut hub, &mut bob, &bh, 0.);
+    assert!(a.frames().is_empty() && b.frames().is_empty());
+    report(&mut hub, &mut bob, &bh, 30.);
+    assert_eq!(hub.engine.transport, Transport::Playing);
+    assert_eq!(last_of_type(&a.frames(), "state").unwrap()["transport"], "playing");
 }
