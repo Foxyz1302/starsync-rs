@@ -74,10 +74,6 @@ impl YtDlpCookies {
         self.dir.join("cookies-browser")
     }
 
-    fn part_path(&self) -> PathBuf {
-        PathBuf::from(format!("{}.part{}", self.file_path().display(), std::process::id()))
-    }
-
     /// The current source, or none. Parses the file ([`CookieFile::count`]
     /// -1 and no sites otherwise).
     pub fn read(&self) -> Option<CookieSource> {
@@ -147,45 +143,18 @@ impl YtDlpCookies {
     /// written into it, then atomically renamed into place.
     pub fn save_file(&self, cookies: &[NetscapeCookie]) -> Result<CookieFile, CookiesError> {
         fs::create_dir_all(&self.dir)?;
-        let part = self.part_path();
-        let outcome = self.write_part_private(&part, &netscape_cookies_text(cookies));
-        // Dart's finally: the part file never survives, error or not.
-        if part.exists() {
-            let _ = fs::remove_file(&part);
-        }
-        outcome?;
+        // Exclusive creation in the destination directory. tempfile uses
+        // mode 0600 on Unix and cleans up unsuccessful writes on drop.
+        let mut part = tempfile::Builder::new().prefix(".cookies.part").tempfile_in(&self.dir)?;
+        part.write_all(netscape_cookies_text(cookies).as_bytes())?;
+        part.as_file().sync_all()?;
+        part.persist(self.file_path()).map_err(|error| error.error)?;
         delete_if_exists(&self.browser_path())?;
         Ok(CookieFile {
             path: self.file_path().display().to_string(),
             count: cookies.len() as i64,
             sites: cookies_by_site(cookies).keys().cloned().collect(),
         })
-    }
-
-    fn write_part_private(&self, part: &Path, text: &str) -> Result<(), CookiesError> {
-        let mut part_file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(part)?;
-        // Private before anything is written into it.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(part, fs::Permissions::from_mode(0o600)).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "chmod failed")
-            })?;
-        }
-        part_file.write_all(text.as_bytes())?;
-        part_file.sync_all()?;
-        drop(part_file);
-        let target = self.file_path();
-        #[cfg(windows)]
-        if target.exists() {
-            fs::remove_file(&target)?;
-        }
-        fs::rename(part, &target)?;
-        Ok(())
     }
 
     /// Converts the cookies.txt or JSON export at `source` into the private
@@ -356,6 +325,16 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn saving_does_not_reuse_a_preexisting_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = YtDlpCookies::new(dir.path().to_owned());
+        let old = dir.path().join(format!("cookies.txt.part{}", std::process::id()));
+        fs::write(&old, "untouched").unwrap();
+        store.save_file(&parse_cookies(JSON_EXPORT).unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(old).unwrap(), "untouched");
     }
 
     #[test]
