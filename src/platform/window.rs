@@ -15,22 +15,29 @@ use std::sync::Mutex;
 
 use rune::{Tx, WindowHandle};
 
-use super::window_memory::{self, DisplayArea, SavedBounds};
+use super::window_memory::{self, DisplayArea, RuntimeWindowMemory, SavedBounds, Startup};
 
 static HANDLE: Mutex<Option<WindowHandle>> = Mutex::new(None);
 
 struct StartupRestore {
-    saved: Option<SavedBounds>,
-    can_place: bool,
+    display: Option<(SavedBounds, bool)>,
+    runtime: Option<RuntimeWindowMemory>,
 }
 
-static STARTUP: Mutex<Option<StartupRestore>> = Mutex::new(None);
+static STARTUP: Mutex<StartupRestore> = Mutex::new(StartupRestore { display: None, runtime: None });
 
-/// Record the saved bounds read before the window was created, so
-/// `ready` can verify the placement once displays are queryable.
-pub fn remember_startup(saved: Option<SavedBounds>, can_place: bool) {
-    let mut slot = STARTUP.lock().unwrap_or_else(|e| e.into_inner());
-    *slot = Some(StartupRestore { saved, can_place });
+/// Setup and the display-ready hook can run in either order. Give both
+/// the same initial bounds, including when the file was absent.
+pub fn remember_startup(runtime: Option<RuntimeWindowMemory>) -> Startup {
+    let memory = runtime.as_ref().map(RuntimeWindowMemory::memory);
+    let startup = memory.map(|m| m.startup()).unwrap_or_default();
+    let display = memory.and_then(|m| Some((m.saved()?.clone(), m.can_place())));
+    *STARTUP.lock().unwrap_or_else(|e| e.into_inner()) = StartupRestore { display, runtime };
+    startup
+}
+
+pub fn take_startup_memory() -> Option<RuntimeWindowMemory> {
+    STARTUP.lock().unwrap_or_else(|e| e.into_inner()).runtime.take()
 }
 
 /// Park the main window handle (called from `App::on_ready`).
@@ -47,15 +54,8 @@ pub fn ready(handle: &WindowHandle) {
 }
 
 fn apply_startup_restore(handle: &WindowHandle) {
-    let Some((saved, can_place)) = ({
-        let mut slot = STARTUP.lock().unwrap_or_else(|e| e.into_inner());
-        slot.take().map(|entry| (entry.saved, entry.can_place))
-    }) else {
-        return;
-    };
-    let Some(saved) = saved else {
-        return;
-    };
+    let restore = STARTUP.lock().unwrap_or_else(|e| e.into_inner()).display.take();
+    let Some((saved, can_place)) = restore else { return };
     // Wayland still exposes the current monitor even though only the
     // compositor can position the window. Prefer it for size fallback.
     let mut displays = Vec::new();
@@ -122,5 +122,32 @@ pub fn present_window(token: &str, tx: &mut Tx) {
     match handle() {
         Some(handle) => handle.activate(token.to_owned()),
         None => tx.focus_window("main"),
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_bounds_are_shared_across_setup_and_display_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window_bounds.json");
+        for ready_first in [false, true] {
+            std::fs::write(&path, r#"{"w":900,"h":500,"x":10,"y":20}"#).unwrap();
+            let plan = remember_startup(Some(RuntimeWindowMemory::new(path.clone(), true)));
+            assert_eq!(plan.size, (900.0, 500.0));
+            std::fs::remove_file(&path).unwrap();
+            let take_display = || STARTUP.lock().unwrap().display.take();
+            let display = ready_first.then(take_display).flatten();
+            let runtime = take_startup_memory().unwrap();
+            let (saved, can_place) = display.or_else(take_display).unwrap();
+            assert_eq!(runtime.memory().saved(), Some(&saved));
+            assert!(can_place);
+            assert!(take_startup_memory().is_none());
+        }
+        assert_eq!(remember_startup(None), Startup::default());
+        assert!(take_startup_memory().is_none());
     }
 }

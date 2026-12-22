@@ -164,7 +164,7 @@ fn setup(s: &mut State, waker: Waker) {
         // Window size/position/maximized memory (Dart `WindowMemory`),
         // persisted beside the settings file. Skipped under headless
         // tooling so snapshots and trees never touch the user's window.
-        s.window_memory = Some(platform::window_memory::RuntimeWindowMemory::load_default());
+        s.window_memory = platform::window::take_startup_memory();
     }
     // A clicked system notification lands off-thread: note it and
     // wake the poll (which raises the window / opens the chat).
@@ -2761,17 +2761,9 @@ fn main() {
     // Window memory (Dart `WindowMemory`): open at the last normal
     // size, restore the saved position/maximized state; headless
     // tooling always opens at Flutter's default 1280×720.
-    let window_startup = if headless_tooling_requested() {
-        platform::window::remember_startup(None, false);
-        platform::window_memory::Startup::default()
-    } else {
-        let memory = platform::window_memory::WindowMemory::new(
-            platform::window_memory::bounds_path_current(),
-            platform::window_memory::can_place_current(),
-        );
-        platform::window::remember_startup(memory.saved().cloned(), memory.can_place());
-        memory.startup()
-    };
+    let window_startup = platform::window::remember_startup(
+        (!headless_tooling_requested()).then(platform::window_memory::RuntimeWindowMemory::load_default),
+    );
     let startup_placement = window_startup
         .placement
         .as_ref()
