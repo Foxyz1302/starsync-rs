@@ -2928,7 +2928,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(stub.next().0.starts_with("POST /Sessions/Playing/Stopped"));
-        assert!(stub.next().0.starts_with("POST /Items/ep1/PlaybackInfo"));
+        let reads = [stub.next().0, stub.next().0];
+        assert!(reads.iter().any(|r| r.starts_with("POST /Items/ep1/PlaybackInfo")));
+        assert!(reads.iter().any(|r| r.starts_with("GET /Items/ep1?")));
         assert!(service.poll_browse().is_empty());
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{{\"Items\":[]}}").unwrap();
         loop {
