@@ -1647,7 +1647,7 @@ fn timeline(s: &State, dark: bool, expanded: bool) -> El {
                 position,
                 duration,
                 buffered_end: position + s.buffered.max(0.0),
-                cached: starsync_core::CachedRanges::default(),
+                cached: s.cached_ranges.clone(),
                 chapter_fracs,
                 blank: false,
             },
