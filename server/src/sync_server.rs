@@ -69,8 +69,7 @@ use crate::handlers::{self, HandshakeOutcome};
 use crate::hub::{
     ActiveRelay as HubActiveRelay, ChannelSocket, FailFn, RelayFactory, RelayFetchRequest,
     RelayMemberRequest, SESSION_ID, ServerHub, ServerHubOptions, SessionMap, SessionMedia,
-    SocketCommand, SocketHandle, SyncRouteOptions, SyncUrlBuilders, jellyfin_credential_lookup,
-    jellyfin_next_ref, jellyfin_session_lookup, picture_endpoints,
+    SocketCommand, SocketHandle, SyncRouteOptions, SyncUrlBuilders, picture_endpoints,
 };
 use crate::jellyfin_relay::{JellyfinRelay, jellyfin_relay_router};
 use crate::media_endpoint::{
@@ -908,12 +907,8 @@ impl SyncServer {
         let log_source: DiagLogSource = Arc::new(move || log_slot.read().as_ref().cloned());
         router = router.merge(mount_session_log_routes(diag_hub, log_source));
 
-        let jellyfin = JellyfinRelay::new(
-            jellyfin_session_lookup(&self.hub),
-            jellyfin_credential_lookup(&self.hub),
-        )
-        .with_next(jellyfin_next_ref(&self.hub))
-        .with_on_log(log_request.clone());
+        let jellyfin = JellyfinRelay::for_hub(Arc::clone(&self.hub))
+            .with_on_log(log_request.clone());
         router = router.merge(jellyfin_relay_router(Arc::new(jellyfin)));
 
         let urls = sync_url_builders(&self.config.advertise_host, bound_port);
