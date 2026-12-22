@@ -281,13 +281,16 @@ fn ranked(target: &Target, mut entries: Vec<Entry>) -> (Ranked, bool) {
     ((ranked.into_iter().map(|(_, _, e)| e).collect(), best), any_exact)
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .max_redirects(0)
-        .user_agent("Starsync-RS/0.1")
-        .build()
-        .new_agent()
+fn agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(15)))
+            .max_redirects(0)
+            .user_agent("Starsync-RS/0.1")
+            .build()
+            .new_agent()
+    });
+    &AGENT
 }
 pub fn search(endpoint: &str, query: &str) -> Result<Vec<Entry>, &'static str> {
     request(endpoint, json!({"query":SEARCH,"variables":{"q":query}}))
@@ -483,6 +486,38 @@ pub fn artwork(url: &str, dir: &Path) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn requests_from_separate_workers_reuse_the_anilist_connection() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(stream);
+            for _ in 0..2 {
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = Some(n.trim().parse::<usize>().unwrap());
+                    }
+                }
+                reader.read_exact(&mut vec![0; length.unwrap()]).unwrap();
+                let body = r#"{"data":{"Page":{"media":[]}}}"#;
+                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        for query in ["first", "second"] {
+            let endpoint = endpoint.clone();
+            std::thread::spawn(move || assert!(search(&endpoint, query).unwrap().is_empty()))
+                .join().unwrap();
+        }
+        server.join().unwrap();
+    }
+
     fn show() -> Target {
         Target {
             key: "blue|2|".into(),

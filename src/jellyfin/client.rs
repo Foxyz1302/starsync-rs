@@ -128,11 +128,11 @@ fn agent_with_timeout(timeout: Duration) -> ureq::Agent {
         .new_agent()
 }
 
-// Keep the transport pool for the lifetime of the worker. Authentication
-// stays on each request and individual jobs retain their own timeout.
-thread_local! {
-    static REST_AGENT: ureq::Agent = agent_with_timeout(Duration::from_secs(20));
-}
+// Create the pool on the first HTTP request. Building image URLs on the UI
+// thread does not initialize a transport. Short-lived schedule and artwork
+// workers share connections, with credentials and timeouts set per request.
+static REST_AGENT: std::sync::LazyLock<ureq::Agent> =
+    std::sync::LazyLock::new(|| agent_with_timeout(Duration::from_secs(20)));
 
 /// Jellyfin REST client for one server and (once signed in) one user
 /// (client.dart:176-199). Synchronous: callers run it on worker
@@ -144,7 +144,6 @@ pub struct JellyfinClient {
     pub client_info: JellyfinClientInfo,
     pub access_token: Option<String>,
     pub user_id: Option<String>,
-    agent: ureq::Agent,
     timeout: Duration,
 }
 
@@ -167,7 +166,6 @@ impl JellyfinClient {
             client_info,
             access_token,
             user_id,
-            agent: REST_AGENT.with(Clone::clone),
             timeout,
         }
     }
@@ -219,18 +217,18 @@ impl JellyfinClient {
         });
         let body_text = body.map(|b| serde_json::to_string(b).unwrap_or_default());
         let result = match method {
-            "GET" => self.timed(self.agent.get(&url))
+            "GET" => self.timed(REST_AGENT.get(&url))
                 .header("Authorization", &authorization)
                 .header("Accept", "application/json")
                 .call(),
-            "POST" => self.timed(self.agent.post(&url))
+            "POST" => self.timed(REST_AGENT.post(&url))
                 .header("Authorization", &authorization)
                 .header("Accept", "application/json")
                 .header("Content-Type", "application/json")
                 // Always a body, even empty: Content-Length rides
                 // along (http.dart:65-68).
                 .send(body_text.as_deref().unwrap_or("")),
-            "DELETE" => self.timed(self.agent.delete(&url))
+            "DELETE" => self.timed(REST_AGENT.delete(&url))
                 .header("Authorization", &authorization)
                 .header("Accept", "application/json")
                 .call(),
@@ -2006,8 +2004,9 @@ fn run_adjacent(account: &AccountSnap, item_id: &str, memo: &Arc<Mutex<RequestMe
 /// Fetch one image URL's bytes, bounded (take, never read-to-EOF on
 /// an unbounded body: 4 MiB+1 then fail honestly).
 pub(crate) fn fetch_image(url: &str) -> Result<Vec<u8>, JellyfinError> {
-    let agent = agent_with_timeout(Duration::from_secs(10));
-    fetch_image_with_agent(&agent, url)
+    static AGENT: std::sync::LazyLock<ureq::Agent> =
+        std::sync::LazyLock::new(|| agent_with_timeout(Duration::from_secs(10)));
+    fetch_image_with_agent(&AGENT, url)
 }
 
 /// One image fetch reusing a long-lived agent (keep-alive connection
@@ -2683,7 +2682,9 @@ mod tests {
             let client = JellyfinClient::with_auth(
                 &base, info(), Some(token.into()), Some(UID.into()), Duration::from_secs(seconds),
             );
-            client.request_json("GET", "/Users/Me", &[], None, true).unwrap();
+            std::thread::spawn(move || {
+                client.request_json("GET", "/Users/Me", &[], None, true).unwrap();
+            }).join().unwrap();
         }
         server.join().unwrap();
     }

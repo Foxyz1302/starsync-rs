@@ -362,15 +362,17 @@ impl AniListClient {
     }
 
     fn graphql(&self, body: &str) -> Result<(Value, Value), AniListError> {
-        let agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(20)))
-            .user_agent(format!("Starsync/{}", env!("CARGO_PKG_VERSION")))
-            .build()
-            .new_agent();
+        static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+            ureq::Agent::config_builder()
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(20)))
+                .user_agent(format!("Starsync/{}", env!("CARGO_PKG_VERSION")))
+                .build()
+                .new_agent()
+        });
         for attempt in 0.. {
-            let response = match agent
+            let response = match AGENT
                 .post(&self.endpoint)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
