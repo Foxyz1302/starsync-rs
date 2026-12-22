@@ -133,6 +133,19 @@ pub(super) fn wrap_day_width(cols: usize) -> f32 {
     CARD_PAD_X * 2.0 + CARD_WIDTH * cols as f32 + CARD_COL_GAP * (cols - 1) as f32
 }
 
+/// A single day can be much wider than the board. Keep one packed column
+/// on either side so dragging inside the day does not mount every card.
+fn wrap_card_columns(day_x: f32, count: usize, cell: [f32; 4]) -> Range<usize> {
+    if cell[2] <= 0.0 {
+        return 0..count.min(2);
+    }
+    let pitch = CARD_WIDTH + CARD_COL_GAP;
+    let left = cell[0] - (BOARD_PAD_X + day_x + CARD_PAD_X);
+    let start = (left / pitch).floor() as usize;
+    let end = ((left + cell[2]) / pitch).ceil() as usize;
+    start.saturating_sub(1).min(count)..end.saturating_add(1).min(count)
+}
+
 pub(super) fn day_column_key(day: NaiveDate) -> String {
     format!("day-{}-{}-{}", day.year(), day.month(), day.day())
 }
@@ -392,7 +405,7 @@ impl Board {
         })
     }
 
-    fn poster_entries(&self, index: usize) -> impl Iterator<Item = &Entry> {
+    fn poster_entries(&self, index: usize, cards: Range<usize>) -> impl Iterator<Item = &Entry> {
         let day = self.start + Days::new(index as u64);
         let (top, bottom) = if self.wrap {
             (0.0, f32::INFINITY)
@@ -407,7 +420,7 @@ impl Board {
             let extra = card_height(self.compact, true) + card_gap(self.compact);
             (offset - extra, offset + height + extra)
         };
-        self.day_entries(day).scan(0.0, move |y, (_, entry)| {
+        self.day_entries(day).skip(cards.start).take(cards.len()).scan(0.0, move |y, (_, entry)| {
             if *y > bottom { return None; }
             let end = *y + self.entry_height(entry);
             *y = end + card_gap(self.compact);
@@ -728,7 +741,10 @@ impl State {
     }
 
     pub(crate) fn schedule_today_x(&self) -> f32 {
-        let idx = today_index(self.schedule.start) as usize;
+        self.schedule_day_x(today_index(self.schedule.start) as usize)
+    }
+
+    fn schedule_day_x(&self, idx: usize) -> f32 {
         let mut x = 0.0;
         for i in 0..idx {
             let w = if self.schedule.wrap {
@@ -768,6 +784,23 @@ impl State {
         let layout = Arc::new(WrappedDay { key, columns });
         b.wrapped.borrow_mut().insert(index, layout.clone());
         layout
+    }
+
+    fn schedule_poster_entries(&self, index: usize, cell: [f32; 4]) -> impl Iterator<Item = &Entry> {
+        let cards = if self.schedule.wrap {
+            let layout = self.wrapped_day(index);
+            let range = wrap_card_columns(self.schedule_day_x(index), layout.columns.len(), cell);
+            // Greedy packing preserves filtered day order. Use the first
+            // and last visible positions without flattening every column.
+            let columns = &layout.columns[range];
+            match (columns.first().and_then(|c| c.first()), columns.last().and_then(|c| c.last())) {
+                (Some(&first), Some(&last)) => first..last + 1,
+                _ => 0..0,
+            }
+        } else {
+            0..usize::MAX
+        };
+        self.schedule.poster_entries(index, cards)
     }
 
     pub(super) fn schedule_wrap_day_width(&self, day_index: usize) -> f32 {
@@ -1443,7 +1476,7 @@ impl State {
             };
             let mut wanted: Vec<String> = Vec::new();
             let slots = 6usize.saturating_sub(self.image_inflight.len());
-            for e in cols.flat_map(|i| self.schedule.poster_entries(i)) {
+            for e in cols.flat_map(|i| self.schedule_poster_entries(i, cell)) {
                 if wanted.len() == slots { break; }
                 let Some(url) = &e.airing.cover else { continue };
                 if self.images.contains_key(url)

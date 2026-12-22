@@ -1094,6 +1094,10 @@ fn day_column(
                 .color(t.text_secondary),
         );
     } else if let Some(layout) = layout {
+        let day_x = s.schedule_day_x(index);
+        let count = layout.columns.len();
+        let range = wrap_card_columns(day_x, count, s.scroll_values("schedule-board"));
+        let observed = range.clone();
         let mut grid = row()
             .key(format!(
                 "schedule-cards-{}-{}-{}",
@@ -1102,12 +1106,18 @@ fn day_column(
                 day.day()
             ))
             .w_full()
-            .pl(CARD_PAD_X)
+            .pl(CARD_PAD_X + range.start as f32 * (CARD_WIDTH + CARD_COL_GAP))
             .pr(CARD_PAD_X)
             .pb(DAY_BODY_PAD_BOTTOM)
+            .on_layout_tx(move |s: &mut State, _, tx: &mut Tx| {
+                if wrap_card_columns(day_x, count, s.scroll_values("schedule-board")) == observed {
+                    tx.live_only();
+                }
+            })
             .gap(CARD_COL_GAP)
             .items_start();
-        for (c, col_items) in layout.columns.iter().enumerate() {
+        for c in range {
+            let col_items = &layout.columns[c];
             let mut card_col = col()
                 .key(format!(
                     "day-col-{}-{}-{}-{c}",
