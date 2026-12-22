@@ -116,13 +116,15 @@ pub(crate) trait ExportBackend: Sized {
     /// where a backend hands its exportable storage to GL. A no-op on
     /// macOS/Linux (the storage is always GL's to write); on Windows it
     /// takes the `WGL_NV_DX_interop2` lock.
-    fn begin_render(&self, buffer: &Self::Buffer);
+    /// False means the driver denied ownership. Skip the render.
+    fn begin_render(&self, buffer: &Self::Buffer) -> bool;
 
     /// Barrier guaranteeing every GPU write to `buffer` is complete — and
     /// its exportable storage back in the owning API's hands — before the
     /// frame is published to a consumer. `glFlush` (macOS), `glFinish`
     /// (Linux), or `glFinish` plus the interop unlock (Windows).
-    fn publish_barrier(&self, buffer: &Self::Buffer);
+    /// False means the buffer cannot be published to consumers.
+    fn publish_barrier(&self, buffer: &Self::Buffer) -> bool;
 
     /// Resolve a GL entry point for mpv's loader.
     fn proc_address(name: &str) -> *mut c_void;
@@ -690,7 +692,10 @@ fn render_one(
     // the interop lock is what makes the GL side's write legal) and give
     // it back in the publish barrier — unconditionally, so a failed
     // render can't leave a half-handed-over buffer in the pool.
-    gl.begin_render(&buffer);
+    if !gl.begin_render(&buffer) {
+        shared.state.lock().free.push(buffer);
+        return false;
+    }
     // No flip: mpv's unflipped FBO output already puts row 0 at the top
     // of the image (pinned by the orientation integration tests on every
     // platform), which is the layout Metal/CoreVideo/Vulkan/D3D
@@ -698,7 +703,10 @@ fn render_one(
     // Block-for-target-time is mpv's own pacing, harmless on this
     // dedicated thread.
     let rendered = ctx.render_opengl(fbo, false, true);
-    gl.publish_barrier(&buffer);
+    if !gl.publish_barrier(&buffer) {
+        shared.state.lock().free.push(buffer);
+        return false;
+    }
     if let Err(e) = rendered {
         tracing::warn!("export render failed: {e}");
         shared.state.lock().free.push(buffer);
@@ -1022,9 +1030,35 @@ impl std::fmt::Debug for ExportedFrame {
     }
 }
 
+// Only the render thread performs these transitions. A failed driver
+// call leaves ownership unchanged, so subsequent attempts can retry.
+#[cfg(any(windows, test))]
+fn transfer_gl_lock(locked: &AtomicBool, target: bool, transfer: impl FnOnce() -> bool) -> bool {
+    if locked.load(Ordering::SeqCst) == target {
+        return true;
+    }
+    if !transfer() {
+        return false;
+    }
+    locked.store(target, Ordering::SeqCst);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interop_retries_failed_transfers_without_repeating_successes() {
+        let locked = AtomicBool::new(false);
+        for target in [true, false] {
+            assert!(!transfer_gl_lock(&locked, target, || false));
+            assert_ne!(locked.load(Ordering::SeqCst), target);
+            assert!(transfer_gl_lock(&locked, target, || true));
+            assert_eq!(locked.load(Ordering::SeqCst), target);
+            assert!(transfer_gl_lock(&locked, target, || panic!("duplicate transfer")));
+        }
+    }
 
     #[test]
     fn size_packing_round_trips() {

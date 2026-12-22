@@ -3,8 +3,10 @@
 Upstream: `mpv-engine 0.2.1` from crates.io
 (`~/.cargo/registry/src/.../mpv-engine-0.2.1/`). The package name and
 version are unchanged, so imports (`use mpv_engine::...`) are untouched.
-Only the Linux exported-frame path is modified; macOS and Windows code is
-byte-identical to upstream.
+The export hooks report whether a buffer can be rendered or published.
+Linux and macOS always succeed after their existing barriers. Windows
+records WGL lock changes only on driver success and skips the render or
+shared texture copy if the ownership transfer fails.
 
 ## Why
 
