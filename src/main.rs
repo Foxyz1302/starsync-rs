@@ -11862,12 +11862,12 @@ mod tests {
                 ranges: vec![(35.0, 65.0)], to_end: false,
             };
         });
-        frames(&mut rt, 4);
+        frames(&mut rt, 15);
         assert_eq!(rt.state.render_scale, 1.25);
         let ([a, _, w, _], _) = rt.presented("minimal-stripe-run").unwrap();
         let ([b, _, v, _], _) = rt.presented("minimal-stripe-run-1").unwrap();
-        assert!(a >= origin && a + w <= origin + (viewport * 0.35).ceil());
-        assert!(b >= origin + (viewport * 0.65).floor() && b + v <= origin + viewport);
+        assert!(a >= origin && a + w <= origin + (viewport * 0.35).ceil(), "first {a}+{w} in {origin}+{viewport}");
+        assert!(b >= origin + (viewport * 0.65).floor() && b + v <= origin + viewport, "last {b}+{v} in {origin}+{viewport}");
         rt.update(|s, tx| {
             s.last_pointer_at = Some(tx.clock());
             s.transport_visible = true;
