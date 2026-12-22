@@ -652,7 +652,7 @@ pub(crate) struct State {
     pub(crate) picture_view: Option<(String, rune::Image)>,
     /// The picture crop picker popover (Dart `CropPicker`).
     pub(crate) picker_open: bool,
-    pub(crate) picker_raw: Option<Vec<u8>>,
+    pub(crate) picker_raw: Option<Arc<[u8]>>,
     pub(crate) picker_dims: (u32, u32),
     pub(crate) picker_preview: Option<rune::Image>,
     /// Animated preview of the picked GIF/WebP, decoded through Rune's
@@ -667,7 +667,7 @@ pub(crate) struct State {
     /// zoom/pan to every frame).
     pub(crate) picker_animated: Option<avatar_image::PictureAnimation>,
     pub(crate) picker_use_busy: bool,
-    picker_job_rx: Option<std::sync::mpsc::Receiver<(u64, f32, Result<Vec<u8>, String>)>>,
+    picker_job_rx: Option<std::sync::mpsc::Receiver<(u64, f32, Result<String, String>)>>,
     picker_job_gen: u64,
     /// Name field whose focus last changed (`profile-name` / `party-name`).
     pub(crate) profile_name_focus: Option<String>,
@@ -3890,6 +3890,7 @@ impl State {
                 self.picker_job_gen = self.picker_job_gen.wrapping_add(1);
                 self.picker_job_rx = None;
                 self.picker_use_busy = false;
+                let raw: Arc<[u8]> = raw.into();
                 self.picker_animated = avatar_image::animated_upload_kind(&raw);
                 self.picker_dims = (w, h);
                 self.picker_preview = self
@@ -3980,31 +3981,13 @@ impl State {
         self.picker_pan = self.picker_clamp_pan(x, y);
     }
 
-    /// "Use this": render the crop and apply it as the profile picture
-    /// (Dart `_use` → `profile.setPicture`), then close. Static images
-    /// render synchronously; animated GIF/WebP/APNG decode/crop/encode
-    /// on a worker thread so a large animation never freezes the UI.
+    /// Freeze the selected input and crop. Both still and animated
+    /// pictures can require a full-resolution decode before scaling.
     pub(crate) fn picker_use(&mut self, scale: f32) {
-        let Some(raw) = self.picker_raw.clone() else {
-            return;
-        };
         if self.picker_use_busy {
             return;
         }
-        if self.picker_animated.is_some() {
-            self.start_animated_picker_use(raw, scale);
-            return;
-        }
-        match settings::crop_avatar_png(&raw, self.picker_zoom, self.picker_pan) {
-            Ok(png) => {
-                self.set_profile_picture_bytes(&png, scale);
-                self.close_picture_picker();
-            }
-            Err(message) => self.picker_error = Some(message),
-        }
-    }
-
-    fn start_animated_picker_use(&mut self, raw: Vec<u8>, scale: f32) {
+        let Some(raw) = self.picker_raw.clone() else { return };
         self.picker_job_gen = self.picker_job_gen.wrapping_add(1);
         let generation = self.picker_job_gen;
         let (zoom, pan) = (self.picker_zoom, self.picker_pan);
@@ -4013,7 +3996,8 @@ impl State {
         let spawned = std::thread::Builder::new()
             .name("starsync-avatar".to_owned())
             .spawn(move || {
-                let result = settings::crop_avatar_for_picker(&raw, zoom, pan);
+                let result = settings::crop_avatar_for_picker(&raw, zoom, pan)
+                    .and_then(|bytes| settings::avatar_wire_base64(&bytes));
                 let _ = tx.send((generation, scale, result));
                 if let Some(wake) = waker {
                     wake();
@@ -4054,32 +4038,20 @@ impl State {
                 }
                 self.picker_use_busy = false;
                 match result {
-                    Ok(bytes) => {
-                        self.set_profile_picture_bytes(&bytes, scale);
+                    Ok(b64) => {
+                        self.party_avatar_error = None;
+                        self.settings.set_avatar_b64(b64);
+                        self.refresh_own_avatar_image(scale);
+                        if let Some(side) = &mut self.sync {
+                            let msgs = side.coord.profile_intent(None, Some(&self.settings.avatar_png_b64), None);
+                            self.send_msgs(msgs);
+                        }
                         self.close_picture_picker();
                     }
                     Err(message) => self.picker_error = Some(message),
                 }
                 true
             }
-        }
-    }
-
-    /// Apply a processed avatar (PNG or animated GIF/WebP) as the
-    /// profile picture: wire encoding, store, refresh, push (Dart
-    /// `Profile.setPicture`).
-    pub(crate) fn set_profile_picture_bytes(&mut self, bytes: &[u8], scale: f32) {
-        match settings::avatar_wire_base64(bytes) {
-            Ok(b64) => {
-                self.party_avatar_error = None;
-                self.settings.set_avatar_b64(b64.clone());
-                self.refresh_own_avatar_image(scale);
-                if let Some(side) = &mut self.sync {
-                    let msgs = side.coord.profile_intent(None, Some(&b64), None);
-                    self.send_msgs(msgs);
-                }
-            }
-            Err(message) => self.party_avatar_error = Some(message),
         }
     }
 
