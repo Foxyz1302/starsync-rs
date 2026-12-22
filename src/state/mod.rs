@@ -894,6 +894,7 @@ pub(crate) struct State {
     pub(crate) sfx_player: Option<sfx::SoundWorker>,
     /// Clipboard copies with honest sizes, from `leaf-pasteboard`.
     pub(crate) pasteboard: Pasteboard<State>,
+    pasteboard_spare: Option<Pasteboard<State>>,
     // -- join popover -------------------------------------------------
     /// Address / port / password fields (Dart `JoinFields`): the
     /// address holds only the host; pasting `host:port` or an invite
@@ -1528,6 +1529,7 @@ impl Default for State {
             toasts: toasts::ToastStack::new(),
             sfx_player: None,
             pasteboard: Pasteboard::default(),
+            pasteboard_spare: None,
             join_address: TextEdit::new(""),
             join_port: TextEdit::new(""),
             join_password: TextEdit::new(""),
@@ -2268,9 +2270,12 @@ impl State {
 
     /// Settle finished clipboard work (leaf-pasteboard worker jobs).
     pub(crate) fn poll_pasteboard(&mut self, tx: &mut Tx) -> bool {
-        let mut board = std::mem::replace(&mut self.pasteboard, Pasteboard::default());
+        // A poll callback needs the whole state. Reuse the empty board
+        // while the real clipboard is borrowed, including on idle frames.
+        let spare = self.pasteboard_spare.take().unwrap_or_default();
+        let mut board = std::mem::replace(&mut self.pasteboard, spare);
         let changed = board.poll(self, tx);
-        self.pasteboard = board;
+        self.pasteboard_spare = Some(std::mem::replace(&mut self.pasteboard, board));
         changed
     }
 
@@ -6849,18 +6854,8 @@ impl State {
             results.extend(fetcher.drain());
         }
         // Live hashes from the latest state (for eviction + wants).
-        let live: Vec<String> = self
-            .sync
-            .as_ref()
-            .map(|side| {
-                side.coord
-                    .members()
-                    .iter()
-                    .filter_map(|m| m.avatar_hash.clone())
-                    .filter(|h| !h.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let room = self.sync.as_ref().and_then(|side| side.coord.room_snapshot());
+        let live = room.as_ref().map_or(&[][..], |room| room.members.as_slice());
         for (generation, result) in results {
             let Some(hash) = self.avatar_inflight.remove(&generation) else {
                 continue;
@@ -6869,7 +6864,7 @@ impl State {
                 Ok(bytes) => {
                     if let Some(cache) = &self.image_cache {
                         let image = load_avatar_image(cache, bytes, 96.0, scale);
-                        self.insert_member_avatar(hash.clone(), image, &live);
+                        self.insert_member_avatar(hash.clone(), image, live);
                         self.avatar_failed_at.remove(&hash);
                         changed = true;
                     }
@@ -6881,15 +6876,12 @@ impl State {
         }
         // Want every live hash we do not have (Dart fetches ahead).
         let Some(side) = &self.sync else { return changed };
-        let token = side.conn.token().to_owned();
-        let endpoint = side.conn.params().map(|p| (p.host.clone(), p.port));
-        let (Some((host, port)), fetcher) = (endpoint, self.avatar_fetcher.clone()) else {
-            return changed;
-        };
+        let token = side.conn.token();
+        let Some(params) = side.conn.params() else { return changed };
         if token.is_empty() {
             return changed;
         }
-        for hash in &live {
+        for hash in live.iter().filter_map(|m| m.avatar_hash.as_ref()).filter(|h| !h.is_empty()) {
             if self.member_avatars.contains_key(hash) || self.avatar_inflight.values().any(|h| h == hash) {
                 continue;
             }
@@ -6901,8 +6893,8 @@ impl State {
             self.avatar_gen += 1;
             let generation = self.avatar_gen;
             self.avatar_inflight.insert(generation, hash.clone());
-            match &fetcher {
-                Some(fetcher) => fetcher.fetch(generation, &avatars::avatar_url(&host, port, &token, hash)),
+            match &self.avatar_fetcher {
+                Some(fetcher) => fetcher.fetch(generation, &avatars::avatar_url(&params.host, params.port, token, hash)),
                 None => {
                     // No worker (tests): the want is recorded; a fake
                     // result can still land for this generation.
@@ -6913,7 +6905,7 @@ impl State {
         changed
     }
 
-    fn insert_member_avatar(&mut self, hash: String, image: rune::Image, live: &[String]) {
+    fn insert_member_avatar(&mut self, hash: String, image: rune::Image, live: &[starsync_core::Member]) {
         const KEEP: usize = 32;
         if !self.member_avatars.contains_key(&hash) {
             self.member_avatar_order.push_back(hash.clone());
@@ -6923,7 +6915,7 @@ impl State {
                 let victim = self
                     .member_avatar_order
                     .iter()
-                    .find(|h| !live.contains(h))
+                    .find(|h| !live.iter().any(|m| m.avatar_hash.as_ref() == Some(*h)))
                     .cloned()
                     .or_else(|| self.member_avatar_order.front().cloned());
                 match victim {

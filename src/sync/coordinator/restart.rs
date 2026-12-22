@@ -7,7 +7,7 @@ use starsync_core::{ClientMsg, Media, QueueHow, QueueItem, SwapRestore, WelcomeM
 
 #[derive(Debug)]
 pub(super) struct Hold {
-    before: StateBroadcast,
+    before: std::sync::Arc<StateBroadcast>,
     me: String,
     origin: Option<MediaOrigin>,
     offer_at: Option<i64>,
@@ -194,7 +194,7 @@ impl Coordinator {
         let Some(hold) = self.restart.take() else {
             return Vec::new();
         };
-        let old = hold.before;
+        let old = std::sync::Arc::unwrap_or_clone(hold.before);
         let media = state.media.as_ref().expect("nonempty landing");
         let matched = !hold.cancelled
             && now < hold.expires

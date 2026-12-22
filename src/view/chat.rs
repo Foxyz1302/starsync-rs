@@ -254,7 +254,7 @@ pub(crate) fn chat_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
             let index = shown;
             shown += 1;
             if entry.action == "chat" {
-                lines = lines.child(chat_row(s, t, &members, entry, index));
+                lines = lines.child(chat_row(s, t, members, entry, index));
             } else {
                 lines = lines.child(activity_row(t, entry, prim, index));
             }

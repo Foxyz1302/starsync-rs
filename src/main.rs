@@ -663,8 +663,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             // and report.jf's linked set (refreshed each drain).
             if let Some(store) = &s.jellyfin_accounts {
                 let store = store.lock().unwrap_or_else(|e| e.into_inner());
-                coord.set_jellyfin_servers(store.linked_server_ids());
-                conn.set_jellyfin_capability(store.has_usable_account());
+                let linked = coord.refresh_jellyfin_servers(store.account_revision(), || store.linked_server_ids());
+                conn.set_jellyfin_capability(linked);
             }
             coord.set_auto_advance(s.settings.auto_advance);
             let events = link.poll_events();
@@ -698,9 +698,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             // The dialled endpoint feeds the viewer plan (/m/, /j/,
             // /r/ URLs) and the sink's own-server page exclusion; the
             // token half arrives with each welcome in the coordinator.
-            if let Some(params) = conn.params().map(|p| (p.host.clone(), p.port)) {
-                coord.set_server_endpoint(&params.0, params.1);
-                sink.set_server(&params.0, params.1);
+            if let Some(params) = conn.params() {
+                coord.set_server_endpoint(&params.host, params.port);
+                sink.set_server(&params.host, params.port);
             }
             for event in &events {
                 s.room_captions.event(event);
