@@ -436,7 +436,7 @@ fn source_thread(
     silence_window: Duration,
 ) {
     let (mut out_tx, mut out_rx) = mpsc::channel::<Out>();
-    let window = Arc::new(RelayWindow::new());
+    let mut window = Arc::new(RelayWindow::new());
     let mut pulls: HashMap<u32, Arc<PullState>> = HashMap::new();
     let mut active: Option<Active> = None;
     let mut socket: Option<Socket> = None;
@@ -446,141 +446,57 @@ fn source_thread(
     let mut last_rx: Option<Instant> = None;
     let mut next_ping: Option<Instant> = None;
 
-    // Returns true when the thread should exit (shutdown / channel gone).
-    macro_rules! take_cmd {
-        () => {
-            match cmd_rx.try_recv() {
-                Ok(SourceCmd::Start(spec)) => {
-                    cancel_all(&mut pulls, &window);
-                    if let Some(sock) = socket.as_mut() {
-                        let _ = sock.close(None);
-                    }
-                    socket = None;
-                    reconnect_at = None;
-                    match spec.info() {
-                        Ok(info) => {
-                            match info.to_json_text() {
-                                Ok(info_text) => {
-                                    active = Some(Active {
-                                        spec,
-                                        info_text,
-                                        bytes_sent: Arc::new(AtomicU64::new(0)),
-                                        attempt: 0,
-                                    });
-                                }
-                                Err(e) => emit(&event_tx, &waker, SourceEvent::Failed(e)),
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("starsync: relay source cannot open its media: {e}");
-                            active = None;
-                            emit(&event_tx, &waker, SourceEvent::Failed(e));
-                        }
-                    }
-                }
-                Ok(SourceCmd::Stop) => {
-                    cancel_all(&mut pulls, &window);
-                    if let Some(sock) = socket.as_mut() {
-                        let _ = sock.close(None);
-                    }
-                    socket = None;
-                    active = None;
-                    reconnect_at = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    cancel_all(&mut pulls, &window);
-                    return;
-                }
+    // All Starts (idle, connected, or backing off) supersede the
+    // previous source before probing or serializing the new one.
+    macro_rules! apply_cmd {
+        ($cmd:expr) => {{
+            cancel_all(&mut pulls, &window);
+            if let Some(mut sock) = socket.take() {
+                let _ = sock.close(None);
             }
-        };
+            reconnect_at = None;
+            active = match $cmd {
+                SourceCmd::Stop => None,
+                SourceCmd::Start(spec) => {
+                    window = Arc::new(RelayWindow::new());
+                    match spec.info().and_then(|info| info.to_json_text()) {
+                        Ok(info_text) => Some(Active {
+                            spec,
+                            info_text,
+                            bytes_sent: Arc::new(AtomicU64::new(0)),
+                            attempt: 0,
+                        }),
+                        Err(e) => {
+                            emit(&event_tx, &waker, SourceEvent::Failed(e));
+                            None
+                        }
+                    }
+                }
+            };
+        }};
     }
 
     while !shutdown.load(Ordering::Acquire) {
-        take_cmd!();
-
+        let wait = if active.is_none() {
+            Duration::from_millis(100)
+        } else {
+            reconnect_at.map_or(Duration::ZERO, |at| {
+                at.saturating_duration_since(Instant::now()).min(Duration::from_millis(100))
+            })
+        };
+        match cmd_rx.recv_timeout(wait) {
+            Ok(cmd) => apply_cmd!(cmd),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
         if active.is_none() {
-            // Idle: wait for a Start (or shutdown).
-            match cmd_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(SourceCmd::Start(spec)) => {
-                    // Handled by requeueing through the channel would
-                    // lose ordering with Stop; handle it here alike.
-                    cancel_all(&mut pulls, &window);
-                    match spec.info() {
-                        Ok(info) => match info.to_json_text() {
-                            Ok(info_text) => {
-                                active = Some(Active {
-                                    spec,
-                                    info_text,
-                                    bytes_sent: Arc::new(AtomicU64::new(0)),
-                                    attempt: 0,
-                                });
-                            }
-                            Err(e) => emit(&event_tx, &waker, SourceEvent::Failed(e)),
-                        },
-                        Err(e) => emit(&event_tx, &waker, SourceEvent::Failed(e)),
-                    }
-                }
-                Ok(SourceCmd::Stop) => {
-                    cancel_all(&mut pulls, &window);
-                    active = None;
-                    socket = None;
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
             continue;
         }
-
         if socket.is_none() {
-            // Backing off before a (re)dial?
-            if let Some(at) = reconnect_at {
-                let now = Instant::now();
-                if now < at {
-                    // Poll commands during the wait so Stop is prompt.
-                    match cmd_rx.recv_timeout((at - now).min(Duration::from_millis(100))) {
-                        Ok(cmd) => {
-                            match cmd {
-                                SourceCmd::Stop => {
-                                    active = None;
-                                    reconnect_at = None;
-                                }
-                                start @ SourceCmd::Start(_) => {
-                                    // Restart now: run the same setup.
-                                    if let SourceCmd::Start(spec) = start {
-                                        cancel_all(&mut pulls, &window);
-                                        match spec.info() {
-                                            Ok(info) => match info.to_json_text() {
-                                                Ok(info_text) => {
-                                                    active = Some(Active {
-                                                        spec,
-                                                        info_text,
-                                                        bytes_sent: Arc::new(AtomicU64::new(0)),
-                                                        attempt: 0,
-                                                    });
-                                                    reconnect_at = None;
-                                                }
-                                                Err(e) => {
-                                                    active = None;
-                                                    emit(&event_tx, &waker, SourceEvent::Failed(e));
-                                                }
-                                            },
-                                            Err(e) => {
-                                                active = None;
-                                                emit(&event_tx, &waker, SourceEvent::Failed(e));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                    continue;
-                }
-                reconnect_at = None;
+            if reconnect_at.is_some_and(|at| at > Instant::now()) {
+                continue;
             }
+            reconnect_at = None;
             // Dial (handshake by hand, like WsLink: our own stream
             // with a short read timeout for the command loop), then
             // info FIRST (relay.dart:423).
@@ -652,7 +568,11 @@ fn source_thread(
         }
 
         // …commands, then one read (≤50 ms on the TCP timeout).
-        take_cmd!();
+        match cmd_rx.try_recv() {
+            Ok(cmd) => apply_cmd!(cmd),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => break,
+        }
         if active.is_none() || socket.is_none() {
             continue;
         }
@@ -1214,6 +1134,23 @@ mod tests {
         }
         assert_eq!(bytes, b"headtail");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_replacement_cannot_redial_the_old_source() {
+        let (path, _) = temp_bytes("replacement", 256);
+        let relay = fake_relay();
+        let mut handle = RelaySourceHandle::new(waker());
+        handle.start(file_spec(relay.port, &path, "old"));
+        wait_serving(&mut handle);
+        let mut ws = next_conn(&relay);
+        read_text(&mut ws, "info");
+        let mut invalid = file_spec(relay.port, &path, "new");
+        invalid.tracks.clear();
+        handle.start(invalid);
+        assert!(matches!(handle.event_rx.recv_timeout(Duration::from_secs(3)), Ok(SourceEvent::Failed(_))));
+        assert!(relay.conns.recv_timeout(Duration::from_millis(300)).is_err());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
