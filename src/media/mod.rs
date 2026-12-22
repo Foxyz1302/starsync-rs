@@ -109,6 +109,14 @@ pub trait MediaOpener {
     /// Never blocks the caller.
     fn start_probe(&mut self, url: &str, generation: u64);
 
+    /// A link-field preview only needs metadata, never the relay's
+    /// range or playlist checks. It supersedes only older previews.
+    fn start_preview(&mut self, url: &str, generation: u64) {
+        self.start_probe(url, generation);
+    }
+
+    fn cancel_preview(&mut self) {}
+
     /// Forget the cached binary path (a fresh managed yt-dlp just
     /// landed; the next resolve re-locates). Default: no-op.
     fn invalidate_binary(&mut self) {}

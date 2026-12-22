@@ -3076,6 +3076,15 @@ impl State {
         self.preview_opener = Some(opener);
     }
 
+    fn cancel_link_preview(&mut self) {
+        if self.link_preview_inflight {
+            self.link_preview_inflight = false;
+            if let Some(opener) = &mut self.preview_opener {
+                opener.cancel_preview();
+            }
+        }
+    }
+
     /// Link-field preview work (Dart `_typed`/`_preview`/`_refresh`):
     /// a kept preview shows at once (a stale one refreshes behind
     /// it); a new URL probes after the 350 ms debounce.
@@ -3086,7 +3095,7 @@ impl State {
             self.link_preview_seen_url = url.clone();
             self.link_preview_changed_at = now;
             self.link_preview_url = url.clone();
-            self.link_preview_inflight = false;
+            self.cancel_link_preview();
             self.link_note = None;
             self.link_can_force = false;
             self.link_busy = false;
@@ -3189,7 +3198,7 @@ impl State {
                 self.link_preview_inflight = true;
                 self.link_preview_loading = self.link_preview.is_none();
                 if let Some(opener) = &mut self.preview_opener {
-                    opener.start_probe(&url, generation);
+                    opener.start_preview(&url, generation);
                 }
                 changed = true;
             }
@@ -3366,6 +3375,13 @@ impl State {
             {
                 // Preview not known yet: wait for the probe while the
                 // Open button shows busy, then decide (Dart `_go`).
+                // A recent-link click can replace the text and request
+                // Open before the next preview poll observes the edit.
+                if self.link_preview_url != url {
+                    self.cancel_link_preview();
+                    self.link_preview = None;
+                    self.link_preview_at_ms = 0;
+                }
                 self.link_busy = true;
                 self.link_open_pending = Some(url.clone());
                 self.link_preview_seen_url = url.clone();
@@ -3377,7 +3393,7 @@ impl State {
                     self.link_preview_inflight = true;
                     self.link_preview_loading = true;
                     if let Some(opener) = &mut self.preview_opener {
-                        opener.start_probe(&url, generation);
+                        opener.start_preview(&url, generation);
                     }
                 }
                 return;
@@ -3413,7 +3429,7 @@ impl State {
             let generation = self.link_preview_seq;
             self.link_preview_inflight = true;
             if let Some(opener) = &mut self.preview_opener {
-                opener.start_probe(&url, generation);
+                opener.start_preview(&url, generation);
             }
         }
     }

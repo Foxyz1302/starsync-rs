@@ -5851,6 +5851,28 @@ mod tests {
     }
 
     #[test]
+    fn link_open_before_poll_discards_previous_preview() {
+        let rec = RecordingLink::default();
+        let mut rt = online_idle_runtime(&rec);
+        rt.update(|s, _| {
+            let old = "https://site/old";
+            let new = "https://site/new";
+            s.preview_opener = Some(Box::new(
+                media::FakeOpener::new()
+                    .outcome_probe_failed(old, "old problem")
+                    .outcome_probe_failed(new, "new problem"),
+            ));
+            s.link_text = rune::TextEdit::new(old);
+            s.retry_link_preview(0.0);
+            s.link_text = rune::TextEdit::new(new);
+            s.open_link_from_library_at(0.0);
+            s.poll_link_preview(0.1);
+            assert_eq!(s.link_note.as_deref(), Some("new problem"));
+            assert!(!s.link_busy);
+        });
+    }
+
+    #[test]
     fn link_tab_busy_probe_gate_retry_and_thumbnails() {
         use media::{ProbedLink, ProbedTrack};
         use starsync_core::ClientMsg;
