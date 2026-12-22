@@ -940,78 +940,91 @@ pub fn synth_pcm(kind: &str, preset: &str, ready_index: usize) -> Vec<f32> {
     render(&spec).into_iter().map(|v| v.clamp(-1.0, 1.0) as f32).collect()
 }
 
+struct Cue {
+    kind: String,
+    preset: String,
+    gain: f32,
+}
+
+pub(crate) struct SoundWorker(std::sync::mpsc::SyncSender<Cue>);
+
+impl SoundWorker {
+    fn start(mut play: impl FnMut(rune::AudioClip, f32) + Send + 'static) -> Option<Self> {
+        // A short burst of room events must never block input or queue
+        // seconds of obsolete sounds behind a stalled audio device.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Cue>(8);
+        std::thread::Builder::new()
+            .name("starsync-sounds".into())
+            .spawn(move || {
+                let mut clips = std::collections::HashMap::new();
+                while let Ok(cue) = rx.recv() {
+                    let key = (cue.kind, cue.preset);
+                    let clip = match clips.get(&key) {
+                        Some(clip) => rune::AudioClip::clone(clip),
+                        None => {
+                            let pcm = synth_pcm(&key.0, &key.1, 1);
+                            let Ok(clip) = rune::AudioClip::from_pcm_f32(SFX_SAMPLE_RATE, 1, pcm) else {
+                                continue;
+                            };
+                            // Only retain known combinations (12 kinds x 3 presets).
+                            if SFX_KINDS.iter().any(|k| k.0 == key.0)
+                                && SOUND_PRESETS.iter().any(|p| p.0 == key.1)
+                            {
+                                clips.insert(key, clip.clone());
+                            }
+                            clip
+                        }
+                    };
+                    play(clip, cue.gain);
+                }
+            })
+            .ok()?;
+        Some(Self(tx))
+    }
+
+    fn open() -> Option<Self> {
+        let mut current = None;
+        Self::start(move |clip, gain| {
+            if let Ok(player) = rune::AudioClipPlayer::open(clip) {
+                player.set_volume(gain);
+                player.play();
+                drop(current.replace(player));
+            }
+        })
+    }
+}
+
 impl State {
-    /// Play [kind]'s sound through the app's own audio path
-    /// (Dart `SfxService.play`): gated by the master sound volume
-    /// and the per-sound switch (a nudge always plays — volume
-    /// still applies, as v^6 like Dart's `SynthSfx`). Headless/
-    /// silent runs (`audio_flag` false) and every test run never
-    /// open a device. Device-open failures are dropped silently
-    /// (no fake success); the cue is short and the next one
-    /// retries fresh.
     pub(crate) fn play_sfx(&mut self, kind: &str) {
-        let volume = self.settings.sound_volume;
-        if volume <= 0.0 {
-            return;
-        }
-        if kind != "nudge" && !self.settings.sound_on(kind) {
-            return;
-        }
-        // Tests never open the device (see `sfx_test_intents`).
-        #[cfg(test)]
-        {
-            self.sfx_test_intents.push(kind.to_owned());
-            return;
-        }
-        if !self.audio_flag {
-            return;
-        }
-        let preset = self
-            .settings
-            .sound_preset_for_kind(kind)
-            .unwrap_or(&self.settings.sound_preset)
-            .to_owned();
-        let pcm = synth_pcm(kind, &preset, 1);
-        let Ok(clip) = rune::AudioClip::from_pcm_f32(SFX_SAMPLE_RATE, 1, pcm) else {
-            return;
-        };
-        if let Ok(player) = rune::AudioClipPlayer::open(clip) {
-            player.set_volume(volume.powi(6) as f32);
-            player.play();
-            self.sfx_player = Some(player);
+        if kind == "nudge" || self.settings.sound_on(kind) {
+            self.preview_sfx(kind);
         }
     }
 
-    /// A settings preview: plays even when the sound's own switch
-    /// is off (Dart's play button previews it; volume 0 disables
-    /// the button itself, and that gate is the view's).
+    /// Previews bypass the per-cue switch. All sounds respect master volume.
     pub(crate) fn preview_sfx(&mut self, kind: &str) {
         if self.settings.sound_volume <= 0.0 {
             return;
         }
-        // Tests never open the device (see `sfx_test_intents`).
         #[cfg(test)]
-        {
-            self.sfx_test_intents.push(kind.to_owned());
-            return;
-        }
-        if !self.audio_flag {
-            return;
-        }
-        let volume = self.settings.sound_volume;
-        let preset = self
-            .settings
-            .sound_preset_for_kind(kind)
-            .unwrap_or(&self.settings.sound_preset)
-            .to_owned();
-        let pcm = synth_pcm(kind, &preset, 1);
-        let Ok(clip) = rune::AudioClip::from_pcm_f32(SFX_SAMPLE_RATE, 1, pcm) else {
-            return;
-        };
-        if let Ok(player) = rune::AudioClipPlayer::open(clip) {
-            player.set_volume(volume.powi(6) as f32);
-            player.play();
-            self.sfx_player = Some(player);
+        self.sfx_test_intents.push(kind.to_owned());
+        #[cfg(not(test))]
+        if self.audio_flag {
+            if self.sfx_player.is_none() {
+                self.sfx_player = SoundWorker::open();
+            }
+            if let Some(worker) = &self.sfx_player {
+                let preset = self.settings.sound_preset_for_kind(kind)
+                    .unwrap_or(&self.settings.sound_preset);
+                let cue = Cue {
+                    kind: kind.to_owned(),
+                    preset: preset.to_owned(),
+                    gain: self.settings.sound_volume.powi(6) as f32,
+                };
+                if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = worker.0.try_send(cue) {
+                    self.sfx_player = None;
+                }
+            }
         }
     }
 }
@@ -1019,6 +1032,25 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_prepares_cues_off_thread_and_applies_gain_per_play() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = SoundWorker::start(move |clip, gain| {
+            tx.send((std::thread::current().id(), clip.total_frames(), gain)).unwrap();
+        }).unwrap();
+        for gain in [0.25, 0.75] {
+            let cue = Cue { kind: "chat".into(), preset: "cosmic".into(), gain };
+            assert!(worker.0.try_send(cue).is_ok());
+            let (thread, frames, received) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert_ne!(thread, std::thread::current().id());
+            assert!(frames > 0);
+            assert_eq!(received, gain);
+        }
+        drop(worker);
+        assert!(matches!(rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)));
+    }
 
     fn peak(pcm: &[f32]) -> f32 {
         pcm.iter().fold(0.0f32, |m, s| m.max(s.abs()))
