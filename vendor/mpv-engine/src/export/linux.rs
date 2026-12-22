@@ -180,7 +180,7 @@ use super::gl_consts::{
 
 const GL_NO_ERROR: u32 = 0;
 /// GL_RGB10_A2 and Vulkan Rgb10a2Unorm share this little-endian layout.
-const AB30: u32 = u32::from_le_bytes(*b"AB30");
+pub(super) const AB30: u32 = u32::from_le_bytes(*b"AB30");
 
 /// DRM fourcc `'AR24'` (`DRM_FORMAT_ARGB8888`): little-endian B,G,R,A
 /// bytes — the layout Vulkan calls `B8G8R8A8_UNORM` and wgpu calls

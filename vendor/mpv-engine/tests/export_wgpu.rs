@@ -34,6 +34,7 @@ fn wgpu_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     };
     #[cfg(target_os = "linux")]
     let device_descriptor = {
+        eprintln!("Vulkan adapter: {}", adapter.get_info().name);
         // The Linux import is behind an explicit wgpu feature opt-in.
         let needed = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
         if !adapter.features().contains(needed) {
@@ -157,7 +158,13 @@ fn imported_texture_matches_frame_pixels() {
     let expected = frame.copy_pixels();
     let has_alpha = frame_has_alpha(&frame);
     let linear = cpu_rows_are_linear(&frame);
-    let texture = frame.into_wgpu_texture(&device).expect("wgpu import");
+    let texture = frame
+        .into_wgpu_texture(
+            &device,
+            #[cfg(target_os = "linux")]
+            &queue,
+        )
+        .expect("wgpu import");
     assert_eq!(texture.format(), wgpu::TextureFormat::Bgra8Unorm);
     assert_eq!((texture.width(), texture.height()), (64, 64));
 
@@ -209,7 +216,13 @@ fn texture_outlives_frame_and_detach() {
     let expected = frame.copy_pixels();
     let has_alpha = frame_has_alpha(&frame);
     let linear = cpu_rows_are_linear(&frame);
-    let texture = frame.into_wgpu_texture(&device).expect("wgpu import");
+    let texture = frame
+        .into_wgpu_texture(
+            &device,
+            #[cfg(target_os = "linux")]
+            &queue,
+        )
+        .expect("wgpu import");
     // The frame is consumed and the engine detached — the texture (and
     // the memory it holds: retained IOSurface on macOS, imported dmabuf
     // reference on Linux, opened shared resource on Windows) must remain
@@ -312,7 +325,13 @@ fn continuous_import_recycles_buffers_and_stays_correct() {
         }
         let has_alpha = frame_has_alpha(&frame);
         let linear = cpu_rows_are_linear(&frame);
-        let texture = frame.into_wgpu_texture(&device).expect("wgpu import");
+        let texture = frame
+            .into_wgpu_texture(
+                &device,
+                #[cfg(target_os = "linux")]
+                &queue,
+            )
+            .expect("wgpu import");
         let via_wgpu = read_back(&device, &queue, &texture);
         if linear {
             assert_pixels_match(
@@ -346,5 +365,46 @@ fn continuous_import_recycles_buffers_and_stays_correct() {
         fingerprints.len() >= 2,
         "every recycled buffer read back identical content — a stuck or aliased buffer"
     );
+    engine.detach_render();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ab30_import_preserves_packed_red_channel() {
+    let Some((engine, frame, rx)) = engine_with_frame() else {
+        return;
+    };
+    let Some((device, queue)) = wgpu_device() else {
+        return;
+    };
+    drop(frame);
+    assert!(engine.set_export_10bit(true));
+    let start = std::time::Instant::now();
+    loop {
+        assert!(start.elapsed().as_secs() < 5, "no 10-bit frame");
+        let _ = rx.recv_timeout(std::time::Duration::from_millis(100));
+        let Some(frame) = engine.acquire_frame().expect("acquire") else {
+            continue;
+        };
+        if frame.fourcc() != u32::from_le_bytes(*b"AB30") {
+            if !engine.set_export_10bit(true) {
+                eprintln!("skipping: AB30 unavailable on producer");
+                return;
+            }
+            continue;
+        }
+        let texture = frame
+            .into_wgpu_texture(&device, &queue)
+            .expect("AB30 import");
+        assert_eq!(texture.format(), wgpu::TextureFormat::Rgb10a2Unorm);
+        let pixels = read_back(&device, &queue, &texture);
+        let top = (8 * 64 + 32) * 4;
+        let rgb = u32::from_le_bytes(pixels[top..top + 4].try_into().unwrap());
+        assert!(
+            rgb & 1023 > 600 && (rgb >> 20) & 1023 < 400,
+            "expected red, got {rgb:x}"
+        );
+        break;
+    }
     engine.detach_render();
 }
