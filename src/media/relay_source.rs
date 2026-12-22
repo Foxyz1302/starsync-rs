@@ -8,11 +8,11 @@
 //! sends `info` FIRST (the server closes with 4001 unless it
 //! matches the swap's declared tracks — `relay_routes.dart`
 //! `_channelInfo`), then reads server frames. Each `pull` runs on
-//! its own worker thread, which reads the range from its
-//! [`ByteSource`], frames it in [`RELAY_FRAME_BYTES`] binary
+//! the source runtime's blocking pool, reading the range from its
+//! [`ByteSource`], framing it in [`RELAY_FRAME_BYTES`] binary
 //! frames behind the adaptive [`RelayWindow`] (Dart's, relay.dart:
 //! 198-267: in-flight budget from delivery rate × min RTT, fed by
-//! the server's `ack`s), and ends with `end` — or `fail` with the
+//! the server's `ack`s), and ending with `end` — or `fail` with the
 //! reason. A `cancel` marks the pull; workers check before every
 //! frame and the socket thread drops queued frames of cancelled
 //! pulls. Drops that are not the stop codes (4001/4002/4003)
@@ -671,18 +671,14 @@ fn handle_text(
             let worker_window = Arc::clone(window);
             let worker_out = out_tx.clone();
             let bytes_sent = Arc::clone(&act.bytes_sent);
-            let spawned = std::thread::Builder::new()
-                .name("starsync-relay-pull".to_owned())
-                .spawn(move || serve_pull(source, pull, id, start, end, piece, worker_out, worker_window, bytes_sent));
-            if spawned.is_err() {
-                let _ = out_tx.send(Out::Text(
-                    source_frame_text(&SourceFrame::Fail {
-                        id,
-                        reason: "cannot start the pull".to_owned(),
-                    })
-                    .unwrap_or_default(),
-                ));
-            }
+            // Reuse idle blocking workers without serializing independent
+            // ranges behind an upstream read or a wait for relay credit.
+            // A queued job may have been cancelled before it starts.
+            tokio::task::spawn_blocking(move || {
+                if !pull.cancelled.load(Ordering::Acquire) {
+                    serve_pull(source, pull, id, start, end, piece, worker_out, worker_window, bytes_sent);
+                }
+            });
         }
         SourceFrame::Ack { n, .. } => {
             let Some(pull) = pulls.get(&id) else { return };
@@ -1125,6 +1121,63 @@ mod tests {
         assert!(matches!(handle.event_rx.recv_timeout(Duration::from_secs(3)), Ok(SourceEvent::Failed(_))));
         assert!(relay.conns.recv_timeout(Duration::from_millis(300)).is_err());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn pulls_reuse_workers_while_another_range_is_blocked() {
+        struct Probe {
+            started: mpsc::Sender<std::thread::ThreadId>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl ByteSource for Probe {
+            fn len(&self) -> Option<u64> { Some(16) }
+
+            fn with_readers(
+                &self,
+                start: u64,
+                _: u64,
+                consume: &mut dyn FnMut(&mut dyn std::io::Read, u64) -> Result<(), String>,
+            ) -> Result<(), String> {
+                self.started.send(std::thread::current().id()).unwrap();
+                if start == 0 {
+                    self.release.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                consume(&mut &[start as u8][..], 1)
+            }
+        }
+
+        let relay = fake_relay();
+        let (started, workers) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let mut spec = file_spec(relay.port, std::path::Path::new("unused"), "probe");
+        spec.tracks[0].source = TrackSource::Bytes(Arc::new(Probe {
+            started,
+            release: Mutex::new(blocked),
+        }));
+        let mut handle = RelaySourceHandle::new(waker());
+        handle.start(spec);
+        wait_serving(&mut handle);
+        let mut ws = next_conn(&relay);
+        read_text(&mut ws, "info");
+        send_text(&mut ws, r#"{"t":"pull","id":1,"start":0,"end":0}"#);
+        let busy = workers.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for id in 2..=9u32 {
+            send_text(&mut ws, json!({"t":"pull","id":id,"start":id,"end":id}).to_string());
+            let worker = workers.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_ne!(worker, busy);
+            seen.insert(worker);
+            let (received, bytes, _) = read_frame(&mut ws, "range").unwrap();
+            assert_eq!(received, id);
+            assert_eq!(bytes, [id as u8]);
+            let end = read_text(&mut ws, "end");
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&end).unwrap(), json!({"t":"end","id":id}));
+        }
+        assert!(seen.len() < 8, "every consecutive pull started a new thread");
+        release.send(()).unwrap();
+        let (id, bytes, _) = read_frame(&mut ws, "released range").unwrap();
+        assert_eq!((id, bytes), (1, vec![0]));
+        handle.stop();
     }
 
     #[test]

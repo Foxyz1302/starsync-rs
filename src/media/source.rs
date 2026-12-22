@@ -22,7 +22,7 @@
 //! (`upstream ignores Range`).
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Mutex;
@@ -111,19 +111,62 @@ fn forward(
 /// A file on this computer (Dart `FileRelayBytes`, relay.dart:89-101).
 pub struct LocalFileSource {
     path: PathBuf,
+    // Pin the file advertised to viewers. Opening is deferred to the
+    // size probe / first pull, since construction may be on the UI thread.
+    #[cfg(any(unix, windows))]
+    pinned: std::sync::OnceLock<File>,
 }
 
 impl LocalFileSource {
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: path.as_ref().to_path_buf(),
+            #[cfg(any(unix, windows))]
+            pinned: std::sync::OnceLock::new(),
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn file(&self) -> std::io::Result<&File> {
+        if let Some(file) = self.pinned.get() {
+            return Ok(file);
+        }
+        // Don't block opening a named pipe during the size probe.
+        if !self.path.metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let file = File::open(&self.path)?;
+        // Concurrent first reads must all use the winning handle. Failed
+        // opens stay retryable if the source becomes available later.
+        Ok(self.pinned.get_or_init(|| file))
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct FileRange<'a> {
+    file: &'a File,
+    offset: u64,
+}
+
+#[cfg(any(unix, windows))]
+impl Read for FileRange<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(self.file, buf, self.offset)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(self.file, buf, self.offset)?;
+        self.offset += n as u64;
+        Ok(n)
     }
 }
 
 impl ByteSource for LocalFileSource {
     fn len(&self) -> Option<u64> {
-        std::fs::metadata(&self.path).ok().map(|m| m.len())
+        #[cfg(any(unix, windows))]
+        let metadata = self.file().ok()?.metadata();
+        #[cfg(not(any(unix, windows)))]
+        let metadata = self.path.metadata();
+        metadata.ok().map(|m| m.len())
     }
 
     fn with_readers(
@@ -133,9 +176,19 @@ impl ByteSource for LocalFileSource {
         consume: &mut dyn FnMut(&mut dyn std::io::Read, u64) -> Result<(), String>,
     ) -> Result<(), String> {
         let count = end.checked_sub(start).and_then(|n| n.checked_add(1)).ok_or("bad range")?;
-        let mut file = File::open(&self.path).map_err(|_| "cannot open media")?;
-        file.seek(SeekFrom::Start(start)).map_err(|_| "cannot seek media")?;
-        consume(&mut file, count)
+        #[cfg(any(unix, windows))]
+        let mut reader = FileRange {
+            file: self.file().map_err(|_| "cannot open media")?,
+            offset: start,
+        };
+        #[cfg(not(any(unix, windows)))]
+        let mut reader = {
+            use std::io::{Seek, SeekFrom};
+            let mut file = File::open(&self.path).map_err(|_| "cannot open media")?;
+            file.seek(SeekFrom::Start(start)).map_err(|_| "cannot seek media")?;
+            file
+        };
+        consume(&mut reader, count)
     }
 }
 
@@ -393,6 +446,44 @@ mod tests {
         assert!(src.read_range(5, 4).is_err());
         assert_eq!(LocalFileSource::new("/nonexistent/x.mkv").len(), None);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn local_file_pins_the_probed_media_and_retries_failed_opens() {
+        let path = test_file("pin", b"first");
+        let src = LocalFileSource::new(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(src.len(), None);
+        std::fs::write(&path, b"selected").unwrap();
+        assert_eq!(src.len(), Some(8));
+        let old = path.with_extension("old");
+        std::fs::rename(&path, &old).unwrap();
+        std::fs::write(&path, b"different file").unwrap();
+        assert_eq!(src.read_range(0, 7).unwrap(), b"selected");
+        assert_eq!(src.len(), Some(8));
+        drop(src);
+        std::fs::remove_file(old).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn local_file_interleaved_pulls_have_independent_offsets() {
+        let path = test_file("interleaved", b"0123456789abcdef");
+        let src = LocalFileSource::new(&path);
+        src.with_readers(2, 5, &mut |reader, _| {
+            let mut buf = [0; 2];
+            reader.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"23");
+            std::thread::scope(|scope| {
+                scope.spawn(|| assert_eq!(src.read_range(10, 13).unwrap(), b"abcd"));
+            });
+            reader.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"45");
+            Ok(())
+        }).unwrap();
+        drop(src);
+        std::fs::remove_file(path).unwrap();
     }
 
     /// A one-shot stub HTTP server: accepts connections until the
