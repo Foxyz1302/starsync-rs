@@ -31,7 +31,7 @@ pub(crate) enum Resolution {
 pub(crate) struct Input {
     url: String,
     tracks: Vec<(ExternalSubtitle, bool)>,
-    embedded: usize,
+    embedded: Vec<String>,
 }
 
 impl Input {
@@ -52,7 +52,8 @@ impl Input {
                 .media_streams
                 .iter()
                 .filter(|s| s.stream_type == StreamType::Subtitle && !s.is_external)
-                .count(),
+                .map(|s| s.codec.clone().unwrap_or_default())
+                .collect(),
         }
     }
 }
@@ -121,7 +122,10 @@ impl Pending {
         include_subtitles: bool,
     ) -> Result<Option<(ServeSpec, bool)>, ()> {
         if self.result.is_none() {
-            let resolution = self.warm_input.take().map(Resolution::Ready)
+            let resolution = self
+                .warm_input
+                .take()
+                .map(Resolution::Ready)
                 .or_else(|| playback.map(|p| p.guest_input(&self.item)));
             let mut input = match resolution {
                 Some(Resolution::Waiting) => return Ok(None),
@@ -129,7 +133,7 @@ impl Pending {
                 _ => Input {
                     url: self.link.take().ok_or(())?,
                     tracks: vec![],
-                    embedded: 0,
+                    embedded: vec![],
                 },
             };
             if !include_subtitles {
@@ -259,6 +263,61 @@ fn acquire(dir: &Path) -> Option<File> {
     Some(lease)
 }
 
+const FORMATS: &str = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpeg,mpegts,flv,asf,ogg";
+
+// Jellyfin metadata can describe a different version than the delivered file.
+// Probe the same local input and stream order as the muxer when available.
+fn subtitle_codecs(path: &Path, cancel: &AtomicBool) -> Option<Vec<String>> {
+    let report = path.with_extension("json");
+    let mut child = Command::new(which::which("ffprobe").ok()?)
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            FORMATS,
+            "-select_streams",
+            "s",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "json",
+            "-i",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(File::create(&report).ok()?)
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None)
+                if !cancel.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(20) =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let data: serde_json::Value =
+        serde_json::from_reader(File::open(report).ok()?.take(1 << 20)).ok()?;
+    Some(
+        data["streams"]
+            .as_array()?
+            .iter()
+            .map(|stream| stream["codec_name"].as_str().unwrap_or_default().to_owned())
+            .collect(),
+    )
+}
+
 fn mux(input: &Input, cache: &Path, cancel: &AtomicBool) -> Option<(GuestBytes, bool)> {
     let exe = which::which("ffmpeg").ok()?;
     fs::create_dir_all(cache).ok()?;
@@ -292,7 +351,7 @@ fn mux(input: &Input, cache: &Path, cancel: &AtomicBool) -> Option<(GuestBytes, 
             "-protocol_whitelist",
             "file",
             "-format_whitelist",
-            "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpeg,mpegts,flv,asf,ogg",
+            FORMATS,
             "-i",
         ])
         .arg(&original);
@@ -327,8 +386,21 @@ fn mux(input: &Input, cache: &Path, cancel: &AtomicBool) -> Option<(GuestBytes, 
     cmd.args([
         "-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?", "-c", "copy",
     ]);
+    let probed = subtitle_codecs(&original, cancel);
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let embedded = probed.as_ref().unwrap_or(&input.embedded);
+    for (idx, codec) in embedded.iter().enumerate() {
+        if matches!(
+            codec.to_ascii_lowercase().as_str(),
+            "mov_text" | "tx3g" | "webvtt"
+        ) {
+            cmd.arg(format!("-c:s:{idx}")).arg("srt");
+        }
+    }
     for (i, (track, forced, format)) in tracks.iter().enumerate() {
-        let idx = input.embedded + i;
+        let idx = embedded.len() + i;
         cmd.arg("-map")
             .arg(format!("{}:s:0", i + 1))
             .arg(format!("-metadata:s:s:{idx}"))
@@ -403,7 +475,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let input = Input {
             url: "invalid://example.test/?api_key=private".into(),
-            embedded: 0,
+            embedded: vec![],
             tracks: vec![(
                 ExternalSubtitle {
                     index: 1,
@@ -454,6 +526,26 @@ mod tests {
                 .unwrap()
                 .success()
         );
+        check_mux(cache.path(), &fixture, false);
+        let mp4 = cache.path().join("movie.mp4");
+        let sub = cache.path().join("embedded.srt");
+        fs::write(&sub, "1\n00:00:00,000 --> 00:00:00,900\nEmbedded\n").unwrap();
+        assert!(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&fixture)
+                .arg("-i")
+                .arg(sub)
+                .args(["-c:v", "mpeg4", "-c:a", "aac", "-c:s", "mov_text"])
+                .arg(&mp4)
+                .status()
+                .unwrap()
+                .success()
+        );
+        check_mux(cache.path(), &mp4, true);
+    }
+
+    fn check_mux(cache: &Path, fixture: &Path, mp4: bool) {
         let video = fs::read(fixture).unwrap();
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", server.local_addr().unwrap());
@@ -485,7 +577,7 @@ mod tests {
         });
         let input = Input {
             url: format!("{base}/movie?api_key=fixture"),
-            embedded: 0,
+            embedded: vec![],
             tracks: vec![(
                 ExternalSubtitle {
                     index: 8,
@@ -496,7 +588,7 @@ mod tests {
                 true,
             )],
         };
-        let (bytes, incomplete) = prepare(input, cache.path(), &AtomicBool::new(false));
+        let (bytes, incomplete) = prepare(input, cache, &AtomicBool::new(false));
         assert!(!incomplete);
         worker.join().unwrap();
         let path = bytes._dir.as_ref().unwrap().path().join("guest.mkv");
@@ -512,12 +604,17 @@ mod tests {
             .unwrap();
         let info: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
         let streams = &info["streams"];
-        assert_eq!(streams[0]["codec_name"], "ffv1");
-        assert_eq!(streams[1]["codec_name"], "pcm_s16le");
+        assert_eq!(streams[0]["codec_name"], if mp4 { "mpeg4" } else { "ffv1" });
+        assert_eq!(
+            streams[1]["codec_name"],
+            if mp4 { "aac" } else { "pcm_s16le" }
+        );
+        let external = if mp4 { 3 } else { 2 };
+        assert_eq!(streams[external]["codec_name"], "subrip");
         assert_eq!(streams[2]["codec_name"], "subrip");
-        assert_eq!(streams[2]["tags"]["language"], "spa");
-        assert_eq!(streams[2]["tags"]["title"], "Spanish");
-        assert_eq!(streams[2]["disposition"]["forced"], 1);
+        assert_eq!(streams[external]["tags"]["language"], "spa");
+        assert_eq!(streams[external]["tags"]["title"], "Spanish");
+        assert_eq!(streams[external]["disposition"]["forced"], 1);
         drop(bytes);
         assert!(!path.exists());
     }
