@@ -318,6 +318,65 @@ fn subtitle_codecs(path: &Path, cancel: &AtomicBool) -> Option<Vec<String>> {
     )
 }
 
+/// Reserve the full per-track allowance for every simultaneous download.
+/// Join in input order so a fast response cannot change subtitle indices.
+fn download_subtitles(
+    input: &Input,
+    root: &Path,
+    agent: &ureq::Agent,
+    mut remaining: u64,
+    cancel: &AtomicBool,
+) -> Vec<(usize, &'static str)> {
+    const PER_TRACK: u64 = 32 << 20;
+    let mut candidates = input.tracks.iter().take(32).enumerate().filter_map(|(i, (track, _))| {
+        let format = match track.url.split('?').next()?.rsplit('.').next()? {
+            "srt" => "srt",
+            "ass" => "ass",
+            "vtt" => "webvtt",
+            "sup" => "sup",
+            _ => return None,
+        };
+        Some((i, format))
+    });
+    let mut ready = Vec::new();
+    while remaining > 0 && !cancel.load(Ordering::Acquire) {
+        let width = (remaining / PER_TRACK).clamp(1, 4) as usize;
+        let batch: Vec<_> = candidates.by_ref().take(width).collect();
+        if batch.is_empty() { break; }
+        let allowance = remaining.min(PER_TRACK);
+        let fetch = |i: usize| {
+            let path = root.join(format!("sub-{i}"));
+            let size = download(agent, &input.tracks[i].0.url, &path, allowance, cancel);
+            if size.is_none() {
+                let _ = fs::remove_file(path);
+            }
+            size
+        };
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for &(i, _) in &batch[1..] {
+                let fetch = &fetch;
+                jobs.push(std::thread::Builder::new().name("guest-subtitle".into())
+                    .spawn_scoped(scope, move || fetch(i)).ok());
+            }
+            let first = fetch(batch[0].0);
+            let rest = jobs.into_iter().zip(&batch[1..]).map(|(job, &(i, _))| {
+                match job {
+                    Some(handle) => handle.join().ok().flatten(),
+                    None => fetch(i),
+                }
+            });
+            for (&track, size) in batch.iter().zip(std::iter::once(first).chain(rest)) {
+                if let Some(n) = size {
+                    remaining -= n;
+                    ready.push(track);
+                }
+            }
+        });
+    }
+    ready
+}
+
 fn mux(input: &Input, cache: &Path, cancel: &AtomicBool) -> Option<(GuestBytes, bool)> {
     let exe = which::which("ffmpeg").ok()?;
     fs::create_dir_all(cache).ok()?;
@@ -356,24 +415,11 @@ fn mux(input: &Input, cache: &Path, cancel: &AtomicBool) -> Option<(GuestBytes, 
         ])
         .arg(&original);
     let limit = fs2::available_space(root).ok()?.saturating_sub(512 << 20) / 3;
-    let mut remaining = limit.min(128 << 20);
     let mut tracks = vec![];
-    for (i, (track, forced)) in input.tracks.iter().take(32).enumerate() {
-        let format = match track.url.split('?').next()?.rsplit('.').next()? {
-            "srt" => "srt",
-            "ass" => "ass",
-            "vtt" => "webvtt",
-            "sup" => "sup",
-            _ => continue,
-        };
-        let path = root.join(format!("sub-{i}"));
-        let Some(n) = download(&agent, &track.url, &path, remaining.min(32 << 20), cancel) else {
-            let _ = fs::remove_file(&path);
-            continue;
-        };
-        remaining -= n;
+    for (i, format) in download_subtitles(input, root, &agent, limit.min(128 << 20), cancel) {
+        let (track, forced) = &input.tracks[i];
         cmd.args(["-protocol_whitelist", "file", "-f", format, "-i"])
-            .arg(path);
+            .arg(root.join(format!("sub-{i}")));
         tracks.push((track, *forced, format));
     }
     if tracks.is_empty() {
@@ -468,6 +514,40 @@ mod tests {
         drop(handle);
         cleanup_abandoned(root);
         assert!(!active.exists() && other.exists());
+    }
+
+    #[test]
+    fn subtitle_requests_overlap_and_keep_input_order_on_partial_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let mut input = Input { url: String::new(), tracks: vec![], embedded: vec![] };
+        for name in ["a.srt", "b.ass", "c.vtt"] {
+            input.tracks.push((ExternalSubtitle {
+                index: 0, url: format!("{base}/{name}"), title: name.into(), language: "en".into(),
+            }, false));
+        }
+        let worker = std::thread::spawn(move || {
+            // No response until all three requests have arrived.
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let (socket, _) = server.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&socket).read_line(&mut line).unwrap();
+                requests.push((line, socket));
+            }
+            requests.sort_by(|a, b| b.0.cmp(&a.0));
+            for (line, mut socket) in requests {
+                let status = if line.contains("b.ass") { "404 Missing" } else { "200 OK" };
+                write!(socket, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok").unwrap();
+            }
+        });
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(3))).build().new_agent();
+        let got = download_subtitles(&input, dir.path(), &agent, 128 << 20, &AtomicBool::new(false));
+        worker.join().unwrap();
+        assert_eq!(got, [(0, "srt"), (2, "webvtt")]);
+        assert!(!dir.path().join("sub-1").exists());
     }
 
     #[test]
