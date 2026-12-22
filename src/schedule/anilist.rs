@@ -6,7 +6,7 @@ use chrono::{DateTime, Local, TimeZone, Utc};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    io::{Read, Write},
+    io::{BufReader, BufWriter, Read, Write},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -202,6 +202,38 @@ struct RawCached {
     raw: Arc<[Value]>,
 }
 
+// Borrow the response rows while encoding and take ownership on reload.
+// The disk shape stays compatible with existing airings.json files.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DiskSchedule<T> {
+    from: i64,
+    to: i64,
+    saved: i64,
+    rows: T,
+}
+
+/// Each page is bounded independently. The combined cache must also fit
+/// the reader's limit, including JSON escaping and envelope fields.
+struct CacheWriter<W> {
+    output: W,
+    remaining: u64,
+}
+
+impl<W: Write> Write for CacheWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(std::io::Error::other("airing cache exceeds read limit"));
+        }
+        let n = self.output.write(bytes)?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.output.flush()
+    }
+}
+
 pub struct AniListClient {
     endpoint: String,
     cache_dir: Option<PathBuf>,
@@ -316,14 +348,19 @@ impl AniListClient {
     fn read_disk(&self, from: i64, to: i64) -> Option<RawCached> {
         let file = self.file()?;
         let f = std::fs::File::open(file).ok()?;
-        let j: Value = serde_json::from_reader(f.take(LIMIT)).ok()?;
-        if j["from"] != from || j["to"] != to || !j["rows"].is_array() {
+        // Older builds could publish an oversized aggregate. Skip it
+        // without parsing a truncated prefix. The next fitting write
+        // replaces it atomically.
+        if f.metadata().ok()?.len() > LIMIT {
             return None;
         }
-        let fetched = j["saved"].as_i64()? as f64;
+        let data: DiskSchedule<Vec<Value>> = serde_json::from_reader(BufReader::new(f.take(LIMIT))).ok()?;
+        if data.from != from || data.to != to {
+            return None;
+        }
         Some(RawCached {
-            fetched,
-            raw: j["rows"].as_array()?.clone().into(),
+            fetched: data.saved as f64,
+            raw: data.rows.into(),
         })
     }
 
@@ -333,17 +370,16 @@ impl AniListClient {
         if std::fs::create_dir_all(dir).is_err() {
             return;
         }
-        let data = json!({
-            "from": from,
-            "to": to,
-            "saved": hit.fetched as i64,
-            "rows": hit.raw.as_ref(),
-        });
-        if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) {
-            if serde_json::to_writer(&mut tmp, &data).is_ok() && tmp.flush().is_ok() {
-                let _ = tmp.persist(&file);
+        let data = DiskSchedule { from, to, saved: hit.fetched as i64, rows: hit.raw.as_ref() };
+        let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) else { return };
+        {
+            let mut writer = CacheWriter { output: BufWriter::new(&mut tmp), remaining: LIMIT };
+            if serde_json::to_writer(&mut writer, &data).is_err() || writer.flush().is_err() {
+                // Never replace a useful stale copy with partial rows.
+                return;
             }
         }
+        let _ = tmp.persist(&file);
     }
 
     fn fetch(&self, from: i64, to: i64) -> Result<Vec<Value>, AniListError> {
@@ -564,6 +600,56 @@ media{id idMal title{romaji english native} synonyms coverImage{large color} ban
         assert_eq!(sched.airings.len(), 1);
         assert_eq!(sched.stale_since, None);
         assert_eq!(worker.join().unwrap(), QUERY);
+    }
+
+    #[test]
+    fn oversized_schedule_keeps_the_full_response_and_previous_disk_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = AniListClient::new("", Some(dir.path().to_owned()), Default::default())
+            .with_clock(Arc::new(|| 30.0), Arc::new(|_| {}));
+        let row = json!({"airingAt": 10, "episode": 1, "media": {"id": 7, "synonyms": ["Blue"]}});
+        let previous = RawCached { fetched: 10.0, raw: vec![row.clone()].into() };
+        client.write_disk(0, 100, &previous);
+        let mut large = row.clone();
+        large["episode"] = json!(2);
+        // Escaping makes the aggregate too large even though the input
+        // strings themselves are smaller than the disk limit.
+        large["extra"] = Value::String("\n".repeat(LIMIT as usize / 2));
+        let latest = RawCached { fetched: 20.0, raw: vec![row, large].into() };
+        client.remember(0, 100, &latest);
+        client.write_disk(0, 100, &latest);
+        let response = client.schedule(0, 100, false).unwrap();
+        assert_eq!(response.airings.len(), 2);
+        assert_eq!(response.airings[1].episode, 2);
+        let disk = client.read_disk(0, 100).unwrap();
+        assert_eq!(disk.raw, previous.raw);
+        assert_eq!(disk.fetched, 10.0);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn oversized_legacy_schedule_is_ignored_and_replaced_privately() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = AniListClient::new("", Some(dir.path().to_owned()), Default::default());
+        let path = client.file().unwrap();
+        let old = br#"{"from":1,"to":2,"saved":3,"rows":[]}"#;
+        std::fs::write(&path, old).unwrap();
+        assert_eq!(client.read_disk(1, 2).unwrap().fetched, 3.0);
+        // Even an otherwise valid prefix padded right to the limit must
+        // not make the old oversized file look like a usable window.
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&vec![b' '; LIMIT as usize + 1 - old.len()]).unwrap();
+        drop(file);
+        assert!(client.read_disk(1, 2).is_none());
+        client.write_disk(1, 2, &RawCached { fetched: 4.0, raw: Vec::new().into() });
+        assert_eq!(client.read_disk(1, 2).unwrap().fetched, 4.0);
+        let meta = std::fs::metadata(path).unwrap();
+        assert!(meta.len() <= LIMIT);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]
