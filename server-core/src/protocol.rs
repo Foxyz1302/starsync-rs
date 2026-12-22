@@ -2910,6 +2910,10 @@ impl StateBroadcast {
     }
 
     pub fn to_json(&self) -> Value {
+        self.to_json_with_queue(self.queue.iter().map(QueueItem::to_json_value).collect())
+    }
+
+    pub(crate) fn to_json_with_queue(&self, queue: Vec<Value>) -> Value {
         let mut map = Map::new();
         map.insert("t".into(), "state".into());
         map.insert("eventId".into(), self.event_id.into());
@@ -2939,11 +2943,8 @@ impl StateBroadcast {
         if self.relay_next {
             map.insert("relayNext".into(), Value::Bool(true));
         }
-        if !self.queue.is_empty() {
-            map.insert(
-                "queue".into(),
-                Value::Array(self.queue.iter().map(QueueItem::to_json_value).collect()),
-            );
+        if !queue.is_empty() {
+            map.insert("queue".into(), Value::Array(queue));
         }
         if let Some(queue_play) = &self.queue_play {
             map.insert("queuePlay".into(), queue_play.clone().into());

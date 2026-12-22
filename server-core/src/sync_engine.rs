@@ -18,6 +18,7 @@
 //!   `apply_queue_*` methods on [`SyncEngine`].
 //! - [`crate::whats_next`] supplies [`queue_performer`].
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -2162,6 +2163,33 @@ impl SyncEngine {
     /// next's first item and the source-gone flag.
     #[must_use]
     pub fn broadcast_with(&self, options: &BroadcastOptions) -> StateBroadcast {
+        let mut state = self.broadcast_fields(options);
+        state.queue = self.broadcast_items(options).map(Cow::into_owned).collect();
+        state
+    }
+
+    /// Build the wire snapshot directly from queue references. Only the item
+    /// with a temporary warm relay needs an owned copy for the overlay.
+    pub fn broadcast_json(&self, options: &BroadcastOptions) -> Value {
+        let state = self.broadcast_fields(options);
+        let queue = self.broadcast_items(options).map(|item| item.to_json_value()).collect();
+        state.to_json_with_queue(queue)
+    }
+
+    fn broadcast_items<'a>(
+        &'a self,
+        options: &'a BroadcastOptions,
+    ) -> impl Iterator<Item = Cow<'a, QueueItem>> {
+        self.queue.iter_items().map(move |item| {
+            let mut view = Cow::Borrowed(item);
+            if let Some(warm) = options.warm.as_ref().filter(|warm| item.id == warm.id) {
+                view.to_mut().media.relay = Some(warm.relay.clone());
+            }
+            view
+        })
+    }
+
+    fn broadcast_fields(&self, options: &BroadcastOptions) -> StateBroadcast {
         let by_seek = self.seek_event_id == self.event_id;
         let now = self.now();
         let media = self.media.as_ref().map(|media| {
@@ -2183,17 +2211,6 @@ impl SyncEngine {
             .members
             .values()
             .map(|member| member.view(self.counts_for_gate_at(member, now)))
-            .collect();
-        let queue = self
-            .queue
-            .items()
-            .into_iter()
-            .map(|mut item| {
-                if let Some(warm) = options.warm.as_ref().filter(|warm| item.id == warm.id) {
-                    item.media.relay = Some(warm.relay.clone());
-                }
-                item
-            })
             .collect();
         StateBroadcast {
             group: self
@@ -2244,7 +2261,7 @@ impl SyncEngine {
             seek_seq: if by_seek { Some(self.seek_seq) } else { None },
             relay: options.relay,
             relay_next: options.relay_next,
-            queue,
+            queue: Vec::new(),
             queue_play: self.queue.play.clone(),
             hold: if self.group.is_some() {
                 None
@@ -4169,6 +4186,33 @@ mod tests {
         assert!(state.relay);
         assert!(state.relay_next);
         assert_eq!(state.hold.expect("hold").reason, HoldReason::Source);
+    }
+
+    #[test]
+    fn broadcast_json_borrows_queue_and_matches_owned_snapshot() {
+        let mut h = Harness::new();
+        h.engine.media = Some(media("ep", 1, 10.0));
+        h.join("a", "alice");
+        let mut options = BroadcastOptions::default();
+        let empty = h.engine.broadcast_json(&options);
+        assert_eq!(empty, h.engine.broadcast_with(&options).to_json());
+        assert!(empty.get("queue").is_none());
+        for title in ["first", "second", "third"] {
+            assert!(h.engine.apply_queue_add("a", queue_link(title)).is_none());
+        }
+        assert!(h.engine.broadcast_items(&options).all(|item| matches!(item, Cow::Borrowed(_))));
+        options.warm = Some(WarmRelay {
+            id: h.engine.queue.first().unwrap().id.clone(),
+            relay: MediaRelay { source: "m1".into(), live: true, ..MediaRelay::default() },
+        });
+        let owned: Vec<_> = h.engine.broadcast_items(&options)
+            .map(|item| matches!(item, Cow::Owned(_))).collect();
+        assert_eq!(owned, [true, false, false]);
+        let wire = h.engine.broadcast_json(&options);
+        assert_eq!(wire, h.engine.broadcast_with(&options).to_json());
+        assert_eq!(wire["queue"][0]["media"]["relay"]["live"], true);
+        assert_eq!(wire["queue"][2]["title"], "third");
+        assert!(h.engine.queue.first().unwrap().media.relay.is_none());
     }
 
     #[test]
