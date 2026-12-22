@@ -1,7 +1,7 @@
 //! Per-room English captions. The latest snapshot can arrive before mpv
 //! opens, including on a reconnect or when a viewer is sitting out.
 use super::link::LinkEvent;
-use crate::media::bili::Playback;
+use crate::media::bili::{Playback, SubtitleReloadCompat};
 use mpv_session::{ExternalSubtitle, Session};
 use starsync_core::{ClientMsg, ServerMsg, captions::Captions};
 use std::{fmt::Write as _, io::Write as _};
@@ -182,6 +182,10 @@ impl Room {
             self.dirty = self.incoming.is_some();
         }
         let Some(session) = session else { return false };
+        if session.take_subtitle_reload_error(ROOM) && !self.dirty {
+            self.error = Some("Cannot load · Retry");
+            return true;
+        }
         if !self.dirty || session.subtitles_pending() {
             return false;
         }
@@ -243,7 +247,7 @@ fn prepare(c: &Captions) -> std::io::Result<NamedTempFile> {
 fn update(player: &mut Session, path: &mut Option<TempPath>, f: NamedTempFile) -> std::io::Result<()> {
     if let Some(target) = path {
         f.persist(target)?;
-        if !player.reload_local_subtitle(ROOM) {
+        if !player.queue_local_subtitle_reload(ROOM) {
             return Err(std::io::Error::other("subtitle reload"));
         }
     } else {

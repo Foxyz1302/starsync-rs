@@ -19,6 +19,25 @@ use tempfile::NamedTempFile;
 type Result<T> = std::result::Result<T, &'static str>;
 const ENGLISH: i64 = i64::MIN;
 
+// The current mpv-session pin only supports synchronous reload. The
+// inherent Session methods win once the queued reload API is pinned.
+// Remove this compatibility trait and its import with that pin update.
+pub(crate) trait SubtitleReloadCompat {
+    fn queue_local_subtitle_reload(&mut self, index: i64) -> bool;
+    fn take_subtitle_reload_error(&mut self, index: i64) -> bool;
+}
+
+impl SubtitleReloadCompat for Session {
+    fn queue_local_subtitle_reload(&mut self, index: i64) -> bool {
+        self.reload_local_subtitle(index)
+    }
+
+    fn take_subtitle_reload_error(&mut self, _index: i64) -> bool {
+        // Synchronous failure is already returned by reload_local_subtitle.
+        false
+    }
+}
+
 pub(crate) fn is_bili(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| {
         matches!(u.scheme(), "http" | "https")
@@ -363,7 +382,7 @@ impl Playback {
         let Translation { file, snapshot } = update;
         if let Some(path) = &self.translated {
             file.persist(path).map_err(|_| "Cannot update subtitles")?;
-            if !session.reload_local_subtitle(ENGLISH) {
+            if !session.queue_local_subtitle_reload(ENGLISH) {
                 return Err("Cannot refresh English");
             }
             self.english = done;
@@ -380,6 +399,12 @@ impl Playback {
     pub fn poll(&mut self, session: &mut Session) -> bool {
         if self.chinese.is_none() {
             return false;
+        }
+        if session.take_subtitle_reload_error(ENGLISH) {
+            self.error = Some("Cannot refresh English");
+            self.job = None;
+            self.complete = false;
+            self.english = false;
         }
         if !session.subtitles_pending() {
             let ids = session.external_subtitle_ids();
