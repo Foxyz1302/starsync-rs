@@ -550,6 +550,7 @@ struct SurfacePlane {
 /// across threads inside [`ExportedFrame`](crate::ExportedFrame); the
 /// GL/EGL names are handles only the render thread ever dereferences.
 pub(crate) struct SurfaceBuffer {
+    pub(super) buffer_id: u64,
     planes: Vec<SurfacePlane>,
     image: EGLImage,
     texture: u32,
@@ -835,7 +836,10 @@ impl SurfaceBuffer {
                 "DMA-BUF framebuffer incomplete (status {status:#x})"
             )));
         }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Ok(Self {
+            buffer_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             planes,
             image,
             texture,
