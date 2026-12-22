@@ -115,10 +115,10 @@ pub(crate) fn group_scans(scans: &[Arc<FolderScan>], folders: &[String]) -> Grou
     let metadata = videos.iter().map(|f| (f.path.clone(), (f.size, f.modified_ms))).collect();
     let library = group_local(&videos, folders);
     let mut cards = HashMap::new();
-    for (i, show) in library.shows.iter().enumerate() {
+    for (i, show) in library.shows().iter().enumerate() {
         cards.insert(format!("show:{}", show.key), VisibleCard::Show(i));
     }
-    for (i, movie) in library.movies.iter().enumerate() {
+    for (i, movie) in library.movies().iter().enumerate() {
         cards.insert(format!("movie:{}", movie.path()), VisibleCard::Movie(i));
     }
     GroupedFiles { library, metadata, cards }
@@ -566,12 +566,12 @@ impl State {
                     for e in show.files() { push(e); }
                 }
             } else {
-                for show in &lib.shows {
+                for show in lib.shows() {
                     if let Some(first) = show.seasons.iter().find_map(|season| season.episodes.first()) {
                         push(first);
                     }
                 }
-                for e in lib.movies.iter().chain(&lib.other) { push(e); }
+                for e in lib.movies().iter().chain(lib.other()) { push(e); }
             }
         } else {
             return;
@@ -773,7 +773,7 @@ impl State {
         }
         let n = self
             .files_library_for(&FilesPlace::Library)
-            .map(|lib| lib.shows.len())
+            .map(|lib| lib.shows().len())
             .unwrap_or(0);
         Some(format!("{n} {}", if n == 1 { "show" } else { "shows" }))
     }
@@ -814,16 +814,16 @@ impl State {
     /// the last one opened (Recent), by episode key (Dart
     /// `_FilesPageState._lastPlayed`).
     pub(crate) fn files_last_played(&self, library: &LocalLibrary, show: &LocalShow) -> Option<String> {
-        for (key, entry) in self.watch_store.entries_newest_first() {
-            if !entry.played {
-                continue;
-            }
-            let Some(path) = key.strip_prefix("file:") else { continue };
-            if let Some(e) = library.by_path(path) {
-                if e.show_key == show.key && e.kind == LocalKind::Episode {
-                    return Some(e.key());
-                }
-            }
+        // Inspect every release, including alternate copies of the same episode.
+        let newest = show.seasons.iter()
+            .flat_map(|season| &season.episodes)
+            .filter_map(|episode| {
+                let entry = self.watch_store.entry_for_path(episode.path())?;
+                entry.played.then_some((entry.at_ms, episode))
+            })
+            .max_by_key(|(at, _)| *at);
+        if let Some((_, episode)) = newest {
+            return Some(episode.key());
         }
         for p in &self.settings.recent_files {
             if let Some(e) = library.by_path(p) {
@@ -1063,32 +1063,14 @@ impl State {
     /// The path of the episode after [path], from the cached place
     /// libraries only (the view's button enablement; no I/O).
     pub(crate) fn resolve_next_path_cached(&self, path: &str) -> Option<String> {
-        for lib in self.files_libs.values() {
-            if let Some(next) = next_after_path(lib, path) {
-                return Some(next.episode.path().to_owned());
-            }
-        }
-        None
+        self.files_libs.values().find_map(|lib| lib.next_episode_path(path)).map(str::to_owned)
     }
 
     /// The path of the episode before [path] in its show's distinct
     /// episode order (the Minimal player's previous button,
     /// local-only; cached libraries only, no I/O).
     pub(crate) fn previous_path_cached(&self, path: &str) -> Option<String> {
-        for lib in self.files_libs.values() {
-            for show in &lib.shows {
-                let all: Vec<&starsync_core::LocalEpisode> =
-                    show.seasons.iter().flat_map(|s| s.distinct()).collect();
-                let Some(at) = all.iter().position(|e| e.path() == path) else {
-                    continue;
-                };
-                if at > 0 {
-                    return Some(all[at - 1].path().to_owned());
-                }
-                return None;
-            }
-        }
-        None
+        self.files_libs.values().find_map(|lib| lib.previous_episode_path(path)).map(str::to_owned)
     }
 
     /// The next episode of [path]: from the grouped library when it
@@ -1651,7 +1633,7 @@ mod tests {
         }
         assert_eq!(s.files_metadata.len(), 512);
         let lib = s.files_library().unwrap();
-        assert_eq!(s.files_card_index.len(), lib.shows.len() + lib.movies.len());
+        assert_eq!(s.files_card_index.len(), lib.shows().len() + lib.movies().len());
         assert!(s.files_library().is_some());
     }
 
@@ -1746,6 +1728,12 @@ mod tests {
             s.files_last_played(&lib, &show).as_deref(),
             Some("show|s|e2")
         );
+        // Older episodes, missing files and newer unplayed entries do not win.
+        s.watch_store.set_played("/lib/Show - 01.mkv", true, "Show", 50);
+        s.watch_store.set_played("/lib/Show - 04.mkv", true, "Show", 150);
+        s.watch_store.set_played("/lib/Show - 03.mkv", false, "Show", 160);
+        assert_eq!(s.files_last_played(&lib, &show).as_deref(), Some("show|s|e2"));
+        s.watch_store.set_played("/lib/Show - 01.mkv", false, "Show", 180);
         // No played history: recent order decides.
         s.watch_store.set_played("/lib/Show - 02.mkv", false, "Show", 200);
         assert_eq!(
@@ -1755,5 +1743,11 @@ mod tests {
         // Next after the history pick.
         let next = show.next_after(Some("show|s|e2")).expect("next");
         assert_eq!(next.episode.episode, Some(3));
+
+        s.files_libs.insert("library".to_owned(), lib);
+        let second = "/lib/Show - 02.mkv";
+        assert_eq!(s.previous_path_cached(second).as_deref(), Some("/lib/Show - 01.mkv"));
+        assert_eq!(s.resolve_next_path_cached(second).as_deref(), Some("/lib/Show - 03.mkv"));
+        assert!(s.previous_path_cached("/lib/Show - 01.mkv").is_none());
     }
 }
