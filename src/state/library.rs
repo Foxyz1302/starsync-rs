@@ -7,7 +7,8 @@
 //! The worker transport is `JellyfinService`'s browse jobs; tests
 //! inject answers through [`LibraryFake`] instead.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use rune::{Image, ImageCache, TextEdit, Tx};
@@ -833,42 +834,84 @@ const IMAGE_CACHE_CAP: usize = 512;
 pub(crate) const IMAGE_BYTES_CAP: usize = 512;
 pub(crate) const IMAGE_BYTES_MAX: usize = 32 << 20;
 
+/// Reads from a mounted card advance recency. Prefetch and in-flight
+/// checks only probe membership, so an off-screen scan cannot displace
+/// the cards being drawn. Hits take one lookup and no allocation. Only
+/// eviction scans the bounded set (at most 513 entries).
+pub(crate) struct PosterCache<T> {
+    entries: HashMap<String, (T, Cell<u64>)>,
+    clock: Cell<u64>,
+}
+
+impl<T> Default for PosterCache<T> {
+    fn default() -> Self {
+        Self { entries: HashMap::new(), clock: Cell::new(0) }
+    }
+}
+
+impl<T> PosterCache<T> {
+    fn tick(&self) -> u64 {
+        let next = self.clock.get().wrapping_add(1);
+        self.clock.set(next);
+        next
+    }
+
+    pub(crate) fn contains_key(&self, url: &str) -> bool {
+        self.entries.contains_key(url)
+    }
+
+    fn get(&self, url: &str) -> Option<&T> {
+        let (value, stamp) = self.entries.get(url)?;
+        stamp.set(self.tick());
+        Some(value)
+    }
+
+    fn insert(&mut self, url: String, value: T) -> Option<T> {
+        let stamp = Cell::new(self.tick());
+        self.entries.insert(url, (value, stamp)).map(|(old, _)| old)
+    }
+
+    fn remove(&mut self, url: &str) -> Option<T> {
+        self.entries.remove(url).map(|(old, _)| old)
+    }
+
+    fn evict_oldest(&mut self) -> T {
+        let (url, _) = self.entries.iter().min_by_key(|(_, (_, stamp))| stamp.get())
+            .expect("evict only from a full cache");
+        self.remove(&url.clone()).expect("oldest poster exists")
+    }
+}
+
 /// Share the compressed allocation with Rune and queue artwork workers.
 /// Only the entries still in this cache count towards the byte limit.
 #[derive(Default)]
 pub(crate) struct PosterBytes {
-    entries: HashMap<String, Arc<[u8]>>,
-    order: VecDeque<String>,
+    cache: PosterCache<Arc<[u8]>>,
     total: usize,
 }
 
 impl PosterBytes {
     pub(crate) fn get(&self, url: &str) -> Option<&Arc<[u8]>> {
-        self.entries.get(url)
+        self.cache.get(url)
     }
 
     fn insert(&mut self, url: String, bytes: Arc<[u8]>) {
         if bytes.len() > IMAGE_BYTES_MAX {
             // A single uncacheable download must not flush the entire cache.
-            if let Some(old) = self.entries.remove(&url) {
+            if let Some(old) = self.cache.remove(&url) {
                 self.total -= old.len();
-                self.order.retain(|key| key != &url);
             }
             return;
         }
         self.total += bytes.len();
-        if let Some(old) = self.entries.insert(url.clone(), bytes) {
+        if let Some(old) = self.cache.insert(url, bytes) {
             self.total -= old.len();
-        } else {
-            self.order.push_back(url);
         }
-        while self.entries.len() > IMAGE_BYTES_CAP || self.total > IMAGE_BYTES_MAX {
-            let key = self.order.pop_front().expect("cached poster has a key");
-            self.total -= self.entries.remove(&key).expect("queued poster exists").len();
+        while self.cache.entries.len() > IMAGE_BYTES_CAP || self.total > IMAGE_BYTES_MAX {
+            self.total -= self.cache.evict_oldest().len();
         }
     }
 }
-
 
 /// One failed image fetch's retry bookkeeping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -969,7 +1012,7 @@ fn consider_ref(
     box_: ImageBox,
     scale: f32,
     seen: &mut HashSet<String>,
-    images: &HashMap<String, Image>,
+    images: &ImageMap,
     inflight: &HashMap<u64, (String, ImageBox)>,
     failed: &HashMap<String, ImageFailure>,
     now_ms: i64,
@@ -3199,7 +3242,7 @@ impl State {
         let consider_url = |url: &str,
                             box_: ImageBox,
                             seen: &mut HashSet<String>,
-                            images: &HashMap<String, Image>,
+                            images: &ImageMap,
                             inflight: &HashMap<u64, (String, ImageBox)>,
                             failed: &HashMap<String, ImageFailure>,
                             now_ms: i64,
@@ -3754,20 +3797,12 @@ impl State {
         }
     }
 
-    /// Bounded poster cache insert (cap [`IMAGE_CACHE_CAP`], FIFO
-    /// evict).
     pub(crate) fn insert_image(&mut self, url: String, image: Image) {
-        let cap: usize = IMAGE_CACHE_CAP;
-        if !self.images.contains_key(&url) {
-            self.image_order.push_back(url.clone());
-            while self.image_order.len() > cap {
-                if let Some(old) = self.image_order.pop_front() {
-                    self.images.remove(&old);
-                }
-            }
-        }
         self.note_image_shown(&image);
         self.images.insert(url, image);
+        if self.images.entries.len() > IMAGE_CACHE_CAP {
+            self.images.evict_oldest();
+        }
     }
 
     /// Record a landed image result: cache raw bytes (so a later
@@ -3813,7 +3848,10 @@ impl State {
 
     /// The decoded poster for [url], if landed and usable.
     pub(crate) fn poster(&self, url: &str) -> Option<&Image> {
-        self.images.get(url).filter(|img| img.is_ready() && img.error().is_none())
+        let image = self.images.get(url)?;
+        // Keep the local re-decode source hot while the decode is in use.
+        let _ = self.image_bytes.get(url);
+        (image.is_ready() && image.error().is_none()).then_some(image)
     }
 
     /// The shared scroll tracker cell for [key] (see the
@@ -4234,8 +4272,7 @@ fn short_error(message: &str) -> String {
 }
 
 /// Re-exported for the view layer (poster cache presence checks).
-pub(crate) type ImageMap = HashMap<String, Image>;
-pub(crate) type ImageOrder = VecDeque<String>;
+pub(crate) type ImageMap = PosterCache<Image>;
 pub(crate) fn new_image_cache() -> ImageCache {
     ImageCache::new(std::sync::Arc::new(|| {}))
 }
@@ -5461,12 +5498,37 @@ mod image_pipeline_tests {
         assert_eq!(cache.total, IMAGE_BYTES_MAX);
         assert!(Arc::ptr_eq(cache.get("0").unwrap(), &bytes));
         cache.insert("1".into(), vec![2; 65537].into());
-        assert!(cache.get("0").is_none());
+        // Reading 0 and replacing 1 protect both from byte pressure.
+        assert!(cache.get("2").is_none());
         assert_eq!(cache.total, IMAGE_BYTES_MAX - 65535);
         cache.insert("another".into(), vec![3].into());
         cache.insert("last".into(), vec![4].into());
-        assert!(cache.get("1").is_none());
-        assert_eq!(cache.total, (IMAGE_BYTES_CAP - 2) * bytes.len() + 2);
+        assert!(cache.get("3").is_none());
+        assert_eq!(cache.get("1").unwrap().len(), 65537);
+        assert_eq!(cache.total, (IMAGE_BYTES_CAP - 2) * bytes.len() + 3);
+    }
+
+    #[test]
+    fn poster_display_retains_decoded_and_compressed_entries_across_prefetch() {
+        let mut s = State::default();
+        let cache = new_image_cache();
+        let bytes: Arc<[u8]> = solid_png(8, 8).into();
+        let image = load_image_scaled(&cache, bytes.clone(), ImageBox::new(8.0, 8.0), 1.0);
+        image.wait().unwrap();
+        for n in 0..IMAGE_CACHE_CAP {
+            s.image_bytes.insert(n.to_string(), bytes.clone());
+            s.insert_image(n.to_string(), image.clone());
+        }
+        assert!(s.poster("0").is_some());
+        assert!(s.images.contains_key("1"), "prefetch probe");
+        s.image_bytes.insert("new".into(), bytes);
+        s.insert_image("new".into(), image);
+        assert!(s.poster("0").is_some());
+        assert!(s.image_bytes.get("0").is_some());
+        assert!(!s.images.contains_key("1"));
+        assert!(s.image_bytes.get("1").is_none());
+        assert_eq!(s.images.entries.len(), IMAGE_CACHE_CAP);
+        assert_eq!(s.image_bytes.cache.entries.len(), IMAGE_BYTES_CAP);
     }
 
     #[test]
