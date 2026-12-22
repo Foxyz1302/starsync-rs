@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 use crate::constants::RelayConstants;
 use crate::errors::ProtocolException;
@@ -158,38 +159,7 @@ impl QueueItem {
 
     /// The wire object (`toJson`); empty and default fields are left out.
     pub fn to_json_value(&self) -> Value {
-        let mut m = Map::new();
-        if !self.id.is_empty() {
-            m.insert("id".into(), Value::String(self.id.clone()));
-        }
-        m.insert("media".into(), media_json(&self.media));
-        m.insert("how".into(), Value::String(self.how.name().to_string()));
-        m.insert("title".into(), Value::String(self.title.clone()));
-        if !self.sub.is_empty() {
-            m.insert("sub".into(), Value::String(self.sub.clone()));
-        }
-        if self.duration > 0.0 {
-            if let Some(n) = serde_json::Number::from_f64(self.duration) {
-                m.insert("duration".into(), Value::Number(n));
-            }
-        }
-        if !self.thumb.is_empty() {
-            m.insert("thumb".into(), Value::String(self.thumb.clone()));
-        }
-        if !self.by.is_empty() {
-            m.insert("by".into(), Value::String(self.by.clone()));
-        }
-        if !self.by_name.is_empty() {
-            m.insert("byName".into(), Value::String(self.by_name.clone()));
-        }
-        if !self.key.is_empty() {
-            m.insert("key".into(), Value::String(self.key.clone()));
-        }
-        if self.auto {
-            m.insert("auto".into(), Value::Bool(true));
-            m.insert("for".into(), Value::from(self.for_media));
-        }
-        Value::Object(m)
+        serde_json::to_value(self).expect("queue item serializes to JSON")
     }
 
     /// [`Some`] when `j` is an item this side can read, else [`None`]
@@ -251,14 +221,37 @@ fn string_or_empty(v: Option<&Value>) -> String {
     v.and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-/// The `media` object as sent: whatever a `HelloMedia` serializes to.
-fn media_json(media: &HelloMedia) -> Value {
-    serde_json::to_value(media).unwrap_or(Value::Null)
-}
-
 impl Serialize for QueueItem {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.to_json_value().serialize(serializer)
+        use serde::ser::SerializeMap;
+        let mut m = serializer.serialize_map(None)?;
+        if !self.id.is_empty() {
+            m.serialize_entry("id", &self.id)?;
+        }
+        m.serialize_entry("media", &self.media)?;
+        m.serialize_entry("how", self.how.name())?;
+        m.serialize_entry("title", &self.title)?;
+        if !self.sub.is_empty() {
+            m.serialize_entry("sub", &self.sub)?;
+        }
+        if self.duration > 0.0 && self.duration.is_finite() {
+            m.serialize_entry("duration", &self.duration)?;
+        }
+        for (key, value) in [
+            ("thumb", &self.thumb),
+            ("by", &self.by),
+            ("byName", &self.by_name),
+            ("key", &self.key),
+        ] {
+            if !value.is_empty() {
+                m.serialize_entry(key, value)?;
+            }
+        }
+        if self.auto {
+            m.serialize_entry("auto", &true)?;
+            m.serialize_entry("for", &self.for_media)?;
+        }
+        m.end()
     }
 }
 
