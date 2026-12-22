@@ -54,7 +54,12 @@ const MAX_JPEG_BYTES: u64 = 4 << 20;
 /// frame (Dart `thumbnailKey`: SHA1 hex of `path|size|mtime_ms`).
 pub fn thumbnail_key(path: &str, size: u64, modified_ms: i64) -> String {
     let digest = Sha1::digest(format!("{path}|{size}|{modified_ms}").as_bytes());
-    format!("{digest:x}")
+    use std::fmt::Write as _;
+    let mut key = String::with_capacity(40);
+    for byte in digest.iter() {
+        write!(&mut key, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    key
 }
 
 /// The cache directory, via the one platform resolver
