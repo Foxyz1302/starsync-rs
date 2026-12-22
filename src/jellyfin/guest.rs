@@ -69,15 +69,15 @@ impl ByteSource for GuestBytes {
     fn len(&self) -> Option<u64> {
         self.source.len()
     }
-    fn stream_range(
+    fn with_readers(
         &self,
         start: u64,
         end: u64,
-        emit: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+        consume: &mut dyn FnMut(&mut dyn std::io::Read, u64) -> Result<(), String>,
     ) -> Result<(), String> {
         // Generic HTTP errors may include the signed URL.
         self.source
-            .stream_range(start, end, emit)
+            .with_readers(start, end, consume)
             .map_err(|_| "cannot read Jellyfin range".into())
     }
 }

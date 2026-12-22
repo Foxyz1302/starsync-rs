@@ -47,11 +47,11 @@ impl ByteSource for Upload {
     fn len(&self) -> Option<u64> {
         self.0.block_on(self.1.size()).ok()
     }
-    fn stream_range(
+    fn with_readers(
         &self,
         start: u64,
         end: u64,
-        emit: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+        consume: &mut dyn FnMut(&mut dyn std::io::Read, u64) -> Result<(), String>,
     ) -> Result<(), String> {
         let count = end
             .checked_sub(start)
@@ -63,7 +63,7 @@ impl ByteSource for Upload {
             while let Some(chunk) = stream.next().await {
                 let bytes = chunk.map_err(|_| "shared upstream unavailable")?;
                 remaining = remaining.checked_sub(bytes.len() as u64).ok_or("long shared range")?;
-                emit(&bytes)?;
+                consume(&mut bytes.as_ref(), bytes.len() as u64)?;
             }
             if remaining != 0 {
                 return Err("short shared range".into());
