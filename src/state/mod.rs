@@ -989,8 +989,7 @@ pub(crate) struct State {
     /// Raw downloaded poster bytes by URL (bounded, FIFO-evicting):
     /// keeps navigation/reopen from refetching images whose decoded
     /// entry left `images`.
-    pub(crate) image_bytes: std::collections::HashMap<String, Vec<u8>>,
-    pub(crate) image_bytes_order: std::collections::VecDeque<String>,
+    pub(crate) image_bytes: library::PosterBytes,
     /// In-flight image jobs: generation -> (URL, display box pt).
     pub(crate) series_thumbs: library::EpisodeViewport,
     pub(crate) details_thumbs: library::EpisodeViewport,
@@ -1584,8 +1583,7 @@ impl Default for State {
             jf_image_gen: 0,
             images: std::collections::HashMap::new(),
             image_order: std::collections::VecDeque::new(),
-            image_bytes: std::collections::HashMap::new(),
-            image_bytes_order: std::collections::VecDeque::new(),
+            image_bytes: Default::default(),
             series_thumbs: Default::default(),
             details_thumbs: Default::default(),
             image_inflight: std::collections::HashMap::new(),
