@@ -58,7 +58,7 @@ use starsync_core::constants::{APP_VERSION, RelayConstants};
 use starsync_core::jellyfin::client::JellyfinClient;
 use starsync_core::link_probe::YtDlpResolver;
 use starsync_core::logging::{Logger, create_logger};
-use starsync_core::protocol::{HelloMedia, RelayTrackSpec};
+use starsync_core::protocol::{HelloMedia, RelayTrackSpec, parse_client_frame_str};
 use starsync_core::range::MediaLog;
 use starsync_core::sync_engine::{Liveness, SyncClock, SyncEngine, system_clock};
 use starsync_core::yt_dlp::YtDlp;
@@ -1298,8 +1298,9 @@ async fn run_sync_socket(
                 match frame {
                     Some(Ok(WsMessage::Text(text))) => {
                         if let Some(state) = &mut state {
+                            let parsed = parse_client_frame_str(text.as_str());
                             let mut hub = hub.lock();
-                            handlers::handle_sync_text(&mut hub, state, &socket_handle, text.as_str());
+                            handlers::handle_sync_frame(&mut hub, state, &socket_handle, parsed);
                         } else {
                             // Decode before taking the shared room lock. Recheck the
                             // listener permit under the lock before admitting anyone.
