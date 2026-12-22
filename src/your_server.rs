@@ -335,25 +335,20 @@ pub(crate) fn machine_interfaces() -> Vec<InterfaceAddress> {
     locals
         .into_iter()
         .map(|ip| {
-            let v = u32::from(ip);
-            let mut name = String::new();
-            let mut best_prefix = -1;
-            for (iface, dest, mask) in &routes {
-                if *mask == 0 || v & mask != *dest {
-                    continue;
-                }
-                let prefix = mask.leading_zeros() as i32;
-                if prefix > best_prefix {
-                    best_prefix = prefix;
-                    name = iface.clone();
-                }
-            }
             InterfaceAddress {
-                name,
+                name: route_name(u32::from(ip), &routes),
                 address: IpAddr::V4(ip),
             }
         })
         .collect()
+}
+
+fn route_name(ip: u32, routes: &[(String, u32, u32)]) -> String {
+    routes.iter()
+        .filter(|(_, dest, mask)| *mask != 0 && ip & mask == *dest)
+        .max_by_key(|(_, _, mask)| mask.leading_ones())
+        .map(|(iface, _, _)| iface.clone())
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -806,6 +801,19 @@ async fn run_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn more_specific_interface_wins_in_either_order() {
+        let mut routes = [
+            ("lan".into(), 0x0a000000, 0xff000000),
+            ("docker0".into(), 0x0a010000, 0xffff0000),
+        ];
+        for _ in 0..2 {
+            assert_eq!(route_name(0x0a010001, &routes), "docker0");
+            assert_eq!(route_name(0x0a020001, &routes), "lan");
+            routes.reverse();
+        }
+    }
 
     fn iface(name: &str, ip: &str) -> InterfaceAddress {
         InterfaceAddress {

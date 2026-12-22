@@ -34,7 +34,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -624,10 +624,13 @@ fn source_thread(
             continue;
         }
 
-        // Connected: drain outbound frames first, dropping queued
-        // binary frames of pulls cancelled meanwhile…
+        // Revisit commands, cancellations and pings even when producers
+        // continuously refill the window. Count discarded frames too.
+        const BURST: usize = 4;
         let mut dropped = false;
-        while let Ok(out) = out_rx.try_recv() {
+        let mut sent = 0;
+        for out in out_rx.try_iter().take(BURST) {
+            sent += 1;
             let sock = socket.as_mut().expect("checked above");
             let result = match out {
                 Out::Text(text) => sock.write(Message::Text(text.into())),
@@ -679,7 +682,15 @@ fn source_thread(
                 }
             }
         }
-        let outcome = socket.as_mut().expect("checked above").read();
+        // A full burst may have more data waiting. Poll once without
+        // charging the idle 50 ms read timeout to each burst.
+        let sock = socket.as_mut().expect("checked above");
+        let polling = sent == BURST && sock.get_ref().set_nonblocking(true).is_ok();
+        let outcome = sock.read();
+        if polling && sock.get_ref().set_nonblocking(false).is_err() {
+            drop_socket(&mut socket, &mut pulls, &window, &mut active, &mut reconnect_at);
+            continue;
+        }
         if matches!(outcome, Ok(_)) {
             last_rx = Some(Instant::now());
         }
@@ -933,14 +944,7 @@ fn dial(url: &str) -> Result<Socket, String> {
         .into_client_request()
         .map_err(|e| format!("bad address: {e}"))?;
     let parsed = parse_ws_authority(url).ok_or_else(|| format!("bad address: {url}"))?;
-    let addrs: Vec<std::net::SocketAddr> = (parsed.as_str(), request_port(url))
-        .to_socket_addrs()
-        .map_err(|e| format!("connect failed: {e}"))?
-        .collect();
-    let addr = addrs
-        .first()
-        .ok_or_else(|| "connect failed: no address".to_owned())?;
-    let tcp = TcpStream::connect_timeout(addr, Duration::from_secs(10))
+    let tcp = crate::sync::connect_resolved((parsed.as_str(), request_port(url)), Duration::from_secs(10))
         .map_err(|e| format!("connect failed: {e}"))?;
     // The polling interval is too short for a remote HTTP upgrade.
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
@@ -1151,7 +1155,7 @@ mod tests {
     #[test]
     fn delayed_upgrade_is_not_limited_by_socket_poll_interval() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("ws://{}/source", listener.local_addr().unwrap());
+        let url = format!("ws://localhost:{}/source", listener.local_addr().unwrap().port());
         let server = std::thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
             std::thread::sleep(Duration::from_millis(150));
@@ -1310,6 +1314,32 @@ mod tests {
         let _ = ws.close(None);
         let _ = std::fs::remove_file(&vpath);
         let _ = std::fs::remove_file(&apath);
+    }
+
+    #[test]
+    fn source_answers_ping_while_an_upload_waits_for_credit() {
+        let (path, _) = temp_bytes("upload-ping", 1_000_000);
+        let relay = fake_relay();
+        let mut handle = RelaySourceHandle::new(waker());
+        handle.start(file_spec(relay.port, &path, "clip.mp4"));
+        let mut ws = next_conn(&relay);
+        read_text(&mut ws, "info");
+        send_text(&mut ws, r#"{"t":"pull","id":10,"start":0,"end":999999}"#);
+        read_frame(&mut ws, "first frame").unwrap();
+        ws.send(Message::Ping(vec![19].into())).unwrap();
+        ws.get_mut().set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        loop {
+            match ws.read().unwrap() {
+                Message::Binary(_) => continue,
+                Message::Pong(bytes) => {
+                    assert_eq!(&bytes[..], &[19]);
+                    break;
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+        handle.stop();
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

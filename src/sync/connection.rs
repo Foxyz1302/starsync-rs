@@ -10,7 +10,6 @@
 //! here, driven by `tick`.
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -362,12 +361,7 @@ pub fn probe_health_full(host: &str, port: u16) -> Result<Health, HealthFail> {
     } else {
         host.to_owned()
     };
-    let addrs: Vec<std::net::SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .map(|it| it.collect())
-        .unwrap_or_default();
-    let addr = addrs.first().copied().ok_or_else(offline)?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|_| offline())?;
+    let mut stream = super::connect_resolved((host, port), Duration::from_secs(3)).map_err(|_| offline())?;
     stream.set_read_timeout(Some(Duration::from_secs(3))).map_err(|_| offline())?;
     stream.set_write_timeout(Some(Duration::from_secs(3))).map_err(|_| offline())?;
     let request = format!(
