@@ -216,11 +216,12 @@ pub(crate) struct CachedHome {
     data: HomeData,
     latest_rows: [OnceLock<Vec<Vec<LatestCard>>>; 2],
     continuing: OnceLock<ContinueRow>,
+    pub(crate) poster_scan: PosterScan,
 }
 
 impl From<HomeData> for CachedHome {
     fn from(data: HomeData) -> Self {
-        Self { data, latest_rows: Default::default(), continuing: OnceLock::new() }
+        Self { data, latest_rows: Default::default(), continuing: OnceLock::new(), poster_scan: Default::default() }
     }
 }
 
@@ -235,8 +236,49 @@ impl std::ops::DerefMut for CachedHome {
     fn deref_mut(&mut self) -> &mut HomeData {
         self.latest_rows = Default::default();
         self.continuing.take();
+        self.poster_scan.invalidate();
         &mut self.data
     }
+}
+
+/// Gate the home-only poll. The clock is a fallback for failed URL
+/// backoff and the Continue age cutoff, never a new wakeup.
+#[derive(Default)]
+pub(crate) struct PosterScan {
+    pub(crate) moved: Arc<std::sync::atomic::AtomicBool>,
+    last: Cell<Option<(f64, f32, bool)>>,
+}
+
+impl PosterScan {
+    fn invalidate(&self) {
+        self.last.set(None);
+    }
+
+    fn due(&self, now: f64, scale: f32, hide: bool) -> bool {
+        if !self.moved.swap(false, std::sync::atomic::Ordering::Relaxed)
+            && self.last.get().is_some_and(|(at, s, h)| {
+                s == scale && h == hide && (0.0..1.0).contains(&(now - at))
+            })
+        {
+            return false;
+        }
+        self.last.set(Some((now, scale, hide)));
+        true
+    }
+}
+
+#[test]
+fn idle_home_poster_scans_resume_on_scroll_and_invalidation() {
+    let scan = PosterScan::default();
+    assert!(scan.due(0., 1., false));
+    for i in 1..60 { assert!(!scan.due(i as f64 / 60., 1., false)); }
+    assert!(scan.due(1., 1., false));
+    scan.moved.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(scan.due(1., 1., false));
+    assert!(scan.due(1., 2., false));
+    assert!(scan.due(1., 2., true));
+    scan.invalidate();
+    assert!(scan.due(1., 2., true));
 }
 
 impl CachedHome {
@@ -3624,11 +3666,24 @@ impl State {
             }
             let scale = tx.scale();
             for (generation, result) in service.poll_images() {
+                // Even failed images release a request slot.
+                if let Some(home) = &self.home { home.poster_scan.invalidate(); }
                 changed |= self.apply_image_result(generation, result, scale);
             }
         }
-        if browsing || self.details.is_some() {
-            changed |= self.request_posters();
+        let home_only = browsing && self.details.is_none() && self.library_search_term.is_none()
+            && matches!(self.browse_stack.last(), Some(BrowseRoute::Home) | None);
+        if !home_only || changed {
+            if let Some(home) = &self.home { home.poster_scan.invalidate(); }
+        }
+        if (browsing || self.details.is_some()) && (!home_only || self.home.as_ref().is_none_or(|h| {
+            h.poster_scan.due(now, self.render_scale, self.settings.hide_re_releases)
+        })) {
+            if self.request_posters() {
+                // The per-pass decode budget may have left local work.
+                if let Some(home) = &self.home { home.poster_scan.invalidate(); }
+                changed = true;
+            }
         }
         changed |= self.request_link_images();
         // Files scans land here too (the Files tab's share of the
@@ -3676,6 +3731,7 @@ impl State {
         self.home_loading = true;
         if let Some(home) = &mut self.home {
             home.continuing.take();
+            home.poster_scan.invalidate();
         }
         self.home_server = Some(server_id);
         service.start_browse_home(generation, snap);
