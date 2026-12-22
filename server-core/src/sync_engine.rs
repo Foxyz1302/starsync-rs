@@ -226,7 +226,7 @@ pub struct EngineMember {
     pub name: String,
     /// Picture bytes, served at `/a/...`; only [`avatar_hash`](Self::avatar_hash)
     /// is broadcast.
-    pub avatar_bytes: Option<Vec<u8>>,
+    pub avatar_bytes: Option<Arc<[u8]>>,
     pub avatar_hash: String,
     pub ready: bool,
     /// In the ready gate's set (joined it while not playing, readied, or was
@@ -352,14 +352,14 @@ impl EngineMember {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtImage {
     pub hash: String,
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<[u8]>,
 }
 
 impl ArtImage {
     #[must_use]
     pub fn new(bytes: Vec<u8>) -> Self {
         let hash = avatar_hash_of(&bytes);
-        Self { hash, bytes }
+        Self { hash, bytes: bytes.into() }
     }
 }
 
@@ -367,14 +367,14 @@ impl ArtImage {
 /// is represented separately by None at the call site.
 pub struct PreparedAvatar {
     hash: String,
-    bytes: Option<Vec<u8>>,
+    bytes: Option<Arc<[u8]>>,
 }
 
 impl PreparedAvatar {
     pub fn decode(value: &str) -> Self {
         let bytes = decode_base64(value).filter(|bytes| avatar_image_type(bytes).is_some());
         let hash = bytes.as_deref().map(avatar_hash_of).unwrap_or_default();
-        Self { hash, bytes }
+        Self { hash, bytes: bytes.map(Arc::from) }
     }
 }
 
@@ -1238,13 +1238,18 @@ impl SyncEngine {
     /// Picture bytes of a current member by [`EngineMember::avatar_hash`].
     #[must_use]
     pub fn avatar_for(&self, hash: &str) -> Option<&[u8]> {
+        self.avatar_storage(hash).map(AsRef::as_ref)
+    }
+
+    /// Share immutable storage with HTTP responses after unlocking the hub.
+    pub fn avatar_storage(&self, hash: &str) -> Option<&Arc<[u8]>> {
         if hash.is_empty() {
             return None;
         }
         self.members
             .values()
             .find(|member| member.avatar_hash == hash)
-            .and_then(|member| member.avatar_bytes.as_deref())
+            .and_then(|member| member.avatar_bytes.as_ref())
     }
 
     /// Art for the current media from `token`: only from the member who made
@@ -1283,6 +1288,11 @@ impl SyncEngine {
     /// Bytes of the current media's art by hash.
     #[must_use]
     pub fn art_for(&self, hash: &str) -> Option<&[u8]> {
+        self.art_storage(hash).map(AsRef::as_ref)
+    }
+
+    /// Share immutable storage with HTTP responses after unlocking the hub.
+    pub fn art_storage(&self, hash: &str) -> Option<&Arc<[u8]>> {
         if hash.is_empty() {
             return None;
         }
@@ -1296,7 +1306,7 @@ impl SyncEngine {
         {
             return Some(&banner.bytes);
         }
-        self.queue.thumb_for(hash)
+        self.queue.thumb_storage(hash)
     }
 
     /// `state.media.art`; `None` when there is none.
@@ -3859,6 +3869,8 @@ mod tests {
         let hash = h.engine.members.get("a").expect("a").avatar_hash.clone();
         assert_eq!(hash.len(), 16);
         assert_eq!(h.engine.avatar_for(&hash), Some(png.as_slice()));
+        let served = h.engine.avatar_storage(&hash).unwrap().clone();
+        assert_eq!(served.as_ptr(), h.engine.avatar_for(&hash).unwrap().as_ptr());
         let state = h.engine.broadcast();
         assert_eq!(state.members[0].avatar_hash, hash);
         let text = serde_json::to_string(&state.to_json()).expect("state json");
@@ -3867,6 +3879,7 @@ mod tests {
         assert!(h.engine.members.get("b").expect("b").avatar_hash.is_empty());
         h.engine.apply_leave("a");
         assert_eq!(h.engine.avatar_for(&hash), None, "dropped with the member");
+        assert_eq!(served.as_ref(), png.as_slice(), "in-flight response stays valid");
     }
 
     #[test]
