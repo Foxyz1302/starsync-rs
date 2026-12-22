@@ -566,6 +566,11 @@ impl Coordinator {
         self.jf_current = None;
         self.jf_blocked_sig = None;
         self.last_jf_tick_at = None;
+        self.reset_live_tracking();
+    }
+
+    fn reset_live_tracking(&mut self) {
+        self.live_follow.reset();
         self.live_for = -1;
         self.live_event_seen = -1;
         self.live_reload_at = None;
@@ -939,11 +944,15 @@ impl Coordinator {
         {
             self.recovery = None;
         }
-        if before.as_ref().is_some_and(|p| p.media_id != state.media_id) {
-            self.growing = false;
-            self.lengths.clear();
-            self.lengths_for = -1;
-            self.live_start = None;
+        if before.as_ref().is_some_and(|p| {
+            p.media_id != state.media_id || (p.media.is_some() && state.media.is_none())
+        }) {
+            // Invalidate seeks before the new source is ready to open.
+            self.seek_gate.reset();
+            self.seek_retry.clear();
+            self.reset_live_tracking();
+        } else if self.live_seek_target.is_some_and(|t| state.event_id > t.event_id) {
+            self.live_seek_target = None;
         }
 
         // Up next (queue_controller.dart `_onState` :397-415): prune,
@@ -1738,7 +1747,11 @@ impl Coordinator {
                     if let Some(start) = self.live_start {
                         let own = sink.position() + start;
                         let ended = sink.completed();
-                        let edge = if ended { 0.0 } else { duration + start };
+                        let edge = if !ended && duration > 0.0 && duration.is_finite() {
+                            duration + start
+                        } else {
+                            0.0
+                        };
                         self.live_window_maybe_read(sink);
                         let clock = now_ms as f64 / 1000.0;
                         self.live_window.note_edge(edge, own, clock);
@@ -5061,6 +5074,20 @@ mod tests {
             r.members = vec![member("m9", "Me", "in")];
             r
         }
+        #[test]
+        fn restart_discards_queued_live_seeks_even_before_restoration() {
+            let mut c = welcomed();
+            let mut sink = live_sink();
+            let st = live_state(1, "playing", 1010., 1000., 0.);
+            c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+            c.seek_live(1005., t0(), &mut sink);
+            c.seek_live(1006., t0() + 10, &mut sink);
+            assert!(c.live_seek_next.is_some());
+            c.on_server_msg(&reboot(empty()), t0() + 20, &mut sink);
+            assert!(c.live_seek_next.is_none());
+            assert!(c.live_seek_target.is_none());
+        }
+
         fn with_queue() -> StateBroadcast {
             let mut r = queue_state(vec![], None);
             r.media.as_mut().unwrap().swap_by = Some("m1".into());
@@ -5704,6 +5731,58 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn old_scrub_does_not_flush_into_empty_or_waiting_media() {
+        for next in [state(2, "held", 0.0, 1), relay_state(2, 7, relay("m2", false), "next")] {
+            let mut c = welcomed();
+            let mut sink = FakePlayer::default();
+            let mut st = state(1, "held", 10.0, 1);
+            st.media = Some(url_media());
+            c.on_server_msg(&ServerMsg::State(st), t0(), &mut sink);
+            c.user_seek(40.0, t0() + 50, &mut sink);
+            c.on_server_msg(&ServerMsg::State(next), t0() + 100, &mut sink);
+            assert!(!c.tick(t0() + 500, &mut sink).iter().any(|m| matches!(m, ClientMsg::Seek(_))));
+        }
+    }
+
+    #[test]
+    fn live_swap_retires_old_window_and_queued_seek() {
+        let mut c = welcomed();
+        let mut sink = live_sink();
+        let mut st = live_state(1, "playing", 1010., 1000., 0.);
+        c.on_server_msg(&ServerMsg::State(st.clone()), t0(), &mut sink);
+        c.live_window.note_edge(1040., 1039., 0.);
+        c.seek_live(1005., t0(), &mut sink);
+        c.seek_live(1006., t0() + 10, &mut sink);
+        assert!(c.live_seek_next.is_some());
+        assert!(c.live_window.edge_at(0.).is_some());
+        st.media_id += 1;
+        st.event_id += 1;
+        sink.stream_start_v = Some(100.);
+        st.position = 110.;
+        st.live_from = 100.;
+        c.on_server_msg(&ServerMsg::State(st), t0() + 20, &mut sink);
+        assert_eq!(c.live_window.edge_at(0.), None);
+        assert!(!c.tick(t0() + 500, &mut sink).iter().any(|m| matches!(m, ClientMsg::Seek(_))));
+    }
+
+    #[test]
+    fn newer_live_event_replaces_local_target_and_unknown_duration_has_no_edge() {
+        let mut c = welcomed();
+        let mut sink = live_sink();
+        sink.duration_v = 0.;
+        let mut st = live_state(1, "playing", 1010., 1000., 0.);
+        c.on_server_msg(&ServerMsg::State(st.clone()), t0(), &mut sink);
+        c.seek_live(1005., t0(), &mut sink);
+        assert!(c.live_seek_target.is_some());
+        st.event_id += 1;
+        c.on_server_msg(&ServerMsg::State(st), t0() + 50, &mut sink);
+        assert!(c.live_seek_target.is_none());
+        let msgs = c.tick(t0() + 1000, &mut sink);
+        assert_eq!(reports(&msgs)[0].edge, None);
+        assert_eq!(c.live_window.edge_at(0.), None);
     }
 
     #[test]

@@ -76,9 +76,7 @@ impl Coordinator {
         self.queue_performing.clear();
         self.continued_for = -1;
         self.jf_blocked_sig = None;
-        self.live_start = None;
-        self.lengths.clear();
-        self.growing = false;
+        self.reset_live_tracking();
         let origin = self.own_origin_for_current();
         self.active_origin = None;
         let previous = self.restart.take();
