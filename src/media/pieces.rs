@@ -78,9 +78,21 @@ fn get(
     Err("too many media redirects".into())
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
+// Playlists are read eagerly. Piece bodies may sit idle while the
+// receiver withholds credit, so only time actual I/O for those.
+fn agent(streaming: bool) -> ureq::Agent {
+    let timeout = Some(std::time::Duration::from_secs(30));
+    let builder = ureq::Agent::config_builder();
+    let builder = if streaming {
+        builder.timeout_resolve(timeout)
+            .timeout_connect(timeout)
+            .timeout_send_request(timeout)
+            .timeout_recv_response(timeout)
+            .timeout_per_read(timeout)
+    } else {
+        builder.timeout_global(timeout)
+    };
+    builder
         .http_status_as_error(false)
         .max_redirects(0)
         .build()
@@ -101,7 +113,7 @@ pub fn probe(format: &YtDlpFormat) -> Result<Arc<UpstreamPieces>, String> {
         dash_pieces(&fragments)
     } else {
         let url = web(&format.url)?;
-        let (base, mut body, _) = get(&agent(), &url, &url, &format.headers, None)?;
+        let (base, mut body, _) = get(&agent(false), &url, &url, &format.headers, None)?;
         let text = body
             .with_config()
             .limit(16 * 1024 * 1024)
@@ -124,7 +136,7 @@ impl PieceReader {
     pub fn new(pieces: Arc<UpstreamPieces>, base: String, headers: Vec<(String, String)>) -> Self {
         Self {
             pieces,
-            agent: agent(),
+            agent: agent(true),
             base,
             headers,
         }
@@ -159,4 +171,12 @@ impl PieceReader {
         }
         Ok((Box::new(reader), piece.length))
     }
+}
+
+#[test]
+fn piece_timeout_excludes_time_waiting_for_relay_credit() {
+    let piece = agent(true);
+    assert!(piece.config().timeouts().global.is_none());
+    assert!(piece.config().timeout_per_read().is_some());
+    assert!(agent(false).config().timeouts().global.is_some());
 }

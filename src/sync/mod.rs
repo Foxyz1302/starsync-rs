@@ -16,7 +16,28 @@ pub use connection::{
     probe_health_full, version_fit_message,
 };
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Share one TCP budget across DNS results. A stalled first family
+/// must leave time for the other addresses, including IPv4 localhost.
+pub(crate) fn connect_resolved(target: impl ToSocketAddrs, budget: Duration) -> std::io::Result<TcpStream> {
+    let addrs: Vec<_> = target.to_socket_addrs()?.collect();
+    let start = Instant::now();
+    let mut last = std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no address");
+    for (i, addr) in addrs.iter().enumerate() {
+        let remaining = budget.saturating_sub(start.elapsed());
+        let timeout = remaining / (addrs.len() - i) as u32;
+        if timeout.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        match TcpStream::connect_timeout(addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
 
 /// Local epoch milliseconds (the app's one wall-clock read; logic modules
 /// take `now_ms` parameters instead).
@@ -68,6 +89,15 @@ impl XorShift64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_falls_back_to_a_listening_address() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let targets = ["[::1]:0".parse().unwrap(), addr];
+        let stream = super::connect_resolved(&targets[..], std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), addr);
+    }
 
     #[test]
     fn xorshift_is_deterministic_and_varies() {
