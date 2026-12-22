@@ -191,11 +191,8 @@ pub(crate) fn join_card(s: &State, t: &tok::Theme, dark: bool) -> El {
                             &s.join_address,
                             false,
                             t,
-                            |s: &mut State| {
-                                s.on_join_address_edited();
-                                &mut s.join_address
-                            },
-                        )),
+                            |s: &mut State| &mut s.join_address,
+                        ).on_input_change(|s: &mut State, _| s.on_join_address_edited())),
                     )
                     .child(
                         el().w(72.0).child(join_field(

@@ -859,7 +859,8 @@ fn shortcut_char(key: &rune::KeyEvent) -> Option<char> {
 }
 
 fn global_shortcut(key: &rune::KeyEvent) -> bool {
-    key.mods.ctrl && matches!((shortcut_char(key), key.mods.shift), (Some(','), _) | (Some('b'), true))
+    (key.mods.ctrl || key.mods.cmd) && !key.mods.alt
+        && matches!((shortcut_char(key), key.mods.shift), (Some(','), false) | (Some('b'), true))
 }
 
 /// Match the shell layer order from front to back. Both key preview and
@@ -988,9 +989,9 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     // → join offer, link/file → handoff card; with the Up next
     // panel open it adds straight to the queue (queue_ui `_paste`).
     // A focused field pastes on its own (the gate above).
-    if (key.mods.ctrl || key.mods.cmd)
-        && !key.mods.shift
-        && !key.mods.alt
+    let primary = key.mods.ctrl || key.mods.cmd;
+    let command = primary && !key.mods.alt && !key.mods.shift;
+    if command
         && shortcut_char(key) == Some('v')
     {
         if s.queue_panel_open && s.sync.is_some() {
@@ -1001,7 +1002,7 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // Ctrl+F focuses library search too (GUIDE "Jellyfin library").
-    if key.mods.ctrl
+    if command
         && shortcut_char(key) == Some('f')
         && s.tab == state::ShellTab::Library
         && s.library_source == state::LibrarySource::Jellyfin
@@ -1011,7 +1012,7 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // `/` focuses library search (the field's `Search  ( / )` hint).
-    if matches!(&key.key, rune::Key::Text(text) if text == "/")
+    if !primary && !key.mods.alt && matches!(&key.key, rune::Key::Text(text) if text == "/")
         && s.tab == state::ShellTab::Library
         && s.library_source == state::LibrarySource::Jellyfin
         && s.player_mode() != state::PlayerMode::Full
@@ -1071,8 +1072,8 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
     // Library browser back keys (browser.dart:180-184): Backspace,
     // Alt+Left, browser Back. Text fields returned above already.
-    if matches!(key.key, rune::Key::Backspace | rune::Key::BrowserBack)
-        || (key.mods.alt && matches!(key.key, rune::Key::Left))
+    if !primary && !key.mods.shift && ((!key.mods.alt && matches!(key.key, rune::Key::Backspace | rune::Key::BrowserBack))
+        || (key.mods.alt && matches!(key.key, rune::Key::Left)))
     {
         if s.tab == state::ShellTab::Library
             && s.library_source == state::LibrarySource::Jellyfin
@@ -1083,6 +1084,10 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if !s.in_session() {
+        return false;
+    }
+    // Modified keys must not fall through to bare player actions.
+    if key.mods.alt || (primary && !(command && matches!(shortcut_char(key), Some('r' | 'f' | '0'..='6')))) {
         return false;
     }
     // Dart's player keys belong to the full player (the mini takes
@@ -1170,7 +1175,7 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         // Ctrl+R: reload the video.
-        _ if key.mods.ctrl && shortcut == Some('r') => {
+        _ if command && shortcut == Some('r') => {
             s.last_player_key_at = Some(now);
             s.reload_current();
             true
@@ -1212,7 +1217,7 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.flash_volume(now);
             true
         }
-        rune::Key::Text(text) if text.eq_ignore_ascii_case("m") && !key.mods.ctrl => {
+        rune::Key::Text(text) if text.eq_ignore_ascii_case("m") && !primary => {
             s.last_player_key_at = Some(now);
             toggle_mute(s);
             s.flash_volume(now);
@@ -1220,14 +1225,13 @@ pub(crate) fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
         // Dart matches the F key with no modifier exclusion (Ctrl+F
         // also toggles fullscreen while the full player owns the keys).
-        _ if shortcut == Some('f') && (key.mods.ctrl || matches!(key.key, rune::Key::Text(_))) => {
+        _ if shortcut == Some('f') && (command || matches!(key.key, rune::Key::Text(_))) => {
             s.last_player_key_at = Some(now);
             s.toggle_fullscreen();
             true
         }
-        // Ctrl+1…6 / Ctrl+0: shader presets (Dart player keys; only
-        // Ctrl is checked there, Shift/Alt are not excluded).
-        _ if key.mods.ctrl && shortcut.is_some() => {
+        // Ctrl/Cmd+1…6 or 0 selects a shader preset.
+        _ if command && shortcut.is_some() => {
             let preset = match shortcut {
                 Some('0') => Some(starsync_core::ShaderPreset::Off),
                 Some('1') => Some(starsync_core::ShaderPreset::A),
@@ -4080,6 +4084,31 @@ mod tests {
     /// Ctrl+F (search), Backspace/Alt+← (browse back), Esc clears
     /// search before going back, Shift+S (whole-frame screenshot).
     #[test]
+    fn command_shortcuts_and_modified_player_keys() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        let mut command = native_ctrl('1');
+        command.mods.ctrl = false;
+        rt.key(command);
+        rt.frame(0.4);
+        assert_eq!(rt.state.settings.shader_preset, starsync_core::ShaderPreset::A);
+        let volume = rt.state.volume;
+        let fullscreen = rt.state.fullscreen;
+        for key in [rune::Key::Down, rune::Key::Text("f".into())] {
+            let mut event = rune::KeyEvent::from(key);
+            event.mods.alt = true;
+            rt.key(event);
+            rt.frame(0.4);
+        }
+        assert_eq!(rt.state.volume, volume);
+        assert_eq!(rt.state.fullscreen, fullscreen);
+        let mut settings = native_ctrl(',');
+        settings.mods.ctrl = false;
+        rt.key(settings);
+        rt.frame(0.0);
+        assert_eq!(rt.state.tab, state::ShellTab::Settings);
+    }
+
+    #[test]
     fn native_ctrl_player_shortcuts() {
         use starsync_core::ShaderPreset::*;
         let mut rt = online_runtime(&RecordingLink::default());
@@ -4291,6 +4320,14 @@ mod tests {
         let mut rt = runtime();
         tap(&mut rt, "strip-join");
         frames(&mut rt, 60);
+        rt.update(|s, _| s.join_error = Some("retry".into()));
+        tap(&mut rt, "join-address");
+        rt.key(rune::KeyEvent::from(rune::Key::Left));
+        rt.frame(0.0);
+        assert_eq!(rt.state.join_error.as_deref(), Some("retry"));
+        rt.key(rune::KeyEvent::from(rune::Key::Text("a".into())));
+        rt.frame(0.0);
+        assert!(rt.state.join_error.is_none());
         tap(&mut rt, "join-password");
         for ch in "pw".chars() {
             rt.key(rune::KeyEvent::from(rune::Key::Text(ch.to_string())));

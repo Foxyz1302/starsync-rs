@@ -693,12 +693,9 @@ fn hwdec_row(s: &State, t: &tok::Theme, _dark: bool) -> El {
                 &s.hwdec_custom_text,
                 false,
                 t,
-                |s: &mut State| {
-                    s.on_hwdec_custom_edited();
-                    &mut s.hwdec_custom_text
-                },
+                |s: &mut State| &mut s.hwdec_custom_text,
                 |s: &mut State, _tx: &mut Tx| s.apply_hwdec_custom_live(),
-            )),
+            ).on_input_change(|s: &mut State, _| s.on_hwdec_custom_edited())),
         )
     } else {
         None
@@ -789,12 +786,9 @@ fn updates_page(s: &State, t: &tok::Theme, dark: bool) -> El {
         &s.config_address_text,
         false,
         t,
-        |s: &mut State| {
-            s.on_config_address_edited();
-            &mut s.config_address_text
-        },
+        |s: &mut State| &mut s.config_address_text,
         |s: &mut State, _tx: &mut Tx| s.check_updates(),
-    ));
+    ).on_input_change(|s: &mut State, _| s.on_config_address_edited()));
     if config_invalid {
         config_col = config_col.child(
             text("Use HTTPS without credentials, query or fragment").font(TextStyle::new(12.0, 400.0)).color(Color { r: 0.9, g: 0.45, b: 0.4, a: 1.0 }),
