@@ -1033,28 +1033,13 @@ fn day_column(
     let is_today = day == today;
     let past = day < today;
     let prim = primary(dark);
-    let items: Vec<(usize, &Entry)> = b
-        .snapshot
-        .as_ref()
-        .map(|snap| {
-            snap.entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| {
-                    e.airing.time.with_timezone(&Local).date_naive() == day && b.visible(e)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let items: Vec<_> = b.day_entries(day).collect();
     let now = Local::now();
     let wrap = b.wrap;
     let cols = if wrap && !items.is_empty() {
         let heights: Vec<f32> = items
             .iter()
-            .map(|(_, e)| {
-                let has_action = s.schedule_action_for(e).0 != CardAction::None;
-                card_height(b.compact, has_action)
-            })
+            .map(|(_, e)| b.entry_height(e))
             .collect();
         wrap_columns(
             &heights,

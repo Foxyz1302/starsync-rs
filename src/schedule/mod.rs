@@ -20,11 +20,11 @@ use data::{
     StatusKind,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::Range,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{self, Receiver},
     },
     time::Duration,
@@ -201,6 +201,7 @@ pub struct Board {
     /// Current local window start requested from AniList.
     window_start: NaiveDate,
     snapshot: Option<Snapshot>,
+    day_rows: OnceLock<HashMap<NaiveDate, Vec<usize>>>,
     load: Option<Receiver<Result<Snapshot>>>,
     kept_load: Option<(String, Receiver<Option<store::KeptSchedule>>)>,
     pub(super) cache_dir: Option<PathBuf>,
@@ -257,6 +258,7 @@ impl Default for Board {
             start,
             window_start: start,
             snapshot: None,
+            day_rows: OnceLock::new(),
             load: None,
             kept_load: None,
             cache_dir: None,
@@ -307,6 +309,46 @@ impl Default for Board {
 }
 
 impl Board {
+    fn replace_snapshot(&mut self, snapshot: Option<Snapshot>) {
+        self.day_rows.take();
+        self.snapshot = snapshot;
+    }
+
+    /// Build once per snapshot. Keep original indices for card actions
+    /// and apply filters at read time so toggles need no invalidation.
+    fn day_entries(&self, day: NaiveDate) -> impl Iterator<Item = (usize, &Entry)> {
+        let entries = self.snapshot.as_ref().map_or(&[][..], |s| s.entries.as_slice());
+        let days = self.day_rows.get_or_init(|| {
+            let mut days = HashMap::<_, Vec<usize>>::new();
+            for (i, entry) in entries.iter().enumerate() {
+                days.entry(entry.airing.local_day()).or_default().push(i);
+            }
+            days
+        });
+        days.get(&day).into_iter().flatten().filter_map(move |&i| {
+            let e = entries.get(i)?;
+            self.visible(e).then_some((i, e))
+        })
+    }
+
+    // Requested and disabled buttons occupy the same space as enabled
+    // ones. Only the actual card needs to inspect the request list.
+    fn card_action(&self, e: &Entry) -> CardAction {
+        if matches!(e.kind, StatusKind::Available | StatusKind::InLibrary) {
+            CardAction::Play
+        } else if e.tracked {
+            if e.kind == StatusKind::Unmonitored { CardAction::Request } else { CardAction::None }
+        } else if self.snapshot.as_ref().is_some_and(|s| s.me.is_some()) && !e.on_jellyfin() {
+            CardAction::RequestSeries
+        } else {
+            CardAction::None
+        }
+    }
+
+    fn entry_height(&self, e: &Entry) -> f32 {
+        card_height(self.compact, self.card_action(e) != CardAction::None)
+    }
+
     pub fn visible(&self, e: &Entry) -> bool {
         match self.filter {
             Filter::Jellyfin => e.tracked || e.on_jellyfin(),
@@ -649,17 +691,7 @@ impl State {
     fn schedule_wrap_day_heights(&self, day_index: usize) -> Vec<f32> {
         let b = &self.schedule;
         let day = b.start + Days::new(day_index as u64);
-        let Some(snap) = b.snapshot.as_ref() else {
-            return Vec::new();
-        };
-        let mut heights = Vec::new();
-        for e in &snap.entries {
-            if e.airing.time.with_timezone(&Local).date_naive() == day && b.visible(e) {
-                let action = self.schedule_action_for(e).0;
-                heights.push(card_height(b.compact, action != CardAction::None));
-            }
-        }
-        heights
+        b.day_entries(day).map(|(_, e)| b.entry_height(e)).collect()
     }
 
     pub(super) fn schedule_wrap_day_width(&self, day_index: usize) -> f32 {
@@ -690,28 +722,18 @@ impl State {
 
     pub(crate) fn schedule_action_for(&self, e: &Entry) -> (CardAction, Option<&'static str>) {
         let b = &self.schedule;
-        let alone = self.sync.as_ref().is_none_or(|side| side.coord.is_alone());
-        if matches!(e.kind, StatusKind::Available | StatusKind::InLibrary) {
-            let action = if alone { CardAction::Play } else { CardAction::PutUp };
+        let kind = b.card_action(e);
+        if kind == CardAction::Play {
+            let alone = self.sync.as_ref().is_none_or(|side| side.coord.is_alone());
+            let kind = if alone { CardAction::Play } else { CardAction::PutUp };
             let hint = if e.jellyfin_series_id.is_none() {
                 Some("Not linked to a Jellyfin series yet")
             } else {
                 None
             };
-            return (action, hint);
+            return (kind, hint);
         }
         let me = b.snapshot.as_ref().and_then(|s| s.me.as_ref());
-        let kind = if e.tracked {
-            if e.kind == StatusKind::Unmonitored {
-                CardAction::Request
-            } else {
-                CardAction::None
-            }
-        } else if me.is_some() && !e.on_jellyfin() {
-            CardAction::RequestSeries
-        } else {
-            CardAction::None
-        };
         if kind == CardAction::None {
             return (kind, None);
         }
@@ -746,7 +768,7 @@ impl State {
         {
             let b = &mut self.schedule;
             b.menu = None; // Its row index belongs to the outgoing snapshot.
-            b.snapshot = Some(snap);
+            b.replace_snapshot(Some(snap));
             b.start = from;
             b.kept_at = kept_at;
             b.kept_failed = false;
@@ -974,7 +996,7 @@ impl State {
                 b.configured = configured;
                 b.window_start = window_start;
                 b.start = window_start;
-                b.snapshot = None;
+                b.replace_snapshot(None);
                 b.load = None;
                 b.next = 0.0;
                 b.force = false;
@@ -1320,7 +1342,7 @@ impl State {
         if self.poll_schedule_jump(tx) {
             changed = true;
         }
-        if let (Some(snapshot), Some(service)) =
+        if let (Some(_), Some(service)) =
             (&self.schedule.snapshot, &self.jellyfin_service)
         {
             let cell = {
@@ -1339,14 +1361,9 @@ impl State {
                 crate::state::library::ImageBox::new(view::NORMAL_POSTER_W, view::NORMAL_POSTER_H)
             };
             let mut wanted: Vec<String> = Vec::new();
-            for e in &snapshot.entries {
-                if !self.schedule.visible(e) {
-                    continue;
-                }
-                let idx = (e.airing.local_day() - self.schedule.start).num_days();
-                if !cols.contains(&(idx.max(0) as usize)) {
-                    continue;
-                }
+            for (_, e) in cols.flat_map(|i| {
+                self.schedule.day_entries(self.schedule.start + Days::new(i as u64))
+            }) {
                 let Some(url) = &e.airing.cover else { continue };
                 if self.images.contains_key(url)
                     || self.image_inflight.values().any(|(u, _)| u == url)
@@ -1829,7 +1846,7 @@ pub fn demo(s: &mut State) {
         name: "Foxy".into(),
         scopes: vec!["view".into(), "request".into(), "manage".into()],
     };
-    b.snapshot = Some(Snapshot {
+    b.replace_snapshot(Some(Snapshot {
         from: start,
         to: start + Days::new(28),
         entries,
@@ -1838,7 +1855,7 @@ pub fn demo(s: &mut State) {
         anime_flow_error: None,
         anime_flow_exception: None,
         me: Some(me),
-    });
+    }));
     b.filter = Filter::Jellyfin;
     b.requests = Some(vec![
         Request {
