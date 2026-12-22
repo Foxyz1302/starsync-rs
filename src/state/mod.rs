@@ -2355,7 +2355,7 @@ impl State {
         // picture + colour here, like Dart's every-hello profile) and
         // the coordinator starts from the stored auto-advance.
         side.conn
-            .set_hello_profile(&self.hello_avatar(), Some(self.hello_color()));
+            .set_hello_profile(self.settings.avatar_for_hello(), Some(self.hello_color()));
         if let Some(key) = next_host_key {
             side.conn.set_host_key(&key);
         }
@@ -2740,15 +2740,6 @@ impl State {
             }
         }
         self.settings.profile_color.clone()
-    }
-
-    /// The avatar `hello.user` carries: the stored picture as sent
-    /// (`avatarWireBase64`: as-is under the cap, else shrunk).
-    pub(crate) fn hello_avatar(&self) -> String {
-        match self.settings.avatar_png_bytes() {
-            Some(png) => crate::state::settings::avatar_wire_base64(&png).unwrap_or_default(),
-            None => String::new(),
-        }
     }
 
     /// Open the join popover, prefilling untouched fields from the

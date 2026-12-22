@@ -1180,6 +1180,21 @@ impl ConnectSettings {
         }
     }
 
+    /// Picker output already fits the wire. Preserve the legacy path for
+    /// whitespace, malformed input, noncanonical padding and oversized files.
+    pub(crate) fn avatar_for_hello(&self) -> Arc<str> {
+        let raw = self.avatar_png_b64.as_ref();
+        if raw.len() <= starsync_core::constants::MAX_AVATAR_BYTES as usize
+            && canonical_avatar(raw)
+        {
+            return self.avatar_png_b64.clone();
+        }
+        self.avatar_png_bytes()
+            .and_then(|png| avatar_wire_base64(&png).ok())
+            .unwrap_or_default()
+            .into()
+    }
+
     /// Decoded byte length of the stored avatar PNG without decoding
     /// the base64 (Dart `Profile.picture.value.length` for the card's
     /// "Picture · N KB" row).
@@ -1188,12 +1203,13 @@ impl ConnectSettings {
         if raw.is_empty() {
             return 0;
         }
-        let bytes: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-        if bytes.len() % 4 != 0 {
+        let bytes = raw.bytes().filter(|b| !b.is_ascii_whitespace());
+        let len = bytes.clone().count();
+        if len % 4 != 0 {
             return 0;
         }
-        let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count().min(2);
-        bytes.len() / 4 * 3 - pad
+        let pad = bytes.rev().take(2).take_while(|&b| b == b'=').count();
+        len / 4 * 3 - pad
     }
 
     /// `(png.length / 1024).toStringAsFixed(0)` for the card row.
@@ -1657,6 +1673,21 @@ pub(crate) fn unescape(value: &str) -> String {
 // -- base64 (avatar wire; no crate dependency for two call sites) ----
 
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn canonical_avatar(text: &str) -> bool {
+    if text.len() % 4 != 0 {
+        return false;
+    }
+    let body = text.trim_end_matches('=');
+    let pad = text.len() - body.len();
+    if pad > 2 || !body.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')) {
+        return false;
+    }
+    // Each '=' leaves two unused low bits in the preceding sextet.
+    pad == 0 || body.as_bytes().last()
+        .and_then(|last| B64_ALPHABET.iter().position(|b| b == last))
+        .is_some_and(|value| value & ((1 << (2 * pad)) - 1) == 0)
+}
 
 pub fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -2309,6 +2340,22 @@ mod tests {
         assert!(!s.set_profile_color_wire("not-a-color"));
         assert_eq!(s.profile_color, "#00ff00", "invalid keeps the old colour");
         assert!(!s.set_profile_color_wire(""));
+    }
+
+    #[test]
+    fn avatar_for_hello_shares_picker_output_and_normalizes_legacy_settings() {
+        let mut settings = ConnectSettings::ephemeral();
+        for raw in ["", "Zg==", "Zm8=", "Zm9v", "AA+/"] {
+            settings.avatar_png_b64 = raw.into();
+            assert!(Arc::ptr_eq(&settings.avatar_png_b64, &settings.avatar_for_hello()));
+            assert_eq!(settings.avatar_png_len(), base64_decode(raw).unwrap().len());
+        }
+        for (raw, expected) in [(" Zh== ", "Zg=="), ("Zh==", "Zg=="), ("Zm9=", "Zm8="), ("!!!!", "")] {
+            settings.avatar_png_b64 = raw.into();
+            assert_eq!(settings.avatar_for_hello().as_ref(), expected);
+        }
+        settings.avatar_png_b64 = " Zg= = ".into();
+        assert_eq!(settings.avatar_png_len(), 1);
     }
 
     #[test]

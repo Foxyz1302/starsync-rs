@@ -11,6 +11,7 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use starsync_core::constants::{CloseCodes, PROTO_MAX, PROTO_MIN};
@@ -441,7 +442,7 @@ pub struct Connection {
     /// the app's stored picture (base64, '' none) and colour wire
     /// (None = omit). Set by the app before `begin` (like
     /// `set_jellyfin_capability`); every (re)dial reads them.
-    hello_avatar: String,
+    hello_avatar: Arc<str>,
     hello_color: Option<String>,
     /// The host key sent in hello (own server): empty/none for friends.
     hello_host_key: Option<String>,
@@ -478,7 +479,7 @@ impl Connection {
             member_id: String::new(),
             instance: String::new(),
             last_feed_seq: 0,
-            hello_avatar: String::new(),
+            hello_avatar: Arc::from(""),
             hello_color: None,
             hello_host_key: None,
         }
@@ -537,8 +538,8 @@ impl Connection {
 
     /// The picture/colour `hello.user` carries from the next dial
     /// on (the app's stored profile; Dart sends both in every hello).
-    pub fn set_hello_profile(&mut self, avatar_b64: &str, color_wire: Option<String>) {
-        self.hello_avatar = avatar_b64.to_owned();
+    pub fn set_hello_profile(&mut self, avatar_b64: impl Into<Arc<str>>, color_wire: Option<String>) {
+        self.hello_avatar = avatar_b64.into();
         self.hello_color = color_wire;
     }
 
@@ -600,7 +601,7 @@ impl Connection {
             secret: params.secret,
             user: User {
                 name: params.name,
-                avatar: self.hello_avatar.clone(),
+                avatar: self.hello_avatar.to_string(),
                 color: self.hello_color.clone(),
             },
             media: serde_json::json!({}),
