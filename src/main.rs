@@ -11853,6 +11853,17 @@ mod tests {
             "stripe left={left}, width={width}, viewport={viewport}, origin={origin}, expected={expected}, position={}, buffered={}",
             rt.state.position, rt.state.buffered);
         assert!(left + width <= origin + viewport);
+        rt.update(|s, _| {
+            s.render_scale = 1.25;
+            s.cached_ranges = starsync_core::CachedRanges {
+                ranges: vec![(35.0, 65.0)], to_end: false,
+            };
+        });
+        frames(&mut rt, 4);
+        let ([a, _, w, _], _) = rt.presented("minimal-stripe-run").unwrap();
+        let ([b, _, v, _], _) = rt.presented("minimal-stripe-run-1").unwrap();
+        assert!(a >= origin && a + w <= origin + (viewport * 0.35).ceil());
+        assert!(b >= origin + (viewport * 0.65).floor() && b + v <= origin + viewport);
         rt.update(|s, tx| {
             s.last_pointer_at = Some(tx.clock());
             s.transport_visible = true;

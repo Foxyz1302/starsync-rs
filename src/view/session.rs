@@ -1259,8 +1259,8 @@ fn stripe_segment(x0: f32, h: f32, ax: f32, bx: f32) -> Option<([f32; 2], [f32; 
 // One complete diagonal in a 7×5 tile. The extra row above and below
 // the 3pt line retains antialiasing at the butt caps. Match Rune's WGSL
 // segment() coverage at device pixel centres, then tint in the renderer.
-fn stripe_pixels(scale: u32) -> rune::Pixels {
-    let mut rgba = Vec::new();
+fn stripe_pixels(scale: u32, device_scale: f32) -> rune::Pixels {
+    let mut rgba = Vec::with_capacity((140 * scale * scale) as usize);
     let k = scale as f32;
     for y in 0..5 * scale {
         for x in 0..7 * scale {
@@ -1271,7 +1271,7 @@ fn stripe_pixels(scale: u32) -> rune::Pixels {
             let along = ((x - y).abs() - 3.0 * k) * diag;
             let across = (x + y).abs() * diag - 0.75 * k;
             let distance = along.max(across).min(0.0) + along.max(0.0).hypot(across.max(0.0));
-            let alpha = ((0.5 - distance).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let alpha = ((0.5 - distance * device_scale / k).clamp(0.0, 1.0) * 255.0).round() as u8;
             rgba.extend_from_slice(&[255, 255, 255, alpha]);
         }
     }
@@ -1280,17 +1280,68 @@ fn stripe_pixels(scale: u32) -> rune::Pixels {
 
 /// Align full tiles with the global 7pt grid, leaving clipped diagonals
 /// to the vector renderer. Short runs don't justify another image layer.
-fn stripe_tiles(w: f32, uncached: &[(f32, f32)]) -> Option<(f32, f32)> {
-    let &[(from, to)] = uncached else { return None };
+fn stripe_tiles(w: f32, (from, to): (f32, f32)) -> Option<(f32, f32)> {
     let left = (((from * w).floor() + 5.0) / 7.0).ceil() * 7.0 - 5.0;
     let right = (((to * w).ceil() + 5.0) / 7.0).floor() * 7.0 - 5.0;
-    (right - left >= 64.0 * 7.0).then_some((left, right))
+    (right - left >= 8.0 * 7.0).then_some((left, right))
+}
+
+// On a fractional grid each repetition may have a different device
+// pixel phase. Sample a fine mask without mip filtering so antialiasing
+// stays one device pixel wide. Keep only the current fractional scale.
+const MASK_DENSITY: u32 = 32;
+
+fn stripe_mask(scale: f32, aligned: bool) -> rune::Pixels {
+    use std::sync::{Mutex, OnceLock};
+    static ONE: OnceLock<rune::Pixels> = OnceLock::new();
+    static TWO: OnceLock<rune::Pixels> = OnceLock::new();
+    static FINE: Mutex<Option<(f32, rune::Pixels)>> = Mutex::new(None);
+    if aligned && scale == 1.0 {
+        return ONE.get_or_init(|| stripe_pixels(1, 1.0)).clone();
+    }
+    if aligned && scale == 2.0 {
+        return TWO.get_or_init(|| stripe_pixels(2, 2.0)).clone();
+    }
+    let mut mask = FINE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((previous, pixels)) = &*mask {
+        if *previous == scale {
+            return pixels.clone();
+        }
+    }
+    let pixels = stripe_pixels(MASK_DENSITY, scale);
+    *mask = Some((scale, pixels.clone()));
+    pixels
+}
+
+#[test]
+fn collapsed_stripe_fractional_origins_preserve_device_coverage() {
+    for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.625, 3.0] {
+        let (width, height, bytes) = stripe_mask(scale, false).to_rgba().unwrap();
+        for phase in [0.0, 0.17, 0.5, 0.93] {
+            for i in 0..(5.0 * scale).ceil() as u32 {
+                for j in 0..(42.0 * scale).ceil() as u32 {
+                    let x = ((j as f32 + phase) / scale) % 7.0;
+                    let y = (i as f32 + phase) / scale;
+                    if y >= 5.0 { continue; }
+                    let u = (x * width as f32 / 7.0).floor() as u32;
+                    let v = (y * height as f32 / 5.0).floor() as u32;
+                    let alpha = bytes[((v * width + u) * 4 + 3) as usize] as f32 / 255.0;
+                    let along = ((x - y - 1.0).abs() - 3.0) * std::f32::consts::FRAC_1_SQRT_2;
+                    let across = (x + y - 6.0).abs() * std::f32::consts::FRAC_1_SQRT_2 - 0.75;
+                    let d = along.max(across).min(0.0) + along.max(0.0).hypot(across.max(0.0));
+                    let expected = (0.5 - d * scale).clamp(0.0, 1.0);
+                    // At most half a texel per axis plus 8-bit rounding.
+                    assert!((alpha - expected).abs() <= scale * 0.708 / MASK_DENSITY as f32 + 0.002);
+                }
+            }
+        }
+    }
 }
 
 #[test]
 fn collapsed_stripe_coverage_matches_device_space_butt_caps() {
     for scale in [1, 2] {
-        let (width, height, bytes) = stripe_pixels(scale).to_rgba().unwrap();
+        let (width, height, bytes) = stripe_pixels(scale, scale as f32).to_rgba().unwrap();
         let k = scale as f32;
         let len = (3.0 * k).hypot(3.0 * k);
         for y in 0..height {
@@ -1316,7 +1367,7 @@ fn collapsed_stripe_tiles_preserve_grid_and_clipped_edges() {
         for start in 0..width {
             let w = width as f32;
             let fraction = start as f32 / w;
-            let Some((left, right)) = stripe_tiles(w, &[(fraction, 1.0)]) else { continue };
+            let Some((left, right)) = stripe_tiles(w, (fraction, 1.0)) else { continue };
             let ax = (fraction * w).floor();
             assert!(left >= ax && right <= w);
             assert_eq!((left + 5.0) % 7.0, 0.0);
@@ -1326,9 +1377,11 @@ fn collapsed_stripe_tiles_preserve_grid_and_clipped_edges() {
             assert_eq!(stripe_segment(c, 3.0, ax, w), Some(([c, 3.0], [c + 3.0, 0.0])));
         }
     }
-    assert_eq!(stripe_tiles(3840.0, &[(0.0, 1.0)]), Some((2.0, 3838.0)));
-    assert!(stripe_tiles(400.0, &[(0.0, 1.0)]).is_none());
-    assert!(stripe_tiles(1920.0, &[(0.0, 0.4), (0.6, 1.0)]).is_none());
+    assert_eq!(stripe_tiles(3840.0, (0.0, 1.0)), Some((2.0, 3838.0)));
+    assert!(stripe_tiles(48.0, (0.0, 1.0)).is_none());
+    let runs = [(0.0, 0.4), (0.6, 1.0)].map(|span| stripe_tiles(1920.5, span).unwrap());
+    assert!(runs[0].1 <= 769.0 && runs[1].0 >= 1152.0);
+    assert!(runs.iter().all(|&(l, r)| r - l > 750.0));
 }
 
 fn circle_points(cx: f32, cy: f32, r: f32) -> Vec<[f32; 2]> {
@@ -1385,42 +1438,56 @@ fn timeline_canvas(s: &State, expanded: bool, accent: Color, model: BarModel) ->
     let hover_fraction = if expanded { s.timeline_hover } else { None };
     let dragging = s.scrub_pos.is_some() || s.live_scrub.is_some();
     let visibility = if expanded { 1.0_f32 } else { 0.0_f32 };
-    // Only tile a settled, full-width, device-aligned collapsed bar.
-    // During resize or at fractional DPI keep the layout-time vector path.
-    let tiles = if !expanded && matches!(s.render_scale, 1.0 | 2.0)
-        && s.seek_width == s.video_size.0 && s.seek_width.fract() == 0.0
-        && rune::memo::window_size().is_some_and(|(width, _)| width == s.seek_width)
-        && rune::memo::layout("seek-bar").is_some_and(|[x, y, w, h]| {
-            w == s.seek_width && h == 3.0 && x.fract() == 0.0 && y.fract() == 0.0
-        })
-    {
-        stripe_tiles(s.seek_width, &uncached)
-    } else {
-        None
-    };
+    // Tile each gap independently. Coordinates are local to the seek
+    // bar, including when a side panel reduces the available width.
+    let layout = rune::memo::layout("seek-bar");
+    let mut runs = Vec::new();
+    if !expanded && layout.is_some_and(|[_, _, w, h]| w == s.seek_width && h == 3.0) {
+        for (index, &span) in uncached.iter().enumerate() {
+            if let Some((left, right)) = stripe_tiles(s.seek_width, span) {
+                runs.push((index, left, right));
+            }
+        }
+    }
+    let mut band = None;
     let lw = 2.0;
     let line_at = move |w: f32| (w * frac).clamp(lw / 2.0, (w - lw / 2.0).max(lw / 2.0));
     let base = move |shape: Shape, w: f32, h: f32| {
         shape.rect([0.0, 0.0, w, h], band_color())
             .rect([0.0, 0.0, line_at(w), h], accent.alpha(0.4))
     };
+    if !runs.is_empty() {
+        let aligned = layout.is_some_and(|[x, y, _, _]| x.fract() == 0.0 && y.fract() == 0.0);
+        let pixels = stripe_mask(s.render_scale, aligned);
+        let mut layer = canvas_with(move |[w, h], _| base(Shape::with_capacity(2), w, h))
+            .w_full().h_full().a11y_hidden();
+        for (i, &(_, left, right)) in runs.iter().enumerate() {
+            let key = if i == 0 { "minimal-stripe-run".to_owned() } else { format!("minimal-stripe-run-{i}") };
+            layer = layer.child(el().key(key).absolute(left, -1.0).size(right - left, 5.0)
+                .pixels_tile(&pixels, [7.0, 5.0]).image_filter(rune::ImageFilter::Nearest)
+                .pixels_tint(WHITE.alpha(0.34)).a11y_hidden());
+        }
+        band = Some(layer);
+    }
     let marks = canvas_with(move |size, _scale| {
         let (w, h) = (size[0], size[1]);
         let period = 7.0;
-        let stripes = if tiles.is_some() { 2 } else {
+        let stripes = if !runs.is_empty() { 10 * uncached.len() } else {
             uncached.iter().map(|(a, b)| {
                 (((b - a) * w + h) / period).ceil() as usize + 2
             }).sum::<usize>()
         };
         let mut shape = Shape::with_capacity(4 + stripes + 3 * chapter_fracs.len());
-        if tiles.is_none() {
+        if runs.is_empty() {
             shape = base(shape, w, h);
         }
         let line_x = line_at(w);
         // Stripes on one 7 px grid over the uncached parts.
         let stripe_alpha = 0.12 + 0.22 * (1.0 - visibility);
         let stripe_color = WHITE.alpha(stripe_alpha);
-        for &(from, to) in &uncached {
+        let mut next = runs.iter().copied().peekable();
+        for (index, &(from, to)) in uncached.iter().enumerate() {
+            let tile = next.next_if(|&(i, _, _)| i == index);
             let ax = (w * from as f32).floor();
             let bx = (w * to as f32).ceil();
             if ax >= w || bx <= ax {
@@ -1428,7 +1495,7 @@ fn timeline_canvas(s: &State, expanded: bool, accent: Color, model: BarModel) ->
             }
             let mut c = (ax / period).floor() * period - h;
             while c <= bx {
-                if let Some((left, right)) = tiles {
+                if let Some((_, left, right)) = tile {
                     if c == left + 2.0 {
                         c = right + 2.0;
                         continue;
@@ -1520,19 +1587,10 @@ fn timeline_canvas(s: &State, expanded: bool, accent: Color, model: BarModel) ->
     .w_full()
     .h_full()
     .a11y_hidden();
-    let Some((left, right)) = tiles else { return marks };
-    static ONE: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
-    static TWO: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
-    let pixels = if s.render_scale == 1.0 {
-        ONE.get_or_init(|| stripe_pixels(1))
-    } else {
-        TWO.get_or_init(|| stripe_pixels(2))
-    };
-    canvas_with(move |[w, h], _| base(Shape::with_capacity(2), w, h))
-        .w_full().h_full().a11y_hidden()
-        .child(el().key("minimal-stripe-run").absolute(left, -1.0).size(right - left, 5.0)
-            .pixels_tile(pixels, [7.0, 5.0]).pixels_tint(WHITE.alpha(0.34)).a11y_hidden())
-        .child(marks.absolute(0.0, 0.0))
+    match band {
+        Some(layer) => layer.child(marks.absolute(0.0, 0.0)),
+        None => marks,
+    }
 }
 
 fn timeline(s: &State, dark: bool, expanded: bool) -> El {
