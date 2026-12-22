@@ -140,6 +140,12 @@ impl Reporter {
         self.keep_played
     }
 
+    pub(crate) fn verdict(&self) -> starsync_core::WatchVerdict {
+        self.watch.verdict(self.runtime, self.ending_start)
+    }
+
+    pub(crate) fn item_id(&self) -> &str { &self.item_id }
+
     pub fn watch(&self) -> &WatchSession {
         &self.watch
     }
@@ -256,12 +262,12 @@ impl Reporter {
 
     /// Stopped (swap, leave, kick, window close, played to the
     /// end), as the watch verdict says (progress.dart:165-193).
-    pub fn stop(&mut self, s: PlayerSnapshot) {
+    pub fn stop(&mut self, s: PlayerSnapshot) -> Option<(WatchOutcome, Option<i64>)> {
         if !self.started || self.dead {
-            return;
+            return None;
         }
         self.started = false;
-        let verdict = self.watch.verdict(self.runtime, self.ending_start);
+        let verdict = self.verdict();
         let ticks: Option<i64> = match verdict.outcome {
             WatchOutcome::Played | WatchOutcome::KeepPlayed => {
                 self.keep_played = true;
@@ -286,6 +292,7 @@ impl Reporter {
             // (Continue would still list it): clear it.
             self.queue.push_back((ReportKind::ClearResume, self.bare_report()));
         }
+        Some((verdict.outcome, ticks))
     }
 
     /// The next job to send, when nothing is in flight (Dart's

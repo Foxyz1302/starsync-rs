@@ -334,8 +334,10 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
     }
     // Resume progress ("160 wide, 3 high + time left", details_panel.dart:355-362).
     if let Some(playable_item) = &playable {
-        if let Some(left) = time_left(playable_item) {
-            let progress = progress_of(playable_item);
+        let watching = s.watching(&d.server_id, &playable_item.id);
+        let status = watching.map(|played| if played { "Watching ✓" } else { "Watching" }.to_owned());
+        if let Some(left) = status.or_else(|| time_left(playable_item)) {
+            let progress = watching.map_or_else(|| progress_of(playable_item), |_| s.watching_progress(playable_item));
             head = head.child(
                 row().key("details-resume").gap(8.0).items_center()
                     .child(
@@ -620,12 +622,15 @@ fn episode_row(s: &State, t: &tok::Theme, _dark: bool, d: &DetailsState, episode
         .as_deref()
         .is_some_and(|id| id == episode.id.as_str())
         || (d.target_id.is_none() && s.details_target().is_some_and(|x| x.id == episode.id));
-    let played = episode.user_data.played;
+    let watching = s.watching(&d.server_id, &episode.id);
+    let played = episode.user_data.played || watching == Some(true);
     let title = match episode.index_number {
         Some(n) => format!("E{n} · {}", episode.name),
         None => episode.name.clone(),
     };
-    let sub = if played {
+    let sub = if watching.is_some() {
+        "Watching".to_owned()
+    } else if played {
         "watched".to_owned()
     } else {
         time_left(episode).unwrap_or_else(|| {
@@ -648,6 +653,9 @@ fn episode_row(s: &State, t: &tok::Theme, _dark: bool, d: &DetailsState, episode
             format!("details-thumb-img-{}", episode.id),
             SurfaceFit::Fill,
         ));
+    }
+    if watching.is_some() {
+        thumb = thumb.child(el().absolute(0., 33.).size(64. * s.watching_progress(episode) as f32, 3.).fill(prim));
     }
     let episode_id = episode.id.clone();
     let episode_target = episode.id.clone();

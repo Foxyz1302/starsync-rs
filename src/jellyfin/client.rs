@@ -439,15 +439,9 @@ impl JellyfinClient {
         })
     }
 
-    /// Library-added times (`DateCreated`, epoch ms) for a batch of
-    /// series ids, in one `/Items` request (`ids` accepts a comma-
-    /// separated list; callers chunk to keep URLs bounded). Used by
-    /// the Latest re-release rule: episode `DateCreated` long after
-    /// its series' `DateCreated` is a late-added old episode.
-    pub fn series_created(&self, series_ids: &[String]) -> JResult<HashMap<String, i64>> {
-        if series_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
+    /// One bounded request supplies both Latest dates and Continue counts.
+    fn series_info(&self, series_ids: &[String]) -> JResult<Vec<JellyfinItem>> {
+        if series_ids.is_empty() { return Ok(Vec::new()); }
         let uid = self.uid()?.to_owned();
         let query = vec![
             ("userId".into(), uid),
@@ -456,14 +450,9 @@ impl JellyfinClient {
             ("recursive".into(), "true".into()),
             ("fields".into(), "DateCreated".into()),
             ("enableImages".into(), "false".into()),
-            ("enableUserData".into(), "false".into()),
+            ("enableUserData".into(), "true".into()),
         ];
-        let page = ItemPage::from_json(&self.get_map("GET", "/Items", &query, None, true)?);
-        Ok(page
-            .items
-            .into_iter()
-            .filter_map(|item| item.date_created_ms.map(|created| (item.id, created)))
-            .collect())
+        Ok(ItemPage::from_json(&self.get_map("GET", "/Items", &query, None, true)?).items)
     }
 
     /// Episodes and movies the user finished, most recently played
@@ -1015,6 +1004,7 @@ pub struct HomeData {
     /// entries mean the lookup failed or the server had no date; the
     /// Latest re-release rule then keeps those episodes visible.
     pub series_created: HashMap<String, i64>,
+    pub series_remaining: HashMap<String, i64>,
 }
 
 /// One details-panel load (item + seasons + next-up episode).
@@ -1232,9 +1222,7 @@ pub enum MemoValue {
     Item(JellyfinItem),
     Items(Vec<JellyfinItem>),
     Page(ItemPage),
-    /// A series' library-added time (epoch ms) for the Latest
-    /// re-release check.
-    Created(i64),
+    SeriesInfo(Option<i64>, Option<i64>),
 }
 
 /// Dart's 3-minute browse memo TTL (`accounts.dart:531`).
@@ -1760,33 +1748,33 @@ const SERIES_CREATED_BATCH: usize = 50;
 /// Resolve each series' library-added time, serving memo hits and
 /// loading the rest in bounded batch requests. Failures leave entries
 /// missing (callers treat missing conservatively).
-fn load_series_created(
-    client: &JellyfinClient,
-    ctx: &MemoCtx<'_>,
-    series_ids: &[String],
-) -> HashMap<String, i64> {
-    let mut out = HashMap::new();
-    let mut missing: Vec<String> = Vec::new();
+fn load_series_info(
+    client: &JellyfinClient, ctx: &MemoCtx<'_>, series_ids: &[String],
+) -> (HashMap<String, i64>, HashMap<String, i64>) {
+    let mut dates = HashMap::new();
+    let mut counts = HashMap::new();
+    let mut missing = Vec::new();
+    let mut record = |id: &str, date: Option<i64>, count: Option<i64>| {
+        if let Some(value) = date { dates.insert(id.to_owned(), value); }
+        if let Some(value) = count { counts.insert(id.to_owned(), value); }
+    };
     for id in series_ids {
-        match ctx.get(&format!("series-created:{id}")) {
-            Some(MemoValue::Created(created)) => {
-                out.insert(id.clone(), created);
-            }
+        match ctx.get(&format!("series-info:{id}")) {
+            Some(MemoValue::SeriesInfo(date, count)) => record(id, date, count),
             _ => missing.push(id.clone()),
         }
     }
     for chunk in missing.chunks(SERIES_CREATED_BATCH) {
-        let Ok(found) = client.series_created(chunk) else {
-            continue;
-        };
-        for id in chunk {
-            if let Some(&created) = found.get(id) {
-                out.insert(id.clone(), created);
-                ctx.store(&format!("series-created:{id}"), MemoValue::Created(created));
-            }
+        let Ok(found) = client.series_info(chunk) else { continue };
+        for item in found {
+            if !chunk.contains(&item.id) { continue; }
+            let date = item.date_created_ms;
+            let count = item.user_data.unplayed_item_count;
+            record(&item.id, date, count);
+            ctx.store(&format!("series-info:{}", item.id), MemoValue::SeriesInfo(date, count));
         }
     }
-    out
+    (dates, counts)
 }
 
 fn run_home(account: &AccountSnap, memo: &Arc<Mutex<RequestMemo>>) -> Result<HomeData, JellyfinError> {
@@ -1820,9 +1808,12 @@ fn run_home(account: &AccountSnap, memo: &Arc<Mutex<RequestMemo>>) -> Result<Hom
             }
         }
     }
+    series_ids.extend(resume.iter().chain(&next_up)
+        .filter(|item| item.kind() == starsync_core::ItemKind::Episode)
+        .filter_map(|item| item.series_id.clone()));
     series_ids.sort_unstable();
     series_ids.dedup();
-    let series_created = load_series_created(&client, &ctx, &series_ids);
+    let (series_created, series_remaining) = load_series_info(&client, &ctx, &series_ids);
     Ok(HomeData {
         views,
         resume,
@@ -1830,6 +1821,7 @@ fn run_home(account: &AccountSnap, memo: &Arc<Mutex<RequestMemo>>) -> Result<Hom
         recently_played,
         latest,
         series_created,
+        series_remaining,
     })
 }
 
@@ -2914,7 +2906,8 @@ mod tests {
         let client =
             JellyfinClient::with_auth(&stub.base, info(), Some("TOK".into()), Some(UID.into()), Duration::from_secs(5));
         let ids = vec!["s1".to_owned(), "s2".to_owned()];
-        let map = client.series_created(&ids).unwrap();
+        let map: HashMap<_, _> = client.series_info(&ids).unwrap().into_iter()
+            .map(|item| (item.id, item.date_created_ms.unwrap())).collect();
         assert_eq!(map.get("s1"), Some(&1_577_836_800_000));
         assert_eq!(map.get("s2"), Some(&1_622_548_800_000));
         let (head, _) = stub.next();
@@ -2927,11 +2920,11 @@ mod tests {
             "recursive=true",
             "fields=DateCreated",
             "enableImages=false",
-            "enableUserData=false",
+            "enableUserData=true",
         ] {
             assert!(target.contains(want), "{want} in {target}");
         }
-        assert!(client.series_created(&[]).unwrap().is_empty());
+        assert!(client.series_info(&[]).unwrap().is_empty());
         assert!(stub.requests.try_recv().is_err(), "empty id list sends no request");
     }
 
@@ -2953,7 +2946,7 @@ mod tests {
                 200,
                 r#"{"Items":[{"Id":"tv1","Name":"Shows","Type":"CollectionFolder","CollectionType":"tvshows"}]}"#,
             ),
-            ("GET /UserItems/Resume", 200, r#"{"Items":[]}"#),
+            ("GET /UserItems/Resume", 200, r#"{"Items":[{"Id":"e","Type":"Episode","SeriesId":"s2"}]}"#),
             ("GET /Shows/NextUp", 200, r#"{"Items":[]}"#),
             (
                 "GET /Items/Latest",
@@ -2963,12 +2956,13 @@ mod tests {
             (
                 "GET /Items",
                 200,
-                r#"{"Items":[{"Id":"s1","Type":"Series","DateCreated":"2020-01-01T00:00:00Z"}]}"#,
+                r#"{"Items":[{"Id":"s1","Type":"Series","DateCreated":"2020-01-01T00:00:00Z"},{"Id":"s2","Type":"Series","UserData":{"UnplayedItemCount":8}}]}"#,
             ),
         ]));
         let account = home_account(&stub.base);
         let memo = Arc::new(Mutex::new(RequestMemo::default()));
         let data = run_home(&account, &memo).unwrap();
+        assert_eq!(data.series_remaining.get("s2"), Some(&8));
         assert_eq!(data.views.len(), 1);
         assert_eq!(data.latest.len(), 1);
         assert_eq!(data.latest[0].2[0].id, "ep1");

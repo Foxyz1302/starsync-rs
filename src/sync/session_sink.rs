@@ -364,6 +364,7 @@ pub struct JellyfinPlayback {
     generation: u64,
     pending: Option<u64>,
     reporter: Option<Reporter>,
+    stopped: Vec<LibraryStop>,
     report_id: Option<u64>,
     started_at: Instant,
     /// The last carry-over pick handed to the backend, for the app
@@ -377,7 +378,34 @@ pub struct JellyfinPlayback {
     member_relay_live: bool,
 }
 
+pub(crate) struct LibraryStop {
+    pub server: String,
+    pub item: String,
+    /// None clears resume for a watched item. Peeks never enter this queue.
+    pub ticks: Option<i64>,
+}
+
 impl JellyfinPlayback {
+    fn record_stop(stops: &mut Vec<LibraryStop>, reporter: &mut Reporter, snapshot: PlayerSnapshot) {
+        let Some((outcome, ticks)) = reporter.stop(snapshot) else { return };
+        if outcome != starsync_core::WatchOutcome::Peek {
+            stops.push(LibraryStop {
+                server: reporter.account().server_id.clone(),
+                item: reporter.item_id().to_owned(),
+                ticks,
+            });
+        }
+    }
+
+    pub(crate) fn take_stops(&mut self) -> Vec<LibraryStop> {
+        std::mem::take(&mut self.stopped)
+    }
+
+    pub(crate) fn watching(&self, server: &str, item: &str) -> Option<bool> {
+        self.reporter.as_ref().filter(|r| r.active() && r.account().server_id == server
+            && r.item_id() == item).map(|r| r.verdict().watched())
+    }
+
     pub(crate) fn resolving_own(&self) -> bool { self.pending.is_some() }
 
     pub fn new(
@@ -393,6 +421,7 @@ impl JellyfinPlayback {
             generation: 0,
             pending: None,
             reporter: None,
+            stopped: Vec::new(),
             report_id: None,
             started_at: Instant::now(),
             pending_tracks: None,
@@ -468,7 +497,7 @@ impl JellyfinPlayback {
     /// lands via `poll`'s report events.
     fn stop_reporter_now(&mut self, snapshot: PlayerSnapshot) {
         if let Some(mut reporter) = self.reporter.take() {
-            reporter.stop(snapshot);
+            Self::record_stop(&mut self.stopped, &mut reporter, snapshot);
             self.report_id = None;
             let account = reporter.account().clone();
             for (kind, report) in reporter.into_pending() {
@@ -758,7 +787,7 @@ impl JellyfinPlayback {
             snapshot.position = position;
             snapshot.paused = true;
             if let Some(reporter) = &mut self.reporter {
-                reporter.stop(snapshot);
+                Self::record_stop(&mut self.stopped, reporter, snapshot);
             }
         }
         self.pump_reporter();
