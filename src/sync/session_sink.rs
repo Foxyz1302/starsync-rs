@@ -1,6 +1,6 @@
 //! The app's `PlayerSink`: wraps the `Option<Session>` the shell owns
 //! through a [`SessionBackend`], and puts the media opener in front
-//! of every open: direct URLs open at once; page URLs stop the old
+//! of every open: direct URLs bypass resolution; page URLs stop the old
 //! media, resolve asynchronously, and open the resolved load string
 //! (stream URL or mpv EDL) with its headers when the answer lands.
 //!
@@ -23,6 +23,9 @@
 //! page-shaped the name is: Dart's `_isPage` excludes the server's own
 //! host (media_pipeline.dart:201-207), so a relay URL whose name has no
 //! media extension is not handed to yt-dlp.
+
+mod cold;
+use cold::Opening;
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -63,6 +66,16 @@ pub trait SessionBackend {
     /// Open [load] (a file, stream URL or mpv EDL) with [headers],
     /// replacing whatever plays. `Err` is shown as-is.
     fn open(&mut self, load: &str, headers: &[(String, String)]) -> Result<(), String>;
+    /// Cold room VOD can open paused in the background. Live playback
+    /// and account-based Jellyfin reporting require synchronous acceptance.
+    fn open_with(
+        &mut self, load: &str, headers: &[(String, String)], _stage: Option<&mut Opening<Session>>,
+    ) -> Result<(), String> {
+        self.open(load, headers)
+    }
+    fn install(&mut self, _session: Session) {
+        unreachable!("only staging backends produce a session")
+    }
     /// Drop the current media.
     fn stop(&mut self);
     fn take_error(&mut self) -> Option<String>;
@@ -173,6 +186,12 @@ impl SessionBackend for RealBackend<'_> {
     }
 
     fn open(&mut self, load: &str, headers: &[(String, String)]) -> Result<(), String> {
+        self.open_with(load, headers, None)
+    }
+
+    fn open_with(
+        &mut self, load: &str, headers: &[(String, String)], stage: Option<&mut Opening<Session>>,
+    ) -> Result<(), String> {
         #[cfg(test)]
         if self.no_player {
             let _ = (load, headers);
@@ -189,24 +208,31 @@ impl SessionBackend for RealBackend<'_> {
         // sync-driven player too). Live keeps its own start path.
         let options = SessionOptions { audio: self.audio, live: self.live, start_paused: !self.live, fixed_export: true };
         let prepared = self.preload.promote(load, headers, self.live);
-        let opened = match prepared {
-            Some(mut session) => {
+        let opened = match (prepared, stage) {
+            (Some(mut session), _) => {
                 session.set_fixed_export(true);
                 session.set_target(target);
                 Ok(session)
             }
-            None => Session::open_exported(
+            (None, Some(stage)) if !self.live => {
+                let load = load.to_owned();
+                let headers = headers.to_vec();
+                let wake = self.waker.clone();
+                return stage.start(wake.clone(), move || {
+                    Session::open_exported(load, headers, target, wake, options)
+                });
+            }
+            (None, _) => Session::open_exported(
                 load.to_owned(), headers.to_vec(), target, self.waker.clone(), options,
             ),
         };
-        match opened {
-            Ok(mut session) => {
-                *self.shader_open_problem = crate::state::configure_video(&mut session, self.settings);
-                *self.session = Some(session);
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
+        self.install(opened?);
+        Ok(())
+    }
+
+    fn install(&mut self, mut session: Session) {
+        *self.shader_open_problem = crate::state::configure_video(&mut session, self.settings);
+        *self.session = Some(session);
     }
 
     fn stop(&mut self) {
@@ -846,6 +872,10 @@ pub(crate) struct PageRequest {
     pub(crate) fault: Option<String>,
     generation: u64,
     pending: Option<u64>,
+    // Keep the page reader and captions alive until this exact player lands.
+    cold: Opening<Session>,
+    cold_page: Option<Page>,
+    pending_error: Option<String>,
     fresh: bool,
     // mpv can accept loadfile several drains before it accepts a seek.
     just_opened: bool,
@@ -854,6 +884,9 @@ pub(crate) struct PageRequest {
 impl PageRequest {
     fn supersede(&mut self) {
         self.generation += 1;
+        self.cold.cancel();
+        self.cold_page = None;
+        self.pending_error = None;
         self.page_url = None;
         self.thumbnail = None;
         self.pending = None;
@@ -895,7 +928,6 @@ fn page_subtitles(media: &ResolvedMedia) -> Vec<ExternalSubtitle> {
 pub struct SessionSink<'a, B: SessionBackend = RealBackend<'a>> {
     backend: B,
     opener: &'a mut dyn MediaOpener,
-    pending_error: Option<String>,
     opened: bool,
     pub(crate) page: PageRequest,
     resolved: Option<ResolvedMedia>,
@@ -918,7 +950,6 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
         Self {
             backend,
             opener,
-            pending_error: None,
             opened: false,
             page: PageRequest::default(),
             resolved: None,
@@ -963,7 +994,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
         self.page.pending.is_some()
     }
 
-    fn open_page(&mut self, (media, mut bili): Page) {
+    fn open_page(&mut self, (media, bili): Page) {
         self.page.pending = None;
         // Keep page metadata, captions and artwork, but never forward site
         // headers to the local shared HTTP endpoint.
@@ -978,26 +1009,45 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
             Some(url) if !media.is_live => (url, vec![]),
             _ => (media.load.clone(), media.headers.clone()),
         };
-        let resolved_live = media.is_live;
+        self.backend.set_live(self.live_hint || media.is_live);
+        match self.backend.open_with(&load, &headers, Some(&mut self.page.cold)) {
+            Ok(()) if self.page.cold.pending() => self.page.cold_page = Some((media, bili)),
+            Ok(()) => self.finish_page((media, bili)),
+            Err(error) => self.page.pending_error = Some(error),
+        }
+    }
+
+    fn finish_page(&mut self, (media, mut bili): Page) {
         let mut subtitles = page_subtitles(&media);
         if let Some(player) = bili.as_mut() {
             player.tracks.append(&mut subtitles);
             subtitles = player.tracks.clone();
         }
+        let preferred = bili.as_ref().and_then(|p| p.preferred());
+        self.backend.attach_subtitles(subtitles, preferred);
+        self.page.thumbnail = media.thumbnail.clone();
         self.resolved = Some(media);
-        self.backend.set_live(self.live_hint || resolved_live);
-        match self.backend.open(&load, &headers) {
-            Ok(()) => {
-                let preferred = bili.as_ref().and_then(|p| p.preferred());
-                self.backend.attach_subtitles(subtitles, preferred);
-                self.page.thumbnail = self.resolved.as_ref().and_then(|m| m.thumbnail.clone());
-                self.page.bili = bili;
-                self.opened = true;
-                self.page.just_opened = true;
+        self.page.bili = bili;
+        self.opened = true;
+        self.page.just_opened = true;
+    }
+
+    fn poll_cold(&mut self) {
+        let Some(result) = self.page.cold.poll() else { return };
+        let page = self.page.cold_page.take();
+        match result {
+            Ok(player) => {
+                self.backend.install(player);
+                if let Some(page) = page {
+                    self.finish_page(page);
+                } else {
+                    self.opened = true;
+                    // The original state diff ran without a player. Seek to
+                    // the current room clock once mpv accepts seeks.
+                    self.page.just_opened = true;
+                }
             }
-            Err(error) => {
-                self.pending_error = Some(error);
-            }
+            Err(error) => self.page.pending_error = Some(error),
         }
     }
 
@@ -1006,6 +1056,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
         self.page.bili = None;
         self.page.fault = None;
         self.page.supersede();
+        self.opened = false;
         self.resolved = None;
         self.page.just_opened = false;
         if let Some(jf) = self.jellyfin.as_deref_mut() {
@@ -1026,13 +1077,14 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
             OpenPlan::Direct => {
                 self.backend.set_live(self.live_hint);
                 let shared = if fresh { None } else { self.backend.shared_load() };
-                match self.backend.open(shared.as_deref().unwrap_or(url), &[]) {
+                match self.backend.open_with(shared.as_deref().unwrap_or(url), &[], Some(&mut self.page.cold)) {
+                    Ok(()) if self.page.cold.pending() => {}
                     Ok(()) => {
                         self.opened = true;
                         self.page.just_opened = fresh;
                     }
                     Err(error) => {
-                        self.pending_error = Some(error);
+                        self.page.pending_error = Some(error);
                     }
                 }
             }
@@ -1063,7 +1115,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
                 ResolveOutcome::Resolved(media, bili) => self.open_page((media, bili)),
                 ResolveOutcome::Failed(text) => {
                     self.page.pending = None;
-                    self.pending_error = Some(text);
+                    self.page.pending_error = Some(text);
                 }
             }
         }
@@ -1126,6 +1178,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         self.page.bili = None;
         self.page.fault = None;
         self.page.supersede();
+        self.opened = false;
         self.resolved = None;
         self.page.just_opened = false;
         if let Some(jf) = self.jellyfin.as_deref_mut() {
@@ -1135,13 +1188,14 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
     }
 
     fn take_error(&mut self) -> Option<String> {
-        let error = self.pending_error.take().or_else(|| self.backend.take_error())?;
+        let error = self.page.pending_error.take().or_else(|| self.backend.take_error())?;
         self.page.fault = Some(error.clone());
         Some(error)
     }
 
     fn poll_pending(&mut self) {
         self.apply_pending();
+        self.poll_cold();
         if let Some(jf) = self.jellyfin.as_deref_mut() {
             let outcome = jf.poll(&mut self.backend);
             if outcome.opened_now {
@@ -1149,10 +1203,10 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
                 self.page.just_opened = true;
             }
             if let Some(error) = outcome.error {
-                self.pending_error = Some(error);
+                self.page.pending_error = Some(error);
             }
         }
-        if let Some(error) = &self.pending_error {
+        if let Some(error) = &self.page.pending_error {
             self.page.fault = Some(error.clone());
         }
     }
@@ -1175,6 +1229,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
         self.page.bili = None;
         self.page.fault = None;
         self.page.supersede();
+        self.opened = false;
         self.resolved = None;
         self.page.just_opened = false;
         // A Jellyfin item is never a live stream.
@@ -1195,7 +1250,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
                 }
                 JfStart::Blocked => {}
                 JfStart::OpenFailed(e) => {
-                    self.pending_error = Some(e);
+                    self.page.pending_error = Some(e);
                 }
             }
         } else if let Some(url) = origin_link.or(server_login).or(member_relay) {
@@ -1205,7 +1260,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
                     self.page.just_opened = !self.backend.ready_to_seek();
                 }
                 Err(e) => {
-                    self.pending_error = Some(e);
+                    self.page.pending_error = Some(e);
                 }
             }
         }
@@ -1585,6 +1640,39 @@ mod tests {
         sink.open(direct);
         let loads: Vec<_> = sink.backend.opens.iter().map(|(url, _)| url.as_str()).collect();
         assert_eq!(loads, [local, direct, local]);
+    }
+
+    #[test]
+    fn cold_open_failure_persists_until_report_and_is_cancelled_by_stop_or_swap() {
+        for action in ["report", "stop", "swap"] {
+            let mut opener = FakeOpener::new();
+            let mut first = SessionSink::new(FakeBackend::new(), &mut opener, None);
+            let (wake, ready) = std::sync::mpsc::channel();
+            first.page.cold_page = Some((resolved_page(), None));
+            first.page.cold.start(Arc::new(move || wake.send(()).unwrap()), || {
+                Err("Engine failed".into())
+            }).unwrap();
+            ready.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let page = first.page;
+            let mut second = SessionSink::new(FakeBackend::new(), &mut opener, None);
+            second.page = page;
+            match action {
+                "stop" => second.stop(),
+                "swap" => second.open("https://cdn.example/new.mkv"),
+                _ => {}
+            }
+            second.poll_pending();
+            assert_eq!(second.take_opened(), action == "swap");
+            assert!(!second.take_just_opened());
+            assert!(second.page.cold_page.is_none());
+            let page = second.page;
+            let mut report = SessionSink::new(FakeBackend::new(), &mut opener, None);
+            report.page = page;
+            let expected = (action == "report").then_some("Engine failed");
+            assert_eq!(report.page.fault.as_deref(), expected);
+            assert_eq!(report.take_error().as_deref(), expected);
+            assert_eq!(report.take_error(), None);
+        }
     }
 
     #[test]
