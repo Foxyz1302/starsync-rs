@@ -1,6 +1,6 @@
 //! `starsync-rs --upgrade` / `--check-update` (Dart `runUpgrade`,
 //! `packages/core/lib/src/updater.dart`). Prints the running version,
-//! checks the signed feed for the channel defaulting from that version,
+//! checks the signed feed by default or the explicit --actions source,
 //! reports or installs the verified release, and exits with Dart's codes:
 //! 0 ok / already current, 1 failure, 2 not a packaged install.
 use super::{
@@ -128,15 +128,15 @@ pub(crate) fn run_upgrade_with(
             return 1;
         }
     };
-    if !feed::is_newer_version(&options.current_version, &release.version) {
+    if !release.newer_than(&options.current_version) {
         line!("already up to date ({}).", release.version);
         return 0;
     }
-    line!(
-        "update available: {} (proto {})",
-        release.version,
-        release.protocol
-    );
+    if release.is_actions() {
+        line!("GitHub Actions update available: {}", release.version);
+    } else {
+        line!("update available: {} (proto {})", release.version, release.protocol);
+    }
     if !release.notes.is_empty() {
         line!("{}", release.notes);
     }

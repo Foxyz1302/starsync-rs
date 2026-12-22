@@ -739,11 +739,13 @@ fn segment_button(key: &str, label: &str, selected: bool, t: &tok::Theme, dark: 
 
 fn updates_page(s: &State, t: &tok::Theme, dark: bool) -> El {
     let channel = s.settings.update_channel.as_str();
-    let channel_label = if channel == "dev" { "Dev" } else { "Stable" };
+    let channel_label = match channel { "actions" => "GitHub Actions", "dev" => "Dev", _ => "Stable" };
     let channel_help = format!(
         "On {channel_label}, running {}. {}",
         s.updater.current_version(),
-        if channel == "dev" {
+        if channel == "actions" {
+            "Unsigned builds from main. Sign in with GitHub CLI (gh) to install."
+        } else if channel == "dev" {
             "Test builds and releases, whichever is newer; stays on Dev after a release"
         } else {
             "Releases only"
@@ -754,7 +756,7 @@ fn updates_page(s: &State, t: &tok::Theme, dark: bool) -> El {
         .child(segment_button(
             "update-channel-stable",
             "Stable",
-            channel != "dev",
+            channel == "stable",
             t,
             dark,
             |s: &mut State, _tx: &mut Tx| s.choose_update_channel("stable"),
@@ -766,6 +768,14 @@ fn updates_page(s: &State, t: &tok::Theme, dark: bool) -> El {
             t,
             dark,
             |s: &mut State, _tx: &mut Tx| s.choose_update_channel("dev"),
+        ))
+        .child(segment_button(
+            "update-channel-actions",
+            "Actions",
+            channel == "actions",
+            t,
+            dark,
+            |s: &mut State, _tx: &mut Tx| s.choose_update_channel("actions"),
         ));
     let mut more = col().w_full();
     more = more.child(setting_row(
@@ -774,29 +784,31 @@ fn updates_page(s: &State, t: &tok::Theme, dark: bool) -> El {
         segmented,
         None,
         t,
-    ));
-    let config_invalid = !crate::state::config_address_valid(&s.config_address_text.text);
-    let mut config_col = col().w_full().pt(8.0).gap(4.0).child(text_field(
-        "config-address",
-        "https://…/starsync-config.json (Enter checks)",
-        &s.config_address_text,
-        false,
-        t,
-        |s: &mut State| &mut s.config_address_text,
-        |s: &mut State, _tx: &mut Tx| s.check_updates(),
-    ).on_input_change(|s: &mut State, _| s.on_config_address_edited()));
-    if config_invalid {
-        config_col = config_col.child(
-            text("Use HTTPS without credentials, query or fragment").font(TextStyle::new(12.0, 400.0)).color(Color { r: 0.9, g: 0.45, b: 0.4, a: 1.0 }),
-        );
+    ).key("updates-channel-row"));
+    if channel != "actions" {
+        let config_invalid = !crate::state::config_address_valid(&s.config_address_text.text);
+        let mut config_col = col().w_full().pt(8.0).gap(4.0).child(text_field(
+            "config-address",
+            "https://…/starsync-config.json (Enter checks)",
+            &s.config_address_text,
+            false,
+            t,
+            |s: &mut State| &mut s.config_address_text,
+            |s: &mut State, _tx: &mut Tx| s.check_updates(),
+        ).on_input_change(|s: &mut State, _| s.on_config_address_edited()));
+        if config_invalid {
+            config_col = config_col.child(
+                text("Use HTTPS without credentials, query or fragment").font(TextStyle::new(12.0, 400.0)).color(Color { r: 0.9, g: 0.45, b: 0.4, a: 1.0 }),
+            );
+        }
+        more = more.child(setting_row(
+            "Config address",
+            Some("A mirror of where Starsync finds its updates, tried first. What it serves must still be signed by Starsync's developer. Leave empty if unsure"),
+            el().a11y_hidden(),
+            Some(config_col),
+            t,
+        ).key("updates-mirror-row"));
     }
-    more = more.child(setting_row(
-        "Config address",
-        Some("A mirror of where Starsync finds its updates, tried first. What it serves must still be signed by Starsync's developer. Leave empty if unsure"),
-        el().a11y_hidden(),
-        Some(config_col),
-        t,
-    ));
 
     let updater = &s.updater;
     let checking = updater.checking();

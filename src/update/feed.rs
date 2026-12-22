@@ -30,6 +30,8 @@ pub(crate) struct Bundle {
     pub url: String,
     pub bytes: u64,
     pub sha256: String,
+    /// Only set by the fixed GitHub Actions source, never a signed feed.
+    pub actions_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,16 +41,27 @@ pub(crate) struct Release {
     pub notes: String,
     pub changes: Option<ReleaseChanges>,
     pub highlights: Vec<String>,
-    /// Raw standalone executable asset for this platform.
+    /// Raw executable for signed feeds, or the artifact link for Actions.
     pub url: String,
     pub digest: String,
     pub bytes: u64,
-    /// Whole-install archive when the signed manifest carries
-    /// `bundles.<platform>`.
+    /// Whole-install archive for Actions or a signed bundle manifest.
     pub bundle: Option<Bundle>,
 }
 
 impl Release {
+    pub(crate) fn is_actions(&self) -> bool {
+        self.bundle.as_ref().is_some_and(|b| b.actions_id.is_some())
+    }
+
+    pub(crate) fn newer_than(&self, current: &str) -> bool {
+        // The local, unstamped build uses -rune, which sorts above -dev.N.
+        if self.is_actions() && current == concat!(env!("CARGO_PKG_VERSION"), "-rune") {
+            return is_newer_version(concat!(env!("CARGO_PKG_VERSION"), "-dev.0"), &self.version);
+        }
+        is_newer_version(current, &self.version)
+    }
+
     /// Newer wire protocol: this build cannot join servers running it.
     pub(crate) fn is_required(&self) -> bool {
         self.protocol > starsync_core::constants::PROTO_VERSION as u64
@@ -163,7 +176,7 @@ fn document(
     signed_with(keys, &body, &signature)
 }
 
-fn hex_sha(value: &str) -> Result<String> {
+pub(super) fn hex_sha(value: &str) -> Result<String> {
     if value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit()) {
         Ok(value.to_ascii_lowercase())
     } else {
@@ -209,6 +222,7 @@ fn release(value: &Value, channel: &str, platform: &str) -> Result<Release> {
                     return Err(INVALID);
                 }
                 Some(Bundle {
+                    actions_id: None,
                     url: url.to_owned(),
                     bytes,
                     sha256: hex_sha(sha)?,
@@ -249,6 +263,9 @@ pub(crate) fn check(
     current: &str,
     config_dir: Option<PathBuf>,
 ) -> Result<Release> {
+    if channel == UpdateChannel::Actions {
+        return super::actions::check(platform()?, &fetch);
+    }
     let mut source = RemoteConfigSource::with_defaults(config_dir, Some(mirror.to_owned()));
     let config = source.refresh();
     let keys = source.keys().to_vec();
@@ -331,6 +348,7 @@ fn check_resolved(
             match ch {
                 UpdateChannel::Stable => stable = Some(candidate),
                 UpdateChannel::Dev => dev = Some(candidate),
+                UpdateChannel::Actions => return Err(INVALID),
             }
             break;
         }
@@ -339,6 +357,7 @@ fn check_resolved(
         return Err(unavailable);
     }
     let chosen = match channel {
+        UpdateChannel::Actions => return Err(INVALID),
         UpdateChannel::Stable => stable.ok_or(unavailable)?,
         UpdateChannel::Dev => match (stable, dev) {
             (Some(stable), Some(dev)) => {
@@ -370,6 +389,9 @@ pub(crate) fn fetch_latest_with(
     manifest_urls: Option<Vec<String>>,
     dev_urls: Option<Vec<String>>,
 ) -> Result<Release> {
+    if channel == UpdateChannel::Actions {
+        return super::actions::check(platform, get);
+    }
     let mut source = RemoteConfigSource::new(
         config_dir,
         extra_config_url,

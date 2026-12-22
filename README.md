@@ -20,6 +20,30 @@ These unsigned development builds are kept for 14 days. GitHub builds
 pushes to `main` and `build/**` branches. Contributors with write access
 can also select **Run workflow** and choose a branch.
 
+### Update from GitHub Actions
+
+In **Settings → Updates → More**, choose **Actions** to follow successful
+**Desktop builds** pushes to this repository's `main` branch. StarSync checks
+when selected, at launch and every four hours. **Check now** refreshes the
+offer. **Update and restart** replaces the packaged desktop, server and
+supporting files. Close a separately running server before updating.
+
+Actions is opt-in. These development builds are unsigned. The app trusts
+GitHub and this repository's workflow, matches the run number, commit and
+platform, and checks the exact file size and SHA-256 from GitHub before
+extracting. Stable and Dev still require publisher signatures. Config
+mirrors do not apply to Actions.
+
+Checking uses public metadata. To install, put [GitHub CLI](https://cli.github.com/)
+on PATH and sign in with `gh auth login` for github.com. Use a writable
+extracted Linux or Windows x64 package. StarSync streams the archive through
+`gh` without storing a GitHub token.
+
+For a one-off CLI check or install, use the desktop executable with
+`--check-update --actions` or `--upgrade --actions`. Without `--actions`,
+the CLI uses its usual signed feed. The separate Python update scripts
+still use signed feeds.
+
 ## Import a Flutter desktop profile
 
 Close both apps. Before launching Starsync RS for the first time, run

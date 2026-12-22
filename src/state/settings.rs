@@ -211,8 +211,7 @@ pub struct ConnectSettings {
     pub sound_preset_for: Vec<(String, String)>,
     /// The offline welcome band's × was pressed.
     pub welcome_dismissed: bool,
-    /// Where updates come from ('dev'/'stable'; signed updates are a
-    /// deferred extra in this build).
+    /// Signed stable/dev feeds or the explicitly selected GitHub Actions channel.
     pub update_channel: String,
     /// An extra address for the signed config (a mirror); '' none.
     pub config_address: String,
@@ -557,7 +556,7 @@ impl ConnectSettings {
                     }
                     "welcomeDismissed" => settings.welcome_dismissed = parse_bool(&value),
                     "updateChannel" => {
-                        if value == "dev" || value == "stable" {
+                        if crate::update::UpdateChannel::from_setting(&value).is_some() {
                             settings.update_channel = value;
                         }
                     }
@@ -1070,7 +1069,7 @@ impl ConnectSettings {
     }
 
     pub fn set_update_channel(&mut self, channel: &str) {
-        if channel == "dev" || channel == "stable" {
+        if crate::update::UpdateChannel::from_setting(channel).is_some() {
             self.update_channel = channel.to_owned();
             self.persist();
         }
@@ -2220,6 +2219,17 @@ mod tests {
         flush_persist_worker();
         assert!(ConnectSettings::load(path).queue_simultaneous);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn actions_update_channel_is_opt_in_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.txt");
+        let mut settings = ConnectSettings::load(path.clone());
+        assert_ne!(settings.update_channel, "actions");
+        settings.set_update_channel("actions");
+        flush_persist_worker();
+        assert_eq!(ConnectSettings::load(path).update_channel, "actions");
     }
 
     #[test]
