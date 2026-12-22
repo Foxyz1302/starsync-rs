@@ -6,7 +6,6 @@
 use std::sync::Arc;
 
 use leaf_pasteboard::Pasteboard;
-use leaf_ui::ToastPoll;
 use mpv_session::Session;
 use rune::{TextEdit, Tx, Waker};
 use starsync_core::{ClientMsg, InviteLink};
@@ -635,6 +634,8 @@ pub(crate) struct State {
     pub(crate) link_other_ways: bool,
     /// Member id whose person panel is open, if any.
     pub(crate) selected_member: Option<String>,
+    /// Visible feed row that opened the card, independent of strip overflow.
+    pub(crate) person_chat_row: Option<usize>,
     /// Whether the pinned person card shows "Everyone in the server"
     /// (off when pinned from inside the members card, Dart
     /// PersonHover(everyone: false)).
@@ -1390,6 +1391,7 @@ impl Default for State {
             probe_from_library: false,
             link_other_ways: false,
             selected_member: None,
+            person_chat_row: None,
             person_everyone: true,
             members_open: false,
             profile_card_open: false,
@@ -2224,17 +2226,14 @@ impl State {
     /// source. An expiry marks the commit animated so the pill's
     /// exit fade plays (leaf-ui/runebooru pattern).
     pub(crate) fn poll_toasts(&mut self, now: f64, tx: &mut Tx) -> bool {
-        match self.toasts.poll(now) {
-            ToastPoll::Idle => false,
-            ToastPoll::Expired => {
-                tx.animated();
-                true
-            }
-            ToastPoll::Pending(left) => {
-                tx.wake_after(std::time::Duration::from_secs_f64(left.clamp(0.01, 2.0)));
-                false
-            }
+        let (expired, next) = self.toasts.poll(now);
+        if let Some(left) = next {
+            tx.wake_after(std::time::Duration::from_secs_f64(left.clamp(0.01, 2.0)));
         }
+        if expired {
+            tx.animated();
+        }
+        expired
     }
 
     /// Drain single-instance handoffs (a second start's invite or
@@ -3545,6 +3544,7 @@ impl State {
 
     // -- person panel ------------------------------------------------
     pub(crate) fn select_member(&mut self, id: &str) {
+        self.person_chat_row = None;
         self.selected_member = Some(id.to_owned());
         self.person_everyone = true;
         self.profile_card_open = false;
@@ -3554,6 +3554,7 @@ impl State {
     /// Pin a person card from inside the members card: no link back
     /// to the members card (Dart `PersonHover(everyone: false)`).
     pub(crate) fn select_member_in_members(&mut self, id: &str) {
+        self.person_chat_row = None;
         self.selected_member = Some(id.to_owned());
         self.person_everyone = false;
         self.profile_card_open = false;
@@ -3561,6 +3562,7 @@ impl State {
     }
 
     pub(crate) fn close_person(&mut self) {
+        self.person_chat_row = None;
         self.selected_member = None;
     }
 

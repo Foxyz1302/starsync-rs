@@ -6,7 +6,6 @@
 //! (which notices toast, sounds, lifetimes — 5 s default, screenshots
 //! 8 s) stays in `notify.rs`, this is only the store.
 
-use leaf_ui::ToastPoll;
 
 use crate::state::screenshots::{Shot, ShotOverlayState};
 use crate::state::State;
@@ -187,16 +186,14 @@ impl ToastStack {
 
     /// Expire the toasts whose lifetime ran out on the caller's
     /// clock; the soonest remaining expiry paces the wake.
-    pub fn poll(&mut self, now: f64) -> ToastPoll {
+    pub fn poll(&mut self, now: f64) -> (bool, Option<f64>) {
         let before = self.items.len();
         self.items.retain(|t| now < t.shown_at + t.duration);
-        if self.items.len() != before {
-            return ToastPoll::Expired;
-        }
-        match self.items.iter().map(|t| t.shown_at + t.duration - now).fold(f64::INFINITY, f64::min) {
-            left if left.is_finite() => ToastPoll::Pending(left),
-            _ => ToastPoll::Idle,
-        }
+        let next = self.items.iter()
+            .map(|t| t.shown_at + t.duration - now)
+            .filter(|left| left.is_finite())
+            .min_by(f64::total_cmp);
+        (before != self.items.len(), next)
     }
 }
 
@@ -229,7 +226,6 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use leaf_ui::ToastPoll;
 
     fn shot() -> Shot {
         Shot {
@@ -243,7 +239,7 @@ mod tests {
     fn stack_keeps_order_caps_view_at_six_and_expires_each() {
         let mut toasts = ToastStack::new();
         assert_eq!(toasts.seq(), 0);
-        assert_eq!(toasts.poll(0.0), ToastPoll::Idle);
+        assert_eq!(toasts.poll(0.0), (false, None));
         for i in 0..8 {
             toasts.show_text(format!("t{i}"), 10.0 + i as f64);
         }
@@ -252,17 +248,14 @@ mod tests {
         let visible: Vec<&str> = toasts.visible().iter().map(|t| t.text.as_str()).collect();
         assert_eq!(visible, ["t2", "t3", "t4", "t5", "t6", "t7"], "newest six, oldest first");
         // t0 (10.0 + 1.8) is gone at 12.0; t1 (11.0 + 1.8) is not.
-        assert_eq!(toasts.poll(12.0), ToastPoll::Expired);
+        let (expired, next) = toasts.poll(12.0);
+        assert!(expired);
+        assert!((next.unwrap() - 0.8).abs() < 1e-9);
         assert_eq!(toasts.current().map(|t| t.text.as_str()), Some("t7"));
         assert_eq!(toasts.items().len(), 7);
-        // The soonest expiry paces the wake: t1 dies at 12.8.
-        match toasts.poll(12.0) {
-            ToastPoll::Pending(left) => assert!((left - 0.8).abs() < 1e-9, "left {left}"),
-            other => panic!("expected Pending, got {other:?}"),
-        }
-        assert_eq!(toasts.poll(20.0), ToastPoll::Expired);
+        assert_eq!(toasts.poll(20.0), (true, None));
         assert!(toasts.is_empty());
-        assert_eq!(toasts.poll(21.0), ToastPoll::Idle);
+        assert_eq!(toasts.poll(21.0), (false, None));
         assert!(toasts.seq() >= 8, "the sequence persists across expiry");
         // Clear drops all; seq still persists; dismiss takes one.
         toasts.show_text("a", 30.0);

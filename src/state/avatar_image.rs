@@ -503,7 +503,7 @@ fn encode_gif_with(
     encoder.set_repeat(repeat).map_err(|_| AvatarImageError::Decode)?;
     for (mut rgba, delay) in out_frames {
         let mut frame = gif::Frame::from_rgba_speed(width_u16, height_u16, &mut rgba, GIF_SPEED);
-        frame.delay = ((delay + 5) / 10).min(u32::from(u16::MAX)) as u16;
+        frame.delay = (delay.saturating_add(5) / 10).min(u32::from(u16::MAX)) as u16;
         frame.dispose = gif::DisposalMethod::Background;
         encoder.write_frame(&frame).map_err(|_| AvatarImageError::Decode)?;
     }
@@ -673,6 +673,16 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn merged_gif_delays_saturate_before_rounding() {
+        let frames = [u32::MAX - 1, 100].map(|delay_ms| AnimFrame {
+            rgba: RgbaImage::new(2, 2),
+            delay_ms,
+        });
+        let gif = encode_gif_with(&frames, 2, 1, gif::Repeat::Infinite).unwrap();
+        assert_eq!(gif_info(&gif).4, vec![u32::from(u16::MAX) * 10]);
     }
 
     #[test]

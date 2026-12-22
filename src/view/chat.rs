@@ -392,12 +392,15 @@ fn chat_row(
         false,
         false,
     );
-    let avatar = if actor_id.is_empty() {
+    let avatar = if member.is_none() {
         avatar
     } else {
         let id = actor_id.to_owned();
         crate::view::party::avatar_hover_overlay(
-            avatar.on_press(move |s: &mut State| s.select_member(&id)),
+            avatar.on_press(move |s: &mut State| {
+                s.select_member(&id);
+                s.person_chat_row = Some(index);
+            }),
             34.0,
             s.settings.avatar_circle,
         )

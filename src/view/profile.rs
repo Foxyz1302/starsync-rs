@@ -986,9 +986,22 @@ pub(crate) fn person_popover(s: &State, t: &tok::Theme, dark: bool) -> Option<El
     let facts = session_facts(s);
     let info = card_info(s, &facts, &member);
     let is_self = info.self_;
-    // Right-stack or members-card avatar: anchor under the clicked avatar
-    // (the left strip avatar opens the profile card instead).
-    let anchor_key = format!("member-{}", member.id);
+    // Chat can show members with no mounted strip avatar. If the feed
+    // rolls over while pinned, keep the card beside the chat panel.
+    let anchor_key = if let Some(row) = s.person_chat_row.filter(|_| s.chat_open) {
+        let entry = side.coord.feed_log().iter()
+            .filter(|e| s.show_activity || e.action == "chat")
+            .nth(row);
+        if entry.is_some_and(|e| e.action == "chat" && e.actor_id.as_ref() == Some(selected)) {
+            format!("feed-avatar-{row}")
+        } else {
+            "chat-panel".to_owned()
+        }
+    } else if !s.person_everyone && s.members_open {
+        format!("member-tile-avatar-{}", member.id)
+    } else {
+        format!("member-{}", member.id)
+    };
     let card = card_view(
         s,
         t,
