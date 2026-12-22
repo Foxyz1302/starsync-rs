@@ -166,6 +166,45 @@ pub enum ActionMode {
     Request,
 }
 
+/// Preserve the server order for the request sheet, but index active rows
+/// once per response so each visible card needs only a few lookups.
+struct RequestList {
+    rows: Vec<Request>,
+    series: HashSet<String>,
+    seasons: HashSet<(i64, i64)>,
+    episodes: HashSet<(i64, i64, i64)>,
+}
+
+impl RequestList {
+    fn new(rows: Vec<Request>) -> Self {
+        let mut series = HashSet::new();
+        let mut seasons = HashSet::new();
+        let mut episodes = HashSet::new();
+        for r in rows.iter().filter(|r| r.active()) {
+            match (r.kind.as_str(), r.series_id, r.season, r.episode) {
+                ("series", ..) => { series.insert(r.title.clone()); }
+                ("season", Some(id), Some(season), _) => { seasons.insert((id, season)); }
+                ("episode", Some(id), Some(season), Some(ep)) => {
+                    episodes.insert((id, season, ep));
+                }
+                _ => {}
+            }
+        }
+        Self { rows, series, seasons, episodes }
+    }
+
+    fn matches(&self, e: &Entry) -> bool {
+        if !e.tracked {
+            return self.series.contains(&e.airing.title)
+                || self.series.contains(&e.airing.title_romaji);
+        }
+        let Some(id) = e.series_id else { return false };
+        let season = e.season.unwrap_or(1);
+        self.seasons.contains(&(id, season))
+            || self.episodes.contains(&(id, season, e.jellyfin_episode.unwrap_or(e.airing.episode)))
+    }
+}
+
 pub struct Chooser {
     pub key: String,
     pub title: String,
@@ -246,9 +285,9 @@ pub struct Board {
     series_search:
         Option<(String, String, Receiver<Result<(Option<SearchHit>, Vec<SearchHit>)>>)>,
     series_request: Option<(String, String, Receiver<Result<()>>)>,
-    requests_load: Option<Receiver<Result<Vec<Request>>>>,
+    requests_load: Option<Receiver<Result<RequestList>>>,
     requests_dirty: bool,
-    pub(super) requests: Option<Vec<Request>>,
+    requests: Option<RequestList>,
     pub(super) requests_error: Option<String>,
     pub(super) req_busy: HashSet<i64>,
     decide: Option<(i64, bool, String, Receiver<Result<()>>)>,
@@ -376,33 +415,13 @@ impl Board {
         }
     }
 
+    fn request_rows(&self) -> &[Request] {
+        self.requests.as_ref().map_or(&[], |list| &list.rows)
+    }
+
     pub fn is_requested(&self, e: &Entry) -> bool {
-        if self.requested.contains(&e.request_key()) {
-            return true;
-        }
-        for r in self.requests.iter().flatten() {
-            if !r.active() {
-                continue;
-            }
-            if e.tracked {
-                if e.series_id.is_none() || r.series_id != e.series_id || r.season != Some(e.season.unwrap_or(1)) {
-                    continue;
-                }
-                if r.kind == "episode"
-                    && r.episode == Some(e.jellyfin_episode.unwrap_or(e.airing.episode))
-                {
-                    return true;
-                }
-                if r.kind == "season" {
-                    return true;
-                }
-            } else if r.kind == "series"
-                && (r.title == e.airing.title || r.title == e.airing.title_romaji)
-            {
-                return true;
-            }
-        }
-        false
+        (!self.requested.is_empty() && self.requested.contains(&e.request_key()))
+            || self.requests.as_ref().is_some_and(|list| list.matches(e))
     }
 
     fn refresh(&mut self) {
@@ -1329,7 +1348,7 @@ impl State {
                 let env2 = env.clone();
                 self.schedule.requests_load = Some(worker_job(Some(wake2), move || {
                     let client = env2.flow_client();
-                    client.requests(all).map_err(|e| e.friendly())
+                    client.requests(all).map(RequestList::new).map_err(|e| e.friendly())
                 }));
                 changed = true;
             } else {
@@ -1592,23 +1611,16 @@ impl State {
 
     pub(crate) fn schedule_decide_request(&mut self, id: i64, approve: bool, now: f64) {
         if self.schedule.demo {
-            let title = self
-                .schedule
-                .requests
-                .iter()
-                .flatten()
+            let title = self.schedule.request_rows().iter()
                 .find(|r| r.id == id)
                 .map(|r| r.title.clone())
                 .unwrap_or_default();
             self.schedule.requests = self.schedule.requests.take().map(|list| {
-                list.into_iter()
-                    .map(|mut r| {
-                        if r.id == id {
-                            r.status = if approve { "approved" } else { "rejected" }.into();
-                        }
-                        r
-                    })
-                    .collect()
+                let mut rows = list.rows;
+                for r in rows.iter_mut().filter(|r| r.id == id) {
+                    r.status = if approve { "approved" } else { "rejected" }.into();
+                }
+                RequestList::new(rows)
             });
             self.show_toast_at(
                 now,
@@ -1626,9 +1638,8 @@ impl State {
             return;
         }
         let title = b
-            .requests
+            .request_rows()
             .iter()
-            .flatten()
             .find(|r| r.id == id)
             .map(|r| r.title.clone())
             .unwrap_or_default();
@@ -1892,7 +1903,7 @@ pub fn demo(s: &mut State) {
         me: Some(me),
     }));
     b.filter = Filter::Jellyfin;
-    b.requests = Some(vec![
+    b.requests = Some(RequestList::new(vec![
         Request {
             id: 1,
             kind: "episode".into(),
@@ -1923,7 +1934,7 @@ pub fn demo(s: &mut State) {
             user_id: None,
             user_name: Some("Bob".into()),
         },
-    ]);
+    ]));
     b.demo = true;
     b.configured = true;
     s.schedule = b;

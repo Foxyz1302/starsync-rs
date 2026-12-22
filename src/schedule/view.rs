@@ -1374,7 +1374,7 @@ fn requests_sheet(s: &State, t: &tok::Theme, dark: bool) -> El {
                         .looping(LoopSpec::rotation(1.0)),
                 ),
         );
-    } else if b.requests.as_ref().is_some_and(|r| r.is_empty()) {
+    } else if b.requests.is_some() && b.request_rows().is_empty() {
         list = list.child(
             el().w_full().pt(24.0).center().child(
                 text("No requests yet")
@@ -1383,7 +1383,7 @@ fn requests_sheet(s: &State, t: &tok::Theme, dark: bool) -> El {
             ),
         );
     }
-    for r in b.requests.iter().flatten() {
+    for r in b.request_rows() {
         let who = r
             .user_name
             .clone()

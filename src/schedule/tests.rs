@@ -1024,10 +1024,44 @@ fn match_schedule_available_watched_and_anilist_episode_wins() {
     let request = |season, episode| animeflow::Request::parse(&json!({
         "id": 9, "series_id": 7, "kind": "episode", "season": season, "episode": episode
     })).unwrap();
-    board.requests = Some(vec![request(1, 13), request(2, 1)]);
+    board.requests = Some(RequestList::new(vec![request(1, 13), request(2, 1)]));
     assert!(!board.is_requested(&out[0]));
-    board.requests = Some(vec![request(2, 13)]);
+    board.requests = Some(RequestList::new(vec![request(2, 13)]));
     assert!(board.is_requested(&out[0]));
+}
+
+#[test]
+fn request_index_tracks_status_titles_and_season_defaults() {
+    let now = Utc::now();
+    let mut entry = untracked_entry(airing(30, 7, now), now);
+    entry.airing.title_romaji = "Romaji".into();
+    let mut state = State::default();
+    let board = &mut state.schedule;
+    board.demo = true;
+    board.requests = Some(RequestList::new(vec![
+        Request::parse(&json!({"id": 1, "kind": "series", "title": "Romaji", "status": "failed"})).unwrap(),
+        Request::parse(&json!({"id": 2, "kind": "season", "series_id": 9, "season": 1, "status": "searching"})).unwrap(),
+        Request::parse(&json!({"id": 3, "kind": "episode", "series_id": 9, "episode": 7})).unwrap(),
+    ]));
+    assert!(!board.is_requested(&entry));
+    state.schedule_decide_request(1, true, 0.0);
+    assert!(state.schedule.is_requested(&entry));
+    state.schedule_decide_request(1, false, 0.0);
+    assert!(!state.schedule.is_requested(&entry));
+    assert_eq!(state.schedule.request_rows()[0].id, 1);
+
+    entry.tracked = true;
+    entry.series_id = Some(9);
+    entry.season = None;
+    assert!(state.schedule.is_requested(&entry));
+    entry.season = Some(2);
+    assert!(!state.schedule.is_requested(&entry));
+    entry.season = Some(1);
+    state.schedule_decide_request(2, false, 0.0);
+    assert!(!state.schedule.is_requested(&entry), "missing request season cannot match");
+    state.schedule.requests = None;
+    state.schedule.requested.insert(entry.request_key());
+    assert!(state.schedule.is_requested(&entry), "local request survives refresh");
 }
 
 #[test]
