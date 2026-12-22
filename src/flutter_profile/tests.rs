@@ -134,7 +134,7 @@ fn imports_settings_and_history_through_native_loaders() {
     let mut s = ConnectSettings::load(settings.clone());
     assert_eq!(s.name, "Test%09\npassword=injected");
     assert_eq!(s.profile_color, "#3388aa");
-    assert_eq!(s.avatar_png_b64, "AQID");
+    assert_eq!(s.avatar_png_b64.as_ref(), "AQID");
     assert_eq!(s.address, "[::1]:8790");
     assert!(s.password.is_empty() && s.recents[0].password.is_empty());
     assert_eq!(s.recents[0].address, "example.test:8080");
