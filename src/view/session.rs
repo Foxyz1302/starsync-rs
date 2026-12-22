@@ -897,7 +897,11 @@ fn up_next_chip(s: &State, dark: bool) -> El {
 
 fn toggle_up_next(s: &mut State) {
     s.queue_preview = Default::default();
-    s.queue_panel_open = !s.queue_panel_open;
+    if s.queue_panel_open {
+        s.close_queue_panel();
+    } else {
+        s.queue_panel_open = true;
+    }
     s.more_menu_open = false;
     s.track_menu = None;
     s.chapters_menu_open = false;
@@ -3994,7 +3998,11 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         // player frame owns the controls' wake clock; a real move
         // restarts the 3 s hide countdown and leaving hides at once.
         .on_pointer_move_local(|s: &mut State, p, tx: &mut Tx| {
+            let visible = s.transport_visible;
             s.note_video_pointer(tx.clock(), p.window_x, p.window_y);
+            if visible == s.transport_visible {
+                tx.live_only();
+            }
         })
         .on_hover_change(|s: &mut State, inside: bool, tx: &mut Tx| {
             if inside {
@@ -4268,7 +4276,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
             el().key("queue-panel-layer")
                 .scrim_fade()
                 // The modal includes the scrim so drops anywhere reach Up next.
-                .modal(true, |s: &mut State| s.queue_panel_open = false)
+                .modal(true, |s: &mut State| s.close_queue_panel())
                 .on_drop_files(State::drop_media_files)
                 .on_drop_text(State::drop_media_text)
                 .absolute(0.0, 0.0).w_full().h_full()
@@ -4277,7 +4285,7 @@ pub(crate) fn session_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                         .absolute(0.0, 0.0).w_full().h_full()
                         .cursor(rune::Cursor::Default)
                         .on_press(|s: &mut State| {
-                            s.queue_panel_open = false;
+                            s.close_queue_panel();
                         }),
                 )
                 .child(

@@ -283,8 +283,10 @@ fn extra_label(s: &str, m_start: usize, m_end: usize, caps: &fancy_regex::Captur
 /// ` Title Movie 2`, ` Title The Movie`, optional number.
 fn movie_at_end(s: &str) -> Option<(usize, Option<i32>)> {
     // ` Movie(?=\s\d)(?:\s(\d{1,2}))?$`
-    for (needle, numbered) in [(" The Movie", false), (" Movie", true)] {
-        if let Some(pos) = s.rfind(needle) {
+    // ASCII folding preserves the byte offsets used to slice the original title.
+    let folded = s.to_ascii_lowercase();
+    for (needle, numbered) in [(" the movie", false), (" movie", true)] {
+        if let Some(pos) = folded.rfind(needle) {
             let after = &s[pos + needle.len()..];
             if numbered {
                 // Must be `<space><digits>` to the end.
@@ -1786,6 +1788,10 @@ mod tests {
         assert_eq!(k.group.as_deref(), Some("Erai-raws"));
         assert_eq!(k.kind(), ReleaseKind::Movie);
         assert_eq!(k.label(), "Movie 1");
+        for marker in ["movie 02", "THE MOVIE 02", "MoViE 02"] {
+            let parsed = parse_release_name_at(&format!("Étoile - {marker}.mkv"), 2026);
+            assert_eq!((parsed.series.as_str(), parsed.movie_number), ("Étoile", Some(2)));
+        }
         let t = parse_release_name_at("Show - The Movie [BD].mkv", 2026);
         assert_eq!((t.series.as_str(), t.movie, t.movie_number), ("Show", true, None));
         let g = parse_release_name_at("Gekijouban Bleach Fade to Black.mkv", 2026);

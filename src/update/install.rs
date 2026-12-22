@@ -726,6 +726,15 @@ fn extract_zip(archive: &Path, meta: &[EntryMeta], segments: &[Vec<String>], dep
     Ok(())
 }
 
+fn validate_sizes(sizes: impl IntoIterator<Item = u64>) -> Result<()> {
+    let mut remaining = MAX_UNPACKED_BYTES;
+    for size in sizes {
+        remaining = remaining.checked_sub(size)
+            .ok_or("Update refused: archive expands past the size limit.")?;
+    }
+    Ok(())
+}
+
 fn extract_archive(archive: &Path, stage: &Path) -> Result<()> {
     let mut head = [0u8; 4];
     let mut file = fs::File::open(archive).map_err(|_| WRITE)?;
@@ -742,11 +751,15 @@ fn extract_archive(archive: &Path, stage: &Path) -> Result<()> {
         .iter()
         .map(|entry| safe_segments(&entry.name))
         .collect::<Result<Vec<_>>>()?;
-    let total: u64 = meta.iter().map(|entry| entry.size).sum();
-    if total > MAX_UNPACKED_BYTES {
-        return Err("Update refused: archive expands past the size limit.");
-    }
+    validate_sizes(meta.iter().map(|entry| entry.size))?;
     let depth = wrapper_depth(&segments);
+    // The swap operates on top-level names after removing the wrapper.
+    for name in segments.iter().filter_map(|path| path.get(depth)) {
+        let name = name.trim_end_matches(['.', ' ']);
+        if [STAGING_DIR, BACKUP_DIR, DOWNLOAD_FILE].iter().any(|reserved| name.eq_ignore_ascii_case(reserved)) {
+            return Err("Update refused: reserved archive entry.");
+        }
+    }
     if head.starts_with(&[0x1f, 0x8b]) {
         extract_tar(archive, &meta, &segments, depth, stage)?;
     } else {
@@ -1160,6 +1173,21 @@ mod tests {
         assert_eq!(fs::read(root.join("starsync-rs")).unwrap(), b"old-app");
         assert_eq!(fs::read(root.join("share/doc/obsolete.txt")).unwrap(), b"gone");
         assert!(!root.join(STAGING_DIR).exists());
+    }
+
+    #[test]
+    fn bundle_preflight_bounds_sizes_and_reserves_updater_paths() {
+        assert!(validate_sizes([MAX_UNPACKED_BYTES, 0]).is_ok());
+        assert!(validate_sizes([MAX_UNPACKED_BYTES, 1]).is_err());
+        assert!(validate_sizes([1, u64::MAX]).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("bundle.tar.gz");
+        for name in [".update-staging/file", ".UPDATE-BACKUP. /file", DOWNLOAD_FILE] {
+            let entry = format!("wrapper/{name}");
+            let raw = raw_tarball(&[(&entry, b"bad", 0o644)], None);
+            fs::write(&archive, gzip(&raw)).unwrap();
+            assert_eq!(extract_archive(&archive, dir.path()), Err("Update refused: reserved archive entry."));
+        }
     }
 
     #[test]

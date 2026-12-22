@@ -116,13 +116,15 @@ pub(crate) trait ExportBackend: Sized {
     /// where a backend hands its exportable storage to GL. A no-op on
     /// macOS/Linux (the storage is always GL's to write); on Windows it
     /// takes the `WGL_NV_DX_interop2` lock.
-    fn begin_render(&self, buffer: &Self::Buffer);
+    /// False means the driver denied ownership. Skip the render.
+    fn begin_render(&self, buffer: &Self::Buffer) -> bool;
 
     /// Barrier guaranteeing every GPU write to `buffer` is complete — and
     /// its exportable storage back in the owning API's hands — before the
     /// frame is published to a consumer. `glFlush` (macOS), `glFinish`
     /// (Linux), or `glFinish` plus the interop unlock (Windows).
-    fn publish_barrier(&self, buffer: &Self::Buffer);
+    /// False means the buffer cannot be published to consumers.
+    fn publish_barrier(&self, buffer: &Self::Buffer) -> bool;
 
     /// Resolve a GL entry point for mpv's loader.
     fn proc_address(name: &str) -> *mut c_void;
@@ -259,7 +261,7 @@ struct PoolState {
     published: Option<SurfaceBuffer>,
     /// Frames currently in the shell's hands.
     in_use: usize,
-    /// Buffers alive in total (`free` + `published` + `in_use`) — the
+    /// Pool slots including any render or allocation in progress. The
     /// pool-size cap counts all of them. Buffers in `retired` have
     /// already left the count.
     live: usize,
@@ -306,12 +308,14 @@ impl ExportShared {
         self.state.lock().published.is_some()
     }
 
-    /// A buffer became available again: if a wanted render was dropped
-    /// for lack of one, re-arm the forced render now.
-    fn rearm_dropped_render(&self) {
-        if self.render_dropped.swap(false, Ordering::SeqCst) {
+    /// Called with state locked after returning or retiring a pool slot.
+    fn buffer_available(&self, wake: bool) {
+        let retry = self.render_dropped.swap(false, Ordering::SeqCst);
+        if retry {
             self.force_render.store(true, Ordering::SeqCst);
-            self.notify();
+        }
+        if retry || wake {
+            self.cond.notify_all();
         }
     }
 }
@@ -526,17 +530,15 @@ fn render_thread(
     // Frames still in the shell's hands keep their backing memory alive
     // on their own (retained IOSurface / dmabuf fd); their GL names die
     // with the context.
-    {
+    let remaining = {
         let mut state = shared.state.lock();
-        for mut buffer in state.free.drain(..) {
-            buffer.delete_gl(&gl);
-        }
-        for mut buffer in state.retired.drain(..) {
-            buffer.delete_gl(&gl);
-        }
-        if let Some(mut buffer) = state.published.take() {
-            buffer.delete_gl(&gl);
-        }
+        let mut buffers = std::mem::take(&mut state.free);
+        buffers.append(&mut state.retired);
+        buffers.extend(state.published.take());
+        buffers
+    };
+    for mut buffer in remaining {
+        buffer.delete_gl(&gl);
     }
     drop(ctx);
     drop(gl);
@@ -580,29 +582,19 @@ fn render_one(
         buffer.size() == (width, height)
     };
     let mut retry_alloc = false;
+    let mut stale = Vec::new();
     let buffer = {
         let mut state = shared.state.lock();
-        // Retire free buffers from before a resize (GL deletion is legal
-        // here: this is the render thread, context current).
-        let mut kept = Vec::with_capacity(state.free.len());
-        for mut buffer in std::mem::take(&mut state.free) {
-            if compatible(&buffer) {
-                kept.push(buffer);
-            } else {
-                buffer.delete_gl(gl);
-                state.live -= 1;
+        for i in (0..state.free.len()).rev() {
+            if !compatible(&state.free[i]) {
+                stale.push(state.free.swap_remove(i));
             }
         }
-        state.free = kept;
+        stale.extend(state.published.take_if(|b| !compatible(b)));
+        state.live -= stale.len();
         if let Some(buffer) = state.free.pop() {
             Some(buffer)
         } else {
-            // A published frame from before a resize is the wrong size —
-            // useless to us and to the shell — so retire it up front.
-            if let Some(mut stale) = state.published.take_if(|b| !compatible(b)) {
-                stale.delete_gl(gl);
-                state.live -= 1;
-            }
             // Grow the pool *before* reclaiming an unconsumed published
             // frame. Keeping that frame acquirable is what lets a
             // continuously-updating source actually reach the shell:
@@ -615,6 +607,13 @@ fn render_one(
             // published frame *is* reclaimed below, and `render_one`'s
             // publish step replaces an unconsumed frame regardless.
             if state.live < shared.pool_size {
+                // Only this render thread grows the pool. Reserve capacity
+                // before unlocking so releases and acquires can proceed.
+                state.live += 1;
+                drop(state);
+                for mut buffer in stale.drain(..) {
+                    buffer.delete_gl(gl);
+                }
                 let allocate = || SurfaceBuffer::new(gl, width, height);
                 #[cfg(target_os = "linux")]
                 let allocate = || {
@@ -630,18 +629,17 @@ fn render_one(
                     }
                 };
                 match allocate() {
-                    Ok(buffer) => {
-                        state.live += 1;
-                        Some(buffer)
-                    }
+                    Ok(buffer) => Some(buffer),
                     Err(e) => {
                         tracing::warn!("export: buffer allocation failed: {e}");
+                        let mut state = shared.state.lock();
+                        state.live -= 1;
                         // Fall back to the published frame if there is
                         // one; else there's nothing to render into.
                         if let Some(buffer) = state.published.take() {
                             Some(buffer)
-                        } else if state.in_use == 0 {
-                            // Nothing outstanding, so no return/retire
+                        } else if !state.free.is_empty() || state.in_use == 0 {
+                            // A slot already returned, or no return/retire
                             // will convert `render_dropped` back into a
                             // force — hand the retry to the render loop's
                             // timer instead.
@@ -670,6 +668,9 @@ fn render_one(
             }
         }
     };
+    for mut buffer in stale {
+        buffer.delete_gl(gl);
+    }
     let Some(buffer) = buffer else {
         return retry_alloc;
     };
@@ -690,7 +691,10 @@ fn render_one(
     // the interop lock is what makes the GL side's write legal) and give
     // it back in the publish barrier — unconditionally, so a failed
     // render can't leave a half-handed-over buffer in the pool.
-    gl.begin_render(&buffer);
+    if !gl.begin_render(&buffer) {
+        shared.state.lock().free.push(buffer);
+        return false;
+    }
     // No flip: mpv's unflipped FBO output already puts row 0 at the top
     // of the image (pinned by the orientation integration tests on every
     // platform), which is the layout Metal/CoreVideo/Vulkan/D3D
@@ -698,7 +702,10 @@ fn render_one(
     // Block-for-target-time is mpv's own pacing, harmless on this
     // dedicated thread.
     let rendered = ctx.render_opengl(fbo, false, true);
-    gl.publish_barrier(&buffer);
+    if !gl.publish_barrier(&buffer) {
+        shared.state.lock().free.push(buffer);
+        return false;
+    }
     if let Err(e) = rendered {
         tracing::warn!("export render failed: {e}");
         shared.state.lock().free.push(buffer);
@@ -785,6 +792,13 @@ impl ExportedFrame {
     #[cfg(target_os = "linux")]
     pub fn dma_buf_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.buffer().dma_buf_fd()
+    }
+
+    /// Process-local allocation identity. Stable across reuse of a pool
+    /// slot and independent of fd recycling after a resize.
+    #[cfg(target_os = "linux")]
+    pub fn buffer_id(&self) -> u64 {
+        self.buffer().buffer_id
     }
 
     /// Bytes per row of the DMA-BUF's single plane (≥ `width * 4`).
@@ -880,10 +894,10 @@ impl ExportedFrame {
     /// (`mpv_render_context_report_swap` — feeds its frame-timing
     /// statistics). Optional: plain `drop` returns the buffer without
     /// the report.
-    pub fn presented(self) {
-        self.shared.swap_pending.store(true, Ordering::SeqCst);
-        self.shared.notify();
-        // Drop returns the buffer to the pool.
+    pub fn presented(mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            release_buffer(&self.shared, buffer, true);
+        }
     }
 }
 
@@ -907,12 +921,17 @@ impl Drop for ExportedFrame {
 /// drops with it (GL names died with the context; the backing memory is
 /// released by `SurfaceBuffer`'s own drop).
 fn return_buffer(shared: &ExportShared, buffer: SurfaceBuffer) {
-    {
-        let mut state = shared.state.lock();
-        state.in_use -= 1;
-        state.free.push(buffer);
+    release_buffer(shared, buffer, false);
+}
+
+fn release_buffer(shared: &ExportShared, buffer: SurfaceBuffer, presented: bool) {
+    let mut state = shared.state.lock();
+    state.in_use -= 1;
+    state.free.push(buffer);
+    if presented {
+        shared.swap_pending.store(true, Ordering::SeqCst);
     }
-    shared.rearm_dropped_render();
+    shared.buffer_available(presented);
 }
 
 /// Permanently retire an in-use buffer from the pool — the Windows wgpu
@@ -926,17 +945,11 @@ fn return_buffer(shared: &ExportShared, buffer: SurfaceBuffer) {
 /// since issue #4's POC, Linux always reuse via a drop callback instead.)
 #[cfg(all(feature = "wgpu", target_os = "windows"))]
 fn retire_buffer(shared: &ExportShared, buffer: SurfaceBuffer) {
-    {
-        let mut state = shared.state.lock();
-        state.in_use -= 1;
-        state.live -= 1;
-        state.retired.push(buffer);
-    }
-    // `live` shrank, so capacity exists again — a dropped render can
-    // re-run into a fresh allocation. The notify inside doubles as the
-    // retired-queue wake.
-    shared.rearm_dropped_render();
-    shared.notify();
+    let mut state = shared.state.lock();
+    state.in_use -= 1;
+    state.live -= 1;
+    state.retired.push(buffer);
+    shared.buffer_available(true);
 }
 
 /// Copy `h` rows of `w` BGRA pixels from a mapped source with row stride
@@ -1022,9 +1035,35 @@ impl std::fmt::Debug for ExportedFrame {
     }
 }
 
+// Only the render thread performs these transitions. A failed driver
+// call leaves ownership unchanged, so subsequent attempts can retry.
+#[cfg(any(windows, test))]
+fn transfer_gl_lock(locked: &AtomicBool, target: bool, transfer: impl FnOnce() -> bool) -> bool {
+    if locked.load(Ordering::SeqCst) == target {
+        return true;
+    }
+    if !transfer() {
+        return false;
+    }
+    locked.store(target, Ordering::SeqCst);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interop_retries_failed_transfers_without_repeating_successes() {
+        let locked = AtomicBool::new(false);
+        for target in [true, false] {
+            assert!(!transfer_gl_lock(&locked, target, || false));
+            assert_ne!(locked.load(Ordering::SeqCst), target);
+            assert!(transfer_gl_lock(&locked, target, || true));
+            assert_eq!(locked.load(Ordering::SeqCst), target);
+            assert!(transfer_gl_lock(&locked, target, || panic!("duplicate transfer")));
+        }
+    }
 
     #[test]
     fn size_packing_round_trips() {

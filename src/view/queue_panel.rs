@@ -333,7 +333,7 @@ pub(crate) fn queue_panel(s: &State, vw: f32, vh: f32) -> El {
                 .press_motion(ix::press_down(), ix::press_up())
                 .center()
                 .on_press(|s: &mut State| {
-                    s.queue_panel_open = false;
+                    s.close_queue_panel();
                 })
                 .child(icon_text(glyphs::CLOSE, 18.0, Color::srgba(0xFFFFFF99))),
         );

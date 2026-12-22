@@ -1054,12 +1054,13 @@ fn source_line(delivery: &starsync_core::delivery::Delivery) -> El {
         col_inner = col_inner.child(
             el().key("headroom-bar").w_full().h(4.0).radius(2.0).fill(Color::WHITE.alpha(0.16))
                 .child(
-                    el().absolute(0.0, 0.0).h(4.0).w(300.0 * fill as f32)
+                    el().key("headroom-fill").absolute(0.0, 0.0).h(4.0).w_frac(fill as f32)
                         .radius(2.0)
                         .fill(bar_color)
                         .a11y_hidden(),
                 )
-                .child(el().absolute(149.0, -1.0).w(1.5).h(6.0).fill(Color::WHITE.alpha(0.7)).a11y_hidden()),
+                .child(el().absolute(0.0, -1.0).w_full().h(6.0).center().a11y_hidden()
+                    .child(el().w(1.5).h(6.0).fill(Color::WHITE.alpha(0.7)))),
         );
     }
     let explain = delivery.explain();

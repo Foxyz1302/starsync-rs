@@ -46,6 +46,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// One playing source behind the sink (the real one wraps the
 /// shell's session slot; tests record opens instead of opening mpv).
 pub trait SessionBackend {
+    fn shared_load(&mut self) -> Option<String> {
+        self.links().and_then(|links| links.load())
+    }
     fn links(&mut self) -> Option<&mut crate::media::shared::Links> { None }
     fn take_page(&mut self, _url: &str, _config: &PageConfig) -> Option<Page> { None }
     fn ready_to_seek(&self) -> bool { true }
@@ -940,7 +943,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
         let shared = if self.page.fresh {
             None
         } else {
-            self.backend.links().and_then(|links| links.load())
+            self.backend.shared_load()
         };
         let (load, headers) = match shared {
             Some(url) if !media.is_live => (url, vec![]),
@@ -993,7 +996,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
         match plan {
             OpenPlan::Direct => {
                 self.backend.set_live(self.live_hint);
-                let shared = self.backend.links().and_then(|links| links.load());
+                let shared = if fresh { None } else { self.backend.shared_load() };
                 match self.backend.open(shared.as_deref().unwrap_or(url), &[]) {
                     Ok(()) => {
                         self.opened = true;
@@ -1361,6 +1364,7 @@ pub fn url_is_on_server(url: &str, host: &str, port: u16) -> bool {
 
 #[cfg(test)]
 pub struct FakeBackend {
+    shared_url: Option<String>,
     pub opens: Vec<(String, Vec<(String, String)>)>,
     pub stops: usize,
     pub subtitles: Vec<ExternalSubtitle>,
@@ -1386,6 +1390,7 @@ impl Default for FakeBackend {
 impl FakeBackend {
     pub fn new() -> Self {
         Self {
+            shared_url: None,
             opens: Vec::new(),
             stops: 0,
             subtitles: Vec::new(),
@@ -1404,6 +1409,7 @@ impl FakeBackend {
 
 #[cfg(test)]
 impl SessionBackend for FakeBackend {
+    fn shared_load(&mut self) -> Option<String> { self.shared_url.clone() }
     fn attach_subtitles(&mut self, tracks: Vec<ExternalSubtitle>, preferred: Option<i64>) {
         self.subtitles = tracks;
         self.preferred = preferred;
@@ -1534,6 +1540,21 @@ mod tests {
         assert_eq!(fetch_live_window(&format!("{base}/gone.m3u8"), &[]), None, "404: no window");
         assert_eq!(fetch_live_window("file:///nope.m3u8", &[]), None, "not http(s)");
         let _ = server.join();
+    }
+
+    #[test]
+    fn fresh_direct_open_bypasses_shared_url_without_discarding_it() {
+        let mut opener = FakeOpener::new();
+        let mut backend = FakeBackend::new();
+        let local = "http://127.0.0.1:8080/shared";
+        let direct = "https://example.org/clip.mp4";
+        backend.shared_url = Some(local.into());
+        let mut sink = SessionSink::new(backend, &mut opener, None);
+        sink.open(direct);
+        sink.open_fresh(direct);
+        sink.open(direct);
+        let loads: Vec<_> = sink.backend.opens.iter().map(|(url, _)| url.as_str()).collect();
+        assert_eq!(loads, [local, direct, local]);
     }
 
     #[test]

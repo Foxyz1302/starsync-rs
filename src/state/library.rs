@@ -893,6 +893,31 @@ fn consider_ref(
     wanted.push((url, box_));
 }
 
+/// Episode rows vary in height. Rune reports the rows near each scroll
+/// viewport, so image work stays bounded even on very long seasons.
+#[derive(Default)]
+pub(crate) struct EpisodeViewport {
+    visible: HashMap<String, usize>,
+}
+
+impl EpisodeViewport {
+    pub(crate) fn update(&mut self, id: &str, index: usize, visible: bool) {
+        if visible {
+            self.visible.insert(id.to_owned(), index);
+        } else {
+            self.visible.remove(id);
+        }
+    }
+
+    pub(crate) fn items<'a>(&'a self, episodes: &'a [JellyfinItem]) -> impl Iterator<Item = &'a JellyfinItem> {
+        self.visible.iter().filter_map(move |(id, &index)| {
+            // A refresh can reorder a mounted row without a new intersection.
+            episodes.get(index).filter(|e| &e.id == id)
+                .or_else(|| episodes.iter().find(|e| &e.id == id))
+        })
+    }
+}
+
 /// Series-page header backdrop box height at content width [content_w]
 /// (`view/library.rs` header geometry).
 pub(crate) fn series_backdrop_height(content_w: f32) -> f32 {
@@ -3625,7 +3650,10 @@ impl State {
         let now_ms = crate::sync::now_ms();
         let mut wanted: Vec<(String, ImageBox)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        if let Some(home) = &self.home {
+        let searching = self.library_search_term.is_some();
+        if !searching && matches!(self.browse_stack.last(), Some(BrowseRoute::Home) | None)
+            && let Some(home) = &self.home
+        {
             // Visible-range fetching: only row blocks intersecting the
             // page viewport (+overscan) queue fetches, and within a
             // block only cards intersecting its horizontal viewport
@@ -3680,7 +3708,7 @@ impl State {
                 &snap.base_url, details_banner_ref(shown, &d.item), ImageBox::new(400.0, 180.0), scale,
                 &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
             );
-            for e in d.episodes.iter() {
+            for e in self.details_thumbs.items(&d.episodes) {
                 consider_ref(
                     &snap.base_url, details_episode_image_ref(e), ImageBox::new(64.0, 36.0), scale,
                     &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
@@ -3689,7 +3717,7 @@ impl State {
         }
         // Browse-page posters: rows intersecting the browse viewport
         // (+overscan), like the home rows above.
-        if let Some(page) = self.browse_page() {
+        if !searching && let Some(page) = self.browse_page() {
             let thumb = page.folder.collection_type.as_deref() == Some("homevideos");
             let cell = self.scroll_values(&format!("browse:{}", page.folder.id));
             let card_box = if thumb { THUMB_CARD_BOX } else { POSTER_CARD_BOX };
@@ -3711,7 +3739,7 @@ impl State {
         }
         // Series page: header backdrop (full page width), logo
         // 320x72, and the season's episode tiles (176×99).
-        if let Some(page) = self.series_page() {
+        if !searching && let Some(page) = self.series_page() {
             let width = series_content_width(self, &page.series.id);
             let shown = &page.series;
             consider_ref(
@@ -3741,7 +3769,7 @@ impl State {
                 now_ms,
                 &mut wanted,
             );
-            for ep in &page.episodes {
+            for ep in self.series_thumbs.items(&page.episodes) {
                 consider_ref(
                     &snap.base_url,
                     episode_tile_image_ref(ep),
@@ -3758,7 +3786,7 @@ impl State {
         }
         // Search results (grouped sections: shows/movies/other are
         // 150×225 poster cards, episodes 260×146 thumb cards).
-        for item in &self.search_results {
+        for item in self.search_results.iter().filter(|_| searching) {
             let thumb = item.kind() == ItemKind::Episode;
             consider_ref(
                 &snap.base_url,
@@ -3774,11 +3802,17 @@ impl State {
             );
         }
         let mut changed = false;
+        // Cached bytes still consume decode and upload capacity.
+        let mut decodes = 0;
         for (url, box_) in wanted {
+            if decodes >= 12 {
+                break;
+            }
             if let Some(bytes) = self.image_bytes.get(&url).cloned() {
                 let decoded = self.image_cache.as_ref().map(|cache| load_image_scaled(cache, bytes, box_, scale));
                 if let Some(image) = decoded {
                     self.insert_image(url, image);
+                    decodes += 1;
                     changed = true;
                 }
                 continue;

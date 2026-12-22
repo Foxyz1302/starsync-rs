@@ -52,7 +52,7 @@ pub fn relay_url_name(name: &str) -> String {
 }
 
 /// `host:port` for a URL authority, bracketing a bare IPv6 host.
-fn authority(host: &str, port: u16) -> String {
+pub fn authority(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {

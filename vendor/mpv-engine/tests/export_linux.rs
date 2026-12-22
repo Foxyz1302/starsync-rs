@@ -78,6 +78,7 @@ fn resize_rerenders_at_new_size_without_playback() {
     let Some((engine, first, rx)) = engine_with_frame() else {
         return;
     };
+    let old_id = first.buffer_id();
     drop(first);
     // The clip may already have ended (keep-open holds the last frame);
     // the resize must force a re-render on its own.
@@ -88,6 +89,7 @@ fn resize_rerenders_at_new_size_without_playback() {
         let _ = rx.recv_timeout(Duration::from_millis(200));
         match engine.acquire_frame().expect("acquire") {
             Some(frame) if (frame.width(), frame.height()) == (32, 32) => {
+                assert_ne!(frame.buffer_id(), old_id);
                 assert_eq!(frame.copy_pixels().len(), 32 * 32 * 4);
                 break;
             }

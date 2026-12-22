@@ -2176,7 +2176,7 @@ impl SourceInner {
                     cancelled = true;
                     break 'serve;
                 };
-                if entry.cancelled {
+                if entry.cancelled || !entry.cancel_tx.subscribe().same_channel(&cancel_rx) {
                     drop(state);
                     cancelled = true;
                     break 'serve;
@@ -2193,46 +2193,38 @@ impl SourceInner {
             let _ = pending.split_to(n);
         }
 
-        if !cancelled {
-            if let Some(e) = error {
-                if !*cancel_rx.borrow() {
-                    let key = e.to_string();
-                    let pass = {
-                        let mut throttle = read_throttle().lock();
-                        throttle.allow(&key)
-                    };
-                    if let Some(pass) = pass {
-                        log_warning(&format!("{pass}relay read {id} failed: {e}"));
-                    }
-                    let fail = format!(
-                        "{{\"t\":\"fail\",\"id\":{id},\"reason\":{}}}",
-                        Value::String(e.to_string())
-                    );
-                    let _ = tx.send(Message::text(fail));
-                }
-            } else if !*cancel_rx.borrow() {
-                let end = format!("{{\"t\":\"end\",\"id\":{id}}}");
-                if tx.send(Message::text(end)).is_err() && !*cancel_rx.borrow() {
-                    let e = msg_error("relay channel closed");
-                    log_warning(&format!("relay read {id} failed: {e}"));
-                    let fail = format!(
-                        "{{\"t\":\"fail\",\"id\":{id},\"reason\":{}}}",
-                        Value::String(e.to_string())
-                    );
-                    let _ = tx.send(Message::text(fail));
-                }
-            }
+        if cancelled || *cancel_rx.borrow() {
+            return;
         }
-
-        let mut state = inner.state.lock();
-        let settled = if let Some(entry) = state.pulls.get_mut(&id) {
-            entry.finished = true;
-            entry.settled()
+        let terminal = if let Some(e) = error {
+            let key = e.to_string();
+            let pass = read_throttle().lock().allow(&key);
+            if let Some(pass) = pass {
+                log_warning(&format!("{pass}relay read {id} failed: {e}"));
+            }
+            format!(
+                "{{\"t\":\"fail\",\"id\":{id},\"reason\":{}}}",
+                Value::String(key)
+            )
         } else {
-            false
+            format!("{{\"t\":\"end\",\"id\":{id}}}")
         };
-        if settled {
+        // The id can already belong to a replacement. Validate its
+        // cancellation channel and enqueue the terminal frame under the
+        // same lock as settlement, just as for binary frames above.
+        let mut state = inner.state.lock();
+        let Some(entry) = state.pulls.get_mut(&id) else { return };
+        if !entry.cancel_tx.subscribe().same_channel(&cancel_rx) {
+            return;
+        }
+        let sent = tx.send(Message::text(terminal));
+        entry.finished = true;
+        if entry.settled() {
             state.pulls.remove(&id);
+        }
+        drop(state);
+        if sent.is_err() {
+            log_warning(&format!("relay read {id} failed: relay channel closed"));
         }
     }
 }
@@ -3296,6 +3288,23 @@ mod tests {
                 Err(_) => return None,
             }
         }
+    }
+
+    #[tokio::test]
+    async fn stale_worker_cannot_send_or_settle_reused_pull_id() {
+        let source = RelaySource::new(Url::parse("ws://localhost/").unwrap(), StaticMedia::single(vec![1]));
+        let (_old, rx) = watch::channel(false);
+        let (replacement, _) = watch::channel(false);
+        source.inner.state.lock().pulls.insert(7, PullEntry {
+            sent: 0, acked: 0, cancelled: false, finished: false, cancel_tx: replacement,
+        });
+        let (tx, mut out) = mpsc::unbounded_channel();
+        let stream = futures_util::stream::iter([Ok(Bytes::from_static(b"old"))]);
+        SourceInner::serve(source.inner.clone(), 7, tx, rx, Box::pin(stream), 64).await;
+        assert!(out.try_recv().is_err());
+        let state = source.inner.state.lock();
+        assert_eq!(state.pulls[&7].sent, 0);
+        assert!(!state.pulls[&7].finished);
     }
 
     #[tokio::test]
