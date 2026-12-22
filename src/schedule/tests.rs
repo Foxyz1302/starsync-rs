@@ -3897,6 +3897,11 @@ fn schedule_refetches_evicted_cover_when_scrolled_back_into_view() {
         // Poll the real board without starting a schedule refresh.
         s.schedule.demo = false;
         s.schedule.initialized = true;
+        // Keep the vertical list regardless of saved wrap preferences, and
+        // let the test position the board without a first-visit jump.
+        s.schedule.prefs_loaded = true;
+        s.schedule.wrap = false;
+        s.schedule.was_visible = true;
         let env = s.schedule_env();
         s.schedule.configured = env.configured();
         s.schedule.flow_address = env.address.trim().to_owned();
@@ -3906,8 +3911,14 @@ fn schedule_refetches_evicted_cover_when_scrolled_back_into_view() {
         s.jellyfin_service = Some(crate::jellyfin::JellyfinService::new(Arc::new(|| {})));
     });
     let scroll = |rt: &mut rune::Runtime<State>, y| {
-        rt.update(|_, tx| tx.scroll_to_instant(&day_cards_key(day), 0.0, y));
+        rt.update(|s, tx| {
+            tx.scroll_to_instant("schedule-board", s.schedule_today_x(), 0.0);
+            tx.scroll_to_instant(&day_cards_key(day), 0.0, y);
+        });
         for _ in 0..4 { rt.frame(1.0 / 60.0); }
+        let cols = visible_columns(rt.state.scroll_values("schedule-board"), BOARD_COLUMNS);
+        let today = today_index(rt.state.schedule.start) as usize;
+        assert!(cols.contains(&today), "today {today} outside {cols:?}");
         rt.update(|s, tx| { s.poll_schedule(1.0, tx); });
     };
     scroll(&mut rt, 0.0);
