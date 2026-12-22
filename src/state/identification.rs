@@ -57,6 +57,35 @@ pub(crate) struct EpisodeNumbersState {
     pub rows: Vec<EpisodeNumberRow>,
 }
 
+type LookupJob = Box<dyn FnOnce() + Send>;
+
+/// Lazily created on the first lookup. The scheduler limits outstanding
+/// requests to one lookup and two downloads. Separate queues keep the
+/// AniList rate-limit sleep from holding up cover downloads.
+#[derive(Default)]
+struct LookupWorkers(Option<mpsc::Sender<LookupJob>>);
+
+impl LookupWorkers {
+    fn submit(&mut self, count: usize, job: impl FnOnce() + Send + 'static) {
+        let queue = self.0.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel::<LookupJob>();
+            let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+            for _ in 0..count {
+                let rx = rx.clone();
+                std::thread::spawn(move || loop {
+                    let task = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(task) = task else { break };
+                    task();
+                });
+            }
+            tx
+        });
+        if queue.send(Box::new(job)).is_err() {
+            self.0 = None;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Identification {
     episodes: episodes::Episodes,
@@ -73,6 +102,8 @@ pub(crate) struct Identification {
     pub message: String,
     pub pending: VecDeque<Target>,
     active: Option<(Target, Receiver<RankedReply>)>,
+    lookups: LookupWorkers,
+    downloads: LookupWorkers,
     next: Option<Instant>,
     pub wrong_show: Option<WrongShowState>,
     pub episode_numbers: Option<EpisodeNumbersState>,
@@ -853,7 +884,7 @@ impl State {
                 let (send, rx) = mpsc::channel();
                 let w = wake.clone();
                 let lookup = target.clone();
-                std::thread::spawn(move || {
+                i.lookups.submit(1, move || {
                     let result = if let Some(title) = manual {
                         anilist::search(anilist::ENDPOINT, &title)
                             .map(|entries| anilist::rank(&lookup, entries))
@@ -892,12 +923,19 @@ impl State {
                 let (send, rx) = mpsc::channel();
                 i.art.push(rx);
                 let dir = self.anilist_cache.clone();
-                std::thread::spawn(move || {
+                i.downloads.submit(2, move || {
                     let bytes = anilist::artwork(&url, &dir);
                     let _ = send.send((url, bytes));
                     w();
                 });
             }
+        }
+        // Release the worker threads between batches and when leaving Files.
+        if i.active.is_none() && i.pending.is_empty() {
+            i.lookups.0 = None;
+        }
+        if i.art.is_empty() {
+            i.downloads.0 = None;
         }
         for (url, bytes) in images {
             if let Some(cache) = &self.image_cache {
@@ -928,6 +966,20 @@ impl State {
 mod tests {
     use super::*;
     use starsync_core::library::{LocalFile, read_local_file};
+    #[test]
+    fn successive_lookups_reuse_a_worker() {
+        let mut jobs = LookupWorkers::default();
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..3 {
+            let tx = tx.clone();
+            jobs.submit(1, move || tx.send(std::thread::current().id()).unwrap());
+        }
+        let first = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        for _ in 0..2 {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), first);
+        }
+    }
+
     #[test]
     fn anilist_matches_loaded_after_scan_queue_both_images_once() {
         let mut s = State::default();

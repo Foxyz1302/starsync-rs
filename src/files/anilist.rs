@@ -446,6 +446,41 @@ pub fn save(file: &Path, data: &Matches) -> std::io::Result<()> {
     Ok(())
 }
 
+// Amortize directory scans across inserts. Between cleanups, up to
+// 15 additional images (each capped at 4 MiB) can be present.
+fn maintain_art_cache(dir: &Path) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static INSERTIONS: AtomicUsize = AtomicUsize::new(0);
+    if INSERTIONS.fetch_add(1, Ordering::Relaxed) % 16 == 0 {
+        prune_art_cache(dir, 512, 256 << 20);
+    }
+}
+
+fn prune_art_cache(dir: &Path, max_files: usize, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files = Vec::new();
+    let mut size = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(key) = name.to_str() else { continue };
+        if key.len() != 64 || !key.bytes().all(|c| c.is_ascii_hexdigit()) { continue; }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() { continue; }
+        size = size.saturating_add(meta.len());
+        files.push((meta.modified().ok(), entry.path(), meta.len()));
+    }
+    if files.len() <= max_files && size <= max_bytes { return; }
+    files.sort_unstable();
+    let mut count = files.len();
+    for (_, path, bytes) in files {
+        if count <= max_files && size <= max_bytes { break; }
+        if std::fs::remove_file(path).is_ok() {
+            size = size.saturating_sub(bytes);
+            count -= 1;
+        }
+    }
+}
+
 /// Public CDN only. The disk key incorporates the URL so a changed cover
 /// cannot reuse old bytes. A cache miss never replaces a local thumbnail.
 pub fn artwork(url: &str, dir: &Path) -> Option<Vec<u8>> {
@@ -467,8 +502,8 @@ pub fn artwork(url: &str, dir: &Path) -> Option<Vec<u8>> {
     if std::fs::create_dir_all(dir).is_ok() {
         if let Ok(mut f) = tempfile::NamedTempFile::new_in(dir) {
             use std::io::Write;
-            if f.write_all(&bytes).is_ok() {
-                let _ = f.persist(path);
+            if f.write_all(&bytes).is_ok() && f.persist(path).is_ok() {
+                maintain_art_cache(dir);
             }
         }
     }
@@ -616,6 +651,22 @@ mod tests {
         assert_eq!(search(&address, &target.query()).unwrap()[0].id, 42);
         assert_eq!(worker.join().unwrap()["variables"], json!({"q":"Blue"}));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn artwork_pruning_only_removes_hashed_files_and_bounds_count_and_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..4 {
+        std::fs::write(dir.path().join(format!("{i:064x}")), [1; 8]).unwrap();
+    }
+    let other = dir.path().join("matches.json");
+    std::fs::write(&other, "{}").unwrap();
+    prune_art_cache(dir.path(), 3, 1024);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+    prune_art_cache(dir.path(), 3, 8);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    assert_eq!(std::fs::read_to_string(other).unwrap(), "{}");
 }
 
 #[cfg(test)]

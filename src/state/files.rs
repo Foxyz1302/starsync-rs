@@ -219,6 +219,7 @@ impl State {
         }
         self.files_recent_meta.clear();
         self.files_recent_meta_inflight.clear();
+        self.files_recent_meta_rx = None;
         // Explicit rescan forgets remembered-broken files (Dart
         // `ThumbCache.forget`) so they get one fresh try; successful
         // thumbs stay cached by path+size+mtime.
@@ -279,7 +280,7 @@ impl State {
                 changed = true;
             }
         }
-        self.poll_recent_meta();
+        changed |= self.poll_recent_meta();
         self.process_pending_local_open(scale);
         self.ensure_files_scans();
         if let Some(rx) = &self.files_scan_rx {
@@ -356,35 +357,31 @@ impl State {
         {
             return changed;
         }
-        let paths: Vec<String> = self.settings.recent_files.clone();
-        for path in paths {
-            if self.files_recent_meta.contains_key(&path)
-                || self.files_recent_meta_inflight.contains(&path)
-            {
-                continue;
-            }
-            if self.waker.is_none() {
+        // A recent list is small. One batch replaces a thread per path,
+        // and a rescan drops the old receiver before accepting new stats.
+        if !self.files_recent_meta_inflight.is_empty() {
+            return changed;
+        }
+        let paths: Vec<_> = self.settings.recent_files.iter()
+            .filter(|p| !self.files_recent_meta.contains_key(*p)).cloned().collect();
+        if paths.is_empty() { return changed; }
+        let Some(wake) = self.waker.clone() else {
+            for path in paths {
                 let meta = stat_recent(&path);
                 self.files_recent_meta.insert(path, meta);
-                changed = true;
-                continue;
             }
-            if self.files_recent_meta_rx.is_none() {
-                let (tx, rx) = mpsc::channel::<(String, RecentMeta)>();
-                self.files_recent_meta_tx = Some(tx);
-                self.files_recent_meta_rx = Some(rx);
-            }
-            let Some(tx) = self.files_recent_meta_tx.clone() else { continue };
-            self.files_recent_meta_inflight.insert(path.clone());
-            let waker = self.waker.clone();
-            std::thread::spawn(move || {
+            return true;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.files_recent_meta_inflight.extend(paths.iter().cloned());
+        self.files_recent_meta_rx = Some(rx);
+        std::thread::spawn(move || {
+            for path in paths {
                 let meta = stat_recent(&path);
-                let _ = tx.send((path, meta));
-                if let Some(w) = waker {
-                    w();
-                }
-            });
-        }
+                if tx.send((path, meta)).is_err() { break; }
+                wake();
+            }
+        });
         changed
     }
 
@@ -1643,6 +1640,31 @@ mod tests {
         let lib = s.files_library().unwrap();
         assert_eq!(s.files_card_index.len(), lib.shows().len() + lib.movies().len());
         assert!(s.files_library().is_some());
+    }
+
+    #[test]
+    fn recent_stats_share_one_batch_and_rescan_discards_old_results() {
+        let mut s = State::default();
+        s.tab = ShellTab::Library;
+        s.library_source = LibrarySource::Files;
+        s.files_place = FilesPlace::Recent;
+        let root = tempfile::tempdir().unwrap();
+        s.settings.recent_files = (0..3).map(|i| root.path().join(i.to_string())
+            .to_string_lossy().into_owned()).collect();
+        let (tx, rx) = mpsc::channel();
+        s.waker = Some(Arc::new(move || { let _ = tx.send(std::thread::current().id()); }));
+        s.poll_recent_meta();
+        let thread = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        for _ in 0..2 {
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap(), thread);
+        }
+        s.rescan_files_place();
+        assert!(s.files_recent_meta_rx.is_none());
+        assert!(s.files_recent_meta_inflight.is_empty());
+        s.waker = None;
+        std::fs::write(&s.settings.recent_files[0], b"demo").unwrap();
+        assert!(s.poll_recent_meta());
+        assert_eq!(s.files_recent_meta(&s.settings.recent_files[0]).size, 4);
     }
 
     #[test]

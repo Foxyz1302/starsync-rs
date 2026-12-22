@@ -1101,8 +1101,6 @@ pub(crate) struct State {
     /// never stats on the UI thread.
     pub(crate) files_recent_meta: std::collections::HashMap<String, files::RecentMeta>,
     pub(crate) files_recent_meta_inflight: std::collections::HashSet<String>,
-    pub(crate) files_recent_meta_tx:
-        Option<std::sync::mpsc::Sender<(String, files::RecentMeta)>>,
     pub(crate) files_recent_meta_rx:
         Option<std::sync::mpsc::Receiver<(String, files::RecentMeta)>>,
     /// Show page season pick: None = unpicked (next's season);
@@ -1633,7 +1631,6 @@ impl Default for State {
             files_starting_at: 0.0,
             files_recent_meta: std::collections::HashMap::new(),
             files_recent_meta_inflight: std::collections::HashSet::new(),
-            files_recent_meta_tx: None,
             files_recent_meta_rx: None,
             files_season_pick: None,
             settings_jf_url: TextEdit::new(""),

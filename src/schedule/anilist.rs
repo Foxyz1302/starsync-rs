@@ -15,6 +15,7 @@ use std::{
 pub const ANILIST: &str = "https://graphql.anilist.co";
 const LIMIT: u64 = 8 << 20;
 const MAX_PAGES: usize = 40;
+const MEMORY_WINDOWS: usize = 4;
 const MEMORY_TTL: f64 = 600.0;
 const DISK_TTL: f64 = 3600.0;
 
@@ -193,12 +194,12 @@ struct CachedPages {
     fetched: f64,
     from: i64,
     to: i64,
-    raw: Vec<Value>,
+    raw: Arc<[Value]>,
 }
 
 struct RawCached {
     fetched: f64,
-    raw: Vec<Value>,
+    raw: Arc<[Value]>,
 }
 
 pub struct AniListClient {
@@ -269,7 +270,7 @@ impl AniListClient {
         match self.fetch(from, to) {
             Ok(rows) => {
                 let fetched = (self.clock)();
-                let hit = RawCached { fetched, raw: rows };
+                let hit = RawCached { fetched, raw: rows.into() };
                 self.remember(from, to, &hit);
                 self.write_disk(from, to, &hit);
                 Ok(result(&hit, false))
@@ -288,7 +289,16 @@ impl AniListClient {
     }
 
     fn remember(&self, from: i64, to: i64, hit: &RawCached) {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).mem.insert(
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.mem.len() == MEMORY_WINDOWS && !cache.mem.contains_key(&from) {
+            let oldest = cache.mem.values()
+                .min_by(|a, b| a.fetched.total_cmp(&b.fetched).then(a.from.cmp(&b.from)))
+                .map(|page| page.from);
+            if let Some(key) = oldest {
+                cache.mem.remove(&key);
+            }
+        }
+        cache.mem.insert(
             from,
             CachedPages {
                 fetched: hit.fetched,
@@ -313,7 +323,7 @@ impl AniListClient {
         let fetched = j["saved"].as_i64()? as f64;
         Some(RawCached {
             fetched,
-            raw: j["rows"].as_array()?.clone(),
+            raw: j["rows"].as_array()?.clone().into(),
         })
     }
 
@@ -327,7 +337,7 @@ impl AniListClient {
             "from": from,
             "to": to,
             "saved": hit.fetched as i64,
-            "rows": hit.raw,
+            "rows": hit.raw.as_ref(),
         });
         if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) {
             if serde_json::to_writer(&mut tmp, &data).is_ok() && tmp.flush().is_ok() {
@@ -554,6 +564,20 @@ media{id idMal title{romaji english native} synonyms coverImage{large color} ban
         assert_eq!(sched.airings.len(), 1);
         assert_eq!(sched.stale_since, None);
         assert_eq!(worker.join().unwrap(), QUERY);
+    }
+
+    #[test]
+    fn schedule_windows_reuse_rows_and_evict_oldest() {
+        let cache = Arc::new(Mutex::new(AniListCache::default()));
+        let client = AniListClient::new(String::new(), None, cache.clone());
+        let raw: Arc<[Value]> = vec![json!({"episode":1})].into();
+        for start in 0..=MEMORY_WINDOWS as i64 {
+            client.remember(start, start + 1, &RawCached { fetched: start as f64, raw: raw.clone() });
+        }
+        let cache = cache.lock().unwrap();
+        assert_eq!(cache.mem.len(), MEMORY_WINDOWS);
+        assert!(!cache.mem.contains_key(&0));
+        assert!(Arc::ptr_eq(&raw, &cache.mem[&1].raw));
     }
 
     #[test]
