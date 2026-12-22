@@ -56,7 +56,6 @@ pub struct YtDlpResolver {
     exe: Option<Option<PathBuf>>,
     cookies: Option<PathBuf>,
     cookies_browser: Option<String>,
-    resolved: Option<ResolvedMedia>,
     shutdown: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
@@ -89,7 +88,6 @@ impl YtDlpResolver {
             exe: exe.map(Some),
             cookies,
             cookies_browser: None,
-            resolved: None,
             shutdown,
             join,
         }
@@ -130,10 +128,6 @@ impl MediaOpener for YtDlpResolver {
         })
     }
 
-    fn remember_page(&mut self, media: &ResolvedMedia) {
-        self.resolved = Some(media.clone());
-    }
-
     fn invalidate_binary(&mut self) {
         self.exe = None;
     }
@@ -170,16 +164,7 @@ impl MediaOpener for YtDlpResolver {
         while let Ok(item) = self.event_rx.try_recv() {
             out.push(item);
         }
-        for (_, outcome) in &out {
-            if let ResolveOutcome::Resolved(m, _) = outcome {
-                self.resolved = Some(m.clone());
-            }
-        }
         out
-    }
-
-    fn resolved(&self) -> Option<&ResolvedMedia> {
-        self.resolved.as_ref()
     }
 
     fn start_probe(&mut self, url: &str, generation: u64) {
@@ -724,7 +709,6 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, 7);
         assert!(matches!(&out[0].1, ResolveOutcome::Failed(t) if t == NOT_FOUND_TEXT));
-        assert!(resolver.resolved().is_none());
     }
 
     #[test]

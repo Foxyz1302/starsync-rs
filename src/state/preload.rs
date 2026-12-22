@@ -729,7 +729,6 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(opener.resolved().is_none());
         assert!(
             queue
                 .take_page("wrong", &opener.page_config().unwrap())
@@ -764,9 +763,10 @@ mod tests {
         assert!(!sink.resolving() && sink.take_opened());
         sink.play();
         // Retain the page reader until the promoted player produces frames.
+        assert!(sink.resolved_media().is_some());
         let _page = sink.page;
         assert_eq!(queue.promotions, 1);
-        assert!(queue.prepared.is_none() && opener.resolved().is_some());
+        assert!(queue.prepared.is_none());
         let mut player = active.unwrap();
         while !player.has_frame() || player.position().unwrap_or_default() < 0.25 {
             player.poll();

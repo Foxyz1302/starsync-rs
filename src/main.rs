@@ -12056,6 +12056,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let art = art.expect("jellyfin art sent after our queue swap landed");
+        frames(&mut rt, 4);
+        assert!(rt.state.jf_art_fetch.is_none());
+        assert!(rt.state.art_send_jobs.is_empty());
+        assert_eq!(rec.sent().iter().filter(|m| matches!(m, ClientMsg::Art(_))).count(), 1);
         assert_eq!(art.media_id, 2);
         let poster = state::settings::base64_decode(art.poster.as_deref().unwrap_or_default())
             .expect("poster b64");

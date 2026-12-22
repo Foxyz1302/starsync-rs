@@ -796,6 +796,9 @@ impl JellyfinPlayback {
 /// was dropped. Keep its cancellation generation across sync drains.
 #[derive(Default)]
 pub(crate) struct PageRequest {
+    // Artwork belongs to the accepted open, never a late resolver result.
+    page_url: Option<String>,
+    thumbnail: Option<String>,
     pub(crate) bili: Option<Box<crate::media::bili::Playback>>,
     // A drain can end before the next report. Keep the local failure visible
     // until a new attempt, independently of the one-shot server report.
@@ -805,6 +808,19 @@ pub(crate) struct PageRequest {
     fresh: bool,
     // mpv can accept loadfile several drains before it accepts a seek.
     just_opened: bool,
+}
+
+impl PageRequest {
+    fn supersede(&mut self) {
+        self.generation += 1;
+        self.page_url = None;
+        self.thumbnail = None;
+        self.pending = None;
+    }
+
+    pub(crate) fn thumbnail_for(&self, url: &str) -> Option<&str> {
+        self.thumbnail.as_deref().filter(|_| self.page_url.as_deref() == Some(url))
+    }
 }
 
 fn page_subtitles(media: &ResolvedMedia) -> Vec<ExternalSubtitle> {
@@ -933,6 +949,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
             Ok(()) => {
                 let preferred = bili.as_ref().and_then(|p| p.preferred());
                 self.backend.attach_subtitles(subtitles, preferred);
+                self.page.thumbnail = self.resolved.as_ref().and_then(|m| m.thumbnail.clone());
                 self.page.bili = bili;
                 self.opened = true;
                 self.page.just_opened = true;
@@ -947,8 +964,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
         self.page.fresh = fresh;
         self.page.bili = None;
         self.page.fault = None;
-        self.page.generation += 1;
-        self.page.pending = None;
+        self.page.supersede();
         self.resolved = None;
         self.page.just_opened = false;
         if let Some(jf) = self.jellyfin.as_deref_mut() {
@@ -980,6 +996,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
                 }
             }
             OpenPlan::Page => {
+                self.page.page_url = Some(url.to_owned());
                 // Nobody sees the previous media while the page
                 // resolves (Dart's pipeline stops it at once).
                 self.backend.stop();
@@ -987,7 +1004,6 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
                     && let Some(config) = self.opener.page_config()
                     && let Some(page) = self.backend.take_page(url, &config)
                 {
-                    self.opener.remember_page(&page.0);
                     self.open_page(page);
                     return;
                 }
@@ -1068,8 +1084,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
     fn stop(&mut self) {
         self.page.bili = None;
         self.page.fault = None;
-        self.page.generation += 1;
-        self.page.pending = None;
+        self.page.supersede();
         self.resolved = None;
         self.page.just_opened = false;
         if let Some(jf) = self.jellyfin.as_deref_mut() {
@@ -1118,8 +1133,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
     ) {
         self.page.bili = None;
         self.page.fault = None;
-        self.page.generation += 1;
-        self.page.pending = None;
+        self.page.supersede();
         self.resolved = None;
         self.page.just_opened = false;
         // A Jellyfin item is never a live stream.
@@ -1613,6 +1627,23 @@ mod tests {
         assert!(!sink.resolving());
         assert!(sink.backend.opens.is_empty(), "nothing opened");
         assert_eq!(sink.take_error().as_deref(), Some("Not allowed (403)"));
+    }
+
+    #[test]
+    fn artwork_tracks_only_the_accepted_page() {
+        let page = "https://example.com/watch?v=1";
+        let mut opener = FakeOpener::new()
+            .plan_url(page, OpenPlan::Page)
+            .outcome_resolved(page, resolved_page());
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, None);
+        sink.open(page);
+        sink.poll_pending();
+        assert_eq!(sink.page.thumbnail_for(page), Some("https://img/t.jpg"));
+        assert_eq!(sink.page.thumbnail_for("https://example.com/other"), None);
+        sink.open(page);
+        sink.open("https://cdn.example/new.mkv");
+        sink.poll_pending();
+        assert_eq!(sink.page.thumbnail_for(page), None);
     }
 
     #[test]

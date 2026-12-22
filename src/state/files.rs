@@ -497,7 +497,7 @@ impl State {
         self.thumb_visible_at.remove(path);
         self.thumb_visible_pos.remove(path);
         self.trim_thumbs();
-        if self.thumbs_inflight.contains(path) {
+        if self.thumbs_inflight.contains(path) && !self.needs_art_thumb(path) {
             if let Some(svc) = &self.thumb_service {
                 svc.cancel(path);
             }
@@ -532,7 +532,9 @@ impl State {
             }
             if let Some(svc) = &self.thumb_service {
                 for path in &self.thumbs_inflight {
-                    svc.cancel(path);
+                    if !self.needs_art_thumb(path) {
+                        svc.cancel(path);
+                    }
                 }
             }
             return;
@@ -1505,6 +1507,27 @@ mod tests {
         );
         assert!(names.iter().all(|p| s.thumb_image(p).is_some()), "all thumbs stay decoded");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn room_cover_request_survives_hidden_files_tab() {
+        let dir = temp_thumb_cache("room-cover");
+        let path = "/lib/Show - 01.mkv";
+        let mut s = files_state(dir.clone(), scan_of(&[path]), Box::new(OneFrameGrabber));
+        s.select_tab(ShellTab::Schedule);
+        s.files_metadata.insert(path.into(), (10, 7));
+        s.note_pending_art(crate::state::art::ArtKind::FilePath(path.into()));
+        s.request_file_thumb(path);
+        s.thumb_hidden(path);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while !s.thumb_bytes.contains_key(path) {
+            s.request_thumbs();
+            s.poll_thumbs(1.);
+            assert!(std::time::Instant::now() < deadline, "cover request cancelled");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -82,8 +82,6 @@ pub enum ProbeOutcome {
 /// `poll` drains finished resolutions without blocking.
 pub trait MediaOpener {
     fn page_config(&self) -> Option<ytdlp::PageConfig> { None }
-    fn remember_page(&mut self, _media: &ResolvedMedia) {}
-
 
     /// Direct or page? The default is core's page rule (http(s) not
     /// named like a media file — Dart media_plan.dart:221).
@@ -102,10 +100,6 @@ pub trait MediaOpener {
     /// Drain finished resolutions (generation, outcome), oldest
     /// first. Empty when nothing finished yet.
     fn poll(&mut self) -> Vec<(u64, ResolveOutcome)>;
-
-    /// The media most recently resolved here, when its open landed
-    /// (the live slice reads `is_live`/duration from this).
-    fn resolved(&self) -> Option<&ResolvedMedia>;
 
     /// Start probing [url] for a through-me swap (generation is the
     /// swapper's own counter, distinct from open generations).
@@ -141,7 +135,6 @@ pub struct FakeOpener {
     outcomes: HashMap<String, ResolveOutcome>,
     queued: VecDeque<(u64, String)>,
     ready: Vec<(u64, ResolveOutcome)>,
-    resolved: Option<ResolvedMedia>,
     probe_outcomes: HashMap<String, ProbeOutcome>,
     probed: Vec<String>,
     ready_probes: Vec<(u64, ProbeOutcome)>,
@@ -155,7 +148,6 @@ impl FakeOpener {
             outcomes: HashMap::new(),
             queued: VecDeque::new(),
             ready: Vec::new(),
-            resolved: None,
             probe_outcomes: HashMap::new(),
             probed: Vec::new(),
             ready_probes: Vec::new(),
@@ -212,17 +204,7 @@ impl MediaOpener for FakeOpener {
     }
 
     fn poll(&mut self) -> Vec<(u64, ResolveOutcome)> {
-        let out: Vec<(u64, ResolveOutcome)> = self.ready.drain(..).collect();
-        for (_, outcome) in &out {
-            if let ResolveOutcome::Resolved(m, _) = outcome {
-                self.resolved = Some(m.clone());
-            }
-        }
-        out
-    }
-
-    fn resolved(&self) -> Option<&ResolvedMedia> {
-        self.resolved.as_ref()
+        std::mem::take(&mut self.ready)
     }
 
     fn start_probe(&mut self, url: &str, generation: u64) {
