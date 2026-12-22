@@ -1631,20 +1631,22 @@ fn search_results(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inset:
         );
         return body;
     }
-    let groups: [(&str, &str, bool, Vec<&JellyfinItem>); 4] = [
-        ("Shows", "shows", false, s.search_results.iter().filter(|i| i.kind() == starsync_core::ItemKind::Series).collect()),
-        ("Movies", "movies", false, s.search_results.iter().filter(|i| i.kind() == starsync_core::ItemKind::Movie).collect()),
-        ("Episodes", "episodes", true, s.search_results.iter().filter(|i| i.kind() == starsync_core::ItemKind::Episode).collect()),
-        (
-            "Other",
-            "other",
-            false,
-            s.search_results
-                .iter()
-                .filter(|i| !matches!(i.kind(), starsync_core::ItemKind::Series | starsync_core::ItemKind::Movie | starsync_core::ItemKind::Episode))
-                .collect(),
-        ),
+    use starsync_core::ItemKind;
+    let mut groups = [
+        ("Shows", "shows", false, Vec::new()),
+        ("Movies", "movies", false, Vec::new()),
+        ("Episodes", "episodes", true, Vec::new()),
+        ("Other", "other", false, Vec::new()),
     ];
+    for (index, item) in s.search_results.iter().enumerate() {
+        let group = match item.kind() {
+            ItemKind::Series => 0,
+            ItemKind::Movie => 1,
+            ItemKind::Episode => 2,
+            _ => 3,
+        };
+        groups[group].3.push(index);
+    }
     let mut grid = col().key("search-grid").w_full().gap(16.0);
     for (title, slug, thumb, items) in groups {
         if items.is_empty() {
@@ -1658,12 +1660,32 @@ fn search_results(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inset:
                 .child(text(title).key(format!("search-section-title-{slug}")).font(TextStyle::new(15.0, 600.0)).color(t.text))
                 .child(text(items.len().to_string()).key(format!("search-count-{slug}")).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
         );
-        for chunk in items.chunks(cols.max(1)) {
+        let theme = *t;
+        let server_id = server_id.clone();
+        let rows = items.len().div_ceil(cols);
+        let build = move |s: &State, r: usize| {
             let mut line = row().w_full().gap(lib_vis::CARD_GAP);
-            for item in chunk {
-                line = line.child(card_el(s, t, dark, item, item, None, thumb, &server_id));
+            for &index in items.iter().skip(r * cols).take(cols) {
+                if let Some(item) = s.search_results.get(index) {
+                    line = line.child(card_el(s, &theme, dark, item, item, None, thumb, &server_id));
+                }
             }
-            grid = grid.child(line);
+            line
+        };
+        if rows <= 4 {
+            for r in 0..rows {
+                grid = grid.child(build(s, r));
+            }
+        } else {
+            let height = lib_vis::card_block_h(thumb);
+            grid = grid.child(
+                col().key(format!("search-rows-{slug}")).w_full().gap(16.0)
+                    .growth(rune::GrowthSpec::default())
+                    .virtual_rows(rows, height, move |_: &State, r| {
+                        std::borrow::Cow::Owned(format!("search-{slug}-{r}"))
+                    }, build)
+                    .virtual_row_heights(move |_: &State, _| height),
+            );
         }
     }
     body.child(

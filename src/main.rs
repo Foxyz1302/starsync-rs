@@ -5663,6 +5663,21 @@ mod tests {
     }
 
     #[test]
+    fn library_search_scroll_mounts_distant_results() {
+        let mut fake = fake_library();
+        fake.search = (0..80).map(|i| jf_item(&format!("hit{i}"), "Found Movie", "Movie")).collect();
+        let mut rt = library_runtime(fake);
+        rt.update(|s, _| s.library_search = rune::TextEdit::new("found"));
+        frames(&mut rt, 30);
+        assert!(rt.find("jf-card-hit0").is_some());
+        assert!(rt.find("jf-card-hit79").is_none());
+        rt.update(|_, tx| tx.scroll_to_instant("search-grid", 0.0, 100_000.0));
+        frames(&mut rt, 8);
+        assert!(rt.find("jf-card-hit0").is_none());
+        assert!(rt.find("jf-card-hit79").is_some());
+    }
+
+    #[test]
     fn library_search_type_ahead_groups_errors_and_retry() {
         let mut fake = fake_library();
         let mut show = jf_item("hitS", "Found Show", "Series");
