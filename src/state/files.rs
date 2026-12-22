@@ -966,6 +966,7 @@ impl State {
                 self.request_file_thumb(&next);
             }
         }
+        self.toasts.clear_seeks();
         if let Some(fake) = &self.local_open_fake {
             fake.lock().unwrap_or_else(|e| e.into_inner()).push(path);
             return;

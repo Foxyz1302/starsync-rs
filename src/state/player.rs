@@ -439,7 +439,8 @@ impl State {
     pub(crate) fn apply_skip_offer(&mut self, offer: SkipOffer, scale: f32) {
         match offer.kind {
             SkipKind::Fixed => self.skip_forward_90(scale),
-            SkipKind::Opening | SkipKind::Ending => self.user_seek_to(offer.target, scale),
+            SkipKind::Opening => self.seek_with_notice(offer.target, scale, super::seek_notice::Kind::Opening),
+            SkipKind::Ending => self.seek_with_notice(offer.target, scale, super::seek_notice::Kind::Ending),
         }
     }
 
@@ -908,6 +909,7 @@ impl State {
     /// Forget per-source presentation state after the last watch sample.
     /// Volume, picture settings and saved track preferences stay local.
     pub(super) fn reset_playback_surface(&mut self) {
+        self.toasts.clear_seeks();
         self.close_player_overlays();
         self.space_cancel();
         self.quick_chat_open = false;

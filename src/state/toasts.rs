@@ -25,6 +25,7 @@ pub(crate) enum ToastAction {
 pub(crate) struct ToastItem {
     /// Monotonic identity (Dart `ToastItem.id`), also the view key.
     pub seq: u64,
+    seek: Option<(Option<i64>, f64)>,
     pub text: String,
     /// Who it is about (feed/chat toasts); `None` for the app's own.
     pub actor: Option<String>,
@@ -102,11 +103,44 @@ impl ToastStack {
         self.seq
     }
 
+    pub(crate) fn clear_seeks(&mut self) {
+        self.items.retain(|item| item.seek.is_none());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn show_seek(&mut self, id: String, name: String, media: Option<i64>, now: f64,
+                           step: f64, live: bool, label: impl FnOnce(f64) -> String) -> bool {
+        const LIFE: f64 = 3.5;
+        let current = self.items.iter_mut().rev().find(|t| {
+            t.actor_id == id && now < t.shown_at + LIFE && t.seek.is_some_and(|(m, _)| m == media)
+        });
+        let delta = step + current.as_ref().and_then(|t| t.seek).map_or(0., |(_, d)| d);
+        if !live && delta.abs() < 2. {
+            if let Some(item) = current {
+                let seq = item.seq;
+                self.dismiss(seq);
+                return true;
+            }
+            return false;
+        }
+        let text = format!("{name} {}", label(delta));
+        if let Some(item) = current {
+            item.text = text;
+            item.shown_at = now;
+            item.seek = Some((media, delta));
+        } else {
+            self.show_notice(text, Some(name), id, false, String::new(), LIFE, now);
+            self.items.last_mut().unwrap().seek = Some((media, delta));
+        }
+        true
+    }
+
     /// A plain text toast (copied, errors, "Added …"): no actor,
     /// no picture, clicks pass through.
     pub fn show_text(&mut self, text: impl Into<String>, now: f64) -> u64 {
         self.push(ToastItem {
             seq: 0,
+            seek: None,
             text: text.into(),
             actor: None,
             actor_id: String::new(),
@@ -134,6 +168,7 @@ impl ToastStack {
     ) -> u64 {
         self.push(ToastItem {
             seq: 0,
+            seek: None,
             text: text.into(),
             actor,
             actor_id,
@@ -156,6 +191,7 @@ impl ToastStack {
     ) -> u64 {
         self.push(ToastItem {
             seq: 0,
+            seek: None,
             text: text.into(),
             actor: None,
             actor_id: String::new(),

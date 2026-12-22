@@ -126,6 +126,7 @@ pub(crate) mod avatars;
 pub(crate) mod image_lab;
 pub(crate) mod diag;
 pub(crate) mod notify;
+pub(crate) mod seek_notice;
 pub(crate) mod screenshots;
 pub(crate) mod toasts;
 pub(crate) mod sfx;
@@ -1275,6 +1276,8 @@ pub(crate) struct State {
     /// Member errors already toasted (Dart `_memberErrors`).
     pub(crate) notice_member_errors: std::collections::HashMap<String, String>,
     /// Media ids seen held (PlaybackStarted needs held → playing).
+    pub(crate) seek_sample: Option<seek_notice::Sample>,
+    pub(crate) seek_origin: f64,
     pub(crate) notice_seen_held: Vec<i64>,
     /// Media ids whose start already toasted.
     pub(crate) notice_started: Vec<i64>,
@@ -1714,6 +1717,8 @@ impl Default for State {
             window_activity: starsync_core::WindowActivity::Focused,
             window_visible_track: None,
             notice_member_errors: std::collections::HashMap::new(),
+            seek_sample: None,
+            seek_origin: 0.,
             notice_seen_held: Vec::new(),
             notice_started: Vec::new(),
             system_pacer: crate::state::notify::SystemNotePacer::default(),
@@ -2413,6 +2418,8 @@ impl State {
         self.leave_confirm_open = false;
         // StatusWatch reset (Dart `reset` on a new session).
         self.notice_seen_held.clear();
+        self.seek_sample = None;
+        self.toasts.clear_seeks();
         self.notice_started.clear();
         self.notice_member_errors.clear();
         self.sync = Some(side);
@@ -3235,9 +3242,18 @@ impl State {
     /// `_userSeek` returns on live; live seeks go through
     /// `seek_live_to`/`keyboard_seek`'s nudge).
     pub(crate) fn user_seek_to(&mut self, position: f64, scale: f32) {
-        if self.sync.is_some() && self.is_live() {
-            return;
-        }
+        self.seek_with_notice(position, scale, seek_notice::Kind::Absolute);
+    }
+
+    fn seek_with_notice(&mut self, position: f64, scale: f32, kind: seek_notice::Kind) {
+        if self.is_live() { return; }
+        let from = self.position;
+        self.scrub_to(position, scale);
+        self.local_seek_notice(from, self.position, kind);
+    }
+
+    pub(crate) fn scrub_to(&mut self, position: f64, scale: f32) {
+        if self.sync.is_some() && self.is_live() { return; }
         let position = position.max(0.0);
         let duration = self.effective_duration();
         let position = if duration > 0.0 {
@@ -3261,6 +3277,13 @@ impl State {
     /// once; the sampled position follows next poll.
     pub(crate) fn seek_live_to(&mut self, stream_secs: f64, scale: f32) {
         if self.sync.is_some() {
+            self.live_seek_notice(self.live_seek_now_cached, stream_secs);
+            self.scrub_live_to(stream_secs, scale);
+        }
+    }
+
+    pub(crate) fn scrub_live_to(&mut self, stream_secs: f64, scale: f32) {
+        if self.sync.is_some() {
             let msgs = self.run_sync_seek(SyncSeek::Live(stream_secs), scale);
             self.send_msgs(msgs);
         }
@@ -3271,6 +3294,9 @@ impl State {
     /// Go live: the group back to the live point (Dart `goLive`).
     pub(crate) fn go_live_now(&mut self, scale: f32) {
         if self.sync.is_some() {
+            if self.is_live() {
+                self.local_seek_notice(0., self.live_behind_cached, seek_notice::Kind::Live);
+            }
             let msgs = self.run_sync_seek(SyncSeek::GoLive, scale);
             self.send_msgs(msgs);
         }
@@ -3319,12 +3345,15 @@ impl State {
     /// point (or a seek still in flight), clamped into the window.
     pub(crate) fn keyboard_seek(&mut self, delta: f64, scale: f32) {
         if self.sync.is_some() && self.is_live() {
+            if let Some(from) = self.live_seek_now_cached {
+                self.live_seek_notice(Some(from), from + delta);
+            }
             let msgs = self.run_sync_seek(SyncSeek::Nudge(delta), scale);
             self.send_msgs(msgs);
             return;
         }
         let target = self.display_position() + delta;
-        self.user_seek_to(target, scale);
+        self.seek_with_notice(target, scale, seek_notice::Kind::Relative);
     }
 
     /// Shift+→ "Skip 1:30" (Dart `skipForward`, `session_coordinator.dart`
@@ -3344,7 +3373,7 @@ impl State {
             return;
         }
         let target = (self.display_position() + 90.0).min(duration);
-        self.user_seek_to(target, scale);
+        self.seek_with_notice(target, scale, seek_notice::Kind::Relative);
     }
 
     pub(crate) fn set_volume_to(&mut self, volume: f64) {

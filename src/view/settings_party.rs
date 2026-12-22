@@ -201,6 +201,14 @@ pub(crate) fn notifications_page(s: &State, t: &tok::Theme, dark: bool) -> El {
         |s: &mut State, i: usize, _tx: &mut Tx| s.settings.set_chat_popups(ChatPopups::ALL[i]),
     ));
     over = over.child(switch_row(
+        "seek-popups", "Seek pop-ups", "Show who skipped or jumped, including your own seeks",
+        s.settings.seek_popups, t, dark,
+        |s: &mut State, _tx: &mut Tx| {
+            s.settings.set_seek_popups(!s.settings.seek_popups);
+            if !s.settings.seek_popups { s.toasts.clear_seeks(); }
+        },
+    ));
+    over = over.child(switch_row(
         "notify-people",
         "Joins and leaves too",
         "While you are out or the window is in the background, also who joins, leaves or loses connection (otherwise only chat, nudges, \"starting now\" and Up next)",
@@ -222,8 +230,8 @@ pub(crate) fn notifications_page(s: &State, t: &tok::Theme, dark: bool) -> El {
         ("Added to Up next", "With the title, its picture and who added it"),
         ("Chat messages", "As Chat pop-ups says; always in Chat & activity (Tab)"),
         ("Set out, waited for or nudged by someone", "Only on your end, with their picture"),
-        ("BRBs, seeks and pauses", "Only in Chat & activity (Tab), never as a pop-up"),
-        ("Watching alone", "No pop-ups or sounds about the party: there is nobody else"),
+        ("BRBs and pauses", "Only in Chat & activity (Tab), never as a pop-up"),
+        ("Watching alone", "Your own seeks still appear when Seek pop-ups is on"),
         ("App notices", "Shader changes, copies, errors, being set AFK"),
         ("Out or in the background", "Only chat, nudges, \"starting now\" and Up next (and joins and leaves when switched on); with the window in the background or minimised they go out as system notifications, and a click brings the window up (a chat one opens the chat)"),
     ] {
