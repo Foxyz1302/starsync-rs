@@ -128,7 +128,7 @@ pub(crate) fn shot_overlay(s: &State, vw: f32, vh: f32) -> Option<El> {
             );
             {
                 let below = sel.bottom() + 30.0 < vh;
-                let label_y = if below { sel.bottom() + 6.0 } else { (vh - sel.bottom() - 30.0).max(4.0) };
+                let label_y = if below { sel.bottom() + 6.0 } else { (sel.bottom() - 30.0).max(4.0) };
                 let label_x = (sel.right() - 64.0).clamp(4.0, (vw - 72.0).max(4.0));
                 root = root.child(
                     el().key("shot-size")

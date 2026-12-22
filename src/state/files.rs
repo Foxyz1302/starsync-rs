@@ -1128,7 +1128,7 @@ impl State {
         next_after_path(&lib, path)
     }
 
-    /// "Next episode" from the player/details: in a room the next
+    /// "Next episode" from the player: in a room the next
     /// file goes up through the swap path; local-only it just plays.
     pub(crate) fn play_next_episode(&mut self) {
         let current = self

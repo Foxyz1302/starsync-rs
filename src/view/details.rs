@@ -871,7 +871,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
                 .child(icon_text(glyphs::CHECK, 15.0, t.text))
                 .child(text(if played { "Mark unwatched" } else { "Mark watched" }).font(type_::LABEL).color(t.text))),
     );
-    if next_path.is_some() {
+    if let Some(next) = next_path {
         buttons = buttons.child(
             el().key("file-details-next")
                 .role("button")
@@ -885,7 +885,7 @@ pub(crate) fn file_details_panel(s: &State, t: &tok::Theme, dark: bool, floating
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
                 .pressable()
-                .on_press(|s: &mut State| s.play_next_episode())
+                .on_press(move |s: &mut State| s.play_file_path(&next))
                 .child(row().gap(7.0).items_center()
                     .child(icon_text(glyphs::SKIP_FORWARD, 15.0, t.text))
                     .child(text("Next episode").font(type_::LABEL).color(t.text))),

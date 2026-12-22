@@ -2939,7 +2939,7 @@ fn files_main(s: &State, t: &tok::Theme, dark: bool, narrow: bool, inner_w: f32)
                         .and_then(|key| lib.show(key));
                     match open_show {
                         Some(show) => {
-                            body = body.child(files_show_page(s, t, dark, lib, show, narrow, inner_w));
+                            body = body.child(files_show_page(s, t, dark, lib, show, inner_w));
                         }
                         None => {
                             body = body.child(files_library_content(s, t, dark, lib, inner_w));
@@ -3514,7 +3514,6 @@ fn files_show_page(
     dark: bool,
     lib: &LocalLibrary,
     show: &LocalShow,
-    narrow: bool,
     inner_w: f32,
 ) -> El {
     let prim = primary(dark);
@@ -3543,9 +3542,6 @@ fn files_show_page(
             .on_press(|s: &mut State| s.close_files_show())
             .child(text(back_label).font(type_::LABEL).color(prim)),
     );
-    if narrow {
-        body = body.child(files_chips(s, t, dark));
-    }
 
     // Season chips.
     let chosen: Option<i32> = match s.files_season_pick {
