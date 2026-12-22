@@ -80,7 +80,7 @@ pub(crate) struct ExportSession {
     size: (u32, u32),
     /// (fourcc, modifier, stride) of the newest pushed frame.
     frame_info: Option<(u32, u64, u32)>,
-    source_size: Option<(u32, u32)>,
+    source_size: crate::stream::SourceSize,
     target: (u32, u32),
     render_cap: bool,
     export_size: (u32, u32),
@@ -198,15 +198,7 @@ impl ExportSession {
             .map_err(|e| format!("mpv export attach failed: {e}"))?;
         if is_stream {
             let _ = engine.set_property("user-agent", "Starsync/0.1");
-            let fields = headers
-                .iter()
-                .filter(|(name, value)| !name.contains(',') && !value.contains(','))
-                .map(|(name, value)| format!("{name}: {value}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            if !fields.is_empty() {
-                let _ = engine.set_property("http-header-fields", fields);
-            }
+            crate::stream::set_headers(&engine, &headers)?;
         }
         if options.start_paused {
             engine.load_paused(&source)
@@ -223,7 +215,7 @@ impl ExportSession {
             frame_id: 0,
             size: (0, 0),
             frame_info: None,
-            source_size: None,
+            source_size: Default::default(),
             pq: false,
             hdr_capable: None,
             inverse_tone_mapping: false,
@@ -599,14 +591,14 @@ impl ExportSession {
     }
 
     fn recompute_size(&mut self) {
-        let size = fit_render_size_capped(self.target, self.source_size, self.render_cap);
+        let size = fit_render_size_capped(self.target, self.source_size.size, self.render_cap);
         if size == self.export_size || size.0 < 2 || size.1 < 2 {
             return;
         }
         if dmabuf_log() {
             eprintln!(
                 "mpv-session: render size target={:?} source={:?} capped={} export={size:?}",
-                self.target, self.source_size, self.render_cap
+                self.target, self.source_size.size, self.render_cap
             );
         }
         self.export_size = size;
@@ -628,7 +620,7 @@ impl ExportSession {
         for event in self.engine.pump_events() {
             if matches!(event, mpv_engine::PlaybackEvent::Loaded) {
                 self.loaded = true;
-                self.source_size = None;
+                self.source_size = Default::default();
             }
             match event {
                 mpv_engine::PlaybackEvent::Failed { message, .. } => {
@@ -647,15 +639,8 @@ impl ExportSession {
         if let Some(e) = self.read_errors.lock().unwrap_or_else(|e| e.into_inner()).take() {
             self.error = Some(format!("dmabuf read failed: {e}"));
         }
-        if self.source_size.is_none() {
-            if let Ok(width) = self.engine.get_property::<i64>("dwidth") {
-                if let Ok(height) = self.engine.get_property::<i64>("dheight") {
-                    if width > 0 && height > 0 {
-                        self.source_size = Some((width as u32, height as u32));
-                        self.recompute_size();
-                    }
-                }
-            }
+        if self.source_size.refresh(&self.engine) {
+            self.recompute_size();
         }
         // Evidence trail for the headless/windowed device question:
         // log import_target once per change (None before Rune's Vulkan

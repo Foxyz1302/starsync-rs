@@ -68,6 +68,7 @@ mod export_session;
 mod export_session;
 mod meta;
 mod size;
+mod stream;
 mod sw_session;
 mod subtitles;
 pub use subtitles::ExternalSubtitle;

@@ -108,7 +108,7 @@ pub(crate) struct ExportSession {
     /// (dxgi_format, 0, 0) of the newest pushed frame (the Linux
     /// (fourcc, modifier, stride) triple has no Windows analog).
     frame_info: Option<(u32, u64, u32)>,
-    source_size: Option<(u32, u32)>,
+    source_size: crate::stream::SourceSize,
     target: (u32, u32),
     render_cap: bool,
     export_size: (u32, u32),
@@ -199,15 +199,7 @@ impl ExportSession {
             .map_err(|e| format!("mpv export attach failed: {e}"))?;
         if is_stream {
             let _ = engine.set_property("user-agent", "Starsync/0.1");
-            let fields = headers
-                .iter()
-                .filter(|(name, value)| !name.contains(',') && !value.contains(','))
-                .map(|(name, value)| format!("{name}: {value}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            if !fields.is_empty() {
-                let _ = engine.set_property("http-header-fields", fields);
-            }
+            crate::stream::set_headers(&engine, &headers)?;
         }
         if options.start_paused {
             engine.load_paused(&source)
@@ -224,7 +216,7 @@ impl ExportSession {
             frame_id: 0,
             size: (0, 0),
             frame_info: None,
-            source_size: None,
+            source_size: Default::default(),
             target: (0, 0),
             render_cap: true,
             export_size: initial,
@@ -483,14 +475,14 @@ impl ExportSession {
 
 
     fn recompute_size(&mut self) {
-        let size = fit_render_size_capped(self.target, self.source_size, self.render_cap);
+        let size = fit_render_size_capped(self.target, self.source_size.size, self.render_cap);
         if size == self.export_size || size.0 < 2 || size.1 < 2 {
             return;
         }
         if shared_log() {
             eprintln!(
                 "mpv-session: render size target={:?} source={:?} capped={} export={size:?}",
-                self.target, self.source_size, self.render_cap
+                self.target, self.source_size.size, self.render_cap
             );
         }
         self.export_size = size;
@@ -510,7 +502,7 @@ impl ExportSession {
         for event in self.engine.pump_events() {
             if matches!(event, mpv_engine::PlaybackEvent::Loaded) {
                 self.loaded = true;
-                self.source_size = None;
+                self.source_size = Default::default();
             }
             match event {
                 mpv_engine::PlaybackEvent::Failed { message, .. } => {
@@ -526,15 +518,8 @@ impl ExportSession {
                 _ => {}
             }
         }
-        if self.source_size.is_none() {
-            if let Ok(width) = self.engine.get_property::<i64>("dwidth") {
-                if let Ok(height) = self.engine.get_property::<i64>("dheight") {
-                    if width > 0 && height > 0 {
-                        self.source_size = Some((width as u32, height as u32));
-                        self.recompute_size();
-                    }
-                }
-            }
+        if self.source_size.refresh(&self.engine) {
+            self.recompute_size();
         }
         // Latest-wins: intermediates return to the pool unpushed.
         let mut newest: Option<ExportedFrame> = None;

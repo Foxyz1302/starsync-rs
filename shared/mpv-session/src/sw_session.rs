@@ -141,7 +141,7 @@ pub(crate) struct SwSession {
     worker: Option<JoinHandle<()>>,
     pixels: Pixels,
     size: (u32, u32),
-    source_size: Option<(u32, u32)>,
+    source_size: crate::stream::SourceSize,
     target: (u32, u32),
     render_cap: bool,
     paused: AtomicBool,
@@ -227,15 +227,7 @@ impl SwSession {
             .map_err(|e| format!("mpv render attach failed: {e}"))?;
         if is_stream {
             let _ = engine.set_property("user-agent", "Starsync/0.1");
-            let fields = headers
-                .iter()
-                .filter(|(name, value)| !name.contains(',') && !value.contains(','))
-                .map(|(name, value)| format!("{name}: {value}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            if !fields.is_empty() {
-                let _ = engine.set_property("http-header-fields", fields);
-            }
+            crate::stream::set_headers(&engine, &headers)?;
         }
         if options.start_paused {
             engine.load_paused(&source)
@@ -254,7 +246,7 @@ impl SwSession {
             worker: Some(worker),
             pixels: Pixels::new(),
             size: (0, 0),
-            source_size: None,
+            source_size: Default::default(),
             target: (0, 0),
             render_cap: true,
             paused: AtomicBool::new(options.start_paused),
@@ -503,7 +495,7 @@ impl SwSession {
     }
 
     fn recompute_size(&self) {
-        let size = fit_render_size_capped(self.target, self.source_size, self.render_cap);
+        let size = fit_render_size_capped(self.target, self.source_size.size, self.render_cap);
         self.shared.set_size(size);
     }
 
@@ -513,7 +505,7 @@ impl SwSession {
         for event in self.engine.pump_events() {
             if matches!(event, mpv_engine::PlaybackEvent::Loaded) {
                 self.loaded = true;
-                self.source_size = None;
+                self.source_size = Default::default();
             }
             if let mpv_engine::PlaybackEvent::Failed { message, .. } = event {
                 self.error = Some(message);
@@ -522,15 +514,8 @@ impl SwSession {
         if let Some(error) = self.shared.take_error() {
             self.error = Some(error);
         }
-        if self.source_size.is_none() {
-            if let Ok(width) = self.engine.get_property::<i64>("dwidth") {
-                if let Ok(height) = self.engine.get_property::<i64>("dheight") {
-                    if width > 0 && height > 0 {
-                        self.source_size = Some((width as u32, height as u32));
-                        self.recompute_size();
-                    }
-                }
-            }
+        if self.source_size.refresh(&self.engine) {
+            self.recompute_size();
         }
         let Some(frame) = self.shared.take_frame() else {
             return false;
