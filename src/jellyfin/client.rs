@@ -1078,6 +1078,7 @@ pub enum BrowseEvent {
 
 pub enum ReportEvent {
     Done {
+        id: u64,
         kind: ReportKind,
         server_id: String,
         result: Result<(), JellyfinError>,
@@ -1118,6 +1119,7 @@ enum Job {
         item_id: String,
     },
     Report {
+        id: u64,
         account: AccountSnap,
         kind: ReportKind,
         report: PlaybackReport,
@@ -1446,12 +1448,16 @@ impl JellyfinService {
     /// Queue one progress report (Playing/Progress/Stopped/mark/
     /// clear). FIFO with every other job, so a Stopped queued before
     /// a later resolve still goes out first.
-    pub fn enqueue_report(&self, account: AccountSnap, kind: ReportKind, report: PlaybackReport) {
+    pub fn enqueue_report(&self, account: AccountSnap, kind: ReportKind, report: PlaybackReport) -> u64 {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let _ = self.send(Job::Report {
+            id,
             account,
             kind,
             report,
         });
+        id
     }
 
     pub fn poll_auth(&self) -> Vec<AuthEvent> {
@@ -1938,27 +1944,24 @@ fn fetch_image_with_agent(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, Jel
     Ok(bytes)
 }
 
-impl Drop for JellyfinService {
+// Arc runs this once, even if the last service clones drop concurrently.
+impl Drop for Inner {
     fn drop(&mut self) {
-        // Only the last clone stops the thread; Arc strong-count
-        // check via the inner: if others live, they keep the worker.
-        if Arc::strong_count(&self.inner) == 1 {
-            self.inner.shutdown.store(true, Ordering::Release);
-            if let Ok(mut tx) = self.inner.cmd_tx.lock() {
-                tx.take();
+        self.shutdown.store(true, Ordering::Release);
+        if let Ok(mut tx) = self.cmd_tx.lock() {
+            tx.take();
+        }
+        if let Ok(mut tx) = self.image_tx.lock() {
+            tx.take();
+        }
+        if let Ok(mut join) = self.join.lock() {
+            if let Some(join) = join.take() {
+                let _ = join.join();
             }
-            if let Ok(mut tx) = self.inner.image_tx.lock() {
-                tx.take();
-            }
-            if let Ok(mut join) = self.inner.join.lock() {
-                if let Some(join) = join.take() {
-                    let _ = join.join();
-                }
-            }
-            if let Ok(mut joins) = self.inner.image_join.lock() {
-                for join in joins.drain(..) {
-                    let _ = join.join();
-                }
+        }
+        if let Ok(mut joins) = self.image_join.lock() {
+            for join in joins.drain(..) {
+                let _ = join.join();
             }
         }
     }
@@ -2069,12 +2072,14 @@ fn run_job(job: Job, out: &JobOut) {
             let _ = out.item_tx.send((generation, result));
         }
         Job::Report {
+            id,
             account,
             kind,
             report,
         } => {
             let result = run_report(&account, kind, &report);
             let _ = out.report_tx.send(ReportEvent::Done {
+                id,
                 kind,
                 server_id: account.server_id.clone(),
                 result,
@@ -2635,6 +2640,24 @@ mod tests {
         let result = client.request_json("GET", "/Items", &[], None, false);
         server.join().unwrap();
         assert!(result.unwrap_err().to_string().contains("response body"));
+    }
+
+    #[test]
+    fn concurrent_final_service_drops_signal_worker_shutdown() {
+        let service = JellyfinService::new(Arc::new(|| {}));
+        let shutdown = service.inner.shutdown.clone();
+        let other = service.clone();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let wait = barrier.clone();
+        let thread = std::thread::spawn(move || {
+            wait.wait();
+            drop(other);
+        });
+        assert!(!shutdown.load(Ordering::Acquire));
+        barrier.wait();
+        drop(service);
+        thread.join().unwrap();
+        assert!(shutdown.load(Ordering::Acquire));
     }
 
     #[test]

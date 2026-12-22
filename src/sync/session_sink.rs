@@ -360,6 +360,7 @@ pub struct JellyfinPlayback {
     generation: u64,
     pending: Option<u64>,
     reporter: Option<Reporter>,
+    report_id: Option<u64>,
     started_at: Instant,
     /// The last carry-over pick handed to the backend, for the app
     /// to re-apply once mpv's track list settles (Dart's
@@ -388,6 +389,7 @@ impl JellyfinPlayback {
             generation: 0,
             pending: None,
             reporter: None,
+            report_id: None,
             started_at: Instant::now(),
             pending_tracks: None,
             current_series: None,
@@ -451,7 +453,7 @@ impl JellyfinPlayback {
         if let Some(reporter) = &mut self.reporter {
             if let Some((kind, report)) = reporter.take_next() {
                 let account = reporter.account().clone();
-                self.service.enqueue_report(account, kind, report);
+                self.report_id = Some(self.service.enqueue_report(account, kind, report));
             }
         }
     }
@@ -463,9 +465,10 @@ impl JellyfinPlayback {
     fn stop_reporter_now(&mut self, snapshot: PlayerSnapshot) {
         if let Some(mut reporter) = self.reporter.take() {
             reporter.stop(snapshot);
-            while let Some((kind, report)) = reporter.take_next() {
-                self.service.enqueue_report(reporter.account().clone(), kind, report);
-                let _ = reporter.report_done(kind, &Ok(()));
+            self.report_id = None;
+            let account = reporter.account().clone();
+            for (kind, report) in reporter.into_pending() {
+                self.service.enqueue_report(account.clone(), kind, report);
             }
         }
     }
@@ -602,6 +605,7 @@ impl JellyfinPlayback {
         }
         for event in self.service.poll_reports() {
             let ReportEvent::Done {
+                id,
                 kind,
                 server_id,
                 result,
@@ -609,6 +613,11 @@ impl JellyfinPlayback {
             if result.as_ref().is_err_and(|e| e.is_unauthorized()) {
                 lock(&self.accounts).mark_expired(&server_id);
             }
+            // A retired reporter or a library action can complete here too.
+            if self.report_id != Some(id) {
+                continue;
+            }
+            self.report_id = None;
             if let Some(reporter) = &mut self.reporter {
                 let _ = reporter.report_done(kind, &result);
             }
@@ -1918,6 +1927,41 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(saw_stopped, "Stopped reported on swap");
+    }
+
+    #[test]
+    fn swap_with_unpolled_playing_still_sends_stopped() {
+        let stub = jf_stub(|head| {
+            if head.contains("/PlaybackInfo") {
+                (200, PLAYBACK_INFO_BODY)
+            } else {
+                (200, "{}")
+            }
+        });
+        let service = JellyfinService::new(Arc::new(|| {}));
+        let accounts = Arc::new(Mutex::new(AccountsStore::ephemeral()));
+        lock(&accounts).upsert(jf_account(&stub.base, false));
+        let mut playback = jf_playback(service, accounts);
+        let mut opener = FakeOpener::new();
+        let mut sink = SessionSink::new(FakeBackend::new(), &mut opener, Some(&mut playback));
+        sink.open_jellyfin(&jf_ref(), None, None, None);
+        poll_until(|| {
+            sink.poll_pending();
+            sink.jellyfin.as_ref().unwrap().report_id.is_some()
+        });
+        sink.open("https://example.invalid/next");
+        assert!(sink.jellyfin.as_ref().unwrap().report_id.is_none());
+        let mut playing = false;
+        poll_until(|| {
+            while let Ok(head) = stub.heads.try_recv() {
+                playing |= head.starts_with("POST /Sessions/Playing ");
+                if head.starts_with("POST /Sessions/Playing/Stopped") {
+                    assert!(playing);
+                    return true;
+                }
+            }
+            false
+        });
     }
 
     #[test]

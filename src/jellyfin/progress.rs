@@ -299,6 +299,11 @@ impl Reporter {
         Some(job)
     }
 
+    /// Retire this reporter. The service FIFO already owns the in-flight job.
+    pub(crate) fn into_pending(self) -> VecDeque<(ReportKind, PlaybackReport)> {
+        self.queue
+    }
+
     pub fn in_flight(&self) -> bool {
         self.in_flight
     }
@@ -559,6 +564,21 @@ mod tests {
         let jobs = drain(&mut r2);
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].1.position_ticks, Some(3_000_000_000), "the 300 s resume point");
+    }
+
+    #[test]
+    fn retirement_preserves_terminal_reports_behind_in_flight_playing() {
+        let mut r = reporter(false);
+        r.start(snap(0., false, None, None), 0);
+        assert_eq!(r.take_next().unwrap().0, ReportKind::Playing);
+        for i in 0..=1100i64 {
+            r.sample_watch(300. + i as f64, true, true, 100_000 + i * 1_000);
+        }
+        r.stop(snap(1400., false, None, None));
+        assert_eq!(
+            r.into_pending().into_iter().map(|(kind, _)| kind).collect::<Vec<_>>(),
+            vec![ReportKind::Stopped, ReportKind::MarkPlayed, ReportKind::ClearResume]
+        );
     }
 
     #[test]
