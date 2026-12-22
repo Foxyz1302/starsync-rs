@@ -305,11 +305,11 @@ pub(crate) fn avatar_el_with_progress(
                 ),
         );
     if let Some(image) = image {
-        av = av.clip_rounded(radius).child(fade_in_image(
-            image,
-            img_prefix,
-            rune::SurfaceFit::Fill,
-        ));
+        // Clip the picture alone. The ring and corner badges overhang it.
+        av = av.child(
+            el().absolute(0.0, 0.0).size(size, size).clip_rounded(radius)
+                .child(fade_in_image(image, img_prefix, rune::SurfaceFit::Fill)),
+        );
     }
     // AFK/Out darken the picture itself (never transparency).
     if presence.is_out() {
@@ -327,11 +327,9 @@ pub(crate) fn avatar_el_with_progress(
     }
     let mark = (size * 0.42).clamp(10.0, 24.0);
     if host {
-        // Dart hangs it 4/6 px outside the corner; Rune clips the
-        // avatar shape's corners, so it sits just inside instead.
         av = av.child(
             el().key("host-crown")
-                .absolute(1.0, 1.0)
+                .absolute(-4.0, -6.0)
                 .rotate(-0.4)
                 .a11y_hidden()
                 .child(icon_text(glyphs::CROWN, mark, argb(0xFFFFC107))),
@@ -340,7 +338,7 @@ pub(crate) fn avatar_el_with_progress(
     if relaying {
         av = av.child(
             el().key("relay-badge")
-                .absolute(0.0, size - mark * 0.8)
+                .absolute(-3.0, size - mark + 3.0)
                 .size(mark, mark)
                 .radius(mark / 2.0)
                 .fill(Color { r: 0.008, g: 0.008, b: 0.01, a: 1.0 })
@@ -405,7 +403,7 @@ pub(crate) fn avatar_el_with_progress(
     }
     if error {
         av = av.child(
-            el().key("error-mark").absolute(size - mark * 0.8, 0.0).size(mark, mark).radius(mark / 2.0)
+            el().key("error-mark").absolute(size - mark + 3.0, -3.0).size(mark, mark).radius(mark / 2.0)
                 .fill(Color { r: 0.008, g: 0.008, b: 0.01, a: 1.0 })
                 .center()
                 .a11y_hidden()
@@ -1623,4 +1621,38 @@ pub(crate) fn members_card(s: &State, t: &tok::Theme, dark: bool) -> El {
         );
     }
     card.pop_in_anchored(rune::Vec2::new(1.0, 0.0))
+}
+
+#[test]
+fn avatar_corners_overhang_pictures_and_initials() {
+    use rune::{Env, Runtime};
+    let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(8, 8).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let photo = cache.load_resized(bytes.into_inner(), [64.0; 2], 1.0, rune::SurfaceFit::Fill);
+    for size in [38.0, 40.0, 48.0, 64.0] {
+        for picture in [None, Some(photo.clone())] {
+            let mut rt = Runtime::new((size, picture), |(size, pic), _| {
+                el().grow(1.0).center().child(avatar_el(
+                    "avatar".into(), "Bob", Color::BLACK, pic.as_ref(), Presence::Afk,
+                    false, true, false, true, *size, true, true, true,
+                ))
+            }, (140.0, 140.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.1);
+            let bounds = |key: &str| rt.presented(key).unwrap().0;
+            let [x, y, w, h] = bounds("avatar");
+            let [a, b, c, d] = bounds("state-afk");
+            let near = |n: f32, expected: f32| assert!((n - expected).abs() < 0.1, "{n} vs {expected}");
+            near(a + c - x - w, badge_size(size) / 3.0);
+            near(b + d - y - h, badge_size(size) / 3.0);
+            let [a, b, _, d] = bounds("relay-badge");
+            near(a - x, -3.0);
+            near(b + d - y - h, 3.0);
+            let [a, b, c, _] = bounds("error-mark");
+            near(a + c - x - w, 3.0);
+            near(b - y, -3.0);
+            let [a, b, _, _] = bounds("host-crown");
+            assert!(a < x && b < y);
+        }
+    }
 }
