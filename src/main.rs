@@ -5705,8 +5705,7 @@ mod tests {
         // A failed mark rolls the optimistic update back and offers Retry.
         rt.update(|s, _| {
             let subject = s.details_subject().expect("details subject");
-            let prev = subject.user_data.clone();
-            s.details_mark_pending = Some((subject.clone(), prev));
+            s.details_mark_pending = Some((subject.clone(), Default::default()));
             s.details_action_busy = Some(JellyfinAction::MarkWatched);
             s.mark_item("srv", &subject, true);
         });
@@ -5719,7 +5718,7 @@ mod tests {
         frames(&mut rt, 1);
         assert!(!rt.state.details_target().expect("target").user_data.played, "optimistic mark rolled back");
         assert_eq!(rt.state.details_action_error.as_deref(), Some("server said no"));
-        assert!(rt.state.details_action_retry.is_some());
+        assert_eq!(rt.state.details_action_retry.as_ref().unwrap().0, JellyfinAction::MarkWatched);
         assert!(rt.find("details-hint").is_some());
         assert!(rt.find("details-retry").is_some());
         // Load error offers Retry too (reloads the selected item).
@@ -14239,6 +14238,79 @@ mod tests {
             }
         });
         (format!("http://{addr}"), stop)
+    }
+
+    #[test]
+    fn jellyfin_failed_unwatched_restores_season_children() {
+        use crate::state::library::{BrowseRoute, SeriesPageState};
+        use crate::state::menu::JellyfinAction;
+        use starsync_core::JellyfinItem;
+
+        let mut s = State::default();
+        let season = JellyfinItem {
+            item_type: "Season".into(),
+            id: "season".into(),
+            ..Default::default()
+        };
+        let mut episode = JellyfinItem {
+            id: "ep".into(),
+            season_id: Some(season.id.clone()),
+            ..Default::default()
+        };
+        episode.user_data.play_count = 3;
+        episode.user_data.played = true;
+        episode.user_data.playback_position_ticks = 55;
+        let mut page = SeriesPageState::new("srv".into(), Default::default(), None);
+        page.episodes.push(episode);
+        s.browse_stack.push(BrowseRoute::Series(page));
+        s.details_mark_pending = Some((season.clone(), Default::default()));
+        s.mark_item("srv", &season, false);
+        assert!(!s.series_page().unwrap().episodes[0].user_data.played);
+        let error = crate::jellyfin::client::JellyfinError::new("failed", None);
+        assert!(s.apply_mark_result("season", false, Err(error)));
+        let data = &s.series_page().unwrap().episodes[0].user_data;
+        assert!(data.played);
+        assert_eq!(data.play_count, 3);
+        assert_eq!(data.playback_position_ticks, 55);
+        assert_eq!(s.details_action_retry.unwrap().0, JellyfinAction::MarkUnwatched);
+    }
+
+    #[test]
+    fn jellyfin_uncached_series_queue_resolves_episode_and_preserves_placement() {
+        use crate::state::menu::JellyfinAction;
+        use starsync_core::ClientMsg;
+        let (base, stop) = jf_test_stub(200, r#"{"Id":"series1","Type":"Series","Items":[{"Id":"ep9","Name":"Pilot","Type":"Episode"}]}"#);
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.update(|s, tx| {
+            s.library_fake = None;
+            s.details = None;
+            let mut store = jellyfin::AccountsStore::ephemeral();
+            store.upsert(jellyfin::JellyfinAccount {
+                server_id: "srv1".into(), server_name: "Test".into(), server_version: String::new(),
+                urls: vec![base], user_id: "u".into(), user_name: "test".into(),
+                user_image_tag: None, token: "T".into(), expired: false,
+            });
+            s.jellyfin_accounts = Some(std::sync::Arc::new(std::sync::Mutex::new(store)));
+            s.jellyfin_service = Some(jellyfin::JellyfinService::new(std::sync::Arc::new(|| {})));
+            let series = fake_library().details.item;
+            for action in [JellyfinAction::AddToQueue, JellyfinAction::PlayNext] {
+                s.run_jellyfin_action("srv1", &series, action, tx.clock(), tx);
+            }
+            assert_eq!(s.jf_playable.len(), 2);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !rt.state.jf_playable.is_empty() && std::time::Instant::now() < deadline {
+            frames(&mut rt, 2);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        frames(&mut rt, 2);
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let picks: Vec<_> = rec.sent().into_iter().filter_map(|m| match m {
+            ClientMsg::Queue(q) => Some((q.item?.media.jellyfin?.item_id, q.at?)),
+            _ => None,
+        }).collect();
+        assert_eq!(picks, vec![("ep9".into(), "end".into()), ("ep9".into(), "next".into())]);
     }
 
     #[test]

@@ -943,8 +943,8 @@ pub(crate) struct State {
     pub(crate) jf_series_gen: u64,
     pub(crate) jf_series_episodes_gen: u64,
     pub(crate) jf_playable_gen: u64,
-    /// Server id of an in-flight playable-target resolve.
-    pub(crate) jf_playable_server: Option<String>,
+    /// Preserve each queued series action while the worker finds its episode.
+    pub(crate) jf_playable: std::collections::HashMap<u64, (String, menu::JellyfinAction)>,
     /// Details panel per-action busy/error/Retry state (Dart
     /// `_run`'s `_busy`/`_error`, extended with Retry): the action
     /// waiting, its plain-words error, and how to retry it.
@@ -953,7 +953,7 @@ pub(crate) struct State {
     pub(crate) details_action_retry: Option<(menu::JellyfinAction, starsync_core::JellyfinItem)>,
     /// Mark waiting for its worker answer: item as it was before the
     /// optimistic update (for rollback/retry).
-    pub(crate) details_mark_pending: Option<(starsync_core::JellyfinItem, starsync_core::jellyfin::UserData)>,
+    pub(crate) details_mark_pending: Option<(starsync_core::JellyfinItem, std::collections::HashMap<String, starsync_core::jellyfin::UserData>)>,
     /// Last episode-card tap (double-click-to-put-up window, Dart
     /// MediaCard `_lastTap`): (item id, clock secs).
     pub(crate) card_last_tap: Option<(String, f64)>,
@@ -1555,7 +1555,7 @@ impl Default for State {
             jf_series_gen: 0,
             jf_series_episodes_gen: 0,
             jf_playable_gen: 0,
-            jf_playable_server: None,
+            jf_playable: Default::default(),
             details_action_busy: None,
             details_action_error: None,
             details_action_retry: None,
@@ -2412,6 +2412,7 @@ impl State {
         self.notice_member_errors.clear();
         self.jf_art_fetch = None;
         self.jf_art_handled = None;
+        self.jf_playable.clear();
         self.sync = Some(side);
         self.refresh_resolve_capability();
         self.offer = None;
@@ -2468,6 +2469,7 @@ impl State {
     pub(crate) fn cancel_connect(&mut self) {
         let had_side = self.sync.is_some();
         self.stop_source();
+        self.jf_playable.clear();
         if let Some(mut side) = self.sync.take() {
             for intent in side.conn.cancel() {
                 apply_conn_intent(&mut side, intent);

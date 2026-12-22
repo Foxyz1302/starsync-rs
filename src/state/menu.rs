@@ -278,7 +278,7 @@ impl State {
             }
         }
         if let Some(page) = self.series_page() {
-            if page.series.id == item.id {
+            if page.server_id == server_id && page.series.id == item.id {
                 if let Some(target) = self.series_playable() {
                     return Some(target);
                 }
@@ -298,26 +298,35 @@ impl State {
     /// item itself or for a series resolves its next episode; an
     /// unresolved series asks the worker (Dart `playableFor`).
     pub(crate) fn put_up_item(&mut self, server_id: &str, item: &JellyfinItem, now: f64) {
-        if let Some(target) = self.resolve_playable_sync(server_id, item) {
-            self.play_item_ref_on(server_id, &target);
-            return;
+        self.resolve_action(server_id, item, JellyfinAction::PutUp, now);
+    }
+
+    fn resolve_action(&mut self, server: &str, item: &JellyfinItem, action: JellyfinAction, now: f64) {
+        if action == JellyfinAction::PutUp {
+            self.jf_playable.retain(|_, (_, pending)| *pending != JellyfinAction::PutUp);
         }
-        if item.kind() == ItemKind::Series {
-            if let Some(fake) = &self.library_fake {
-                let _ = fake;
-                self.show_toast_at(now, "nothing to play in there");
+        if let Some(target) = self.resolve_playable_sync(server, item).filter(is_playable) {
+            self.apply_playable_action(server, &target, action, now);
+        } else if item.kind() == ItemKind::Series && self.library_fake.is_none()
+            && let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(server))
+        {
+            if self.jf_playable.len() >= starsync_core::constants::MAX_QUEUE_ITEMS as usize {
+                self.show_toast_at(now, "Too many pending items");
                 return;
             }
-            if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(server_id)) {
-                self.jf_playable_gen += 1;
-                let generation = self.jf_playable_gen;
-                self.jf_playable_server = Some(server_id.to_owned());
-                service.start_resolve_playable(generation, snap, &item.id);
-                return;
-            }
+            self.jf_playable_gen += 1;
+            self.jf_playable.insert(self.jf_playable_gen, (server.to_owned(), action));
+            service.start_resolve_playable(self.jf_playable_gen, snap, &item.id);
+        } else {
+            self.show_toast_at(now, "nothing to play in there");
         }
-        if is_playable(item) {
-            self.play_item_ref_on(server_id, item);
+    }
+
+    fn apply_playable_action(&mut self, server: &str, item: &JellyfinItem, action: JellyfinAction, now: f64) {
+        if action == JellyfinAction::PutUp {
+            self.play_item_ref_on(server, item);
+        } else if let Err(e) = self.queue_browsed_item(server, item, action == JellyfinAction::PlayNext, now) {
+            self.show_toast_at(now, e);
         }
     }
 
@@ -355,12 +364,7 @@ impl State {
         match action {
             JellyfinAction::PutUp => self.put_up_item(server_id, item, now),
             JellyfinAction::AddToQueue | JellyfinAction::PlayNext => {
-                let target = self
-                    .resolve_playable_sync(server_id, item)
-                    .unwrap_or_else(|| item.clone());
-                if let Err(e) = self.queue_browsed_item(server_id, &target, action == JellyfinAction::PlayNext, now) {
-                    self.show_toast_at(now, e);
-                }
+                self.resolve_action(server_id, item, action, now);
             }
             JellyfinAction::MarkWatched | JellyfinAction::MarkUnwatched => {
                 let played = action == JellyfinAction::MarkWatched;
@@ -412,16 +416,6 @@ impl State {
         if let Some(service) = &self.jellyfin_service {
             service.invalidate_cache(server_id);
         }
-        let mut data = item.user_data.clone();
-        data.played = played;
-        data.play_count = if played { item.user_data.play_count.max(1) } else { 0 };
-        data.playback_position_ticks = 0;
-        match item.kind() {
-            ItemKind::Series => data.unplayed_item_count = if played { Some(0) } else { None },
-            ItemKind::Season => data.unplayed_item_count = if played { Some(0) } else { None },
-            _ => {}
-        }
-        self.apply_played_local(&item.id, &data);
         self.apply_mark_family(item, played);
         self.jf_marks.push((item.id.clone(), played));
         if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(server_id)) {
@@ -433,44 +427,45 @@ impl State {
     /// list (Dart `marked` applies item/season/series ids; lists then
     /// reload from the server).
     fn apply_mark_family(&mut self, item: &JellyfinItem, played: bool) {
-        let matches = |candidate: &JellyfinItem| -> bool {
-            if candidate.id == item.id {
-                return true;
-            }
-            match item.kind() {
-                ItemKind::Series => {
-                    candidate.series_id.as_deref() == Some(item.id.as_str())
-                        || candidate.season_id.is_some() && candidate.series_id.as_deref() == Some(item.id.as_str())
-                }
-                ItemKind::Season => candidate.season_id.as_deref() == Some(item.id.as_str()),
+        let mut pending = self.details_mark_pending.take();
+        self.visit_loaded_items(|candidate| {
+            let child = match item.kind() {
+                ItemKind::Series => candidate.series_id.as_deref() == Some(&item.id),
+                ItemKind::Season => candidate.season_id.as_deref() == Some(&item.id),
                 _ => false,
+            };
+            if candidate.id != item.id && !child {
+                return;
             }
-        };
-        let apply = |candidate: &mut JellyfinItem| {
-            if matches(candidate) {
-                candidate.user_data.played = played;
-                candidate.user_data.play_count = if played { candidate.user_data.play_count.max(1) } else { 0 };
-                candidate.user_data.playback_position_ticks = 0;
-                if matches!(candidate.kind(), ItemKind::Series | ItemKind::Season) {
-                    candidate.user_data.unplayed_item_count = if played { Some(0) } else { None };
-                }
+            if let Some((subject, previous)) = &mut pending && subject.id == item.id {
+                previous.entry(candidate.id.clone()).or_insert_with(|| candidate.user_data.clone());
             }
-        };
+            candidate.user_data.played = played;
+            candidate.user_data.play_count = if played { candidate.user_data.play_count.max(1) } else { 0 };
+            candidate.user_data.playback_position_ticks = 0;
+            if matches!(candidate.kind(), ItemKind::Series | ItemKind::Season) {
+                candidate.user_data.unplayed_item_count = if played { Some(0) } else { None };
+            }
+        });
+        self.details_mark_pending = pending;
+    }
+
+    pub(super) fn visit_loaded_items(&mut self, mut apply: impl FnMut(&mut JellyfinItem)) {
         if let Some(home) = &mut self.home {
-            home.resume.iter_mut().for_each(apply);
-            home.next_up.iter_mut().for_each(apply);
+            home.resume.iter_mut().for_each(&mut apply);
+            home.next_up.iter_mut().for_each(&mut apply);
             for (_, _, items) in &mut home.latest {
-                items.iter_mut().for_each(apply);
+                items.iter_mut().for_each(&mut apply);
             }
         }
-        self.search_results.iter_mut().for_each(apply);
+        self.search_results.iter_mut().for_each(&mut apply);
         for route in &mut self.browse_stack {
             match route {
-                crate::state::library::BrowseRoute::Library(page) => page.items.iter_mut().for_each(apply),
+                crate::state::library::BrowseRoute::Library(page) => page.items.iter_mut().for_each(&mut apply),
                 crate::state::library::BrowseRoute::Series(page) => {
                     apply(&mut page.series);
-                    page.seasons.iter_mut().for_each(apply);
-                    page.episodes.iter_mut().for_each(apply);
+                    page.seasons.iter_mut().for_each(&mut apply);
+                    page.episodes.iter_mut().for_each(&mut apply);
                     if let Some(next) = &mut page.next {
                         apply(next);
                     }
@@ -483,8 +478,8 @@ impl State {
             if let Some(series) = &mut d.series {
                 apply(series);
             }
-            d.seasons.iter_mut().for_each(apply);
-            d.episodes.iter_mut().for_each(apply);
+            d.seasons.iter_mut().for_each(&mut apply);
+            d.episodes.iter_mut().for_each(&mut apply);
             if let Some(next) = &mut d.next {
                 apply(next);
             }
@@ -784,16 +779,14 @@ impl State {
         }
     }
 
-    /// Apply a landed `playableFor` resolution (series card double click
-    /// / menu Put it up).
+    /// Resolve only the action that requested this episode in the current room.
     pub(crate) fn apply_playable_event(&mut self, generation: u64, result: Result<Option<JellyfinItem>, String>) -> bool {
-        if generation != self.jf_playable_gen {
+        let Some((server, action)) = self.jf_playable.remove(&generation) else {
             return false;
-        }
-        let server_id = self.jf_playable_server.take().unwrap_or_default();
+        };
         match result {
-            Ok(Some(item)) => self.play_item_ref_on(&server_id, &item),
-            Ok(None) => self.show_toast_at(self.ui_clock, "nothing to play in there"),
+            Ok(Some(item)) if is_playable(&item) => self.apply_playable_action(&server, &item, action, self.ui_clock),
+            Ok(_) => self.show_toast_at(self.ui_clock, "nothing to play in there"),
             Err(e) => self.show_toast_at(self.ui_clock, e),
         }
         true

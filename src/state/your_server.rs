@@ -547,6 +547,7 @@ impl State {
         self.room_captions = Default::default();
         self.page_request = Default::default();
         self.jf_queue = Default::default();
+        self.jf_playable.clear();
         if self.link_queue_pending {
             self.link_queue_pending = false;
             self.link_busy = false;
