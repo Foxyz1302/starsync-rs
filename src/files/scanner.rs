@@ -42,6 +42,7 @@ pub struct FolderScan {
     /// Video path -> subtitle files next to it with the same base
     /// name (`Ep 01.mkv` -> `Ep 01.srt`, `Ep 01.en.ass`).
     pub subtitles: HashMap<String, Vec<String>>,
+    pub(crate) subtitle_count: Option<usize>,
     /// Stopped after the file limit.
     pub truncated: bool,
     /// The folder itself could not be opened (missing/unreadable):
@@ -55,8 +56,12 @@ impl FolderScan {
         Self::default()
     }
     pub fn subtitle_file_count(&self) -> usize {
+        // Scans are immutable once published. Synthetic scans may omit the total.
+        self.subtitle_count.unwrap_or_else(|| Self::count_subtitles(&self.subtitles))
+    }
+    fn count_subtitles(subtitles: &HashMap<String, Vec<String>>) -> usize {
         let mut seen = std::collections::HashSet::new();
-        for list in self.subtitles.values() {
+        for list in subtitles.values() {
             seen.extend(list.iter());
         }
         seen.len()
@@ -149,6 +154,7 @@ pub fn scan_folder_sync_capped(dir: &str, max_files: usize) -> FolderScan {
         videos,
         hidden_count: hidden,
         hidden_examples: examples,
+        subtitle_count: Some(FolderScan::count_subtitles(&subtitles)),
         subtitles,
         truncated,
         root_missing,
@@ -290,6 +296,8 @@ mod tests {
                 "clip.webm",
             ]
         );
+        assert_eq!(scan.subtitle_count, Some(3));
+        assert_eq!(scan.subtitle_file_count(), 3);
         assert_eq!(scan.hidden_count, 4, "sample, nfo, jpg, nfo");
         assert_eq!(scan.hidden_examples.len(), 4);
         assert!(scan.hidden_examples.iter().any(|n| n == "sample-show.mkv"));
