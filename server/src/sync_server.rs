@@ -987,6 +987,7 @@ async fn run_heartbeat(hub: SharedHub, session_log: Arc<RwLock<Option<Arc<Sessio
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     ticker.tick().await;
+    let mut flushing: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         ticker.tick().await;
         {
@@ -994,8 +995,12 @@ async fn run_heartbeat(hub: SharedHub, session_log: Arc<RwLock<Option<Arc<Sessio
             hub.heartbeat();
         }
         let log = session_log.read().as_ref().cloned();
-        if let Some(log) = log {
-            log.flush();
+        // Keep sweeping the room during slow disk writes. One pending
+        // flush is enough because the next drain includes all due records.
+        if let Some(log) = log
+            && flushing.as_ref().is_none_or(|task| task.is_finished())
+        {
+            flushing = Some(tokio::task::spawn_blocking(move || log.flush()));
         }
     }
 }
