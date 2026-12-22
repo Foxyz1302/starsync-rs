@@ -1111,6 +1111,7 @@ impl Drop for GlContext {
 /// [`ExportedFrame`](crate::ExportedFrame); the GL name and the interop
 /// object are handles only the render thread ever dereferences.
 pub(crate) struct SurfaceBuffer {
+    pub(crate) texture_id: u64,
     /// Held by every buffer, not just by the context: an outstanding
     /// frame must stay readable after detach.
     d3d: Arc<D3d11>,
@@ -1168,7 +1169,9 @@ impl ExportBuffer for SurfaceBuffer {
         };
         // From here on the value's own `Drop` covers the D3D side, and
         // every early return goes through `delete_gl` for the GL side.
+        static NEXT_TEXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let mut buffer = Self {
+            texture_id: NEXT_TEXTURE.fetch_add(1, Ordering::Relaxed),
             d3d: Arc::clone(&gl.d3d),
             texture,
             interop_texture,

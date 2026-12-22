@@ -841,6 +841,13 @@ impl ExportedFrame {
         self.buffer().shared_handle()
     }
 
+    /// Process-local allocation identity for import caches. Windows can
+    /// recycle the numeric NT handle after a pool buffer is retired.
+    #[cfg(target_os = "windows")]
+    pub fn texture_id(&self) -> u64 {
+        self.buffer().texture_id
+    }
+
     /// The shared texture's DXGI format — always
     /// `DXGI_FORMAT_B8G8R8A8_UNORM` (87) with this backend, exposed so
     /// import code can pass it through instead of hardcoding. The same

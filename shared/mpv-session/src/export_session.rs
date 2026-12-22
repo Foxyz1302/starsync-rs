@@ -97,9 +97,7 @@ pub(crate) struct ExportSession {
     /// drained into `error` by `poll`.
     read_errors: Arc<Mutex<Option<String>>>,
     logged_first_frame: bool,
-    /// A `reopen_live` is in flight: restore the usual
-    /// `live_start_index` once the reopened media reports a position.
-    live_restore: std::cell::Cell<bool>,
+    pub(super) loaded: bool,
     /// The source opened (load + headers).
     opened: Option<(String, Vec<(String, String)>)>,
 }
@@ -242,7 +240,7 @@ impl ExportSession {
             import_target_seen: None,
             read_errors: Arc::new(Mutex::new(None)),
             logged_first_frame: false,
-            live_restore: std::cell::Cell::new(false),
+            loaded: false,
             opened: Some((source.clone(), headers.clone())),
         };
         session.set_volume(100.0);
@@ -388,18 +386,6 @@ impl ExportSession {
         }
     }
 
-    /// Reopen the current source from the top (mpv `loadfile` of
-    /// its own `path` property; Dart `reloadVideo`). Best-effort.
-    pub fn reload(&self) -> bool {
-        match self.engine.get_property::<String>("path") {
-            Ok(path) if !path.is_empty() => self
-                .engine
-                .command("loadfile", &[path.as_str()])
-                .is_ok(),
-            _ => false,
-        }
-    }
-
     pub fn screenshot_to_file(&self, path: &str) -> bool {
         self.screenshot_to_file_mode(path, "video")
     }
@@ -446,25 +432,6 @@ impl ExportSession {
     /// (`demuxer-cache-state` expanded properties).
     pub fn cached_ranges(&self) -> crate::CacheRanges {
         meta::read_cache_ranges(&self.engine)
-    }
-
-    /// Reopen the current source [segments] behind its live edge in
-    /// this same session; the usual option is restored by `poll`
-    /// once the reopened media reports a position.
-    pub fn reopen_live(&self, segments: i64) -> bool {
-        let _ = self
-            .engine
-            .set_property("demuxer-lavf-o", crate::live_start_option(segments));
-        match self.engine.get_property::<String>("path") {
-            Ok(path) if !path.is_empty() => {
-                let ok = self.engine.command("loadfile", &[path.as_str()]).is_ok();
-                if ok {
-                    self.live_restore.set(true);
-                }
-                ok
-            }
-            _ => false,
-        }
     }
 
     /// Seconds of demuxer cache ahead of the playhead:
@@ -658,17 +625,11 @@ impl ExportSession {
     /// by Rune, push failure) land in `error` for the status line and
     /// are logged; the frame is dropped back to the pool either way.
     pub fn poll(&mut self) -> bool {
-        // A live reopen read its start: back to the usual option for
-        // later opens (the app's reopenLive does the same once its
-        // player reports loaded).
-        if self.live_restore.get() && self.position().is_some() {
-            self.live_restore.set(false);
-            let _ = self.engine.set_property(
-                "demuxer-lavf-o",
-                crate::live_start_option(crate::LIVE_OPEN_SEGMENTS),
-            );
-        }
         for event in self.engine.pump_events() {
+            if matches!(event, mpv_engine::PlaybackEvent::Loaded) {
+                self.loaded = true;
+                self.source_size = None;
+            }
             match event {
                 mpv_engine::PlaybackEvent::Failed { message, .. } => {
                     self.error = Some(message);
