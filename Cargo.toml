@@ -113,5 +113,8 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 tar.workspace = true
 zip.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event"] }
+
 [profile.dev]
 debug = "line-tables-only"

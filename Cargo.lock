@@ -2496,6 +2496,7 @@ dependencies = [
  "ring",
  "rune",
  "rune-notify",
+ "rustix",
  "semver",
  "serde",
  "serde_json",

@@ -131,6 +131,8 @@ pub struct InstanceGuard {
     listener: Option<IpcListener>,
     #[cfg(any(target_family = "unix", windows))]
     conns: Vec<Conn>,
+    #[cfg(unix)]
+    watch: Option<ListenerWatch>,
     #[cfg(windows)]
     token: String,
 }
@@ -464,7 +466,68 @@ fn extract_lines(buf: &mut Vec<u8>, eof: bool) -> Vec<String> {
     lines
 }
 
+// One outstanding notification at a time. Closing the control socket
+// interrupts both poll and the acknowledgement read when the guard drops.
+#[cfg(unix)]
+struct ListenerWatch {
+    ready: std::sync::mpsc::Receiver<()>,
+    control: IpcStream,
+}
+
+#[cfg(unix)]
+impl ListenerWatch {
+    fn start(listener: &IpcListener, wake: rune::Waker) -> std::io::Result<Self> {
+        use rustix::event::{poll, PollFd, PollFlags};
+        use std::io::Read;
+        let listener = listener.try_clone()?;
+        let (control, mut stop) = IpcStream::pair()?;
+        control.set_nonblocking(true)?;
+        let (tx, ready) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("instance-watch".into()).spawn(move || {
+            loop {
+                let mut fds = [PollFd::new(&listener, PollFlags::IN), PollFd::new(&stop, PollFlags::IN)];
+                match poll(&mut fds, None) {
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => break,
+                    Ok(_) if !fds[1].revents().is_empty() => return,
+                    Ok(_) if fds[0].revents() != PollFlags::IN => break,
+                    Ok(_) => {}
+                }
+                if tx.send(()).is_err() { return; }
+                wake();
+                if stop.read_exact(&mut [0]).is_err() { return; }
+            }
+            // A failed watch must put the UI back on its fallback timer.
+            drop(tx);
+            wake();
+        })?;
+        Ok(Self { ready, control })
+    }
+
+    fn rearm(&mut self) -> bool {
+        use std::{io::Write, sync::mpsc::TryRecvError};
+        match self.ready.try_recv() {
+            Ok(()) => self.control.write_all(&[1]).is_ok(),
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => false,
+        }
+    }
+}
+
 impl InstanceGuard {
+    #[cfg(unix)]
+    pub fn watch(&mut self, wake: rune::Waker) {
+        self.watch = self.listener.as_ref().and_then(|l| ListenerWatch::start(l, wake).ok());
+    }
+
+    pub fn needs_timer(&self) -> bool {
+        #[cfg(unix)]
+        if self.watch.is_some() {
+            return !self.conns.is_empty();
+        }
+        self.listening()
+    }
+
     fn new(lock: Option<std::fs::File>, socket_path: PathBuf) -> Self {
         #[cfg(unix)]
         let listener = bind_listener(&socket_path);
@@ -480,6 +543,8 @@ impl InstanceGuard {
             token,
             #[cfg(any(target_family = "unix", windows))]
             conns: Vec::new(),
+            #[cfg(unix)]
+            watch: None,
         }
     }
 
@@ -494,6 +559,8 @@ impl InstanceGuard {
             token: String::new(),
             #[cfg(any(target_family = "unix", windows))]
             conns: Vec::new(),
+            #[cfg(unix)]
+            watch: None,
         }
     }
 
@@ -580,6 +647,12 @@ impl InstanceGuard {
                 }
             }
             self.conns = live;
+            // Leave the watcher parked under backpressure. The partial
+            // connection timer will rearm it when a slot opens up.
+            #[cfg(unix)]
+            if self.conns.len() < MAX_CONNECTIONS && self.watch.as_mut().is_some_and(|w| !w.rearm()) {
+                self.watch = None;
+            }
             lines.iter().filter_map(|line| {
                 #[cfg(windows)]
                 let line = authenticated_line(line, &self.token)?;
@@ -695,6 +768,32 @@ mod tests {
         assert_eq!(got, vec!["starsync://h:1".to_owned()]);
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listener_wakes_once_per_drain_and_partial_lines_keep_the_timer() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ipc/starsync.sock");
+        let mut guard = InstanceGuard::new(None, path.clone());
+        assert!(guard.needs_timer());
+        let (tx, rx) = std::sync::mpsc::channel();
+        guard.watch(std::sync::Arc::new(move || { let _ = tx.send(()); }));
+        for _ in 0..2 {
+            assert!(!guard.needs_timer());
+            let mut client = IpcStream::connect(&path).unwrap();
+            client.write_all(b"starsync://h:1").unwrap();
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(rx.try_recv().is_err());
+            assert!(guard.poll_lines().is_empty());
+            assert!(guard.needs_timer());
+            client.write_all(b"\n").unwrap();
+            assert_eq!(guard.poll_lines(), ["starsync://h:1"]);
+            assert!(!guard.needs_timer());
+        }
+        drop(guard);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
     }
 
     #[cfg(unix)]
