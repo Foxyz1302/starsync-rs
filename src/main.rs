@@ -9425,7 +9425,7 @@ mod tests {
         assert!(
             rec.sent().iter().any(|m| matches!(
                 m,
-                starsync_core::ClientMsg::Profile(p) if p.avatar.as_deref() == Some(rt.state.settings.avatar_png_b64.as_str())
+                starsync_core::ClientMsg::Profile(p) if p.avatar.as_deref() == Some(rt.state.settings.avatar_png_b64.as_ref())
             )),
             "animated avatar pushed"
         );

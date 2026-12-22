@@ -26,6 +26,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use starsync_core::settings_schema::{
     BadgeStyle, ChatPopups, ControlsSize, ControlsSkin, HwdecMode, NotifyStyle, OptionalControl,
@@ -219,7 +220,8 @@ pub struct ConnectSettings {
     pub profile_color: String,
     /// Your cropped picture as sent in hello/profile updates:
     /// base64 PNG ('' shows the initial on [profile_color]).
-    pub avatar_png_b64: String,
+    /// Replace on change so the decoded image can track allocation identity.
+    pub avatar_png_b64: Arc<str>,
     // -- your server (connect_prefs.dart ConnectForm) -----------------
     /// Where friends reach your server once you Invite (default
     /// '8080'); stored only — embedded hosting is post-MVP here.
@@ -316,7 +318,7 @@ impl ConnectSettings {
             whats_new_notes: String::new(),
             fresh_install: false,
             profile_color: starsync_core::settings_schema::DEFAULT_PROFILE_COLOR.to_owned(),
-            avatar_png_b64: String::new(),
+            avatar_png_b64: Arc::from(""),
             host_port: "8080".to_owned(),
             host_secret: String::new(),
             ytdlp_cookies_file: String::new(),
@@ -542,7 +544,7 @@ impl ConnectSettings {
                             settings.profile_color = cleaned;
                         }
                     }
-                    "avatarPng" => settings.avatar_png_b64 = value,
+                    "avatarPng" => settings.avatar_png_b64 = value.into(),
                     "hostPort" => {
                         if !value.trim().is_empty() {
                             settings.host_port = value;
@@ -1121,8 +1123,8 @@ impl ConnectSettings {
     /// Store the avatar picture's base64 PNG ('' = none, as sent in
     /// hello/profile updates).
     pub fn set_avatar_b64(&mut self, b64: String) {
-        if b64 != self.avatar_png_b64 {
-            self.avatar_png_b64 = b64;
+        if b64 != self.avatar_png_b64.as_ref() {
+            self.avatar_png_b64 = b64.into();
             self.persist();
         }
     }
@@ -1144,7 +1146,7 @@ impl ConnectSettings {
     /// the base64 (Dart `Profile.picture.value.length` for the card's
     /// "Picture · N KB" row).
     pub fn avatar_png_len(&self) -> usize {
-        let raw = self.avatar_png_b64.as_str();
+        let raw = self.avatar_png_b64.as_ref();
         if raw.is_empty() {
             return 0;
         }
@@ -2053,7 +2055,7 @@ mod tests {
         assert_eq!(r.update_channel, "stable");
         assert_eq!(r.config_address, "https://cfg.example/x.json");
         assert_eq!(r.profile_color, "#e91e63");
-        assert_eq!(r.avatar_png_b64, "aGVsbG8=");
+        assert_eq!(r.avatar_png_b64.as_ref(), "aGVsbG8=");
         assert_eq!(r.avatar_png_bytes().as_deref(), Some(b"hello".as_slice()));
         assert_eq!(r.host_port, "9090");
         assert_eq!(r.host_secret, "s3cret");
@@ -2145,6 +2147,20 @@ mod tests {
             .write_image(img.as_raw(), width, height, image::ExtendedColorType::Rgba8)
             .unwrap();
         out
+    }
+
+    #[test]
+    fn avatar_identity_changes_only_on_replacement_or_clear() {
+        let mut settings = ConnectSettings::default();
+        settings.set_avatar_b64("AQID".to_owned());
+        let saved = settings.clone();
+        settings.set_avatar_b64("AQID".to_owned());
+        assert!(Arc::ptr_eq(&settings.avatar_png_b64, &saved.avatar_png_b64));
+        settings.set_avatar_b64("BAUG".to_owned());
+        assert!(!Arc::ptr_eq(&settings.avatar_png_b64, &saved.avatar_png_b64));
+        assert_eq!(settings.avatar_png_bytes(), Some(vec![4, 5, 6]));
+        settings.clear_avatar();
+        assert!(settings.avatar_png_bytes().is_none());
     }
 
     #[test]

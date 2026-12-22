@@ -1162,9 +1162,9 @@ pub(crate) struct State {
     pub(crate) host_secret_shown: bool,
     // -- avatars (own picture + member picture cache) -------------------
     /// Your decoded profile picture (refreshed when the stored
-    /// base64 changes; keyed by [own_avatar_stamp]).
+    /// base64 changes; keyed by [own_avatar_source]).
     pub(crate) own_avatar_image: Option<rune::Image>,
-    pub(crate) own_avatar_stamp: String,
+    pub(crate) own_avatar_source: Arc<str>,
     /// Member pictures by content hash (bounded, Dart keep 32).
     pub(crate) member_avatars: std::collections::HashMap<String, rune::Image>,
     pub(crate) member_avatar_order: std::collections::VecDeque<String>,
@@ -1653,7 +1653,7 @@ impl Default for State {
             host_secret_text: TextEdit::new(""),
             host_secret_shown: false,
             own_avatar_image: None,
-            own_avatar_stamp: String::new(),
+            own_avatar_source: Arc::from(""),
             member_avatars: std::collections::HashMap::new(),
             member_avatar_order: std::collections::VecDeque::new(),
             avatar_fetcher: None,
@@ -6820,7 +6820,7 @@ impl State {
     pub(crate) fn remove_profile_picture(&mut self) {
         self.settings.clear_avatar();
         self.own_avatar_image = None;
-        self.own_avatar_stamp = avatar_stamp("");
+        self.own_avatar_source = self.settings.avatar_png_b64.clone();
         self.party_avatar_error = None;
         if let Some(side) = &mut self.sync {
             let msgs = side.coord.profile_intent(None, Some(""), None);
@@ -6829,13 +6829,13 @@ impl State {
     }
 
     /// Decode the stored profile picture into the strip's image when
-    /// it changed (the stamp is a cheap FNV-1a of the base64).
+    /// it changed. Compare shared storage without scanning the payload each poll.
     pub(crate) fn refresh_own_avatar_image(&mut self, scale: f32) {
-        let stamp = avatar_stamp(&self.settings.avatar_png_b64);
-        if stamp == self.own_avatar_stamp {
+        let source = &self.settings.avatar_png_b64;
+        if Arc::ptr_eq(source, &self.own_avatar_source) {
             return;
         }
-        self.own_avatar_stamp = stamp;
+        self.own_avatar_source = source.clone();
         let image = match self.settings.avatar_png_bytes() {
             Some(bytes) => self
                 .image_cache
@@ -7018,17 +7018,6 @@ pub(crate) fn load_avatar_image(
     } else {
         cache.load_scaled(bytes, size_pt, scale)
     }
-}
-
-/// FNV-1a stamp of the stored avatar base64 (change detection for
-/// the decoded strip image).
-fn avatar_stamp(b64: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in b64.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{}:{hash:016x}", b64.len())
 }
 
 /// Dart `YourServerPanel.portProblem`: a number from 1 to 65535.
