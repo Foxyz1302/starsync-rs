@@ -20,7 +20,9 @@ pub const MAX_AVATAR_FETCH_BYTES: usize = starsync_core::constants::MAX_AVATAR_B
 type FetchJob = (u64, String, Option<super::art::ArtSlot>);
 
 struct Inner {
-    tx: Mutex<Option<mpsc::Sender<FetchJob>>>,
+    tx: std::sync::OnceLock<mpsc::Sender<FetchJob>>,
+    waker: Waker,
+    results: mpsc::Sender<(u64, Result<Vec<u8>, String>)>,
     rx: Mutex<mpsc::Receiver<(u64, Result<Vec<u8>, String>)>>,
 }
 
@@ -32,9 +34,24 @@ pub struct AvatarFetcher {
 
 impl AvatarFetcher {
     pub fn start(waker: Waker) -> Self {
+        let (results, rx) = mpsc::channel();
+        Self {
+            inner: Arc::new(Inner {
+                tx: std::sync::OnceLock::new(),
+                waker,
+                results,
+                rx: Mutex::new(rx),
+            }),
+        }
+    }
+
+    // The shell creates separate handles for member avatars and room
+    // artwork. Neither needs an HTTP agent or thread before first use.
+    fn start_worker(&self) -> mpsc::Sender<FetchJob> {
         let (job_tx, job_rx) = mpsc::channel::<FetchJob>();
-        let (res_tx, res_rx) = mpsc::channel::<(u64, Result<Vec<u8>, String>)>();
-        let spawned = std::thread::Builder::new()
+        let res_tx = self.inner.results.clone();
+        let waker = self.inner.waker.clone();
+        let _ = std::thread::Builder::new()
             .name("starsync-avatars".to_owned())
             .spawn(move || {
                 let agent = ureq::Agent::config_builder()
@@ -54,14 +71,8 @@ impl AvatarFetcher {
                     let _ = res_tx.send((generation, result));
                     waker();
                 }
-            })
-            .is_ok();
-        Self {
-            inner: Arc::new(Inner {
-                tx: Mutex::new(spawned.then_some(job_tx)),
-                rx: Mutex::new(res_rx),
-            }),
-        }
+            });
+        job_tx
     }
 
     pub fn fetch(&self, generation: u64, url: &str) {
@@ -73,13 +84,17 @@ impl AvatarFetcher {
     }
 
     fn queue(&self, generation: u64, url: &str, slot: Option<super::art::ArtSlot>) {
-        let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tx) = &*guard {
-            let _ = tx.send((generation, url.to_owned(), slot));
+        let tx = self.inner.tx.get_or_init(|| self.start_worker());
+        if tx.send((generation, url.to_owned(), slot)).is_err() {
+            let _ = self.inner.results.send((generation, Err("picture worker unavailable".into())));
+            (self.inner.waker)();
         }
     }
 
     pub fn drain(&self) -> Vec<(u64, Result<Vec<u8>, String>)> {
+        if self.inner.tx.get().is_none() {
+            return Vec::new();
+        }
         let guard = self.inner.rx.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         while let Ok(item) = guard.try_recv() {
@@ -124,6 +139,24 @@ pub fn avatar_url(host: &str, port: u16, token: &str, hash: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polling_does_not_start_a_worker_and_clones_share_the_first_one() {
+        let (tx, rx) = mpsc::channel();
+        let fetcher = AvatarFetcher::start(Arc::new(move || { let _ = tx.send(()); }));
+        let other = fetcher.clone();
+        assert!(other.drain().is_empty());
+        assert!(fetcher.inner.tx.get().is_none());
+        fetcher.fetch(1, "invalid url");
+        other.fetch(2, "invalid url");
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        let results = other.drain();
+        assert_eq!(results.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 2]);
+        assert!(results.iter().all(|r| r.1.is_err()));
+        assert!(fetcher.drain().is_empty());
+    }
 
     #[test]
     fn avatar_url_shape() {
