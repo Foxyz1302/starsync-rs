@@ -23,7 +23,7 @@
 //!   what: &str, header_names: &[String])`.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -808,29 +808,59 @@ enum PieceStart {
     Cut(reqwest::Response, PieceCut),
 }
 
+/// Each resolved track owns its request defaults. Parse lazily so
+/// malformed DASH headers still fail on the first read, not at list time.
+#[derive(Default)]
+pub(crate) struct PieceHeaders {
+    raw: HashMap<String, String>,
+    parsed: OnceLock<Result<reqwest::header::HeaderMap, String>>,
+}
+
+impl PieceHeaders {
+    pub(crate) fn new(raw: HashMap<String, String>) -> Self {
+        Self { raw, parsed: OnceLock::new() }
+    }
+
+    fn defaults(&self) -> Result<&reqwest::header::HeaderMap, PieceError> {
+        self.parsed
+            .get_or_init(|| {
+                let mut map = header_map(&self.raw).map_err(|e| e.to_string())?;
+                map.insert(
+                    reqwest::header::ACCEPT_ENCODING,
+                    reqwest::header::HeaderValue::from_static("identity"),
+                );
+                Ok(map)
+            })
+            .as_ref()
+            .map_err(|e| PieceError::from(e.clone()))
+    }
+
+    fn for_piece(&self, s: &PieceSource) -> Result<reqwest::header::HeaderMap, PieceError> {
+        // reqwest owns each request's map; HeaderValues share their bytes.
+        let mut hm = self.defaults()?.clone();
+        if let Some(len) = s.length {
+            let off = s.offset.unwrap_or(0);
+            let value = format!("bytes={off}-{}", off.saturating_add(len).saturating_sub(1));
+            hm.insert(
+                reqwest::header::RANGE,
+                reqwest::header::HeaderValue::from_str(&value)
+                    .map_err(|_| PieceError::from("invalid Range header".to_owned()))?,
+            );
+        }
+        Ok(hm)
+    }
+}
+
 async fn start_piece_read(
     client: &reqwest::Client,
     s: &PieceSource,
-    headers: &HashMap<String, String>,
+    headers: &PieceHeaders,
 ) -> Result<PieceStart, PieceError> {
-    let mut hm = header_map(headers)?;
-    hm.insert(
-        reqwest::header::ACCEPT_ENCODING,
-        reqwest::header::HeaderValue::from_static("identity"),
-    );
-    if let Some(len) = s.length {
-        let off = s.offset.unwrap_or(0);
-        let value = format!("bytes={off}-{}", off.saturating_add(len).saturating_sub(1));
-        hm.insert(
-            reqwest::header::RANGE,
-            reqwest::header::HeaderValue::from_str(&value)
-                .map_err(|_| PieceError::from("invalid Range header".to_owned()))?,
-        );
-    }
+    let hm = headers.for_piece(s)?;
     let res = client.get(s.url.clone()).headers(hm).send().await?;
     let status = res.status().as_u16();
     if status != 200 && status != 206 {
-        let names: Vec<String> = headers.keys().cloned().collect();
+        let names: Vec<String> = headers.raw.keys().cloned().collect();
         log_upstream_refusal(status, &s.url, "a piece", &names);
         return Err(Box::new(UpstreamHttpException::new(status, s.url.clone())));
     }
@@ -862,6 +892,14 @@ pub fn read_piece(
     client: reqwest::Client,
     source: PieceSource,
     headers: HashMap<String, String>,
+) -> impl Stream<Item = Result<Bytes, PieceError>> {
+    read_prepared_piece(client, source, Arc::new(PieceHeaders::new(headers)))
+}
+
+pub(crate) fn read_prepared_piece(
+    client: reqwest::Client,
+    source: PieceSource,
+    headers: Arc<PieceHeaders>,
 ) -> impl Stream<Item = Result<Bytes, PieceError>> {
     futures_util::stream::unfold(
         (client, source, headers, PiecePhase::Begin),
@@ -957,4 +995,39 @@ enum PiecePhase {
     },
     /// A refusal or error already surfaced; the stream is over.
     Done,
+}
+
+#[cfg(test)]
+mod piece_header_tests {
+    use super::*;
+
+    #[test]
+    fn piece_headers_share_defaults_without_leaking_ranges() {
+        let headers = PieceHeaders::new(HashMap::from([
+            ("Cookie".into(), "session=fixture".into()),
+            ("Accept-Encoding".into(), "gzip".into()),
+        ]));
+        let mut source = PieceSource {
+            url: Url::parse("https://example.invalid/segment").unwrap(),
+            offset: Some(11),
+            length: Some(7),
+        };
+        let defaults = headers.defaults().unwrap();
+        let first = headers.for_piece(&source).unwrap();
+        assert_eq!(first["range"], "bytes=11-17");
+        source.length = None;
+        let next = headers.for_piece(&source).unwrap();
+        assert!(std::ptr::eq(defaults, headers.defaults().unwrap()));
+        assert!(!next.contains_key("range"));
+        assert_eq!(next["cookie"], "session=fixture");
+        assert_eq!(next["accept-encoding"], "identity");
+    }
+
+    #[test]
+    fn invalid_piece_headers_fail_lazily_without_exposing_values() {
+        let headers = PieceHeaders::new(HashMap::from([("Cookie".into(), "secret\n".into())]));
+        assert!(headers.parsed.get().is_none());
+        assert!(!headers.defaults().unwrap_err().to_string().contains("secret"));
+        assert!(headers.parsed.get().unwrap().is_err());
+    }
 }
