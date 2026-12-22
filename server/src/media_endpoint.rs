@@ -56,7 +56,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
 use axum::{BoxError, Router};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Local};
 use futures_util::Stream;
 use parking_lot::Mutex;
@@ -400,12 +400,15 @@ fn media_read_stream(
             let want = usize::try_from(state.remaining)
                 .unwrap_or(usize::MAX)
                 .min(READ_CHUNK_BYTES);
-            let mut chunk = vec![0u8; want];
+            // read_buf initializes only the bytes read. Bound the reader
+            // explicitly in case the allocator provides extra capacity.
+            let mut chunk = BytesMut::with_capacity(want);
             match state
                 .file
                 .as_mut()
                 .expect("file is open")
-                .read(&mut chunk)
+                .take(want as u64)
+                .read_buf(&mut chunk)
                 .await
             {
                 // The file ended before the promised length: end the body
@@ -413,14 +416,13 @@ fn media_read_stream(
                 // dart:io's stream ending short).
                 Ok(0) => None,
                 Ok(read) => {
-                    chunk.truncate(read);
                     let read = read as u64;
                     state.offset += read;
                     state.remaining -= read;
                     if let Some(sent) = &state.accounting {
                         sent(read);
                     }
-                    Some((Ok(Bytes::from(chunk)), state))
+                    Some((Ok(chunk.freeze()), state))
                 }
                 Err(error) => Some((Err(error.into()), state)),
             }

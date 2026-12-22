@@ -516,14 +516,14 @@ fn content_hash(bytes: &[u8]) -> String {
 /// An item picture by content hash.
 struct ThumbImage {
     hash: String,
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
 }
 
 impl ThumbImage {
     fn new(bytes: Vec<u8>) -> ThumbImage {
         ThumbImage {
             hash: content_hash(&bytes),
-            bytes,
+            bytes: bytes.into(),
         }
     }
 }
@@ -760,6 +760,10 @@ impl EngineQueue {
 
     /// Bytes of an item's picture by hash.
     pub fn thumb_for(&self, hash: &str) -> Option<&[u8]> {
+        self.thumb_storage(hash).map(AsRef::as_ref)
+    }
+
+    pub(crate) fn thumb_storage(&self, hash: &str) -> Option<&Arc<[u8]>> {
         for entry in &self.entries {
             if let Some(t) = &entry.thumb {
                 if t.hash == hash {

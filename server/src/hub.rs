@@ -2170,18 +2170,10 @@ pub fn picture_endpoints(hub: &Arc<Mutex<ServerHub>>) -> crate::assets::PictureE
             gate_hub.lock().session_gate(sid, Some(token))
         }),
         avatar_for: Arc::new(move |hash: &str| {
-            let guard = avatar_hub.lock();
-            guard
-                .engine
-                .avatar_for(hash)
-                .map(|bytes| -> Arc<[u8]> { Arc::from(bytes.to_vec()) })
+            avatar_hub.lock().engine.avatar_storage(hash).cloned()
         }),
         art_for: Arc::new(move |hash: &str| {
-            let guard = art_hub.lock();
-            guard
-                .engine
-                .art_for(hash)
-                .map(|bytes| -> Arc<[u8]> { Arc::from(bytes.to_vec()) })
+            art_hub.lock().engine.art_storage(hash).cloned()
         }),
     }
 }

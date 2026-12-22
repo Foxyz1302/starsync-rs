@@ -135,7 +135,7 @@ fn serve_picture(
         .status(200)
         .header("content-type", format!("{kind}/{subtype}"))
         .header("cache-control", PICTURE_CACHE_CONTROL)
-        .body(Body::from(bytes.to_vec()))
+        .body(Body::from(bytes::Bytes::from_owner(bytes)))
         .expect("picture response headers are static")
 }
 
@@ -205,7 +205,7 @@ impl PictureStore {
         let hash = valid_picture(bytes, RelayConstants::MAX_AVATAR_BYTES)?;
         self.avatars
             .write()
-            .insert(hash.clone(), Arc::from(bytes.to_vec()));
+            .insert(hash.clone(), Arc::from(bytes));
         Some(hash)
     }
 
@@ -220,7 +220,7 @@ impl PictureStore {
         let hash = valid_picture(bytes, kind.max_bytes())?;
         self.art
             .write()
-            .insert(hash.clone(), Arc::from(bytes.to_vec()));
+            .insert(hash.clone(), Arc::from(bytes));
         Some(hash)
     }
 
@@ -239,5 +239,21 @@ impl PictureStore {
     /// (`hub.engine.artFor`).
     pub fn art_for(&self, hash: &str) -> Option<Picture> {
         self.art.read().get(hash).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn response_shares_picture_storage() {
+        let png: Picture = Arc::from(&b"\x89PNGsample"[..]);
+        let picture = Arc::clone(&png);
+        let lookup: PictureLookupFn = Arc::new(move |_| Some(picture.clone()));
+        let gate: PictureGateFn = Arc::new(|_, _| MediaGate::Ok);
+        let response = serve_picture(&gate, &lookup, "s", "t", "hash");
+        let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(bytes.as_ptr(), png.as_ptr());
     }
 }
