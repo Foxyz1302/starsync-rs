@@ -98,8 +98,9 @@ fn recent_row(s: &State, t: &tok::Theme, index: usize, enabled: bool) -> El {
         .label(title.clone())
         .focusable(enabled)
         .w_full()
-        .px(4.0)
+        .px(6.0)
         .py(4.0)
+        .radius(10.0)
         .gap(10.0)
         .items_center();
     if enabled {
@@ -128,6 +129,7 @@ fn recent_row(s: &State, t: &tok::Theme, index: usize, enabled: bool) -> El {
                 .focusable(true)
                 .px(5.0)
                 .py(3.0)
+                .radius(8.0)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
                 .pressable()

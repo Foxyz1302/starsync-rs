@@ -1941,10 +1941,15 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
             });
     }
     let put_icon = if busy {
-        icon_text(glyphs::LOADER, 18.0, Color::WHITE).key("link-open-busy").looping(rune::LoopSpec::rotation(1.0))
+        el().key("link-open-busy").size(18.0, 18.0).center()
+            .child(icon_text(glyphs::LOADER, 18.0, Color::WHITE))
+            .looping(rune::LoopSpec::rotation(1.0))
     } else {
         icon_text(glyphs::PLAY, 18.0, Color::WHITE)
     };
+    if !put_enabled {
+        put_btn = put_btn.opacity(0.6);
+    }
     let put_btn = put_btn.child(
         row().gap(8.0).items_center()
             .child(put_icon)
@@ -2093,7 +2098,11 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
         let menu_url = url.clone();
         let mut texts = col().grow(1.0).min_w(0.0);
         if loading {
-            texts = texts.child(icon_text(glyphs::LOADER, 18.0, t.text_secondary).key("link-preview-busy").looping(rune::LoopSpec::rotation(1.0)));
+            texts = texts.child(
+                el().key("link-preview-busy").size(18.0, 18.0).center()
+                    .child(icon_text(glyphs::LOADER, 18.0, t.text_secondary))
+                    .looping(rune::LoopSpec::rotation(1.0)),
+            );
         } else {
             texts = texts
                 .child(text(title).key("link-preview-title").w_full().wrap().max_lines(2).font(TextStyle::new(16.0, 600.0)).color(t.text))
