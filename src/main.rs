@@ -454,6 +454,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.animated();
         changed = true;
     }
+    changed |= s.poll_cookie_import();
     if s.poll_ytdlp_download(now) {
         changed = true;
     }
@@ -14373,6 +14374,7 @@ mod tests {
         let source = profile.path().join("export.txt");
         std::fs::write(&source, "example.test\tFALSE\t/\tTRUE\t0\tlang\tfr\n").unwrap();
         rt.state.on_cookies_file_picked(&source);
+        rt.state.wait_cookie_import();
         rt.state.save_cookies_browser("zen", profile.path().join("missing").to_str().unwrap());
         assert!(rt.state.cookies_error.is_some());
         assert!(matches!(store.read(), Some(starsync_core::cookies::CookieSource::File(_))));

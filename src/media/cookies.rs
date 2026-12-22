@@ -50,6 +50,22 @@ fn delete_if_exists(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Staged in the private store. Dropping a superseded result removes
+/// the temporary file without changing the active cookie source.
+pub(crate) struct CookieImport {
+    store: YtDlpCookies,
+    part: tempfile::NamedTempFile,
+    summary: CookieFile,
+}
+
+impl CookieImport {
+    pub(crate) fn install(self) -> Result<CookieFile, CookiesError> {
+        self.part.persist(self.store.file_path()).map_err(|error| error.error)?;
+        delete_if_exists(&self.store.browser_path())?;
+        Ok(self.summary)
+    }
+}
+
 /// The cookie setting kept in a yt-dlp folder: `cookies.txt` (mode
 /// 0600) or `cookies-browser`, never both.
 #[derive(Debug, Clone)]
@@ -142,19 +158,22 @@ impl YtDlpCookies {
     /// The part file is private (mode 0600 on unix) before anything is
     /// written into it, then atomically renamed into place.
     pub fn save_file(&self, cookies: &[NetscapeCookie]) -> Result<CookieFile, CookiesError> {
+        self.prepare_file(cookies)?.install()
+    }
+
+    pub(crate) fn prepare_file(&self, cookies: &[NetscapeCookie]) -> Result<CookieImport, CookiesError> {
         fs::create_dir_all(&self.dir)?;
         // Exclusive creation in the destination directory. tempfile uses
         // mode 0600 on Unix and cleans up unsuccessful writes on drop.
         let mut part = tempfile::Builder::new().prefix(".cookies.part").tempfile_in(&self.dir)?;
         part.write_all(netscape_cookies_text(cookies).as_bytes())?;
         part.as_file().sync_all()?;
-        part.persist(self.file_path()).map_err(|error| error.error)?;
-        delete_if_exists(&self.browser_path())?;
-        Ok(CookieFile {
+        let summary = CookieFile {
             path: self.file_path().display().to_string(),
             count: cookies.len() as i64,
             sites: cookies_by_site(cookies).keys().cloned().collect(),
-        })
+        };
+        Ok(CookieImport { store: self.clone(), part, summary })
     }
 
     /// Converts the cookies.txt or JSON export at `source` into the private

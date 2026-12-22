@@ -80,7 +80,14 @@ pub(crate) fn probe_and_update(
     version_of: &dyn Fn(&Path) -> Option<String>,
     mut send: impl FnMut(UpdateEvent),
 ) {
-    let version = path.as_deref().and_then(version_of);
+    let version = path.as_deref().and_then(|path| {
+        if let Some(cfg) = config.filter(|c| path == c.managed_path()) {
+            if let Some(version) = cached_version(cfg, force, now_ms) {
+                return Some(version);
+            }
+        }
+        version_of(path)
+    });
     send(UpdateEvent::Located {
         path: path.clone(),
         version: version.clone(),
@@ -158,6 +165,37 @@ fn write_stamp(dir: &Path, now_ms: i64) {
         dir.join("last-check"),
         starsync_core::format_iso8601_utc_ms(now_ms),
     );
+}
+
+// A fresh stamp alone cannot tell the settings panel which version is
+// installed. Reuse a successful probe only for the same managed file.
+fn identity(cfg: &DownloadConfig) -> Option<String> {
+    let meta = cfg.managed_path().metadata().ok()?;
+    if !meta.is_file() { return None; }
+    let nanos = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some(format!("{}-{nanos}-{}", meta.len(), cfg.exe_name))
+}
+
+fn cached_version(cfg: &DownloadConfig, force: bool, now_ms: i64) -> Option<String> {
+    use std::io::Read;
+    if force || refresh_due(read_stamp(&cfg.dir), now_ms) { return None; }
+    let mut text = String::new();
+    std::fs::File::open(cfg.dir.join("checked-version")).ok()?.take(512)
+        .read_to_string(&mut text).ok()?;
+    let (file, version) = text.split_once('\n')?;
+    (file == identity(cfg)? && !version.is_empty() && version.len() < 128
+        && !version.chars().any(char::is_control)).then(|| version.to_owned())
+}
+
+fn remember_version(cfg: &DownloadConfig, version: &str) {
+    use std::io::Write;
+    if let Some(file) = identity(cfg) {
+        if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&cfg.dir) {
+            if write!(tmp, "{file}\n{version}").is_ok() {
+                let _ = tmp.persist(cfg.dir.join("checked-version"));
+            }
+        }
+    }
 }
 
 fn http_agent(timeout: Duration, max_redirects: u32) -> ureq::Agent {
@@ -275,9 +313,14 @@ pub fn run_download(
     version_of: &dyn Fn(&Path) -> Option<String>,
 ) -> DownloadOutcome {
     let managed = cfg.managed_path();
+    if let Some(version) = cached_version(cfg, force, now_ms) {
+        return DownloadOutcome::UpToDate { version };
+    }
     let managed_version = if managed.is_file() { version_of(&managed) } else { None };
     if !force && !refresh_due(read_stamp(&cfg.dir), now_ms) && managed_version.is_some() {
-        return DownloadOutcome::UpToDate { version: managed_version.unwrap() };
+        let version = managed_version.unwrap();
+        remember_version(cfg, &version);
+        return DownloadOutcome::UpToDate { version };
     }
     let tag = match latest_tag(cfg) {
         Ok(tag) => tag,
@@ -287,6 +330,7 @@ pub fn run_download(
         if let Some(version) = &managed_version {
             if *version == tag {
                 let _ = std::fs::create_dir_all(&cfg.dir);
+                remember_version(cfg, version);
                 write_stamp(&cfg.dir, now_ms);
                 return DownloadOutcome::UpToDate { version: version.clone() };
             }
@@ -341,6 +385,7 @@ pub fn run_download(
         cleanup(&part);
         return DownloadOutcome::Failed(format!("could not download yt-dlp: {e}"));
     }
+    remember_version(cfg, &version);
     write_stamp(&cfg.dir, now_ms);
     DownloadOutcome::Ready { version, path: managed }
 }
@@ -379,6 +424,25 @@ pub fn is_musl() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_managed_version_skips_process_until_binary_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DownloadConfig {
+            dir: dir.path().to_owned(), exe_name: "yt-dlp".into(),
+            releases_base: String::new(), api_url: String::new(), asset: String::new(),
+        };
+        std::fs::write(cfg.managed_path(), b"one").unwrap();
+        let now = 1_700_000_000_000;
+        write_stamp(&cfg.dir, now);
+        remember_version(&cfg, "v1");
+        probe_and_update(Some(cfg.managed_path()), Some(&cfg), false, now + 10,
+            &|_| panic!("unexpected subprocess"), |_| {});
+        assert!(cached_version(&cfg, true, now).is_none());
+        assert!(cached_version(&cfg, false, now + UPDATE_EVERY_MS).is_none());
+        std::fs::write(cfg.managed_path(), b"changed").unwrap();
+        assert!(cached_version(&cfg, false, now).is_none());
+    }
 
     #[test]
     fn startup_reuses_the_installed_version_and_probe_only_skips_updates() {
