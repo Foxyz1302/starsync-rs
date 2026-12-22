@@ -718,7 +718,8 @@ impl Coordinator {
                 // A new member after a drop re-reports the standing the
                 // server lost (BRB/AFK/out), Dart _onWelcome:2138. On the
                 // first welcome own_presence is `in`, so nothing sends.
-                if !welcome.resumed && self.own_presence != Presence::In {
+                let reassert = !welcome.resumed && self.own_presence != Presence::In;
+                if reassert {
                     out.push(ClientMsg::Presence(PresenceIntent {
                         target: None,
                         state: self.own_presence,
@@ -743,7 +744,20 @@ impl Coordinator {
                     }
                 }
                 self.server_instance = welcome.instance.clone();
-                if let Some(state) = &welcome.state {
+                if let Some(state) = welcome.state.as_deref() {
+                    // The fresh member snapshot predates our presence intent.
+                    // Apply it locally before opening media. Subsequent broadcasts
+                    // (and resumed welcomes) remain authoritative.
+                    let mut adjusted;
+                    let state = if reassert {
+                        adjusted = state.clone();
+                        if let Some(me) = adjusted.members.iter_mut().find(|m| m.id == self.own_member_id) {
+                            me.presence = self.own_presence.wire().into();
+                        }
+                        &adjusted
+                    } else {
+                        state
+                    };
                     out.extend(self.on_state(state, now_ms, sink));
                 }
                 out
@@ -4577,6 +4591,30 @@ mod tests {
             st.members[0].presence = presence.into();
             c.on_server_msg(&ServerMsg::State(st), t0() + ms, sink);
         }
+        #[test]
+        fn fresh_welcome_keeps_away_presence_until_next_broadcast() {
+            for presence in [Presence::Out, Presence::Afk, Presence::Brb] {
+                let mut c = welcomed();
+                let mut sink = FakePlayer::default();
+                c.own_presence = presence;
+                let mut st = state(3, "playing", 10., 7);
+                st.members[0].id = "new".into();
+                st.media = Some(url_media());
+                let welcome = ServerMsg::Welcome(WelcomeMessage {
+                    member_id: "new".into(),
+                    state: Some(Box::new(st.clone())),
+                    ..WelcomeMessage::default()
+                });
+                let out = c.on_server_msg(&welcome, t0(), &mut sink);
+                assert!(matches!(&out[0], ClientMsg::Presence(p) if p.state == presence));
+                assert_eq!(c.own_presence(), presence);
+                assert_eq!(sink.opened.is_empty(), presence.is_out());
+                broadcast(&mut c, &mut sink, &st, "in", 100);
+                assert_eq!(c.own_presence(), Presence::In);
+                assert_eq!(sink.opened.len(), 1);
+            }
+        }
+
         #[test]
         fn release_once_cancel_scrub_and_follow_same_event_on_return() {
             for away in ["out", "afk"] {
