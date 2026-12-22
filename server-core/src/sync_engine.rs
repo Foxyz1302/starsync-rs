@@ -724,12 +724,10 @@ impl SyncEngine {
             self.skip_queued(&item, &why);
             changed = true;
         }
-        let first = self.queue.items().into_iter().next();
+        let first = self.queue.first();
         if self.media.is_none() {
-            if let Some(first) = &first
-                && self.queue.play.is_none()
-            {
-                changed = self.due(first, &views) || changed;
+            if self.queue.play.is_none() {
+                changed = self.due(&views) || changed;
             }
             return changed;
         }
@@ -738,7 +736,7 @@ impl SyncEngine {
         {
             let left = self.duration().unwrap_or(f64::INFINITY) - self.position_at();
             let secs = RelayConstants::ADVANCE_SECS as i64;
-            if let Some(first) = first.as_ref()
+            if let Some(first) = first
                 && self.queue.play.is_none()
                 && self.advance_off_for != self.media_id
                 && self.advanced_id.as_ref() != Some(&first.id)
@@ -812,15 +810,16 @@ impl SyncEngine {
         if self.now() < deadline {
             return changed;
         }
-        self.due(&first, &views) || changed
+        self.due(&views) || changed
     }
 
-    /// `item` should play now: asked for (`queuePlay`), skipped when nobody
+    /// The queue head should play now: asked for (`queuePlay`), skipped when nobody
     /// can put it up, or held. Returns whether anything changed.
-    fn due(&mut self, item: &QueueItem, views: &[MemberView]) -> bool {
+    fn due(&mut self, views: &[MemberView]) -> bool {
+        let Some(item) = self.queue.first() else { return false };
         let performer = queue_performer(item, views);
         if let Some(why) = performer.why {
-            self.skip_queued(item, &why);
+            self.skip_queued(&item.clone(), &why);
             return true;
         }
         if performer.id.is_none() {
@@ -834,9 +833,10 @@ impl SyncEngine {
             return false;
         }
         let now = self.now();
-        self.queue.request_play(&item.id, now);
+        let id = item.id.clone();
+        self.queue.request_play(&id, now);
         self.advance = None;
-        self.advanced_id = Some(item.id.clone());
+        self.advanced_id = Some(id);
         true
     }
 
@@ -845,12 +845,12 @@ impl SyncEngine {
         // The countdown goes on with the next item (asked for on the next
         // tick when its time is up).
         let advance = self.advance.clone();
-        let first = self.queue.items().into_iter().next();
+        let first = self.queue.first();
         if let Some(advance) = advance
             && advance.id == item.id
         {
             self.advance = first.map(|first| QueueAdvance {
-                id: first.id,
+                id: first.id.clone(),
                 at: advance.at,
                 secs: advance.secs,
             });

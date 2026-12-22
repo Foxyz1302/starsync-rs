@@ -223,7 +223,7 @@ impl SyncEngine {
             self.position = end;
             self.server_time = now;
             self.event_id += 1;
-            if let Some(first) = self.queue.items().first()
+            if let Some(first) = self.queue.first()
                 && self.queue.play.is_none()
                 && self.advance_off_for != self.media_id
             {
