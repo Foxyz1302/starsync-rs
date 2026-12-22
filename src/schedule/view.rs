@@ -1035,25 +1035,8 @@ fn day_column(
     let prim = primary(dark);
     let items: Vec<_> = b.day_entries(day).collect();
     let now = Local::now();
-    let wrap = b.wrap;
-    let cols = if wrap && !items.is_empty() {
-        let heights: Vec<f32> = items
-            .iter()
-            .map(|(_, e)| b.entry_height(e))
-            .collect();
-        wrap_columns(
-            &heights,
-            card_gap(b.compact),
-            wrap_avail_h(s.wrap_viewport_h()),
-        )
-    } else {
-        Vec::new()
-    };
-    let day_width = if wrap {
-        wrap_day_width(cols.len())
-    } else {
-        COLUMN_WIDTH
-    };
+    let layout = b.wrap.then(|| s.wrapped_day(index));
+    let day_width = layout.as_ref().map_or(COLUMN_WIDTH, |l| wrap_day_width(l.columns.len()));
     let mut column = col()
         .key(day_column_key(day))
         .w(day_width)
@@ -1110,7 +1093,7 @@ fn day_column(
                 .font(TextStyle::new(14.0, 400.0))
                 .color(t.text_secondary),
         );
-    } else if wrap {
+    } else if let Some(layout) = layout {
         let mut grid = row()
             .key(format!(
                 "schedule-cards-{}-{}-{}",
@@ -1124,7 +1107,7 @@ fn day_column(
             .pb(DAY_BODY_PAD_BOTTOM)
             .gap(CARD_COL_GAP)
             .items_start();
-        for (c, col_items) in cols.iter().enumerate() {
+        for (c, col_items) in layout.columns.iter().enumerate() {
             let mut card_col = col()
                 .key(format!(
                     "day-col-{}-{}-{}-{c}",
