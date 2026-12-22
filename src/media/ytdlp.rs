@@ -27,28 +27,76 @@ pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(25);
 /// Binary-missing error, plain words.
 pub const NOT_FOUND_TEXT: &str = "yt-dlp not found: install yt-dlp or set STARSYNC_YTDLP";
 
-enum ResolveCmd {
-    Resolve {
-        generation: u64,
-        url: String,
-        exe: PathBuf,
-        cookies: Option<PathBuf>,
-        cookies_browser: Option<String>,
-    },
-    Probe {
-        generation: u64,
-        url: String,
-        exe: PathBuf,
-        cookies: Option<PathBuf>,
-        cookies_browser: Option<String>,
-    },
+struct ResolveCmd {
+    generation: u64,
+    url: String,
+    exe: PathBuf,
+    cookies: Option<PathBuf>,
+    cookies_browser: Option<String>,
+    cancel: Arc<AtomicBool>,
+    preview: bool,
+}
+
+// Start each FIFO on first use. A slow probe (including HTTP size checks)
+// cannot delay playback, and no probe owner supersedes another owner's job.
+#[derive(Default)]
+struct Worker {
+    tx: Option<mpsc::Sender<ResolveCmd>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    fn send<T: Send + 'static>(
+        &mut self,
+        job: ResolveCmd,
+        name: &str,
+        out: &mpsc::Sender<(u64, T)>,
+        wake: &Waker,
+        run: fn(&ResolveCmd) -> T,
+    ) -> bool {
+        if self.tx.is_none() {
+            let (tx, rx) = mpsc::channel::<ResolveCmd>();
+            let out = out.clone();
+            let wake = wake.clone();
+            let worker = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    if job.cancel.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let result = run(&job);
+                    if !job.cancel.load(Ordering::Acquire) && out.send((job.generation, result)).is_ok() {
+                        wake();
+                    }
+                }
+            });
+            let Ok(worker) = worker else { return false };
+            self.tx = Some(tx);
+            self.join = Some(worker);
+        }
+        self.tx.as_ref().is_some_and(|tx| tx.send(job).is_ok())
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(worker) = self.join.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 /// The app's media opener: every page URL goes to the worker thread
 /// running yt-dlp; results land on an mpsc the UI drains in `poll`,
 /// waking the UI through the Rune `Waker` as they arrive.
 pub struct YtDlpResolver {
-    cmd_tx: Option<mpsc::Sender<ResolveCmd>>,
+    playback: Worker,
+    probes: Worker,
+    playback_cancel: Option<Arc<AtomicBool>>,
+    preview_cancel: Option<Arc<AtomicBool>>,
+    waker: Waker,
+    event_tx: mpsc::Sender<(u64, ResolveOutcome)>,
+    probe_tx: mpsc::Sender<(u64, ProbeOutcome)>,
     event_rx: mpsc::Receiver<(u64, ResolveOutcome)>,
     probe_rx: mpsc::Receiver<(u64, ProbeOutcome)>,
     ready: VecDeque<(u64, ResolveOutcome)>,
@@ -57,11 +105,10 @@ pub struct YtDlpResolver {
     cookies: Option<PathBuf>,
     cookies_browser: Option<String>,
     shutdown: Arc<AtomicBool>,
-    join: Option<JoinHandle<()>>,
 }
 
 impl YtDlpResolver {
-    /// Locate lazily, cookies from the environment, worker thread up.
+    /// Locate lazily, cookies from the environment, workers on demand.
     pub fn new(waker: Waker) -> Self {
         Self::with_exe(None, env_cookies(), waker)
     }
@@ -70,17 +117,17 @@ impl YtDlpResolver {
     /// `Some(None)` is not expressible — tests that need a missing
     /// binary use [`YtDlpResolver::missing`] instead).
     fn with_exe(exe: Option<PathBuf>, cookies: Option<PathBuf>, waker: Waker) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<ResolveCmd>();
         let (event_tx, event_rx) = mpsc::channel::<(u64, ResolveOutcome)>();
         let (probe_tx, probe_rx) = mpsc::channel::<(u64, ProbeOutcome)>();
         let shutdown = Arc::new(AtomicBool::new(false));
-        let thread_shutdown = Arc::clone(&shutdown);
-        let join = std::thread::Builder::new()
-            .name("starsync-ytdlp".to_owned())
-            .spawn(move || worker_loop(cmd_rx, event_tx, probe_tx, waker, thread_shutdown))
-            .ok();
         Self {
-            cmd_tx: (join.is_some()).then_some(cmd_tx),
+            playback: Worker::default(),
+            probes: Worker::default(),
+            playback_cancel: None,
+            preview_cancel: None,
+            waker,
+            event_tx,
+            probe_tx,
             event_rx,
             probe_rx,
             ready: VecDeque::new(),
@@ -89,7 +136,6 @@ impl YtDlpResolver {
             cookies,
             cookies_browser: None,
             shutdown,
-            join,
         }
     }
 
@@ -107,6 +153,33 @@ impl YtDlpResolver {
             self.exe = Some(locate_binary());
         }
         self.exe.clone().flatten()
+    }
+
+    fn enqueue_probe(&mut self, url: &str, generation: u64, preview: bool) {
+        let Some(exe) = self.binary() else {
+            self.fail_probe_now(generation, NOT_FOUND_TEXT.to_owned());
+            return;
+        };
+        let cancel = if preview {
+            let token = Arc::new(AtomicBool::new(false));
+            self.preview_cancel = Some(token.clone());
+            token
+        } else {
+            self.shutdown.clone()
+        };
+        let job = ResolveCmd {
+            generation,
+            url: url.to_owned(),
+            exe,
+            cookies: self.cookies.clone(),
+            cookies_browser: self.cookies_browser.clone(),
+            cancel,
+            preview,
+        };
+        let sent = self.probes.send(job, "starsync-ytdlp-probe", &self.probe_tx, &self.waker, probe);
+        if !sent {
+            self.fail_probe_now(generation, NOT_FOUND_TEXT.to_owned());
+        }
     }
 
     fn fail_now(&mut self, generation: u64, text: String) {
@@ -137,23 +210,30 @@ impl MediaOpener for YtDlpResolver {
         self.cookies_browser = browser;
     }
 
+    fn cancel_playback(&mut self) {
+        if let Some(cancel) = self.playback_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
     fn start(&mut self, url: &str, generation: u64) {
+        self.cancel_playback();
         let Some(exe) = self.binary() else {
             self.fail_now(generation, NOT_FOUND_TEXT.to_owned());
             return;
         };
-        let sent = match &self.cmd_tx {
-            Some(tx) => tx
-                .send(ResolveCmd::Resolve {
-                    generation,
-                    url: url.to_owned(),
-                    exe,
-                    cookies: self.cookies.clone(),
-                        cookies_browser: self.cookies_browser.clone(),
-                })
-                .is_ok(),
-            None => false,
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.playback_cancel = Some(cancel.clone());
+        let job = ResolveCmd {
+            generation,
+            url: url.to_owned(),
+            exe,
+            cookies: self.cookies.clone(),
+            cookies_browser: self.cookies_browser.clone(),
+            cancel,
+            preview: false,
         };
+        let sent = self.playback.send(job, "starsync-ytdlp", &self.event_tx, &self.waker, resolve);
         if !sent {
             self.fail_now(generation, NOT_FOUND_TEXT.to_owned());
         }
@@ -168,24 +248,17 @@ impl MediaOpener for YtDlpResolver {
     }
 
     fn start_probe(&mut self, url: &str, generation: u64) {
-        let Some(exe) = self.binary() else {
-            self.fail_probe_now(generation, NOT_FOUND_TEXT.to_owned());
-            return;
-        };
-        let sent = match &self.cmd_tx {
-            Some(tx) => tx
-                .send(ResolveCmd::Probe {
-                    generation,
-                    url: url.to_owned(),
-                    exe,
-                    cookies: self.cookies.clone(),
-                        cookies_browser: self.cookies_browser.clone(),
-                })
-                .is_ok(),
-            None => false,
-        };
-        if !sent {
-            self.fail_probe_now(generation, NOT_FOUND_TEXT.to_owned());
+        self.enqueue_probe(url, generation, false);
+    }
+
+    fn start_preview(&mut self, url: &str, generation: u64) {
+        self.cancel_preview();
+        self.enqueue_probe(url, generation, true);
+    }
+
+    fn cancel_preview(&mut self) {
+        if let Some(cancel) = self.preview_cancel.take() {
+            cancel.store(true, Ordering::Release);
         }
     }
 
@@ -201,10 +274,8 @@ impl MediaOpener for YtDlpResolver {
 impl Drop for YtDlpResolver {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        self.cmd_tx.take();
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        self.cancel_preview();
+        self.cancel_playback();
     }
 }
 
@@ -281,60 +352,23 @@ pub fn resolve_args(url: &str, cookies: Option<&std::path::Path>) -> Vec<String>
     args
 }
 
-fn worker_loop(
-    cmd_rx: mpsc::Receiver<ResolveCmd>,
-    event_tx: mpsc::Sender<(u64, ResolveOutcome)>,
-    probe_tx: mpsc::Sender<(u64, ProbeOutcome)>,
-    waker: Waker,
-    shutdown: Arc<AtomicBool>,
-) {
-    while !shutdown.load(Ordering::Acquire) {
-        match cmd_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(ResolveCmd::Resolve {
-                generation,
-                url,
-                exe,
-                cookies,
-                cookies_browser,
-            }) => {
-                let outcome = run_resolve(&exe, &url, cookies.as_deref(), cookies_browser.as_deref(), &shutdown);
-                if shutdown.load(Ordering::Acquire) {
-                    break;
-                }
-                let outcome = plain_outcome(outcome, &cookie_note(cookies.as_deref(), cookies_browser.as_deref()));
-                if event_tx.send((generation, outcome)).is_ok() {
-                    waker();
-                }
-            }
-            Ok(ResolveCmd::Probe {
-                generation,
-                url,
-                exe,
-                cookies,
-                cookies_browser,
-            }) => {
-                let outcome = match run_probe(&exe, &url, cookies.as_deref(), cookies_browser.as_deref(), &shutdown) {
-                    Ok(link) => ProbeOutcome::Probed(link),
-                    Err(text) => {
-                        let plain = starsync_core::play_error_text(&text);
-                        let note_text = cookie_note(cookies.as_deref(), cookies_browser.as_deref());
-                        let note = if starsync_core::may_need_sign_in(&text) {
-                            Some(note_text.as_str())
-                        } else {
-                            None
-                        };
-                        ProbeOutcome::Failed(starsync_core::with_cookie_note(&plain, note))
-                    }
-                };
-                if shutdown.load(Ordering::Acquire) {
-                    break;
-                }
-                if probe_tx.send((generation, outcome)).is_ok() {
-                    waker();
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+fn resolve(job: &ResolveCmd) -> ResolveOutcome {
+    let cookies = job.cookies.as_deref();
+    let browser = job.cookies_browser.as_deref();
+    let outcome = run_resolve(&job.exe, &job.url, cookies, browser, &job.cancel);
+    plain_outcome(outcome, &cookie_note(cookies, browser))
+}
+
+fn probe(job: &ResolveCmd) -> ProbeOutcome {
+    let cookies = job.cookies.as_deref();
+    let browser = job.cookies_browser.as_deref();
+    match run_probe(&job.exe, &job.url, cookies, browser, &job.cancel, job.preview) {
+        Ok(link) => ProbeOutcome::Probed(link),
+        Err(text) => {
+            let plain = starsync_core::play_error_text(&text);
+            let note = cookie_note(cookies, browser);
+            let note = starsync_core::may_need_sign_in(&text).then_some(note.as_str());
+            ProbeOutcome::Failed(starsync_core::with_cookie_note(&plain, note))
         }
     }
 }
@@ -446,12 +480,16 @@ fn run_probe(
     cookies: Option<&std::path::Path>,
     cookies_browser: Option<&str>,
     shutdown: &AtomicBool,
+    preview: bool,
 ) -> Result<ProbedLink, String> {
     if !starsync_core::is_page_url(url) {
         // A media file: its size is the range probe's answer
         // (Dart's LinkProbe.file size, link_probe.dart:234-236).
-        let src = HttpRangeSource::new(url.to_owned(), Vec::new());
-        let size = src.len();
+        let size = if preview {
+            None
+        } else {
+            HttpRangeSource::new(url.to_owned(), Vec::new()).len()
+        };
         return Ok(ProbedLink {
             title: String::new(),
             uploader: String::new(),
@@ -474,38 +512,52 @@ fn run_probe(
         .as_object()
         .ok_or_else(|| "unreadable yt-dlp output: not an object".to_owned())?;
     let info = starsync_core::YtDlpInfo::parse(obj)?;
-    let tracks = super::source::probe_tracks(&info.tracks, |track| {
-        let format = &track.format;
-        let chunk = format.chunk_size.filter(|n| *n > 0).map(|n| n as u64);
-        // The authoritative size is the range probe's (Dart reads
-        // sizes at the swap check, session_coordinator.dart:1705);
-        // yt-dlp's exact `filesize` is only the fallback metadata
-        // when the probe cannot tell — never `filesize_approx`,
-        // and serving re-probes regardless (HttpRangeSource.len).
-        let size = if format.is_pieces() {
-            None
-        } else {
-            let src = HttpRangeSource::with_chunk(
-                format.url.clone(),
-                format.headers.clone(),
-                chunk,
-            );
-            src.len().or_else(|| {
-                format
-                    .filesize
-                    .filter(|n| *n > 0)
-                    .map(|n| n as u64)
-            })
-        };
-        ProbedTrack {
+    // The preview uses only track presence, not relay viability. Skip
+    // synchronous HTTP probes so a stale preview can always yield promptly.
+    let tracks = if preview {
+        info.tracks.iter().map(|track| ProbedTrack {
             kind: track.kind.clone(),
-            url: format.url.clone(),
-            headers: format.headers.clone(),
-            chunk_size: chunk,
-            size,
-            pieces: format.is_pieces().then(|| super::pieces::probe(format)),
-        }
-    });
+            url: track.format.url.clone(),
+            headers: track.format.headers.clone(),
+            chunk_size: None,
+            size: None,
+            pieces: None,
+        }).collect()
+    } else {
+        super::source::probe_tracks(&info.tracks, |track| {
+            let format = &track.format;
+            let chunk = format.chunk_size.filter(|n| *n > 0).map(|n| n as u64);
+            // The authoritative size is the range probe's (Dart reads
+            // sizes at the swap check, session_coordinator.dart:1705);
+            // yt-dlp's exact `filesize` is only the fallback metadata
+            // when the probe cannot tell — never `filesize_approx`,
+            // and serving re-probes regardless (HttpRangeSource.len).
+            let size = if format.is_pieces() {
+                None
+            } else {
+                let src = HttpRangeSource::with_chunk(
+                    format.url.clone(),
+                    format.headers.clone(),
+                    chunk,
+                );
+                src.len().or_else(|| {
+                    format
+                        .filesize
+                        .filter(|n| *n > 0)
+                        .map(|n| n as u64)
+                })
+            };
+            ProbedTrack {
+                kind: track.kind.clone(),
+                url: format.url.clone(),
+                headers: format.headers.clone(),
+                chunk_size: chunk,
+                size,
+                pieces: format.is_pieces().then(|| super::pieces::probe(format)),
+            }
+        })
+    };
+
     Ok(ProbedLink {
         title: info.title.clone(),
         uploader: info.uploader.clone(),
@@ -525,13 +577,27 @@ fn run_dump(
     shutdown: &AtomicBool,
 ) -> Result<serde_json::Value, String> {
     let browser = cookies_browser.filter(|b| !b.trim().is_empty());
-    let mut args = resolve_args(url, cookies.filter(|_| browser.is_none()));
+    // yt-dlp writes its cookie jar back at exit. Isolate overlapping
+    // probes, playback and preloads from that write and from cancellation.
+    let private = cookies.filter(|_| browser.is_none()).map(|path| {
+        use super::cookies::MAX_COOKIE_FILE_BYTES;
+        let mut input = std::fs::File::open(path)?.take(MAX_COOKIE_FILE_BYTES + 1);
+        let mut copy = tempfile::NamedTempFile::new()?;
+        if std::io::copy(&mut input, &mut copy)? > MAX_COOKIE_FILE_BYTES {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+        }
+        Ok(copy.into_temp_path())
+    }).transpose().map_err(|_| "could not prepare yt-dlp cookies".to_owned())?;
+    let mut args = resolve_args(url, private.as_deref());
     if let Some(browser) = browser {
         let browser = super::cookies::browser_arg(browser)?;
         // --cookies-from-browser rides before the `--` separator.
         let at = args.iter().rposition(|a| a == "--").unwrap_or(args.len());
         args.insert(at, browser);
         args.insert(at, "--cookies-from-browser".to_owned());
+    }
+    if shutdown.load(Ordering::Acquire) {
+        return Err("yt-dlp interrupted".to_owned());
     }
     let mut child: Child = Command::new(exe)
         .args(&args)
@@ -563,6 +629,7 @@ fn run_dump(
             }
             Err(e) => {
                 let _ = child.kill();
+                let _ = child.wait();
                 return Err(format!("yt-dlp could not start: {e}"));
             }
         }
@@ -757,6 +824,115 @@ with sqlite3.connect(sys.argv[1]) as db:
             assert!(worker.join().unwrap());
         }
         assert_eq!(std::fs::read_to_string(json).unwrap(), fixture);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_supersession_and_clear_leave_fifo_probes_and_playback_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("fake-yt-dlp");
+        std::fs::write(&exe, r#"#!/bin/sh
+root=${0%/*}
+while [ "$1" != "--" ]; do shift; done
+case "$2" in
+    */preview) touch "$root/preview"; exec sleep 15 ;;
+    */playback)
+        touch "$root/playing"
+        while [ ! -f "$root/release" ]; do sleep 0.02; done ;;
+    */clear) touch "$root/clear"; exec sleep 15 ;;
+esac
+exit 1
+"#).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut resolver = YtDlpResolver::with_exe(Some(exe), None, Arc::new(|| {}));
+        fn wait(mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !ready() {
+                assert!(Instant::now() < deadline, "worker blocked");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // Different consumers can reuse the same generation number.
+        resolver.start_preview("https://example.com/preview", 10);
+        wait(|| dir.path().join("preview").exists());
+        resolver.start("https://example.com/playback", 10);
+        resolver.start_probe("https://example.com/first", 10);
+        resolver.start_probe("https://example.com/second", 11);
+        wait(|| dir.path().join("playing").exists());
+        resolver.start_preview("https://example.com/clear", 12);
+        wait(|| dir.path().join("clear").exists());
+        resolver.cancel_preview();
+        resolver.start_probe("https://example.com/current", 13);
+        std::fs::write(dir.path().join("release"), "").unwrap();
+        let mut probes = Vec::new();
+        let mut playback = Vec::new();
+        wait(|| {
+            probes.extend(resolver.poll_probes().into_iter().map(|(id, _)| id));
+            playback.extend(resolver.poll().into_iter().map(|(id, _)| id));
+            probes.contains(&13) && !playback.is_empty()
+        });
+        assert_eq!(probes, [10, 11, 13]);
+        assert_eq!(playback, [10]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn playback_supersedes_silent_child_without_cancelling_fifo_probes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("fake-yt-dlp");
+        let cookies = dir.path().join("fixture.txt");
+        std::fs::write(&cookies, "fixture").unwrap();
+        std::fs::write(&exe, r#"#!/bin/sh
+root=${0%/*}
+while [ "$1" != "--" ]; do
+    if [ "$1" = "--cookies" ]; then
+        shift
+        echo changed > "$1"
+    fi
+    shift
+done
+case "$2" in
+    */probe)
+        touch "$root/probing"
+        while [ ! -f "$root/release" ]; do sleep 0.02; done ;;
+    */stale)
+        touch "$root/resolving"
+        exec sleep 15 ;;
+esac
+exit 1
+"#).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut resolver = YtDlpResolver::with_exe(Some(exe), Some(cookies.clone()), Arc::new(|| {}));
+        fn wait(mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !ready() {
+                assert!(Instant::now() < deadline, "worker blocked");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        resolver.start_probe("https://example.com/probe", 1);
+        resolver.start_probe("https://example.com/second", 2);
+        wait(|| dir.path().join("probing").exists());
+        resolver.start("https://example.com/stale", 1);
+        wait(|| dir.path().join("resolving").exists());
+        resolver.start("https://example.com/current", 2);
+        let mut done = Vec::new();
+        wait(|| {
+            done.extend(resolver.poll().into_iter().map(|(id, _)| id));
+            !done.is_empty()
+        });
+        assert_eq!(done, [2]);
+        assert!(resolver.poll_probes().is_empty());
+        std::fs::write(dir.path().join("release"), "").unwrap();
+        let mut probes = Vec::new();
+        wait(|| {
+            probes.extend(resolver.poll_probes().into_iter().map(|(id, _)| id));
+            probes.len() == 2
+        });
+        assert_eq!(probes, [1, 2]);
+        assert_eq!(std::fs::read_to_string(cookies).unwrap(), "fixture");
     }
 
     // Unix-only: the fake binary is a /bin/sh script made

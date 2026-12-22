@@ -97,6 +97,9 @@ pub trait MediaOpener {
     /// blocks the caller on the subprocess.
     fn start(&mut self, url: &str, generation: u64);
 
+    /// Supersede playback only. Queue and library probes have independent owners.
+    fn cancel_playback(&mut self) {}
+
     /// Drain finished resolutions (generation, outcome), oldest
     /// first. Empty when nothing finished yet.
     fn poll(&mut self) -> Vec<(u64, ResolveOutcome)>;
@@ -105,6 +108,14 @@ pub trait MediaOpener {
     /// swapper's own counter, distinct from open generations).
     /// Never blocks the caller.
     fn start_probe(&mut self, url: &str, generation: u64);
+
+    /// A link-field preview only needs metadata, never the relay's
+    /// range or playlist checks. It supersedes only older previews.
+    fn start_preview(&mut self, url: &str, generation: u64) {
+        self.start_probe(url, generation);
+    }
+
+    fn cancel_preview(&mut self) {}
 
     /// Forget the cached binary path (a fresh managed yt-dlp just
     /// landed; the next resolve re-locates). Default: no-op.

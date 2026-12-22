@@ -1104,6 +1104,7 @@ impl<'a, B: SessionBackend> SessionSink<'a, B> {
         self.page.fresh = fresh;
         self.page.bili = None;
         self.page.fault = None;
+        self.opener.cancel_playback();
         self.page.supersede();
         self.opened = false;
         self.resolved = None;
@@ -1226,6 +1227,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
     fn stop(&mut self) {
         self.page.bili = None;
         self.page.fault = None;
+        self.opener.cancel_playback();
         self.page.supersede();
         self.opened = false;
         self.resolved = None;
@@ -1279,6 +1281,7 @@ impl<B: SessionBackend> PlayerSink for SessionSink<'_, B> {
     ) {
         self.page.bili = None;
         self.page.fault = None;
+        self.opener.cancel_playback();
         self.page.supersede();
         self.opened = false;
         self.resolved = None;
