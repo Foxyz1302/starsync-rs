@@ -1062,14 +1062,11 @@ fn consider_ref(
 ) {
     let Some(ref_) = ref_ else { return };
     let step = image_width_step(box_.width * scale);
-    let url = JellyfinClient::image_url_for(base_url, &ref_, Some(step), None, IMAGE_QUALITY);
-    if !seen.insert(url.clone()) {
-        return;
-    }
+    let url = JellyfinClient::image_url_at(base_url, &ref_, Some(step), None, IMAGE_QUALITY);
     if images.contains_key(&url) || inflight.values().any(|(u, _)| u == &url) {
         return;
     }
-    if image_backoff_active(failed, &url, now_ms) {
+    if image_backoff_active(failed, &url, now_ms) || !seen.insert(url.clone()) {
         return;
     }
     wanted.push((url, box_));
@@ -1417,20 +1414,21 @@ impl State {
         })
     }
 
-    /// Whether the Jellyfin body shows the expired/offline status
-    /// banner at the top of its flow (under the floating bar), which
-    /// pushes the home rows down by their own top inset.
-    pub(crate) fn library_status_banner_shown(&self) -> bool {
-        let account_id = self.library_account_id();
-        let has_account = account_id.is_some() || self.library_fake.is_some();
-        if !has_account {
-            return false;
-        }
-        let expired = match (&self.jellyfin_accounts, &account_id) {
-            (Some(store), Some(id)) => lock_store(store).account(id).is_some_and(|a| a.expired),
-            _ => false,
+    /// Read only public image routing and the banner flag in one lock.
+    /// Details can belong to a different server from the selected library.
+    fn poster_source(&self) -> Option<(String, bool)> {
+        let server_id = self.details.as_ref().map(|d| d.server_id.as_str())
+            .or(self.home_server.as_deref()).unwrap_or_default();
+        let store = lock_store(self.jellyfin_accounts.as_ref()?);
+        let source = store.account(server_id)?;
+        let selected = match self.library_account.as_deref() {
+            Some(id) if id == server_id => Some(source),
+            Some(id) => store.account(id),
+            None => store.default_account(),
         };
-        expired || self.library_offline_error.is_some()
+        let banner = selected.is_some_and(|a| a.expired)
+            || (self.library_offline_error.is_some() && (selected.is_some() || self.library_account.is_some()));
+        Some((source.base_url().to_owned(), banner))
     }
 
     /// A worker snapshot of account [server_id] (token rides along;
@@ -2451,9 +2449,9 @@ impl State {
         ref_: &ImageRef,
         width_pt: f32,
     ) -> Option<String> {
-        let snap = self.account_snap(server_id)?;
         let step = image_width_step(width_pt * self.render_scale.max(0.01));
-        Some(JellyfinClient::image_url_for(&snap.base_url, ref_, Some(step), None, IMAGE_QUALITY))
+        let base_url = lock_store(self.jellyfin_accounts.as_ref()?).account(server_id)?.base_url().to_owned();
+        Some(JellyfinClient::image_url_for(&base_url, ref_, Some(step), None, IMAGE_QUALITY))
     }
 
     /// The details banner image URL (details_panel.dart:251-254, box
@@ -3699,8 +3697,16 @@ impl State {
     }
 
     fn ensure_home(&mut self, refresh: bool) -> bool {
-        let server_id = match self.library_account_id() {
-            Some(id) => id,
+        // Borrow the selected/default id on steady-state polls. Only a
+        // change of server or an explicit refresh needs an owned copy.
+        let store = self.jellyfin_accounts.as_ref().filter(|_| self.library_account.is_none())
+            .map(|store| lock_store(store));
+        let selected = self.library_account.as_deref().or_else(|| {
+            store.as_ref()?.default_account().map(|a| a.server_id.as_str())
+        });
+        let server_id = match selected {
+            Some(id) if self.home_loading || (!refresh && self.home_server.as_deref() == Some(id)) => return false,
+            Some(id) => id.to_owned(),
             None => {
                 if let Some(fake) = &self.library_fake {
                     if self.home.is_none() {
@@ -3713,9 +3719,7 @@ impl State {
                 return false;
             }
         };
-        if self.home_loading || (!refresh && self.home_server.as_deref() == Some(server_id.as_str())) {
-            return false;
-        }
+        drop(store);
         if let Some(fake) = &self.library_fake {
             self.home = Some(fake.home.clone().into());
             self.home_server = Some(server_id);
@@ -3915,13 +3919,17 @@ impl State {
     /// `[offset_x, offset_y, viewport_w, viewport_h]` into it.
     pub(crate) fn scroll_cell(&self, key: &str) -> Arc<std::sync::Mutex<[f32; 4]>> {
         let mut map = self.library_scroll.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(key.to_owned())
-            .or_insert_with(|| Arc::new(std::sync::Mutex::new([0.0; 4])))
-            .clone()
+        if let Some(cell) = map.get(key) {
+            return cell.clone();
+        }
+        let cell = Arc::new(std::sync::Mutex::new([0.0; 4]));
+        map.insert(key.to_owned(), cell.clone());
+        cell
     }
 
     pub(crate) fn scroll_values(&self, key: &str) -> [f32; 4] {
-        *self.scroll_cell(key).lock().unwrap_or_else(|e| e.into_inner())
+        let cell = self.library_scroll.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned();
+        cell.map_or([0.0; 4], |cell| *cell.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Stop every tracked scroll viewport's coast before a tab/source
@@ -3941,8 +3949,8 @@ impl State {
         if self.library_fake.is_some() {
             return false;
         }
-        let server_id = self.details.as_ref().map(|d| d.server_id.clone()).unwrap_or_else(|| self.home_server.clone().unwrap_or_default());
-        let Some(snap) = self.account_snap(&server_id) else { return false };
+        let Some((base_url, banner)) = self.poster_source() else { return false };
+        let base_url = JellyfinClient::image_base(&base_url);
         let scale = self.render_scale.max(0.01);
         let now_ms = crate::sync::now_ms();
         let mut wanted: Vec<(String, ImageBox)> = Vec::new();
@@ -3962,7 +3970,7 @@ impl State {
             } else {
                 LIBRARY_BAR_SINGLE_ROW_MIN_PANE
             };
-            let mut y = if self.library_status_banner_shown() { 0.0 } else { jellyfin_top_inset(pane_w) };
+            let mut y = if banner { 0.0 } else { jellyfin_top_inset(pane_w) };
             let cont = self.continue_items();
             if !cont.is_empty() {
                 let total = row_block_total_h(true);
@@ -3970,7 +3978,7 @@ impl State {
                     let (s, e) = visible_card_range(cont.len(), 260.0, self.scroll_values("row-continue-cards"));
                     for item in cont[s..e].iter() {
                         consider_ref(
-                            &snap.base_url, card_image_ref(item, true), THUMB_CARD_BOX, scale,
+                            &base_url, card_image_ref(item, true), THUMB_CARD_BOX, scale,
                             &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
                         );
                     }
@@ -3989,7 +3997,7 @@ impl State {
                     let (s, e) = visible_card_range(cards_list.len(), card_box.width, self.scroll_values(&key));
                     for card in &cards_list[s..e] {
                         consider_ref(
-                            &snap.base_url, card_image_ref(&card.display, thumb), card_box, scale,
+                            &base_url, card_image_ref(&card.display, thumb), card_box, scale,
                             &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
                         );
                     }
@@ -4001,12 +4009,12 @@ impl State {
             // Details banner (shown = series ?? item, 400×180 box).
             let shown = d.series.as_ref().unwrap_or(&d.item);
             consider_ref(
-                &snap.base_url, details_banner_ref(shown, &d.item), ImageBox::new(400.0, 180.0), scale,
+                &base_url, details_banner_ref(shown, &d.item), ImageBox::new(400.0, 180.0), scale,
                 &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
             );
             for e in self.details_thumbs.items(&d.episodes) {
                 consider_ref(
-                    &snap.base_url, details_episode_image_ref(e), ImageBox::new(64.0, 36.0), scale,
+                    &base_url, details_episode_image_ref(e), ImageBox::new(64.0, 36.0), scale,
                     &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
                 );
             }
@@ -4028,7 +4036,7 @@ impl State {
             let end = (rows.end * cols).min(page.items.len());
             for item in &page.items[(rows.start * cols).min(end)..end] {
                 consider_ref(
-                    &snap.base_url, card_image_ref(item, thumb), card_box, scale,
+                    &base_url, card_image_ref(item, thumb), card_box, scale,
                     &mut seen, &self.images, &self.image_inflight, &self.image_failed_at, now_ms, &mut wanted,
                 );
             }
@@ -4039,7 +4047,7 @@ impl State {
             let width = series_content_width(self, &page.series.id);
             let shown = &page.series;
             consider_ref(
-                &snap.base_url,
+                &base_url,
                 shown
                     .image(ImageType::Backdrop)
                     .or_else(|| shown.image(ImageType::Thumb))
@@ -4054,7 +4062,7 @@ impl State {
                 &mut wanted,
             );
             consider_ref(
-                &snap.base_url,
+                &base_url,
                 shown.image(ImageType::Logo),
                 ImageBox::new(320.0, 72.0),
                 scale,
@@ -4067,7 +4075,7 @@ impl State {
             );
             for ep in self.series_thumbs.items(&page.episodes) {
                 consider_ref(
-                    &snap.base_url,
+                    &base_url,
                     episode_tile_image_ref(ep),
                     ImageBox::new(176.0, 99.0),
                     scale,
@@ -4082,20 +4090,22 @@ impl State {
         }
         // Search results (grouped sections: shows/movies/other are
         // 150×225 poster cards, episodes 260×146 thumb cards).
-        for item in self.search_results.iter().filter(|_| searching) {
-            let thumb = item.kind() == ItemKind::Episode;
-            consider_ref(
-                &snap.base_url,
-                card_image_ref(item, thumb),
-                if thumb { THUMB_CARD_BOX } else { POSTER_CARD_BOX },
-                scale,
-                &mut seen,
-                &self.images,
-                &self.image_inflight,
-                &self.image_failed_at,
-                now_ms,
-                &mut wanted,
-            );
+        if searching {
+            for item in &self.search_results {
+                let thumb = item.kind() == ItemKind::Episode;
+                consider_ref(
+                    &base_url,
+                    card_image_ref(item, thumb),
+                    if thumb { THUMB_CARD_BOX } else { POSTER_CARD_BOX },
+                    scale,
+                    &mut seen,
+                    &self.images,
+                    &self.image_inflight,
+                    &self.image_failed_at,
+                    now_ms,
+                    &mut wanted,
+                );
+            }
         }
         let mut changed = false;
         // Cached bytes still consume decode and upload capacity.
@@ -4507,6 +4517,7 @@ mod virtualization_tests {
     fn scroll_cells_are_per_key_and_start_zeroed() {
         let s = State::default();
         assert_eq!(s.scroll_values(""), [0.0; 4]);
+        assert!(s.library_scroll.lock().unwrap().is_empty(), "polling must not register missing viewports");
         let cell = s.scroll_cell("row-continue-cards");
         *cell.lock().unwrap() = [10.0, 20.0, 300.0, 400.0];
         assert_eq!(s.scroll_values("row-continue-cards"), [10.0, 20.0, 300.0, 400.0]);
@@ -5491,6 +5502,27 @@ mod image_pipeline_tests {
         s.home_server = Some("srv1".to_owned());
         s.render_scale = 1.0;
         (s, service)
+    }
+
+    #[test]
+    fn poster_poll_observes_account_expiry_validation_and_default_changes() {
+        let (mut s, _service) = test_state("http://old", test_home(Vec::new()));
+        assert_eq!(s.poster_source(), Some(("http://old".to_owned(), false)));
+        let store = s.jellyfin_accounts.as_ref().unwrap().clone();
+        lock_store(&store).mark_expired("srv1");
+        assert_eq!(s.poster_source(), Some(("http://old".to_owned(), true)));
+        lock_store(&store).apply_validated("srv1", "http://new", None, None);
+        assert_eq!(s.poster_source(), Some(("http://new".to_owned(), false)));
+        assert!(!s.ensure_home(false));
+        let mut other = lock_store(&store).account("srv1").unwrap().clone();
+        other.server_id = "srv2".to_owned();
+        other.expired = true;
+        lock_store(&store).upsert(other);
+        lock_store(&store).set_default("srv2");
+        assert_eq!(s.poster_source(), Some(("http://new".to_owned(), true)));
+        s.library_account = Some("srv1".to_owned());
+        assert_eq!(s.poster_source(), Some(("http://new".to_owned(), false)));
+        assert!(!s.ensure_home(false));
     }
 
     #[test]

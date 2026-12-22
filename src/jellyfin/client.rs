@@ -654,34 +654,39 @@ impl JellyfinClient {
         max_height: Option<i64>,
         quality: i64,
     ) -> String {
+        Self::image_url_at(&Self::image_base(base_url), image_ref, max_width, max_height, quality)
+    }
+
+    pub(crate) fn image_base(base_url: &str) -> String {
+        normalize_server_url(base_url).unwrap_or_else(|| base_url.trim_end_matches('/').to_owned())
+    }
+
+    /// Build another image URL for a batch sharing a normalized image_base.
+    pub(crate) fn image_url_at(
+        base: &str,
+        image_ref: &ImageRef,
+        max_width: Option<i64>,
+        max_height: Option<i64>,
+        quality: i64,
+    ) -> String {
+        use std::fmt::Write as _;
         let Ok(item_id) = path_id(&image_ref.item_id) else {
             return String::new();
         };
-        let base = normalize_server_url(base_url).unwrap_or_else(|| base_url.trim_end_matches('/').to_owned());
-        let idx = if image_ref.image_type == ImageType::Backdrop {
-            format!("/{}", image_ref.index)
-        } else {
-            String::new()
-        };
-        let mut query: Vec<(String, String)> = vec![("tag".into(), image_ref.tag.clone())];
+        let mut url = String::with_capacity(base.len() + item_id.len() + image_ref.tag.len() + 80);
+        write!(url, "{base}/Items/{item_id}/Images/{}", image_ref.image_type.api_name()).unwrap();
+        if image_ref.image_type == ImageType::Backdrop {
+            write!(url, "/{}", image_ref.index).unwrap();
+        }
+        url.push_str("?tag=");
+        url.push_str(&encode_query_component(&image_ref.tag));
         if let Some(w) = max_width {
-            query.push(("maxWidth".into(), w.to_string()));
+            write!(url, "&maxWidth={w}").unwrap();
         }
         if let Some(h) = max_height {
-            query.push(("maxHeight".into(), h.to_string()));
+            write!(url, "&maxHeight={h}").unwrap();
         }
-        query.push(("quality".into(), quality.to_string()));
-        let mut url = format!(
-            "{base}/Items/{}/Images/{}{idx}",
-            item_id,
-            image_ref.image_type.api_name()
-        );
-        let encoded: Vec<String> = query
-            .iter()
-            .map(|(k, v)| format!("{}={}", encode_query_component(k), encode_query_component(v)))
-            .collect();
-        url.push('?');
-        url.push_str(&encoded.join("&"));
+        write!(url, "&quality={quality}").unwrap();
         url
     }
 
@@ -1802,13 +1807,52 @@ fn load_series_info(
     (dates, counts)
 }
 
+/// Use the browse worker plus at most two helpers. Only missing rows
+/// enter the queue, so warm loads never start extra threads.
+fn load_home_rows<T: Send>(missing: Vec<T>, fetch: impl Fn(T) + Sync) {
+    let helpers = missing.len().saturating_sub(1).min(2);
+    let pending = Mutex::new(missing.into_iter());
+    let load = || loop {
+        let job = pending.lock().unwrap_or_else(|e| e.into_inner()).next();
+        let Some(job) = job else { break };
+        fetch(job);
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..helpers {
+            // If a helper can't start, the browse worker drains the queue.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, &load);
+        }
+        load();
+    });
+}
+
 fn run_home(account: &AccountSnap, memo: &Arc<Mutex<RequestMemo>>) -> Result<HomeData, JellyfinError> {
     let client = browse_client(account);
     let ctx = MemoCtx::new(memo, &account.server_id);
-    let all_views = ctx.items(&client, "views", |c| c.user_views())?;
-    let views: Vec<JellyfinItem> = all_views.into_iter().filter(is_video_library).collect();
-    let resume = ctx.items(&client, "resume", |c| c.resume(40, None))?;
-    let next_up = ctx.items(&client, "nextup", |c| c.next_up(40, None, None, true))?;
+    // Resolve the three mandatory rows together. Keep their original
+    // error priority and start no optional requests if any of them fails.
+    type Load = fn(&JellyfinClient) -> JResult<Vec<JellyfinItem>>;
+    let requests: [(&str, Load); 3] = [
+        ("views", JellyfinClient::user_views),
+        ("resume", |c| c.resume(40, None)),
+        ("nextup", |c| c.next_up(40, None, None, true)),
+    ];
+    let mut required = [Ok(Vec::new()), Ok(Vec::new()), Ok(Vec::new())];
+    let mut missing = Vec::new();
+    for ((key, fetch), slot) in requests.into_iter().zip(&mut required) {
+        if let Some(MemoValue::Items(items)) = ctx.get(key) {
+            *slot = Ok(items.as_ref().clone());
+        } else {
+            missing.push((key, fetch, slot));
+        }
+    }
+    load_home_rows(missing, |(key, fetch, slot)| {
+        *slot = ctx.items(&client, key, fetch);
+    });
+    let [all_views, resume, next_up] = required;
+    let views: Vec<JellyfinItem> = all_views?.into_iter().filter(is_video_library).collect();
+    let resume = resume?;
+    let next_up = next_up?;
     // The remaining rows are independent and optional. Keep their output
     // slots in library order, even when requests complete out of order.
     let mut recently_played = Vec::new();
@@ -1827,25 +1871,13 @@ fn run_home(account: &AccountSnap, memo: &Arc<Mutex<RequestMemo>>) -> Result<Hom
             missing.push((key, parent, slot));
         }
     }
-    // Use the browse worker plus at most two helpers. Warm loads spawn none.
-    let helpers = missing.len().saturating_sub(1).min(2);
-    let pending = Mutex::new(missing.into_iter());
-    let load = || loop {
-        let job = pending.lock().unwrap_or_else(|e| e.into_inner()).next();
-        let Some((key, parent, slot)) = job else { break };
+    load_home_rows(missing, |(key, parent, slot)| {
         // A failed ordering request leaves the row as-is (home_page.dart:114-116).
         // Failed rows stay empty and are retried on the next load.
         *slot = ctx.items(&client, &key, |c| match parent {
             Some(id) => c.latest(id, 100, false),
             None => c.recently_played(150),
         }).unwrap_or_default();
-    };
-    std::thread::scope(|scope| {
-        for _ in 0..helpers {
-            // If a helper can't start, the browse worker drains the queue.
-            let _ = std::thread::Builder::new().spawn_scoped(scope, &load);
-        }
-        load();
     });
     let mut series_ids: Vec<String> = Vec::new();
     for (_, _, items) in &latest {
@@ -2870,6 +2902,19 @@ mod tests {
     }
 
     #[test]
+    fn poster_batch_keeps_base_path_index_and_query_encoding() {
+        let base = JellyfinClient::image_base("https://example.invalid/jf/web/");
+        let mut image = ImageRef::new("a b/c", ImageType::Backdrop, "x=y & z");
+        image.index = 3;
+        assert_eq!(
+            JellyfinClient::image_url_at(&base, &image, Some(320), Some(180), 85),
+            "https://example.invalid/jf/Items/a%20b%2Fc/Images/Backdrop/3?tag=x%3Dy+%26+z&maxWidth=320&maxHeight=180&quality=85"
+        );
+        image.item_id = "..".into();
+        assert!(JellyfinClient::image_url_at(&base, &image, None, None, 85).is_empty());
+    }
+
+    #[test]
     fn playback_info_body_and_progress_posts_captured() {
         // jellyfin_client_test.dart:355-363,407-431.
         let stub = make_stub(routes(&[
@@ -3261,7 +3306,21 @@ mod tests {
     }
 
     #[test]
-    fn run_home_overlaps_optional_rows_and_preserves_failed_slots() {
+    fn run_home_preserves_required_error_order_and_skips_optional_rows() {
+        let stub = make_stub(routes(&[
+            ("GET /UserViews", 403, "views denied"),
+            ("GET /UserItems/Resume", 500, "resume failed"),
+            ("GET /Shows/NextUp", 500, "next failed"),
+        ]));
+        let memo = Arc::new(Mutex::new(RequestMemo::default()));
+        let result = run_home(&home_account(&stub.base), &memo);
+        let Err(err) = result else { panic!("required errors must fail Home") };
+        assert!(err.to_string().contains("views denied"));
+        assert_eq!(stub.requests.try_iter().count(), 3);
+    }
+
+    #[test]
+    fn run_home_overlaps_required_and_optional_rows_and_preserves_failed_slots() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let account = home_account(&format!("http://{}", listener.local_addr().unwrap()));
@@ -3289,11 +3348,17 @@ mod tests {
             let reply = |mut stream: std::net::TcpStream, status: &str, body: &str| {
                 write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             };
-            for body in [
-                r#"{"Items":[{"Id":"a","Name":"A"},{"Id":"b","Name":"B"},{"Id":"c","Name":"C"}]}"#,
-                r#"{"Items":[]}"#, r#"{"Items":[]}"#,
-            ] {
-                reply(accept().1, "200 OK", body);
+            let required: Vec<_> = (0..3).map(|_| accept()).collect();
+            for (head, stream) in required.into_iter().rev() {
+                let body = if head.starts_with("GET /UserViews") {
+                    r#"{"Items":[{"Id":"a","Name":"A"},{"Id":"b","Name":"B"},{"Id":"c","Name":"C"}]}"#
+                } else if head.starts_with("GET /UserItems/Resume") {
+                    r#"{"Items":[{"Id":"resume"}]}"#
+                } else {
+                    assert!(head.starts_with("GET /Shows/NextUp"));
+                    r#"{"Items":[{"Id":"next"}]}"#
+                };
+                reply(stream, "200 OK", body);
             }
             // Withhold all replies until three independent requests are in flight.
             let mut batch: Vec<_> = (0..3).map(|_| accept()).collect();
@@ -3314,6 +3379,8 @@ mod tests {
         });
         let data = run_home(&account, &Arc::new(Mutex::new(RequestMemo::default()))).unwrap();
         server.join().unwrap();
+        assert_eq!(data.resume[0].id, "resume");
+        assert_eq!(data.next_up[0].id, "next");
         assert_eq!(data.recently_played[0].id, "seen");
         assert_eq!(data.latest[0].2[0].id, "first");
         assert!(data.latest[1].2.is_empty());
