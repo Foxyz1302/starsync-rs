@@ -95,10 +95,23 @@ struct Preview {
     last_now: f64,
     size: (f32, f32),
     last_style: String,
+    style: DanmakuStyle,
     band_thumb_bottom: bool,
 }
 
 impl Preview {
+    fn update_style(&mut self, raw: &str) {
+        if self.last_style != raw {
+            self.last_style = raw.to_owned();
+            self.style = DanmakuStyle::read(raw);
+        }
+    }
+
+    // Input may change settings before the poll that starts a new preview.
+    fn style_for(&self, raw: &str) -> DanmakuStyle {
+        if self.last_style == raw { self.style.clone() } else { DanmakuStyle::read(raw) }
+    }
+
     fn busy(&self) -> bool {
         self.lanes.waiting() > 0 || !self.lanes.flights.is_empty()
     }
@@ -216,13 +229,15 @@ impl State {
             return (true, false);
         }
         let video_size = self.video_size;
-        let raw = self.settings.danmaku_style.clone();
+        let raw = &self.settings.danmaku_style;
         let o = &mut self.danmaku;
-        if o.raw != raw || o.size != video_size {
+        if &o.raw != raw || o.size != video_size {
             o.lanes.flights.clear();
             o.size = video_size;
-            o.raw.clone_from(&raw);
-            o.style = DanmakuStyle::read(&o.raw);
+            if &o.raw != raw {
+                o.raw.clone_from(raw);
+                o.style = DanmakuStyle::read(raw);
+            }
         }
         let Overlay { lanes, style, size, .. } = o;
         if size.0 > 0.0 && size.1 > 0.0 {
@@ -324,7 +339,7 @@ impl State {
     pub(crate) fn set_danmaku_look(&mut self, style: DanmakuStyle, now: f64) {
         self.settings.set_danmaku_style(style);
         if self.danmaku.preview.mounted {
-            self.danmaku.preview.last_style = self.settings.danmaku_style.clone();
+            self.danmaku.preview.update_style(&self.settings.danmaku_style);
             self.start_preview_play(now);
         }
     }
@@ -342,7 +357,7 @@ impl State {
             self.danmaku.preview = Preview::default();
             self.danmaku.preview.mounted = visible;
             if visible {
-                self.danmaku.preview.last_style = self.settings.danmaku_style.clone();
+                self.danmaku.preview.update_style(&self.settings.danmaku_style);
                 self.danmaku.preview.rng = 0x9E37_79B9_7F4A_7C15;
                 self.danmaku.preview.last_now = now;
                 self.start_preview_play(now);
@@ -354,7 +369,7 @@ impl State {
         }
         let mut changed = false;
         if self.danmaku.preview.last_style != self.settings.danmaku_style {
-            self.danmaku.preview.last_style = self.settings.danmaku_style.clone();
+            self.danmaku.preview.update_style(&self.settings.danmaku_style);
             self.start_preview_play(now);
             changed = true;
         }
@@ -372,7 +387,7 @@ impl State {
                 changed = true;
             }
         }
-        let style = DanmakuStyle::read(&self.settings.danmaku_style);
+        let style = &self.danmaku.preview.style;
         let size = self.danmaku.preview.size;
         let (w, h) = if size.0 > 0.0 && size.1 > 0.0 {
             size
@@ -389,7 +404,7 @@ impl State {
                 lanes_count,
                 cap,
                 style.cross_secs as f32,
-                |l| l.width(font, &style),
+                |l| l.width(font, style),
             );
             changed = true;
         }
@@ -543,6 +558,17 @@ mod tests {
         assert_eq!(s.danmaku.preview.seq, 15, "one sample a second-ish for 16 s");
         assert!(!s.danmaku.preview.playing, "rests after 16 s");
         assert!(s.danmaku.preview.lanes.waiting() <= 60);
+    }
+
+    #[test]
+    fn preview_style_follows_raw_settings_before_and_after_poll() {
+        let mut p = Preview::default();
+        let raw = r#"{"weight":900}"#;
+        assert_eq!(p.style_for(raw).weight, 900);
+        p.update_style(raw);
+        assert_eq!(p.style_for(raw), p.style);
+        p.update_style("broken");
+        assert_eq!(p.style, DanmakuStyle::default());
     }
 
     #[test]
