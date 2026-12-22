@@ -11536,7 +11536,7 @@ mod tests {
         let mut rt = session_runtime();
         frames(&mut rt, 2);
         let shot = Shot {
-            clean: FrameData { width: 4, height: 2, rgba: vec![200u8; 4 * 2 * 4] },
+            clean: FrameData { width: 4, height: 2, rgba: vec![200u8; 4 * 2 * 4].into() },
             subs: None,
             name: "x".to_owned(),
         };
