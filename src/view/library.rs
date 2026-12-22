@@ -1946,7 +1946,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                     .align(rune::Align::Center)
                     .wrap()
                     .font(type_::LABEL)
-                    .color(if is_error { Color::srgba(0xFFF2B8B5) } else { t.text_secondary }),
+                    .color(if is_error { super::argb(0xFFF2B8B5) } else { t.text_secondary }),
             );
         let mut actions = row().justify_center().gap(4.0);
         let retry_enabled = !busy && url_matches_open(s, &url);
@@ -2030,7 +2030,7 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                         .wrap()
                         .max_lines(2)
                         .font(type_::BODY)
-                        .color(if problem.is_some() { Color::srgba(0xFFF2B8B5) } else { t.text_secondary }),
+                        .color(if problem.is_some() { super::argb(0xFFF2B8B5) } else { t.text_secondary }),
                 );
             if problem.is_some() && !busy {
                 let retry_url = url.clone();
@@ -2146,10 +2146,10 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
             .child(el().h(20.0))
             .child(text("Recent").key("link-recents-title").font(type_::LABEL).color(t.text))
             .child(el().h(4.0));
-        for chunk in s.settings.recent_links.chunks(cols) {
-            let mut grid_row = row().key("link-recents-row").w_full().gap(gap).items_start();
-            for link in chunk {
-                let index = s.settings.recent_links.iter().position(|l| l.url == link.url).unwrap_or(0);
+        for (row_index, chunk) in s.settings.recent_links.chunks(cols).enumerate() {
+            let mut grid_row = row().key(format!("link-recents-row-{row_index}")).w_full().gap(gap).items_start();
+            for (column, link) in chunk.iter().enumerate() {
+                let index = row_index * cols + column;
                 grid_row = grid_row.child(recent_link_card(s, t, link, index, card_w, now_ms));
             }
             grid = grid.child(grid_row);

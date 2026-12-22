@@ -6359,6 +6359,21 @@ mod tests {
     }
 
     #[test]
+    fn link_recents_rows_have_distinct_keys() {
+        let mut s = State::default();
+        scene_link_demo(&mut s);
+        for i in 0..5 {
+            s.settings.add_recent_link(&format!("https://example.org/{i}"), "Clip", None, None, i);
+        }
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(s, view::view, (960., 900.), env);
+        frames(&mut rt, 2);
+        for i in 0..3 {
+            assert!(rt.find(&format!("link-recents-row-{i}")).is_some());
+        }
+    }
+
+    #[test]
     fn library_link_tab_opens_and_remembers_without_session_note() {
         let mut rt = library_runtime(fake_library());
         tap(&mut rt, "source-link");

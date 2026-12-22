@@ -350,11 +350,11 @@ impl ConnectSettings {
                 if key.is_empty() {
                     continue;
                 }
-                // A password-free recent ends with a required empty field.
-                let value = if key == "recent" {
-                    unescape(raw_value)
-                } else {
-                    unescape(raw_value.trim())
+                // Split composite records before decoding escaped tabs. Empty
+                // trailing fields are significant, even for title-only previews.
+                let value = match key {
+                    "recent" | "link" | "linkpreview" => raw_value.to_owned(),
+                    _ => unescape(raw_value.trim()),
                 };
                 match key {
                     "name" => settings.name = value,
@@ -368,9 +368,9 @@ impl ConnectSettings {
                             continue;
                         };
                         settings.recents.push(Recent {
-                            name: name.to_owned(),
-                            address: address.to_owned(),
-                            password: password.to_owned(),
+                            name: unescape(name),
+                            address: unescape(address),
+                            password: unescape(password),
                         });
                     }
                     "folder" => {
@@ -388,13 +388,13 @@ impl ConnectSettings {
                         // (older 2-field lines read with defaults).
                         let mut parts = value.splitn(5, '\t');
                         if let Some(url) = parts.next() {
-                            let title = parts.next().unwrap_or("").to_owned();
-                            let thumb = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
-                            let subtitle = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
+                            let title = unescape(parts.next().unwrap_or(""));
+                            let thumb = parts.next().filter(|s| !s.is_empty()).map(unescape);
+                            let subtitle = parts.next().filter(|s| !s.is_empty()).map(unescape);
                             let at_ms = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
                             if !url.is_empty() {
                                 settings.recent_links.push(RecentLink {
-                                    url: url.to_owned(),
+                                    url: unescape(url),
                                     title,
                                     thumb,
                                     subtitle,
@@ -411,11 +411,11 @@ impl ConnectSettings {
                         {
                             if !url.is_empty() && !title.is_empty() {
                                 settings.link_previews.push((
-                                    url.to_owned(),
+                                    unescape(url),
                                     StoredLinkPreview {
-                                        title: title.to_owned(),
-                                        subtitle: sub.to_owned(),
-                                        thumb: parts.next().filter(|s| !s.is_empty()).map(str::to_owned),
+                                        title: unescape(title),
+                                        subtitle: unescape(sub),
+                                        thumb: parts.next().filter(|s| !s.is_empty()).map(unescape),
                                         at_ms: at.parse().unwrap_or(0),
                                     },
                                 ));
@@ -1871,6 +1871,33 @@ mod tests {
         assert_eq!(s.host_port, "8080");
         let timing = s.space_timing();
         assert_eq!((timing.brb_hold_ms, timing.continue_hold_ms, timing.tap_max_ms), (600, 2000, 300));
+    }
+
+    #[test]
+    fn composite_fields_keep_escaped_tabs_and_empty_preview_metadata() {
+        let dir = test_dir("empty-preview");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.txt");
+        let mut s = ConnectSettings::ephemeral();
+        s.recents.push(Recent {
+            name: "First\tLast".into(), address: "localhost".into(), password: String::new(),
+        });
+        s.add_recent_link("https://example.org", "A\tB", None, Some("C\tD".into()), 42);
+        s.put_link_preview("https://example.org", StoredLinkPreview {
+            title: "A\tB".into(), subtitle: String::new(), thumb: None, at_ms: 42,
+        });
+        std::fs::write(&path, s.persist_body()).unwrap();
+        let loaded = ConnectSettings::load(path);
+        assert_eq!(loaded.recents[0].name, "First\tLast");
+        assert_eq!(loaded.recents[0].address, "localhost");
+        assert!(loaded.recents[0].password.is_empty());
+        assert_eq!(loaded.recent_links[0].title, "A\tB");
+        assert_eq!(loaded.recent_links[0].subtitle.as_deref(), Some("C\tD"));
+        assert_eq!(loaded.recent_links[0].at_ms, 42);
+        let preview = loaded.link_preview("https://example.org").unwrap();
+        assert_eq!(preview.title, "A\tB");
+        assert!(preview.subtitle.is_empty() && preview.thumb.is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
