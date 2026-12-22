@@ -1020,6 +1020,14 @@ fn match_schedule_available_watched_and_anilist_episode_wins() {
     );
     assert_eq!(out[0].kind, StatusKind::Available);
     assert_eq!(out[0].season, Some(2));
+    let mut board = Board::default();
+    let request = |season, episode| animeflow::Request::parse(&json!({
+        "id": 9, "series_id": 7, "kind": "episode", "season": season, "episode": episode
+    })).unwrap();
+    board.requests = Some(vec![request(1, 13), request(2, 1)]);
+    assert!(!board.is_requested(&out[0]));
+    board.requests = Some(vec![request(2, 13)]);
+    assert!(board.is_requested(&out[0]));
 }
 
 #[test]
@@ -4554,13 +4562,20 @@ fn state_with_account(account: AccountInfo) -> crate::state::State {
 
 #[test]
 fn schedule_action_requests_episode_with_flow_numbering() {
-    let server = FakeServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+    for mapped in [false, true] {
+        check_episode_request(mapped);
+    }
+}
+
+fn check_episode_request(mapped: bool) {
+    let server = FakeServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/app/v1/series/8") => reply_json(
             200,
             json!({
                 "series_id": 8, "title": "Missing Show",
                 "episodes": [
                     {"season": 2, "episode": 1, "absolute": 5, "anilist_id": 222, "status": "missing"},
+                    {"season": 3, "episode": 17, "anilist_id": 222, "anilist_episode": mapped.then_some(5), "status": "missing"},
                 ],
             }),
         ),
@@ -4605,7 +4620,7 @@ fn schedule_action_requests_episode_with_flow_numbering() {
     s.schedule_action(0, ActionMode::Request, 0.0);
     assert!(s.schedule.busy.contains("222#5"));
     let rx = &s.schedule.request.as_ref().expect("request worker").2;
-    rx_wait(rx);
+    rx_wait(rx).unwrap();
     let seen = server.seen();
     let post = seen
         .iter()
@@ -4613,7 +4628,11 @@ fn schedule_action_requests_episode_with_flow_numbering() {
         .expect("request POST");
     assert_eq!(
         serde_json::from_str::<Value>(&post.body).unwrap(),
-        json!({"series_id": 8, "season": 2, "episode": 1})
+        if mapped {
+            json!({"series_id": 8, "season": 3, "episode": 17})
+        } else {
+            json!({"series_id": 8, "season": 2, "episode": 1})
+        }
     );
 }
 

@@ -325,13 +325,15 @@ impl Board {
                 continue;
             }
             if e.tracked {
+                if e.series_id.is_none() || r.series_id != e.series_id || r.season != Some(e.season.unwrap_or(1)) {
+                    continue;
+                }
                 if r.kind == "episode"
-                    && r.series_id == e.series_id
-                    && r.episode == Some(e.airing.episode)
+                    && r.episode == Some(e.jellyfin_episode.unwrap_or(e.airing.episode))
                 {
                     return true;
                 }
-                if r.kind == "season" && r.series_id == e.series_id && r.season == e.season {
+                if r.kind == "season" {
                     return true;
                 }
             } else if r.kind == "series"
