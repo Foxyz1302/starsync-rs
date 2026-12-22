@@ -1579,28 +1579,21 @@ impl ServerHub {
     /// out with the next state.
     pub fn sample_rates(&mut self) {
         let now = self.engine.now();
-        let mut served: HashMap<String, i64> = HashMap::new();
-        if let Some(session) = self.sessions.get(SESSION_ID) {
-            for token in self.engine.members.keys() {
-                let bytes = session
-                    .tokens
-                    .get(token)
-                    .map(|viewer| viewer.bytes_served())
-                    .unwrap_or(0);
-                served.insert(token.clone(), bytes);
-            }
+        let session = self.sessions.get(SESSION_ID);
+        self.read_rates.retain_tokens(|token| session.is_some() && self.engine.members.contains_key(token));
+        for (token, member) in &mut self.engine.members {
+            member.rate = session.map_or(0, |session| {
+                let bytes = session.tokens.get(token).map_or(0, |viewer| viewer.bytes_served());
+                self.read_rates.sample_one(now, token, bytes)
+            });
         }
-        let rates = self.read_rates.sample(now, &served);
-        for member in self.engine.members.values_mut() {
-            member.rate = rates.get(&member.token).copied().unwrap_or(0);
-        }
-        let Some(relay) = self.relay.clone() else {
+        let Some(relay) = &self.relay else {
             return;
         };
-        let Some(media) = self.engine.media.clone() else {
+        let Some(media) = &mut self.engine.media else {
             return;
         };
-        let Some(was) = media.relay.clone() else {
+        let Some(was) = &mut media.relay else {
             return;
         };
         if relay.media_id() != self.engine.media_id {
@@ -1632,10 +1625,8 @@ impl ServerHub {
                 }
             ));
         }
-        if rate != was.rate || need != was.need {
-            let updated = was.copy_with(None, None, Some(rate), Some(need), None, None);
-            self.engine.media = Some(media.copy_with(None, None, Some(updated)));
-        }
+        was.rate = rate;
+        was.need = need;
     }
 
     // ------------------------------------------------------------ broadcasting
@@ -1684,15 +1675,13 @@ impl ServerHub {
     /// Relic's server-side `onDone` does not fire for every dead peer:
     /// sockets are polled with `isClosed` too.
     pub fn sweep_closed_sockets(&mut self) {
-        let entries: Vec<(String, SocketHandle)> = self
-            .sockets
-            .iter()
+        // Usually no socket closed. Only allocate handles for actual departures.
+        let closed: Vec<_> = self.sockets.iter()
+            .filter(|(_, ws)| ws.is_closed())
             .map(|(token, ws)| (token.clone(), Arc::clone(ws)))
             .collect();
-        for (token, ws) in entries {
-            if ws.is_closed() {
-                self.socket_closed(&token, &ws);
-            }
+        for (token, ws) in closed {
+            self.socket_closed(&token, &ws);
         }
     }
 

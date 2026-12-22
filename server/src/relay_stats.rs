@@ -6,7 +6,7 @@
 //!
 //! Port of `packages/server/lib/src/relay_stats.dart`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -174,7 +174,7 @@ impl SourceRate {
 #[derive(Debug, Clone)]
 pub struct ReadRates {
     pub window: Duration,
-    seen: HashMap<String, Vec<(DateTime<Utc>, i64)>>,
+    seen: HashMap<String, VecDeque<(DateTime<Utc>, i64)>>,
 }
 
 impl Default for ReadRates {
@@ -204,37 +204,39 @@ impl ReadRates {
         now: DateTime<Utc>,
         served: &HashMap<String, i64>,
     ) -> HashMap<String, i64> {
-        self.seen.retain(|token, _| served.contains_key(token));
-        let mut out = HashMap::new();
-        for (token, &value) in served {
-            let list = self.seen.entry(token.clone()).or_default();
-            list.push((now, value));
-            while list.len() > 1 {
-                let after_first = list[1].0;
-                let reached = now
-                    .signed_duration_since(after_first)
-                    .to_std()
-                    .map(|elapsed| elapsed >= self.window)
-                    .unwrap_or(false);
-                if !reached {
-                    break;
-                }
-                list.remove(0);
+        self.retain_tokens(|token| served.contains_key(token));
+        served.iter().map(|(token, &value)| {
+            (token.clone(), self.sample_one(now, token, value))
+        }).collect()
+    }
+
+    pub(crate) fn retain_tokens(&mut self, keep: impl Fn(&str) -> bool) {
+        self.seen.retain(|token, _| keep(token));
+    }
+
+    /// Sample without building a second map or cloning a known token.
+    pub(crate) fn sample_one(&mut self, now: DateTime<Utc>, token: &str, value: i64) -> i64 {
+        let list = match self.seen.get_mut(token) {
+            Some(list) => list,
+            None => self.seen.entry(token.to_owned()).or_default(),
+        };
+        list.push_back((now, value));
+        while list.len() > 1 {
+            let reached = now.signed_duration_since(list[1].0).to_std()
+                .is_ok_and(|elapsed| elapsed >= self.window);
+            if !reached {
+                break;
             }
-            let (first_time, first_value) = list[0].clone();
-            let secs = now
-                .signed_duration_since(first_time)
-                .num_microseconds()
-                .unwrap_or(0) as f64
-                / 1_000_000.0;
-            let rate = if secs <= 0.0 {
-                0
-            } else {
-                round_rate(value.saturating_sub(first_value) as f64 / secs)
-            };
-            out.insert(token.clone(), rate);
+            list.pop_front();
         }
-        out
+        let (first_time, first_value) = list[0];
+        let secs = now.signed_duration_since(first_time).num_microseconds()
+            .unwrap_or(0) as f64 / 1_000_000.0;
+        if secs <= 0.0 {
+            0
+        } else {
+            round_rate(value.saturating_sub(first_value) as f64 / secs)
+        }
     }
 }
 
@@ -295,6 +297,22 @@ mod tests {
             out = rates.sample(t0 + chrono::Duration::seconds(i), &only_a);
         }
         assert_eq!(out, HashMap::from([("a".to_string(), 0)]));
+    }
+
+    #[test]
+    fn sampling_one_token_keeps_storage_and_discards_departed_history() {
+        let mut rates = ReadRates::new();
+        let now = Utc::now();
+        assert_eq!(rates.sample_one(now, "a", 0), 0);
+        let token = rates.seen.keys().next().unwrap().as_ptr();
+        for i in 1..=30 {
+            let at = now + chrono::Duration::seconds(i);
+            assert_eq!(rates.sample_one(at, "a", i * 100_000), 100_000);
+        }
+        assert_eq!(rates.seen.keys().next().unwrap().as_ptr(), token);
+        assert_eq!(rates.seen["a"].len(), 6);
+        rates.retain_tokens(|_| false);
+        assert_eq!(rates.sample_one(now + chrono::Duration::seconds(31), "a", 0), 0);
     }
 
     #[test]
