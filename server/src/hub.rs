@@ -1583,7 +1583,7 @@ impl ServerHub {
                 let bytes = session
                     .tokens
                     .get(token)
-                    .map(|viewer| viewer.bytes_served)
+                    .map(|viewer| viewer.bytes_served())
                     .unwrap_or(0);
                 served.insert(token.clone(), bytes);
             }
@@ -2110,7 +2110,36 @@ impl crate::diagnostics::DiagHub for Mutex<ServerHub> {
     }
 }
 
+impl ServerHub {
+    fn viewer_sink(&self, sid: &str, token: &str) -> crate::session::ByteSink {
+        match self.sessions.get(sid).and_then(|s| s.tokens.get(token)) {
+            Some(viewer) => viewer.byte_sink(),
+            None => Box::new(|_| {}),
+        }
+    }
+}
+
+impl crate::relay_routes::RelaySessions for Mutex<ServerHub> {
+    fn gate(&self, sid: &str, token: &str) -> MediaGate {
+        self.lock().session_gate(sid, Some(token))
+    }
+
+    fn add_bytes(&self, sid: &str, token: &str, n: u64) {
+        crate::media_endpoint::MediaSessions::add_bytes(
+            self, sid, token, i64::try_from(n).unwrap_or(i64::MAX),
+        );
+    }
+
+    fn byte_sink(self: Arc<Self>, sid: String, token: String) -> crate::session::ByteSink {
+        self.lock().viewer_sink(&sid, &token)
+    }
+}
+
 impl crate::media_endpoint::MediaSessions for Mutex<ServerHub> {
+    fn byte_sink(self: Arc<Self>, sid: String, token: String) -> crate::session::ByteSink {
+        self.lock().viewer_sink(&sid, &token)
+    }
+
     fn gate(&self, sid: &str, token: &str) -> MediaGate {
         self.lock().session_gate(sid, Some(token))
     }
@@ -2171,6 +2200,10 @@ pub struct HubRelaySession {
 }
 
 impl crate::jellyfin_relay::RelaySession for HubRelaySession {
+    fn byte_sink(self: Arc<Self>, token: String) -> crate::session::ByteSink {
+        self.hub.lock().viewer_sink(&self.sid, &token)
+    }
+
     fn gate(&self, token: Option<&str>) -> MediaGate {
         self.hub.lock().session_gate(&self.sid, token)
     }

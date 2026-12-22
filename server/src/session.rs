@@ -10,6 +10,8 @@
 //! checks and names, never stores pictures.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
@@ -34,6 +36,17 @@ pub enum MediaGate {
     Offline,
 }
 
+/// Bound once per response so chunks only update their original viewer.
+/// A removed token leaves its in-flight counters detached from the room.
+pub type ByteSink = Box<dyn Fn(u64) + Send + Sync>;
+
+fn credit(counter: &AtomicI64, n: i64) {
+    // The tally publishes no other state.
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        Some(v.saturating_add(n))
+    });
+}
+
 /// One member's access token (`ViewerToken` in Dart): what `/m` `/r` `/j`
 /// URLs carry, with its served-bytes tally for `members[].rate`.
 #[derive(Debug, Clone)]
@@ -46,13 +59,22 @@ pub struct ViewerToken {
     pub captions: bool,
     caption_updates: Vec<DateTime<Utc>>,
     /// Bytes the server served this token (`/m` `/r` `/j` together).
-    pub bytes_served: i64,
+    bytes_served: Arc<AtomicI64>,
     pub last_seen: DateTime<Utc>,
     /// When this member's recent nudges went out, for the rate cap.
     nudges: Vec<DateTime<Utc>>,
 }
 
 impl ViewerToken {
+    pub fn bytes_served(&self) -> i64 {
+        self.bytes_served.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn byte_sink(&self) -> ByteSink {
+        let counter = Arc::clone(&self.bytes_served);
+        Box::new(move |n| credit(&counter, i64::try_from(n).unwrap_or(i64::MAX)))
+    }
+
     /// A fresh token, seen right now (`last_seen` = the current clock).
     pub fn new(token: impl Into<String>, name: impl Into<String>) -> ViewerToken {
         ViewerToken {
@@ -61,7 +83,7 @@ impl ViewerToken {
             is_host: false,
             captions: false,
             caption_updates: Vec::new(),
-            bytes_served: 0,
+            bytes_served: Arc::default(),
             last_seen: Utc::now(),
             nudges: Vec::new(),
         }
@@ -224,13 +246,13 @@ impl Session {
     /// `n` more bytes served to `token` (unknown tokens are ignored).
     pub fn add_bytes(&mut self, token: Option<&str>, n: i64) {
         if let Some(viewer) = token.and_then(|token| self.tokens.get_mut(token)) {
-            viewer.bytes_served = viewer.bytes_served.saturating_add(n);
+            credit(&viewer.bytes_served, n);
         }
     }
 
     /// Every token's tally together (`/health`'s `bytesServed`).
     pub fn total_bytes_served(&self) -> i64 {
-        self.tokens.values().map(|v| v.bytes_served).sum()
+        self.tokens.values().map(ViewerToken::bytes_served).fold(0, i64::saturating_add)
     }
 
     /// A `profile` rename: the token's name follows (chat names the sender
@@ -369,8 +391,30 @@ mod tests {
         s.add_bytes(Some(&a), 100);
         s.add_bytes(Some(&b), 50);
         s.add_bytes(Some("ghost"), 999);
-        assert_eq!(s.tokens[&a].bytes_served, 100);
+        assert_eq!(s.tokens[&a].bytes_served(), 100);
         assert_eq!(s.total_bytes_served(), 150);
+    }
+
+    #[test]
+    fn concurrent_streams_credit_only_the_original_viewer() {
+        let mut s = session();
+        let token = s.issue_token("alice", "").unwrap();
+        let viewer = &s.tokens[&token];
+        let late = viewer.byte_sink();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let sent = viewer.byte_sink();
+                scope.spawn(move || {
+                    for _ in 0..1000 {
+                        sent(64);
+                    }
+                });
+            }
+        });
+        assert_eq!(s.total_bytes_served(), 256_000);
+        s.tokens.insert(token.clone(), ViewerToken::new(token, "bob"));
+        late(u64::MAX);
+        assert_eq!(s.total_bytes_served(), 0);
     }
 
     #[test]
@@ -379,7 +423,7 @@ mod tests {
         let a = s.issue_token("alice", "").expect("issue");
         s.add_bytes(Some(&a), i64::MAX);
         s.add_bytes(Some(&a), 1);
-        assert_eq!(s.tokens[&a].bytes_served, i64::MAX);
+        assert_eq!(s.tokens[&a].bytes_served(), i64::MAX);
     }
 
     #[test]

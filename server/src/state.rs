@@ -264,7 +264,7 @@ pub fn sample_member_rates(engine: &mut SyncEngine, rates: &mut ReadRates, sessi
             let bytes = session
                 .tokens
                 .get(token)
-                .map(|viewer| viewer.bytes_served)
+                .map(|viewer| viewer.bytes_served())
                 .unwrap_or(0);
             (token.clone(), bytes)
         })

@@ -100,6 +100,10 @@ pub trait MediaSessions: Send + Sync + 'static {
     /// mpv often asks for `bytes=N-` and drops the connection early, so the
     /// requested range overcounts.
     fn add_bytes(&self, sid: &str, token: &str, n: i64);
+
+    fn byte_sink(self: Arc<Self>, sid: String, token: String) -> crate::session::ByteSink {
+        Box::new(move |n| self.add_bytes(&sid, &token, i64::try_from(n).unwrap_or(i64::MAX)))
+    }
 }
 
 /// `onLog` of `mountSessionMediaRoute`: the viewer token plus one request.
@@ -368,7 +372,7 @@ fn media_read_stream(
         file: Option<tokio::fs::File>,
         offset: u64,
         remaining: u64,
-        accounting: Option<(Arc<dyn MediaSessions>, String, String)>,
+        accounting: Option<crate::session::ByteSink>,
     }
 
     futures_util::stream::unfold(
@@ -377,7 +381,7 @@ fn media_read_stream(
             file: None,
             offset: start,
             remaining: length,
-            accounting,
+            accounting: accounting.map(|(sessions, sid, token)| sessions.byte_sink(sid, token)),
         },
         |mut state| async move {
             if state.remaining == 0 {
@@ -413,8 +417,8 @@ fn media_read_stream(
                     let read = read as u64;
                     state.offset += read;
                     state.remaining -= read;
-                    if let Some((sessions, sid, token)) = &state.accounting {
-                        sessions.add_bytes(sid, token, read as i64);
+                    if let Some(sent) = &state.accounting {
+                        sent(read);
                     }
                     Some((Ok(Bytes::from(chunk)), state))
                 }

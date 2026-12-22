@@ -168,6 +168,10 @@ pub trait RelaySession: Send + Sync + 'static {
 
     /// `Session.addBytes(token, n)`: the viewer's `bytesServed`.
     fn add_bytes(&self, token: &str, n: u64);
+
+    fn byte_sink(self: Arc<Self>, token: String) -> crate::session::ByteSink {
+        Box::new(move |n| self.add_bytes(&token, n))
+    }
 }
 
 /// `SessionMap.get(sid)`.
@@ -371,7 +375,7 @@ impl JellyfinRelay {
         let body = RelayBody {
             inner: Box::pin(upstream.bytes_stream()),
             state: Some(BodyState {
-                session,
+                credit: session.byte_sink(meta.token.clone()),
                 status: status.as_u16(),
                 sent: 0,
                 meta,
@@ -512,7 +516,7 @@ impl RequestMeta {
 }
 
 struct BodyState {
-    session: Arc<dyn RelaySession>,
+    credit: crate::session::ByteSink,
     status: u16,
     sent: u64,
     meta: RequestMeta,
@@ -535,9 +539,7 @@ impl Stream for RelayBody {
         match ready!(this.inner.as_mut().poll_next(cx)) {
             Some(Ok(chunk)) => {
                 if let Some(state) = &mut this.state {
-                    state
-                        .session
-                        .add_bytes(&state.meta.token, chunk.len() as u64);
+                    (state.credit)(chunk.len() as u64);
                     state.sent = state.sent.saturating_add(chunk.len() as u64);
                 }
                 Poll::Ready(Some(Ok(chunk)))

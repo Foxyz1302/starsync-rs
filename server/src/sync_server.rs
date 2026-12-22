@@ -77,7 +77,7 @@ use crate::media_endpoint::{
     MediaRequestLog, MediaSessions, apply_close_when_asked, session_media_router,
 };
 use crate::relay_routes::{
-    ActiveRelay as RouteRelay, RelayRoutes, RelaySessions, RelaySessionsAdapter,
+    ActiveRelay as RouteRelay, RelayRoutes, RelaySessions,
 };
 use crate::session_log::SessionLog;
 use crate::state::{jellyfin_relay_url, media_url, relay_media_url};
@@ -867,17 +867,7 @@ impl SyncServer {
         // /r/...: the relay routes read relays through closures that resolve
         // the hub's active/warm trait objects to the concrete
         // relay_routes::ActiveRelay allocations (see RelayRegistry).
-        let gate_hub = Arc::clone(&self.hub);
-        let add_hub = Arc::clone(&self.hub);
-        let relay_sessions: Arc<dyn RelaySessions> = Arc::new(RelaySessionsAdapter::new(
-            move |sid: &str, token: &str| gate_hub.lock().session_gate(sid, Some(token)),
-            move |sid: &str, token: &str, n: u64| {
-                let mut hub = add_hub.lock();
-                if let Some(session) = hub.sessions.get_mut(sid) {
-                    session.add_bytes(Some(token), i64::try_from(n).unwrap_or(i64::MAX));
-                }
-            },
-        ));
+        let relay_sessions: Arc<dyn RelaySessions> = self.hub.clone();
         let relay_at_registry = self.relay_registry.clone();
         let relay_at_hub = Arc::clone(&self.hub);
         let relay_at = move |key: &str| -> Option<Arc<RouteRelay>> {
