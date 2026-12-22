@@ -654,34 +654,39 @@ impl JellyfinClient {
         max_height: Option<i64>,
         quality: i64,
     ) -> String {
+        Self::image_url_at(&Self::image_base(base_url), image_ref, max_width, max_height, quality)
+    }
+
+    pub(crate) fn image_base(base_url: &str) -> String {
+        normalize_server_url(base_url).unwrap_or_else(|| base_url.trim_end_matches('/').to_owned())
+    }
+
+    /// Build another image URL for a batch sharing a normalized image_base.
+    pub(crate) fn image_url_at(
+        base: &str,
+        image_ref: &ImageRef,
+        max_width: Option<i64>,
+        max_height: Option<i64>,
+        quality: i64,
+    ) -> String {
+        use std::fmt::Write as _;
         let Ok(item_id) = path_id(&image_ref.item_id) else {
             return String::new();
         };
-        let base = normalize_server_url(base_url).unwrap_or_else(|| base_url.trim_end_matches('/').to_owned());
-        let idx = if image_ref.image_type == ImageType::Backdrop {
-            format!("/{}", image_ref.index)
-        } else {
-            String::new()
-        };
-        let mut query: Vec<(String, String)> = vec![("tag".into(), image_ref.tag.clone())];
+        let mut url = String::with_capacity(base.len() + item_id.len() + image_ref.tag.len() + 80);
+        write!(url, "{base}/Items/{item_id}/Images/{}", image_ref.image_type.api_name()).unwrap();
+        if image_ref.image_type == ImageType::Backdrop {
+            write!(url, "/{}", image_ref.index).unwrap();
+        }
+        url.push_str("?tag=");
+        url.push_str(&encode_query_component(&image_ref.tag));
         if let Some(w) = max_width {
-            query.push(("maxWidth".into(), w.to_string()));
+            write!(url, "&maxWidth={w}").unwrap();
         }
         if let Some(h) = max_height {
-            query.push(("maxHeight".into(), h.to_string()));
+            write!(url, "&maxHeight={h}").unwrap();
         }
-        query.push(("quality".into(), quality.to_string()));
-        let mut url = format!(
-            "{base}/Items/{}/Images/{}{idx}",
-            item_id,
-            image_ref.image_type.api_name()
-        );
-        let encoded: Vec<String> = query
-            .iter()
-            .map(|(k, v)| format!("{}={}", encode_query_component(k), encode_query_component(v)))
-            .collect();
-        url.push('?');
-        url.push_str(&encoded.join("&"));
+        write!(url, "&quality={quality}").unwrap();
         url
     }
 
@@ -2894,6 +2899,19 @@ mod tests {
         assert!(sub
             .image_url(&ImageRef::new("a", ImageType::Logo, "t"), None, None, 90)
             .starts_with("https://example.invalid/jf/Items/a/Images/Logo?tag=t"));
+    }
+
+    #[test]
+    fn poster_batch_keeps_base_path_index_and_query_encoding() {
+        let base = JellyfinClient::image_base("https://example.invalid/jf/web/");
+        let mut image = ImageRef::new("a b/c", ImageType::Backdrop, "x=y & z");
+        image.index = 3;
+        assert_eq!(
+            JellyfinClient::image_url_at(&base, &image, Some(320), Some(180), 85),
+            "https://example.invalid/jf/Items/a%20b%2Fc/Images/Backdrop/3?tag=x%3Dy+%26+z&maxWidth=320&maxHeight=180&quality=85"
+        );
+        image.item_id = "..".into();
+        assert!(JellyfinClient::image_url_at(&base, &image, None, None, 85).is_empty());
     }
 
     #[test]
