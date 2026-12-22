@@ -540,14 +540,18 @@ impl JellyfinClient {
 
     /// Full item (detail page) (client.dart:426-427).
     pub fn item(&self, item_id: &str) -> JResult<JellyfinItem> {
+        self.item_map(item_id).map(|map| JellyfinItem::from_json(&map))
+    }
+
+    fn item_map(&self, item_id: &str) -> JResult<JsonMap<String, Value>> {
         let uid = self.uid()?.to_owned();
-        Ok(JellyfinItem::from_json(&self.get_map(
+        self.get_map(
             "GET",
             &format!("/Items/{}", path_id(item_id)?),
             &[("userId".into(), uid)],
             None,
             true,
-        )?))
+        )
     }
 
     /// Seasons of a series, with user data (client.dart:430-436).
@@ -2323,14 +2327,22 @@ fn run_resolve(account: &AccountSnap, item_id: &str, media_source_id: Option<&st
     // PlaybackInfo + item in Dart run concurrently; the item is
     // best-effort either way (session_media.dart:264-268).
     let info = client.playback_info(item_id, media_source_id)?;
-    let item = client.item(item_id).ok();
-    let user_data = client.user_data(item_id).ok();
     let source = media_source_id
         .and_then(|want| info.media_sources.iter().find(|s| s.id == want))
         .or_else(|| info.primary_source())
         .ok_or_else(|| JellyfinError::new("no playable source", None))?
         .clone();
     let stream_url = client.stream_url(item_id, Some(&source.id))?;
+    // The authenticated item often already includes both resume fields.
+    // Check the wire values before parsing can default missing fields to zero.
+    let map = client.item_map(item_id).ok();
+    let item = map.as_ref().map(JellyfinItem::from_json);
+    let user_data = map.as_ref()
+        .and_then(|map| map.get("UserData"))
+        .filter(|data| data.get("Played").is_some_and(Value::is_boolean)
+            && data.get("PlaybackPositionTicks").is_some_and(Value::is_i64))
+        .and_then(|_| item.as_ref().map(|item| item.user_data.clone()))
+        .or_else(|| client.user_data(item_id).ok());
     Ok(ResolvedOwn {
         play_session_id: info.play_session_id.clone(),
         source,
@@ -2803,6 +2815,30 @@ mod tests {
         assert!(!err.is_unauthorized());
         assert_eq!(err.message, "GET /Items/zzz -> 404 Not found");
         let _ = stub.next();
+    }
+
+    #[test]
+    fn resolve_reuses_complete_resume_data_and_fetches_missing_fields() {
+        for (data, requests, ticks) in [
+            (r#"{"Played":false,"PlaybackPositionTicks":0}"#, 2, 0),
+            (r#"{"Played":false,"PlaybackPositionTicks":42}"#, 2, 42),
+            (r#"{"Played":false}"#, 3, 99),
+            ("null", 3, 99),
+        ] {
+            let item = format!(r#"{{"Id":"ep1","UserData":{data}}}"#);
+            let stub = make_stub(routes(&[
+                ("POST /Items/ep1/PlaybackInfo", 200,
+                    r#"{"MediaSources":[{"Id":"ep1","SupportsDirectPlay":true}]}"#),
+                ("GET /Items/ep1", 200, &item),
+                ("GET /UserItems/ep1/UserData", 200,
+                    r#"{"Played":true,"PlaybackPositionTicks":99}"#),
+            ]));
+            let resolved = run_resolve(&home_account(&stub.base), "ep1", None).unwrap();
+            let user = resolved.user_data.unwrap();
+            assert_eq!(user.playback_position_ticks, ticks);
+            assert_eq!(user.played, requests == 3);
+            assert_eq!(stub.requests.try_iter().count(), requests);
+        }
     }
 
     #[test]
