@@ -250,6 +250,8 @@ pub struct ConnectSettings {
     path: Option<PathBuf>,
     // Shared between snapshots. Only the FIFO writer takes this lock after load.
     stored_avatar: Arc<Mutex<Option<StoredAvatar>>>,
+    // Per snapshot, so an explicit clear cannot affect an earlier queued save.
+    unavailable_avatar: Option<String>,
 }
 
 impl Default for ConnectSettings {
@@ -335,6 +337,7 @@ impl ConnectSettings {
             extra: Vec::new(),
             path: None,
             stored_avatar: Arc::default(),
+            unavailable_avatar: None,
         }
     }
 
@@ -584,10 +587,15 @@ impl ConnectSettings {
                 && avatar_digest(&payload) == id
             {
                 settings.avatar_png_b64 = payload.into();
-                settings.stored_avatar = Arc::new(Mutex::new(Some(StoredAvatar {
-                    id, payload: settings.avatar_png_b64.clone(),
-                })));
+            } else {
+                // The sidecar may be temporarily inaccessible or restored
+                // separately from settings.txt. Keep its reference until the
+                // user explicitly removes or replaces the avatar.
+                settings.unavailable_avatar = Some(id.clone());
             }
+            settings.stored_avatar = Arc::new(Mutex::new(Some(StoredAvatar {
+                id, payload: settings.avatar_png_b64.clone(),
+            })));
         }
         // Migration 8a: the pre-schema `sharp-video` key (Rust default
         // off) feeds `screenResVideo` only when the schema key is
@@ -1152,7 +1160,8 @@ impl ConnectSettings {
     /// Store the avatar picture's base64 PNG ('' = none, as sent in
     /// hello/profile updates).
     pub fn set_avatar_b64(&mut self, b64: String) {
-        if b64 != self.avatar_png_b64.as_ref() {
+        if b64 != self.avatar_png_b64.as_ref() || self.unavailable_avatar.is_some() {
+            self.unavailable_avatar = None;
             self.avatar_png_b64 = b64.into();
             self.persist();
         }
@@ -1387,6 +1396,10 @@ fn avatar_path(path: &Path, id: &str) -> PathBuf {
 
 fn write_profile(settings: &ConnectSettings, mut write: impl FnMut(&Path, &str) -> bool) {
     let Some(path) = &settings.path else { return };
+    if let Some(id) = &settings.unavailable_avatar {
+        write(path, &settings.persist_body(Some(id)));
+        return;
+    }
     let mut stored = settings.stored_avatar.lock().unwrap_or_else(|e| e.into_inner());
     let payload = &settings.avatar_png_b64;
     // Publish immutable bytes before committing the pointer. If the sidecar
@@ -2361,6 +2374,39 @@ mod tests {
         flush_persist_worker();
         assert!(!next.exists());
         assert!(ConnectSettings::load(path).avatar_png_b64.is_empty());
+    }
+
+    #[test]
+    fn missing_or_invalid_avatar_survives_unrelated_saves_until_replaced_or_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.txt");
+        let payload = "AQID".repeat(8192);
+        let id = avatar_digest(&payload);
+        let sidecar = avatar_path(&path, &id);
+        std::fs::write(&path, format!("avatarSha256={id}\n")).unwrap();
+        for corrupt in [false, true] {
+            if corrupt {
+                std::fs::write(&sidecar, "BAUG".repeat(8192)).unwrap();
+            }
+            let mut settings = ConnectSettings::load(path.clone());
+            assert!(settings.avatar_png_b64.is_empty());
+            settings.set_profile_name(if corrupt { "Second" } else { "First" });
+            flush_persist_worker();
+            assert!(std::fs::read_to_string(&path).unwrap().contains(&format!("avatarSha256={id}")));
+        }
+        std::fs::write(&sidecar, &payload).unwrap();
+        assert_eq!(ConnectSettings::load(path.clone()).avatar_png_b64.as_ref(), payload);
+        std::fs::remove_file(&sidecar).unwrap();
+        let mut settings = ConnectSettings::load(path.clone());
+        settings.clear_avatar();
+        flush_persist_worker();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("avatarSha256="));
+
+        std::fs::write(&path, format!("avatarSha256={id}\n")).unwrap();
+        let mut settings = ConnectSettings::load(path.clone());
+        settings.set_avatar_b64("BAUG".to_owned());
+        flush_persist_worker();
+        assert_eq!(ConnectSettings::load(path).avatar_png_b64.as_ref(), "BAUG");
     }
 
     #[test]
