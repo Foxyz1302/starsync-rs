@@ -350,6 +350,9 @@ impl Session {
     /// Select the subtitle track by mpv id (`sid`); `None` turns
     /// subtitles off.
     pub fn set_subtitle_track(&mut self, sid: Option<i64>) {
+        if let Some(id) = sid {
+            self.refresh_deferred(id);
+        }
         match &mut self.0 {
             Backend::Exported(session) => session.set_subtitle_track(sid),
             Backend::Sw(session) => session.set_subtitle_track(sid),
@@ -401,6 +404,8 @@ impl Session {
         if ty == TrackKind::Sub {
             // A manual choice wins even if a saved track is still downloading.
             self.1.preferred = None;
+            self.set_subtitle_track(id);
+            return;
         }
         match &mut self.0 {
             Backend::Exported(session) => session.select_track(ty, id),
@@ -1128,6 +1133,19 @@ mod tests {
             assert!(Instant::now() < deadline, "external track did not load");
             std::thread::sleep(Duration::from_millis(20));
         }
+        let external = session.external_subtitle_ids()[0].0;
+        let embedded = session.tracks().iter()
+            .find(|t| !t.external && t.ty == TrackKind::Sub)
+            .expect("generated clip has subtitles").id;
+        for choice in [Some(external), None, Some(embedded)] {
+            session.select_track(TrackKind::Sub, choice);
+            assert_eq!(session.current_track_ids().1, choice);
+            assert!(session.reload_local_subtitle(18));
+            session.poll();
+            assert_eq!(session.current_track_ids().1, choice);
+        }
+        session.select_track(TrackKind::Sub, Some(external));
+        assert_eq!(session.current_track_ids().1, Some(external));
         assert!(session.reload());
         assert!(session.external_subtitle_ids().is_empty());
         let deadline = Instant::now() + Duration::from_secs(8);
