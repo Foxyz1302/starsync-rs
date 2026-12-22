@@ -65,19 +65,20 @@ fn translation(text: &str) -> Result<Translation> {
 
 pub(crate) fn snapshot(media_id: i64, srt: &str) -> Option<Captions> {
     fn ms(s: &str) -> Option<u64> {
-        let mut parts = s.split([':', ',']);
+        let mut parts = s.trim().split([':', ',', '.']);
         let mut number = || parts.next()?.parse::<u64>().ok();
         let (h, m, s, ms) = (number()?, number()?, number()?, number()?);
-        (h < 100 && m < 60 && s < 60 && ms < 1000).then(|| ((h * 60 + m) * 60 + s) * 1000 + ms)
+        (parts.next().is_none() && h < 100 && m < 60 && s < 60 && ms < 1000).then(|| ((h * 60 + m) * 60 + s) * 1000 + ms)
     }
     let mut c = Captions {
         media_id,
         from_id: String::new(),
         cues: vec![],
     };
-    for block in srt.trim().split("\n\n") {
-        let mut lines = block.lines();
-        let (start, end) = lines.nth(1)?.split_once(" --> ")?;
+    let normalized = srt.replace("\r\n", "\n");
+    for block in normalized.trim().split("\n\n").filter(|b| !b.trim().is_empty()) {
+        let mut lines = block.trim().lines();
+        let (start, end) = lines.nth(1)?.split_once("-->")?;
         c.cues
             .push((ms(start)?, ms(end)?, lines.collect::<Vec<_>>().join(" ")));
     }
