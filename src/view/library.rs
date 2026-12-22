@@ -1392,17 +1392,30 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
         let cols = (((content_w + 12.0) / (760.0 + 12.0)).ceil() as i64).max(1) as usize;
         let tile_w = ((content_w - 12.0 * (cols.max(1) - 1) as f32) / cols as f32).max(180.0);
         let mut grid = col().key("series-episodes").w_full().gap(8.0);
-        let selected_id = s.selected_item_id().map(str::to_owned);
-        for (r, chunk) in page.episodes.chunks(cols).enumerate() {
+        let theme = *t;
+        let rows = page.episodes.len().div_ceil(cols);
+        let build = move |s: &State, r: usize| {
+            let Some(page) = s.series_page() else { return el() };
             let mut line = row().w_full().gap(12.0).items_start();
-            for (c, episode) in chunk.iter().enumerate() {
+            for index in r * cols..((r + 1) * cols).min(page.episodes.len()) {
+                let episode = &page.episodes[index];
                 let tile = episode_tile(
-                    s, t, dark, &page.server_id, episode, tile_w,
-                    selected_id.as_deref() == Some(episode.id.as_str()),
+                    s, &theme, dark, &page.server_id, episode, tile_w,
+                    s.selected_item_id() == Some(episode.id.as_str()),
                 );
-                line = line.child(observe_episode(tile, &episode.id, r * cols + c, false));
+                line = line.child(observe_episode(tile, &episode.id, index, false));
             }
-            grid = grid.child(line);
+            line
+        };
+        if rows <= 8 {
+            for r in 0..rows {
+                grid = grid.child(build(s, r));
+            }
+        } else {
+            grid = grid.growth(rune::GrowthSpec::default())
+                .virtual_rows(rows, EPISODE_TILE_HEIGHT,
+                    |_: &State, r| std::borrow::Cow::Owned(format!("series-row-{r}")), build)
+                .virtual_row_heights(|_: &State, _| EPISODE_TILE_HEIGHT);
         }
         root = root.child(grid);
     }
@@ -1424,6 +1437,8 @@ pub(super) fn observe_episode(tile: El, id: &str, index: usize, details: bool) -
         viewport.update(&unmounted, index, false);
     })
 }
+
+const EPISODE_TILE_HEIGHT: f32 = 113.0;
 
 /// One series-page episode tile (Dart `EpisodeTile`,
 /// series_page.dart:398-489): 6px padding, 176x99 16:9 thumb with
@@ -1538,7 +1553,7 @@ fn episode_tile(
         .focusable(true)
         .a11y_selected(selected)
         .w(width)
-        .h(113.0)
+        .h(EPISODE_TILE_HEIGHT)
         .padding(6.0)
         .gap(12.0)
         .items_start()
@@ -1623,20 +1638,22 @@ fn search_results(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inset:
         );
         return body;
     }
-    let groups: [(&str, &str, bool, Vec<&JellyfinItem>); 4] = [
-        ("Shows", "shows", false, s.search_results.iter().filter(|i| i.kind() == starsync_core::ItemKind::Series).collect()),
-        ("Movies", "movies", false, s.search_results.iter().filter(|i| i.kind() == starsync_core::ItemKind::Movie).collect()),
-        ("Episodes", "episodes", true, s.search_results.iter().filter(|i| i.kind() == starsync_core::ItemKind::Episode).collect()),
-        (
-            "Other",
-            "other",
-            false,
-            s.search_results
-                .iter()
-                .filter(|i| !matches!(i.kind(), starsync_core::ItemKind::Series | starsync_core::ItemKind::Movie | starsync_core::ItemKind::Episode))
-                .collect(),
-        ),
+    use starsync_core::ItemKind;
+    let mut groups = [
+        ("Shows", "shows", false, Vec::new()),
+        ("Movies", "movies", false, Vec::new()),
+        ("Episodes", "episodes", true, Vec::new()),
+        ("Other", "other", false, Vec::new()),
     ];
+    for (index, item) in s.search_results.iter().enumerate() {
+        let group = match item.kind() {
+            ItemKind::Series => 0,
+            ItemKind::Movie => 1,
+            ItemKind::Episode => 2,
+            _ => 3,
+        };
+        groups[group].3.push(index);
+    }
     let mut grid = col().key("search-grid").w_full().gap(16.0);
     for (title, slug, thumb, items) in groups {
         if items.is_empty() {
@@ -1650,12 +1667,32 @@ fn search_results(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inset:
                 .child(text(title).key(format!("search-section-title-{slug}")).font(TextStyle::new(15.0, 600.0)).color(t.text))
                 .child(text(items.len().to_string()).key(format!("search-count-{slug}")).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)),
         );
-        for chunk in items.chunks(cols.max(1)) {
+        let theme = *t;
+        let server_id = server_id.clone();
+        let rows = items.len().div_ceil(cols);
+        let build = move |s: &State, r: usize| {
             let mut line = row().w_full().gap(lib_vis::CARD_GAP);
-            for item in chunk {
-                line = line.child(card_el(s, t, dark, item, item, None, thumb, &server_id));
+            for &index in items.iter().skip(r * cols).take(cols) {
+                if let Some(item) = s.search_results.get(index) {
+                    line = line.child(card_el(s, &theme, dark, item, item, None, thumb, &server_id));
+                }
             }
-            grid = grid.child(line);
+            line
+        };
+        if rows <= 4 {
+            for r in 0..rows {
+                grid = grid.child(build(s, r));
+            }
+        } else {
+            let height = lib_vis::card_block_h(thumb);
+            grid = grid.child(
+                col().key(format!("search-rows-{slug}")).w_full().gap(16.0)
+                    .growth(rune::GrowthSpec::default())
+                    .virtual_rows(rows, height, move |_: &State, r| {
+                        std::borrow::Cow::Owned(format!("search-{slug}-{r}"))
+                    }, build)
+                    .virtual_row_heights(move |_: &State, _| height),
+            );
         }
     }
     body.child(
@@ -2971,10 +3008,10 @@ fn files_main(s: &State, t: &tok::Theme, dark: bool, narrow: bool, inner_w: f32)
                 Some(lib) => {
                     let open_show = s
                         .files_open_show_key()
-                        .and_then(|key| lib.show(key));
+                        .and_then(|key| lib.shows().iter().position(|show| show.key == key));
                     match open_show {
-                        Some(show) => {
-                            body = body.child(files_show_page(s, t, dark, lib, show, inner_w));
+                        Some(index) => {
+                            body = body.child(files_show_page(s, t, dark, lib, index, inner_w));
                         }
                         None => {
                             body = body.child(files_library_content(s, t, dark, lib, inner_w));
@@ -3557,9 +3594,10 @@ fn files_show_page(
     t: &tok::Theme,
     dark: bool,
     lib: &LocalLibrary,
-    show: &LocalShow,
+    show_index: usize,
     inner_w: f32,
 ) -> El {
+    let show = &lib.shows()[show_index];
     let prim = primary(dark);
     let back_label = match &s.files_place {
         FilesPlace::Library => "Library".to_owned(),
@@ -3834,54 +3872,89 @@ fn files_show_page(
         );
     }
 
-    let season = show
-        .season(chosen)
-        .or_else(|| show.seasons.first());
-    if let Some(season) = season {
-        body = body.child(section_header(t, &season.title(), Some(season.distinct().len()), "show-section-season"));
-        let mut rows = col().key("show-episodes").w_full().gap(2.0);
-        let mut expect = 1i32;
-        for e in &season.episodes {
-            let n = e.episode.unwrap_or_default();
-            if let Some(gap) = season.gaps.iter().find(|g| g.first >= expect && g.last < n) {
-                rows = rows.child(gap_row(t, &missing_text(gap)));
+    let theme = *t;
+    let season_index = show.seasons.iter().position(|season| season.number == chosen).unwrap_or(0);
+    if let Some(season) = show.seasons.get(season_index) {
+        // Both slices are ordered by build_season. Keep duplicate releases in
+        // the list, but count each episode number only once in the header.
+        enum Entry { Gap(usize), Episode(usize) }
+        let mut entries = Vec::with_capacity(season.episodes.len() + season.gaps.len());
+        let mut gaps = season.gaps.iter().enumerate().peekable();
+        let mut previous = None;
+        let mut count = 0;
+        for (index, episode) in season.episodes.iter().enumerate() {
+            let n = episode.episode.unwrap_or_default();
+            while let Some((i, _)) = gaps.next_if(|(_, gap)| gap.last < n) {
+                entries.push(Entry::Gap(i));
             }
-            if n >= expect {
-                expect = n + 1;
+            if previous != Some(n) {
+                previous = Some(n);
+                count += 1;
             }
-            // Dart: offset per season, "12. Name" when AniList knows
-            // the episode title, else "Episode 12".
-            let number = n.saturating_add(s.identification.offset_of(e));
+            entries.push(Entry::Episode(index));
+        }
+        entries.extend(gaps.map(|(i, _)| Entry::Gap(i)));
+        body = body.child(section_header(t, &season.title(), Some(count), "show-section-season"));
+        body = body.child(show_rows(s, show_index, "show-episodes", entries.len(), move |s, show, index| {
+            let season = show.seasons.get(season_index)?;
+            let e = match entries[index] {
+                Entry::Gap(i) => return Some(gap_row(&theme, &missing_text(season.gaps.get(i)?))),
+                Entry::Episode(i) => season.episodes.get(i)?,
+            };
+            let number = e.episode.unwrap_or_default().saturating_add(s.identification.offset_of(e));
             let title = match s.identification.episode_title(e) {
                 Some(name) => format!("{number}. {name}"),
                 None => format!("Episode {number}"),
             };
-            rows = rows.child(file_row(s, t, dark, e, &title, e.name(), true, None));
-        }
-        if let Some(gap) = season.gaps.iter().find(|g| g.first >= expect) {
-            rows = rows.child(gap_row(t, &missing_text(gap)));
-        }
-        body = body.child(rows);
+            Some(file_row(s, &theme, dark, e, &title, e.name(), true, None))
+        }));
     }
 
     if !show.extras.is_empty() {
         body = body.child(section_header(t, "Extras", Some(show.extras.len()), "show-section-extras"));
-        let mut rows = col().key("show-extras").w_full().gap(2.0);
-        for e in &show.extras {
-            rows = rows.child(file_row(s, t, dark, e, &e.label(), e.name(), true, None));
-        }
-        body = body.child(rows);
+        body = body.child(show_rows(s, show_index, "show-extras", show.extras.len(), move |s, show, i| {
+            let e = show.extras.get(i)?;
+            Some(file_row(s, &theme, dark, e, &e.label(), e.name(), true, None))
+        }));
     }
     if !show.movies.is_empty() {
         let title = if show.movies.len() == 1 { "Movie" } else { "Movies" };
         body = body.child(section_header(t, title, Some(show.movies.len()), "show-section-movies"));
-        let mut rows = col().key("show-movies").w_full().gap(2.0);
-        for e in &show.movies {
-            rows = rows.child(file_row(s, t, dark, e, &e.label(), e.name(), true, None));
-        }
-        body = body.child(rows);
+        body = body.child(show_rows(s, show_index, "show-movies", show.movies.len(), move |s, show, i| {
+            let e = show.movies.get(i)?;
+            Some(file_row(s, &theme, dark, e, &e.label(), e.name(), true, None))
+        }));
     }
     body
+}
+
+fn show_rows(
+    s: &State, show_index: usize, key: &'static str, count: usize,
+    build: impl Fn(&State, &LocalShow, usize) -> Option<El> + 'static,
+) -> El {
+    let mut rows = col().key(key).w_full().gap(2.0);
+    let Some(show) = s.files_library().and_then(|lib| lib.shows().get(show_index)) else { return rows };
+    if count <= 16 {
+        for i in 0..count {
+            if let Some(line) = build(s, show, i) {
+                rows = rows.child(line);
+            }
+        }
+        return rows;
+    }
+    let show_key = show.key.clone();
+    rows.growth(rune::GrowthSpec::default()).virtual_rows(
+        count, 55.0,
+        move |_: &State, i| std::borrow::Cow::Owned(format!("{key}-{i}")),
+        move |s: &State, i| {
+            let line = s.files_library().and_then(|lib| lib.shows().get(show_index))
+                .filter(|show| show.key == show_key)
+                .and_then(|show| build(s, show, i));
+            // Rune keys the outer row. Preserve each file's path key and
+            // intersection observer on the interactive child.
+            col().w_full().child(line.unwrap_or_else(el))
+        },
+    )
 }
 
 fn gap_row(t: &tok::Theme, text_str: &str) -> El {

@@ -4293,6 +4293,32 @@ mod tests {
     }
 
     #[test]
+    fn chat_virtual_rows_follow_the_tail_and_remount_old_lines() {
+        use starsync_core::{ChatNotice, ServerMsg};
+        let mut rt = online_runtime(&RecordingLink::default());
+        let mut sink = sync::coordinator::FakePlayer::default();
+        let coord = &mut rt.state.sync.as_mut().unwrap().coord;
+        for i in 0..105 {
+            coord.on_server_msg(&ServerMsg::Chat(ChatNotice {
+                text: format!("message {i} {}", "wrapped text ".repeat(i % 7)),
+                from: "Bob".to_owned(),
+                from_id: "m2".to_owned(),
+                ..Default::default()
+            }), 1_700_000_000_000 + i as i64, &mut sink);
+        }
+        tap(&mut rt, "strip-chat");
+        frames(&mut rt, 10);
+        assert!(rt.find("feed-text-99").is_some());
+        assert!(rt.find("feed-text-0").is_none());
+        rt.update(|_, tx| tx.scroll_to_instant("chat-list", 0.0, 0.0));
+        frames(&mut rt, 6);
+        assert!(rt.find("feed-text-0").is_some());
+        assert!(rt.find("feed-text-99").is_none());
+        tap(&mut rt, "feed-avatar-0");
+        assert_eq!(rt.state.person_chat_row, Some(0));
+    }
+
+    #[test]
     fn chat_panel_merges_activity_behind_the_toggle_at_340() {
         use starsync_core::{ChatNotice, FeedMessage, ServerMsg};
         let mut rt = online_runtime(&RecordingLink::default());
@@ -5692,6 +5718,21 @@ mod tests {
     }
 
     #[test]
+    fn library_search_scroll_mounts_distant_results() {
+        let mut fake = fake_library();
+        fake.search = (0..80).map(|i| jf_item(&format!("hit{i}"), "Found Movie", "Movie")).collect();
+        let mut rt = library_runtime(fake);
+        rt.update(|s, _| s.library_search = rune::TextEdit::new("found"));
+        frames(&mut rt, 30);
+        assert!(rt.find("jf-card-hit0").is_some());
+        assert!(rt.find("jf-card-hit79").is_none());
+        rt.update(|_, tx| tx.scroll_to_instant("search-grid", 0.0, 100_000.0));
+        frames(&mut rt, 8);
+        assert!(rt.find("jf-card-hit0").is_none());
+        assert!(rt.find("jf-card-hit79").is_some());
+    }
+
+    #[test]
     fn library_search_type_ahead_groups_errors_and_retry() {
         let mut fake = fake_library();
         let mut show = jf_item("hitS", "Found Show", "Series");
@@ -6834,6 +6875,27 @@ mod tests {
     }
 
     #[test]
+    fn files_large_season_scroll_preserves_gap_and_file_keys() {
+        let (root, mut fake) = files_fixture();
+        for n in 4..=90 {
+            std::fs::write(root.join(format!("ShowA/[Grp] ShowA - {n:02}.mkv")), [0; 10]).unwrap();
+        }
+        fake.insert(root.to_string_lossy().into_owned(), files::scan_folder_sync(&root.to_string_lossy()));
+        let mut rt = files_runtime(&root, fake);
+        tap(&mut rt, "showcard:showa");
+        frames(&mut rt, 8);
+        let last = format!("filerow:{}", root.join("ShowA/[Grp] ShowA - 90.mkv").display());
+        let gap = "gap:2 isn't in your folders";
+        assert!(rt.find(gap).is_some());
+        assert!(rt.find(&last).is_none());
+        rt.update(|_, tx| tx.scroll_to_instant("files-main", 0.0, 100_000.0));
+        frames(&mut rt, 8);
+        assert!(rt.find(gap).is_none());
+        assert!(rt.find(&last).is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn files_tab_shows_sections_show_page_gap_and_details() {
         let (root, fake) = files_fixture();
         let mut rt = files_runtime(&root, fake);
@@ -7138,6 +7200,20 @@ mod tests {
     }
 
     #[test]
+    fn details_large_season_mounts_the_tail_on_scroll() {
+        let mut fake = fake_library();
+        fake.episodes.extend((0..200).map(|i| jf_item(&format!("tail-{i}"), "Episode", "Episode")));
+        let mut rt = library_runtime(fake);
+        tap(&mut rt, "jf-card-ep9");
+        frames(&mut rt, 12);
+        assert!(rt.find("details-episode-tail-199").is_none());
+        rt.update(|_, tx| tx.scroll_to_instant("details-scroll", 0.0, 100_000.0));
+        frames(&mut rt, 8);
+        assert!(rt.find("details-episode-tail-199").is_some());
+        assert!(rt.find("details-episode-ep9").is_none());
+    }
+
+    #[test]
     fn details_play_swaps_jellyfin_ref_and_opens_player() {
         use starsync_core::ClientMsg;
         let rec = RecordingLink::default();
@@ -7409,11 +7485,13 @@ mod tests {
             rt.state.series_thumbs.items(&page.episodes).map(|e| e.id.clone()).collect::<Vec<_>>()
         };
         let first = visible(&rt);
+        assert!(rt.find("episode-long-599").is_none());
         assert!((1..50).contains(&first.len()), "initial count {}", first.len());
         let [x, y, w, h] = key_rect(&rt, "series-page");
         rt.wheel(x + w * 0.5, y + h * 0.9, -4500.0);
         frames(&mut rt, 6);
         let next = visible(&rt);
+        assert!(rt.find("episode-long-0").is_none());
         assert!((1..50).contains(&next.len()), "scrolled count {}", next.len());
         assert!(first.iter().all(|id| !next.contains(id)));
     }

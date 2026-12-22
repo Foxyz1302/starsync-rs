@@ -6,6 +6,7 @@
 //! sticks to the bottom; lines come from the coordinator's merged
 //! `feed_log` (feed frames + chat frames synthesized into feed lines).
 
+use std::{borrow::Cow, cell::OnceCell, collections::HashMap, rc::Rc};
 use rune::tok::{self, type_};
 use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, text, text_input};
 use starsync_core::{FeedMessage, Presence};
@@ -225,6 +226,16 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> Color {
 /// UTC; unparsable stamps read their `HH:MM` fields literally, else
 /// `--:--`.
 pub(crate) fn feed_clock(at: &str) -> String {
+    // UTC stamps already carry the displayed fields. Other time zones
+    // still need the parser to convert them to UTC.
+    if at.ends_with('Z')
+        && let Some((_, time)) = at.split_once('T')
+        && let Some(clock) = time.get(..5)
+        && let [a, b, b':', c, d] = clock.as_bytes()
+        && [a, b, c, d].into_iter().all(u8::is_ascii_digit)
+    {
+        return clock.to_owned();
+    }
     if let Some(ms) = starsync_core::parse_iso8601_utc_ms(at) {
         let rem = ms.rem_euclid(86_400_000);
         return format!("{:02}:{:02}", rem.div_euclid(3_600_000), rem.rem_euclid(3_600_000).div_euclid(60_000));
@@ -243,24 +254,11 @@ pub(crate) fn chat_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
     let prim = primary(dark);
     let show_activity = s.show_activity;
 
-    let mut lines = col().key("chat-list").w_full().gap(2.0);
-    let mut shown = 0usize;
-    if let Some(side) = &s.sync {
-        let members = side.coord.members();
-        for entry in side.coord.feed_log() {
-            if !show_activity && entry.action != "chat" {
-                continue;
-            }
-            let index = shown;
-            shown += 1;
-            if entry.action == "chat" {
-                lines = lines.child(chat_row(s, t, &members, entry, index));
-            } else {
-                lines = lines.child(activity_row(t, entry, prim, index));
-            }
-        }
-    }
-    let list = if shown == 0 {
+    let feed = s.sync.as_ref().map_or(&[][..], |side| side.coord.feed_log());
+    let shown: Rc<[_]> = feed.iter().enumerate()
+        .filter_map(|(i, entry)| (show_activity || entry.action == "chat").then_some(i))
+        .collect();
+    let list = if shown.is_empty() {
         col().key("chat-empty-wrap").w_full().grow(1.0).min_h(0.0).center().child(
             text(if show_activity { "Nothing yet" } else { "No messages yet" }.to_owned())
                 .key("chat-empty")
@@ -268,12 +266,48 @@ pub(crate) fn chat_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
                 .color(t.text_secondary),
         )
     } else {
-        lines
-            .px(12.0)
-            .py(8.0)
-            .grow(1.0)
-            .min_h(0.0)
+        let side = s.sync.as_ref().expect("nonempty feed");
+        let base = side.coord.feed_base();
+        let mut members = HashMap::new();
+        if let Some(state) = side.coord.last_state() {
+            for (i, member) in state.members.iter().enumerate() {
+                members.entry(member.id.clone()).or_insert((i, OnceCell::new()));
+            }
+        }
+        let theme = *t;
+        let keys = shown.clone();
+        let rows = col().key("chat-rows").w_full().gap(2.0)
+            .growth(rune::GrowthSpec::default())
+            .virtual_rows(
+                shown.len(), 46.0,
+                move |_: &State, index| Cow::Owned(format!("chat-arrival-{}", base + keys[index] as u64)),
+                move |s: &State, index| {
+                    let Some(side) = &s.sync else { return el() };
+                    if side.coord.feed_base() != base { return el(); }
+                    let Some(entry) = side.coord.feed_log().get(shown[index]) else { return el() };
+                    let line = if entry.action == "chat" {
+                        let actor = entry.actor_id.as_deref().unwrap_or("");
+                        let member = members.get(actor).and_then(|(i, colors)| {
+                            let m = side.coord.last_state()?.members.get(*i)?;
+                            if m.id != actor { return None; }
+                            let (color, readable) = *colors.get_or_init(|| {
+                                let color = member_color(m);
+                                (color, readable_on(color, theme.card))
+                            });
+                            Some((m, color, readable))
+                        });
+                        chat_row(s, &theme, member, entry, index)
+                    } else {
+                        activity_row(&theme, entry, prim, index)
+                    };
+                    // Keep the display-index keys used by menus and avatar anchors.
+                    col().w_full().child(line)
+                },
+            );
+        col().key("chat-list").w_full().px(12.0).py(8.0)
+            .grow(1.0).min_h(0.0)
             .scroll(ScrollSpec { stick_bottom: true })
+            .child(rows)
     };
 
     col()
@@ -365,16 +399,19 @@ pub(crate) fn chat_panel(s: &State, t: &tok::Theme, dark: bool) -> El {
 fn chat_row(
     s: &State,
     t: &tok::Theme,
-    members: &[starsync_core::Member],
+    sender: Option<(&starsync_core::Member, Color, Color)>,
     entry: &FeedMessage,
     index: usize,
 ) -> El {
     let actor_id = entry.actor_id.as_deref().unwrap_or("");
-    let member = members.iter().find(|m| m.id == actor_id);
+    let member = sender.map(|(m, _, _)| m);
     let name = if entry.actor.is_empty() { "?" } else { entry.actor.as_str() };
-    let color = match member {
-        Some(m) => member_color(m),
-        None => name_color(name),
+    let (color, readable) = match sender {
+        Some((_, color, readable)) => (color, readable),
+        None => {
+            let color = name_color(name);
+            (color, readable_on(color, t.card))
+        }
     };
     let image = member.and_then(|m| m.avatar_hash.as_deref()).and_then(|h| s.member_avatar(h));
     let presence = member.map(|m| m.presence_parsed()).unwrap_or(Presence::In);
@@ -425,7 +462,7 @@ fn chat_row(
                                 .key(format!("feed-name-{index}"))
                                 .truncate()
                                 .font(TextStyle::new(13.0, 700.0))
-                                .color(readable_on(color, t.card)),
+                                .color(readable),
                         )
                         .child(
                             text(feed_clock(&entry.at))
@@ -553,7 +590,8 @@ mod tests {
     #[test]
     fn feed_clock_formats_hh_mm() {
         let s = feed_clock("2026-12-16T19:30:44.933Z");
-        assert_eq!(s.len(), 5);
+        assert_eq!(s, "19:30");
+        assert_eq!(feed_clock("2026-12-16T19:30:44+02:00"), "17:30");
         assert_eq!(&s[2..3], ":");
         assert!(s.chars().take(2).all(|c| c.is_ascii_digit()));
         assert_eq!(feed_clock("unknownT07:25"), "07:25");
