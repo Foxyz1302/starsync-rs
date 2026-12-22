@@ -1323,8 +1323,14 @@ impl ImagePool {
     }
 }
 
+enum CommandWorker {
+    Dormant(Box<JobOut>),
+    Running(mpsc::Sender<Job>, JoinHandle<()>),
+    Closed,
+}
+
 struct Inner {
-    cmd_tx: Mutex<Option<mpsc::Sender<Job>>>,
+    worker: Mutex<CommandWorker>,
     images: std::sync::OnceLock<ImagePool>,
     image_results: mpsc::Sender<(u64, Result<Vec<u8>, JellyfinError>)>,
     waker: Waker,
@@ -1339,7 +1345,6 @@ struct Inner {
     image_rx: Mutex<mpsc::Receiver<(u64, Result<Vec<u8>, JellyfinError>)>>,
     mark_rx: Mutex<mpsc::Receiver<(String, bool, Result<UserData, JellyfinError>)>>,
     shutdown: Arc<AtomicBool>,
-    join: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// Blocking HTTP runs off the UI thread. Dropping the last service
@@ -1351,7 +1356,6 @@ pub struct JellyfinService {
 
 impl JellyfinService {
     pub fn new(waker: Waker) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<Job>();
         let (auth_tx, auth_rx) = mpsc::channel::<AuthEvent>();
         let (signin_tx, signin_rx) = mpsc::channel::<SignInEvent>();
         let (probe_tx, probe_rx) = mpsc::channel::<(u64, Result<ServerInfo, JellyfinError>)>();
@@ -1363,34 +1367,21 @@ impl JellyfinService {
         let (mark_tx, mark_rx) = mpsc::channel::<(String, bool, Result<UserData, JellyfinError>)>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let memo = Arc::new(Mutex::new(RequestMemo::default()));
-        let thread_shutdown = Arc::clone(&shutdown);
-        let thread_memo = Arc::clone(&memo);
-        let worker_waker = waker.clone();
-        let join = std::thread::Builder::new()
-            .name("starsync-jellyfin".to_owned())
-            .spawn(move || {
-                worker_loop(
-                    cmd_rx,
-                    JobOut {
-                        item_lookup: ItemLookup::default(),
-                        auth_tx,
-                        signin_tx,
-                        probe_tx,
-                        resolve_tx,
-                        item_tx,
-                        report_tx,
-                        browse_tx,
-                        mark_tx,
-                        memo: thread_memo,
-                    },
-                    worker_waker,
-                    thread_shutdown,
-                )
-            })
-            .ok();
+        let output = JobOut {
+            item_lookup: ItemLookup::default(),
+            auth_tx,
+            signin_tx,
+            probe_tx,
+            resolve_tx,
+            item_tx,
+            report_tx,
+            browse_tx,
+            mark_tx,
+            memo: memo.clone(),
+        };
         Self {
             inner: Arc::new(Inner {
-                cmd_tx: Mutex::new((join.is_some()).then_some(cmd_tx)),
+                worker: Mutex::new(CommandWorker::Dormant(Box::new(output))),
                 images: std::sync::OnceLock::new(),
                 image_results: image_tx,
                 waker,
@@ -1405,17 +1396,30 @@ impl JellyfinService {
                 image_rx: Mutex::new(image_rx),
                 mark_rx: Mutex::new(mark_rx),
                 shutdown,
-                join: Mutex::new(join),
             }),
         }
     }
 
     fn send(&self, job: Job) -> bool {
-        let guard = self.inner.cmd_tx.lock().unwrap_or_else(|e| e.into_inner());
-        match &*guard {
-            Some(tx) => tx.send(job).is_ok(),
-            None => false,
+        // Serialize first use across service clones. Empty result polls
+        // and image-only work leave the command thread dormant.
+        let mut worker = self.inner.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if let CommandWorker::Running(tx, _) = &*worker {
+            return tx.send(job).is_ok();
         }
+        let CommandWorker::Dormant(output) = std::mem::replace(&mut *worker, CommandWorker::Closed) else {
+            return false;
+        };
+        let (tx, rx) = mpsc::channel();
+        let shutdown = self.inner.shutdown.clone();
+        let wake = self.inner.waker.clone();
+        let Ok(join) = std::thread::Builder::new()
+            .name("starsync-jellyfin".to_owned())
+            .spawn(move || worker_loop(rx, *output, wake, shutdown))
+        else { return false };
+        let sent = tx.send(job).is_ok();
+        *worker = CommandWorker::Running(tx, join);
+        sent
     }
 
     /// `POST /Users/AuthenticateByName` (+ best-effort public info
@@ -2033,13 +2037,13 @@ fn fetch_image_with_agent(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, Jel
 impl Drop for Inner {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        self.cmd_tx.get_mut().unwrap_or_else(|e| e.into_inner()).take();
         // Disconnect both queues before joining their blocking receivers.
+        let worker = self.worker.get_mut().unwrap_or_else(|e| e.into_inner());
+        let command = std::mem::replace(worker, CommandWorker::Closed);
         let workers = self.images.take().map(|pool| pool.workers).unwrap_or_default();
-        if let Ok(mut join) = self.join.lock() {
-            if let Some(join) = join.take() {
-                let _ = join.join();
-            }
+        if let CommandWorker::Running(tx, join) = command {
+            drop(tx);
+            let _ = join.join();
         }
         for worker in workers {
             let _ = worker.join();
@@ -2837,8 +2841,29 @@ mod tests {
     }
 
     #[test]
+    fn jellyfin_polls_leave_the_command_worker_dormant_until_first_request() {
+        let service = JellyfinService::new(Arc::new(|| {}));
+        let other = service.clone();
+        assert!(service.poll_auth().is_empty());
+        assert!(other.poll_browse().is_empty());
+        assert!(other.poll_images().is_empty());
+        assert!(matches!(*service.inner.worker.lock().unwrap(), CommandWorker::Dormant(_)));
+        let worker_id = || match &*service.inner.worker.lock().unwrap() {
+            CommandWorker::Running(_, join) => join.thread().id(),
+            _ => panic!("expected the shared worker"),
+        };
+        // Empty URL lists exercise the real queue without a network request.
+        other.start_validate("one", &[], "", "", info());
+        let first = worker_id();
+        service.start_validate("two", &[], "", "", info());
+        assert_eq!(worker_id(), first);
+        assert!(service.inner.images.get().is_none());
+    }
+
+    #[test]
     fn concurrent_final_service_drops_signal_worker_shutdown() {
         let service = JellyfinService::new(Arc::new(|| {}));
+        service.start_validate("one", &[], "", "", info());
         let shutdown = service.inner.shutdown.clone();
         let other = service.clone();
         let barrier = Arc::new(std::sync::Barrier::new(2));

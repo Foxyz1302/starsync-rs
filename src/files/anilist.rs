@@ -420,7 +420,12 @@ pub fn save_corrections(file: &Path, data: &Corrections) -> std::io::Result<()> 
     let dir = file.parent().unwrap();
     std::fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(tmp.as_file_mut(), data)?;
+    {
+        use std::io::{BufWriter, Write};
+        let mut writer = BufWriter::new(tmp.as_file_mut());
+        serde_json::to_writer(&mut writer, data)?;
+        writer.flush()?;
+    }
     if tmp.as_file().metadata()?.len() > 8 << 20 {
         return Err(std::io::Error::other("match store full"));
     }

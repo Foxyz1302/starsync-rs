@@ -650,8 +650,9 @@ impl State {
         if self.thumbs_inflight.contains(path) || self.thumbs.get(path).is_some_and(|t| t.failed) {
             return;
         }
-        let Some(svc) = &self.thumb_service else { return };
         let Some(&(size, modified)) = self.files_metadata.get(path) else { return };
+        self.ensure_thumb_service();
+        let Some(svc) = &self.thumb_service else { return };
         let generation = svc.generation();
         self.thumbs_inflight.insert(path.to_owned());
         svc.request(path, size, modified, generation);

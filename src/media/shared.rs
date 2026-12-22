@@ -8,21 +8,9 @@ use futures_util::StreamExt;
 use starsync_core::MediaOrigin;
 use starsync_server::shared_source::SharedSource;
 use starsync_server_core::relay::{HttpRelayBytes, RelayBytes, RelayError, RelayMedia, RelayTrack};
-use std::sync::{Arc, OnceLock};
+use crate::client_runtime::runtime;
+use std::sync::Arc;
 use tokio::runtime::Runtime;
-
-fn runtime() -> Option<&'static Runtime> {
-    static RT: OnceLock<Option<Runtime>> = OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("shared-http")
-            .enable_all()
-            .build()
-            .ok()
-    })
-    .as_ref()
-}
 
 // Already resolved by the desktop probe. Opening these tracks does no
 // upstream IO. SharedSource starts the size probes on its runtime.

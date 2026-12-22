@@ -9,6 +9,9 @@
 //! so passwords with `=` or tabs survive; the file never leaves the
 //! machine and passwords are never logged or shown in status text.
 //!
+//! Large avatar payloads live beside the settings file. Legacy inline
+//! profiles migrate on their next successful save.
+//!
 //! Format notes:
 //! - Keys are Dart's Hive key names where a Dart key exists
 //!   (`hwdecMode`, `subScale`, `playerVolume`, ...) so a stored file
@@ -26,7 +29,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use starsync_core::settings_schema::{
     BadgeStyle, ChatPopups, ControlsSize, ControlsSkin, HwdecMode, NotifyStyle, OptionalControl,
@@ -245,6 +248,10 @@ pub struct ConnectSettings {
     /// in file order. Written back untouched on every save.
     extra: Vec<(String, String)>,
     path: Option<PathBuf>,
+    // Shared between snapshots. Only the FIFO writer takes this lock after load.
+    stored_avatar: Arc<Mutex<Option<StoredAvatar>>>,
+    // Per snapshot, so an explicit clear cannot affect an earlier queued save.
+    unavailable_avatar: Option<String>,
 }
 
 impl Default for ConnectSettings {
@@ -329,6 +336,8 @@ impl ConnectSettings {
             seen_invites: Vec::new(),
             extra: Vec::new(),
             path: None,
+            stored_avatar: Arc::default(),
+            unavailable_avatar: None,
         }
     }
 
@@ -340,6 +349,7 @@ impl ConnectSettings {
         let mut screen_res: Option<bool> = None;
         let mut legacy_sharp: Option<bool> = None;
         let mut legacy_mpv_controls: Option<bool> = None;
+        let mut avatar_id = None;
         let mut stored_skin: Option<String> = None;
         let text = std::fs::read_to_string(&path).ok();
         settings.fresh_install = text
@@ -548,6 +558,7 @@ impl ConnectSettings {
                         }
                     }
                     "avatarPng" => settings.avatar_png_b64 = value.into(),
+                    "avatarSha256" if valid_avatar_id(&value) => avatar_id = Some(value),
                     "hostPort" => {
                         if !value.trim().is_empty() {
                             settings.host_port = value;
@@ -567,6 +578,24 @@ impl ConnectSettings {
                     _ => settings.extra.push((key.to_owned(), raw_value.to_owned())),
                 }
             }
+        }
+        if settings.avatar_png_b64.is_empty() && let Some(id) = avatar_id {
+            let mut payload = String::new();
+            if let Ok(file) = std::fs::File::open(avatar_path(&path, &id))
+                && file.take(AVATAR_LIMIT as u64 + 1).read_to_string(&mut payload).is_ok()
+                && payload.len() <= AVATAR_LIMIT
+                && avatar_digest(&payload) == id
+            {
+                settings.avatar_png_b64 = payload.into();
+            } else {
+                // The sidecar may be temporarily inaccessible or restored
+                // separately from settings.txt. Keep its reference until the
+                // user explicitly removes or replaces the avatar.
+                settings.unavailable_avatar = Some(id.clone());
+            }
+            settings.stored_avatar = Arc::new(Mutex::new(Some(StoredAvatar {
+                id, payload: settings.avatar_png_b64.clone(),
+            })));
         }
         // Migration 8a: the pre-schema `sharp-video` key (Rust default
         // off) feeds `screenResVideo` only when the schema key is
@@ -1131,7 +1160,8 @@ impl ConnectSettings {
     /// Store the avatar picture's base64 PNG ('' = none, as sent in
     /// hello/profile updates).
     pub fn set_avatar_b64(&mut self, b64: String) {
-        if b64 != self.avatar_png_b64.as_ref() {
+        if b64 != self.avatar_png_b64.as_ref() || self.unavailable_avatar.is_some() {
+            self.unavailable_avatar = None;
             self.avatar_png_b64 = b64.into();
             self.persist();
         }
@@ -1150,6 +1180,21 @@ impl ConnectSettings {
         }
     }
 
+    /// Picker output already fits the wire. Preserve the legacy path for
+    /// whitespace, malformed input, noncanonical padding and oversized files.
+    pub(crate) fn avatar_for_hello(&self) -> Arc<str> {
+        let raw = self.avatar_png_b64.as_ref();
+        if raw.len() <= starsync_core::constants::MAX_AVATAR_BYTES as usize
+            && canonical_avatar(raw)
+        {
+            return self.avatar_png_b64.clone();
+        }
+        self.avatar_png_bytes()
+            .and_then(|png| avatar_wire_base64(&png).ok())
+            .unwrap_or_default()
+            .into()
+    }
+
     /// Decoded byte length of the stored avatar PNG without decoding
     /// the base64 (Dart `Profile.picture.value.length` for the card's
     /// "Picture · N KB" row).
@@ -1158,12 +1203,13 @@ impl ConnectSettings {
         if raw.is_empty() {
             return 0;
         }
-        let bytes: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-        if bytes.len() % 4 != 0 {
+        let bytes = raw.bytes().filter(|b| !b.is_ascii_whitespace());
+        let len = bytes.clone().count();
+        if len % 4 != 0 {
             return 0;
         }
-        let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count().min(2);
-        bytes.len() / 4 * 3 - pad
+        let pad = bytes.rev().take(2).take_while(|&b| b == b'=').count();
+        len / 4 * 3 - pad
     }
 
     /// `(png.length / 1024).toStringAsFixed(0)` for the card row.
@@ -1211,7 +1257,7 @@ impl ConnectSettings {
         }
     }
 
-    fn persist_body(&self) -> String {
+    fn persist_body(&self, avatar_id: Option<&str>) -> String {
         let mut body = format!(
             "name={}\naddress={}\npassword={}\n",
             escape(&self.name),
@@ -1318,7 +1364,11 @@ impl ConnectSettings {
         body.push_str(&format!("whatsNewSeen={}\n", escape(&self.whats_new_seen)));
         body.push_str(&format!("whatsNewNotes={}\n", escape(&self.whats_new_notes)));
         body.push_str(&format!("profileColor={}\n", escape(&self.profile_color)));
-        body.push_str(&format!("avatarPng={}\n", escape(&self.avatar_png_b64)));
+        if let Some(id) = avatar_id {
+            body.push_str(&format!("avatarSha256={id}\n"));
+        } else {
+            body.push_str(&format!("avatarPng={}\n", escape(&self.avatar_png_b64)));
+        }
         body.push_str(&format!("hostPort={}\n", escape(&self.host_port)));
         body.push_str(&format!("hostSecret={}\n", escape(&self.host_secret)));
         body.push_str(&format!("ytdlpCookiesFile={}\n", escape(&self.ytdlp_cookies_file)));
@@ -1335,24 +1385,82 @@ impl ConnectSettings {
     }
 }
 
+const AVATAR_LIMIT: usize = starsync_core::constants::MAX_AVATAR_BYTES as usize;
+const INLINE_AVATAR_LIMIT: usize = 16 * 1024;
+
+#[derive(Debug)]
+struct StoredAvatar {
+    id: String,
+    payload: Arc<str>,
+}
+
+fn valid_avatar_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn avatar_digest(payload: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(payload.as_bytes()))
+}
+
+fn avatar_path(path: &Path, id: &str) -> PathBuf {
+    debug_assert!(valid_avatar_id(id));
+    let mut file = path.as_os_str().to_owned();
+    file.push(format!(".avatar-{id}"));
+    file.into()
+}
+
+fn write_profile(settings: &ConnectSettings, mut write: impl FnMut(&Path, &str) -> bool) {
+    let Some(path) = &settings.path else { return };
+    if let Some(id) = &settings.unavailable_avatar {
+        write(path, &settings.persist_body(Some(id)));
+        return;
+    }
+    let mut stored = settings.stored_avatar.lock().unwrap_or_else(|e| e.into_inner());
+    let payload = &settings.avatar_png_b64;
+    // Publish immutable bytes before committing the pointer. If the sidecar
+    // cannot be created, fall back to the original inline format.
+    let mut next = None;
+    if (INLINE_AVATAR_LIMIT + 1..=AVATAR_LIMIT).contains(&payload.len()) {
+        if let Some(old) = stored.as_ref()
+            && Arc::ptr_eq(payload, &old.payload)
+            && std::fs::metadata(avatar_path(path, &old.id)).is_ok_and(|m| m.len() == payload.len() as u64)
+        {
+            write(path, &settings.persist_body(Some(&old.id)));
+            return;
+        }
+        let id = avatar_digest(payload);
+        if write(&avatar_path(path, &id), payload) {
+            next = Some(StoredAvatar { id, payload: payload.clone() });
+        }
+    }
+    let id = next.as_ref().map(|avatar| avatar.id.as_str());
+    if write(path, &settings.persist_body(id)) {
+        if let Some(old) = stored.as_ref() && Some(old.id.as_str()) != id {
+            let _ = std::fs::remove_file(avatar_path(path, &old.id));
+        }
+        *stored = next;
+    }
+}
+
 enum PersistJob {
+    Corrections(PathBuf, super::identification::PendingCorrections),
     Browse(crate::jellyfin::accounts::BrowseWrite),
     WindowBounds(PathBuf, crate::platform::window_memory::SavedBounds),
     Save { settings: Box<ConnectSettings>, debounce: bool },
     History(PathBuf, crate::files::store::PendingHistory),
+    Identity(crate::sync::IdentityStore, tokio::sync::oneshot::Sender<bool>),
     Flush(std::sync::mpsc::Sender<()>),
 }
 
 fn persist_loop(
     rx: std::sync::mpsc::Receiver<PersistJob>,
-    mut write: impl FnMut(&Path, &str),
+    mut write: impl FnMut(&Path, &str) -> bool,
 ) {
     use std::time::Duration;
     let mut pending: Option<Box<ConnectSettings>> = None;
     let mut save = |settings: Box<ConnectSettings>| {
-        if let Some(path) = &settings.path {
-            write(path, &settings.persist_body());
-        }
+        write_profile(&settings, &mut write);
     };
     loop {
         let waiting_for_drag = pending.is_some();
@@ -1369,6 +1477,7 @@ fn persist_loop(
             }
         }
         match job {
+            Some(PersistJob::Corrections(path, pending)) => pending.write_latest(path),
             Some(PersistJob::History(path, pending)) => pending.write_latest(path),
             Some(PersistJob::Save { settings, debounce: true }) => pending = Some(settings),
             Some(PersistJob::Save { settings, debounce: false }) => save(settings),
@@ -1378,10 +1487,23 @@ fn persist_loop(
                 }
             }
             Some(PersistJob::Browse(job)) => job.run(),
+            Some(PersistJob::Identity(snapshot, ack)) => {
+                // A retired dial drops its receiver, never its reserved sequence.
+                let persisted = snapshot.persist().is_ok();
+                let _ = ack.send(persisted);
+            }
             Some(PersistJob::Flush(ack)) => { let _ = ack.send(()); }
             None if !waiting_for_drag => break,
             None => {}
         }
+    }
+}
+
+pub(super) fn persist_corrections(path: PathBuf, pending: super::identification::PendingCorrections) {
+    if let Err(err) = persist_sender().send(PersistJob::Corrections(path, pending))
+        && let PersistJob::Corrections(path, pending) = err.0
+    {
+        pending.write_latest(path);
     }
 }
 
@@ -1395,7 +1517,7 @@ pub(crate) fn persist_history(path: PathBuf, pending: crate::files::store::Pendi
 
 static PERSIST_SENDER: std::sync::OnceLock<std::sync::mpsc::Sender<PersistJob>> =
     std::sync::OnceLock::new();
-static PERSIST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 
 fn persist_sender() -> std::sync::mpsc::Sender<PersistJob> {
     PERSIST_SENDER
@@ -1423,6 +1545,14 @@ pub(crate) fn persist_browse(job: crate::jellyfin::accounts::BrowseWrite) {
     }
 }
 
+/// A per-dial FIFO barrier, never coalesced with a newer identity.
+pub(crate) fn persist_identity(snapshot: crate::sync::IdentityStore) -> tokio::sync::oneshot::Receiver<bool> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // A failed send drops the acknowledgement, failing the dial closed.
+    let _ = persist_sender().send(PersistJob::Identity(snapshot, tx));
+    rx
+}
+
 /// Drain every queued write (FIFO barrier): called at exit so the
 /// last toggle before quit is not lost, and by tests before they
 /// reload the file.
@@ -1435,29 +1565,16 @@ pub fn flush_persist_worker() {
 
 /// The atomic write itself (temp file + fsync + rename, unix 0600),
 /// now always on the persist worker thread.
-fn write_settings_file(path: &Path, body: &str) {
-    let Some(parent) = path.parent() else { return };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let seq = PERSIST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = parent.join(format!("settings.txt.tmp-{}-{seq}", std::process::id()));
-    let written = (|| -> std::io::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
+fn write_settings_file(path: &Path, body: &str) -> bool {
+    let Some(parent) = path.parent() else { return false };
+    (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
         file.write_all(body.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(())
+    })().is_ok()
 }
 
 /// The vendored Anime4K v4.0.1 files (MIT, bloc97 — see
@@ -1570,6 +1687,21 @@ pub(crate) fn unescape(value: &str) -> String {
 // -- base64 (avatar wire; no crate dependency for two call sites) ----
 
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn canonical_avatar(text: &str) -> bool {
+    if text.len() % 4 != 0 {
+        return false;
+    }
+    let body = text.trim_end_matches('=');
+    let pad = text.len() - body.len();
+    if pad > 2 || !body.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')) {
+        return false;
+    }
+    // Each '=' leaves two unused low bits in the preceding sextet.
+    pad == 0 || body.as_bytes().last()
+        .and_then(|last| B64_ALPHABET.iter().position(|b| b == last))
+        .is_some_and(|value| value & ((1 << (2 * pad)) - 1) == 0)
+}
 
 pub fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -1819,14 +1951,17 @@ mod tests {
             settings.path = Some(path.into());
             settings.player_volume = volume;
             if matches!(volume, 2. | 4. | 5.) {
-                expected.push((PathBuf::from(path), settings.persist_body()));
+                expected.push((PathBuf::from(path), settings.persist_body(None)));
             }
             tx.send(PersistJob::Save { settings: Box::new(settings.clone()), debounce }).unwrap();
         }
         tx.send(PersistJob::Flush(ack)).unwrap();
         drop(tx);
         let mut written = Vec::new();
-        persist_loop(rx, |path, body| written.push((path.to_owned(), body.to_owned())));
+        persist_loop(rx, |path, body| {
+            written.push((path.to_owned(), body.to_owned()));
+            true
+        });
         received.try_recv().unwrap();
         assert_eq!(written, expected);
     }
@@ -1984,7 +2119,7 @@ mod tests {
         s.put_link_preview("https://example.org", StoredLinkPreview {
             title: "A\tB".into(), subtitle: String::new(), thumb: None, at_ms: 42,
         });
-        std::fs::write(&path, s.persist_body()).unwrap();
+        std::fs::write(&path, s.persist_body(None)).unwrap();
         let loaded = ConnectSettings::load(path);
         assert_eq!(loaded.recents[0].name, "First\tLast");
         assert_eq!(loaded.recents[0].address, "localhost");
@@ -2222,6 +2357,22 @@ mod tests {
     }
 
     #[test]
+    fn avatar_for_hello_shares_picker_output_and_normalizes_legacy_settings() {
+        let mut settings = ConnectSettings::ephemeral();
+        for raw in ["", "Zg==", "Zm8=", "Zm9v", "AA+/"] {
+            settings.avatar_png_b64 = raw.into();
+            assert!(Arc::ptr_eq(&settings.avatar_png_b64, &settings.avatar_for_hello()));
+            assert_eq!(settings.avatar_png_len(), base64_decode(raw).unwrap().len());
+        }
+        for (raw, expected) in [(" Zh== ", "Zg=="), ("Zh==", "Zg=="), ("Zm9=", "Zm8="), ("!!!!", "")] {
+            settings.avatar_png_b64 = raw.into();
+            assert_eq!(settings.avatar_for_hello().as_ref(), expected);
+        }
+        settings.avatar_png_b64 = " Zg= = ".into();
+        assert_eq!(settings.avatar_png_len(), 1);
+    }
+
+    #[test]
     fn base64_round_trips() {
         for raw in [&b""[..], b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar", &[0u8, 255, 128, 7][..]] {
             assert_eq!(base64_decode(&base64_encode(raw)).as_deref(), Some(raw), "{raw:?}");
@@ -2240,6 +2391,93 @@ mod tests {
             .write_image(img.as_raw(), width, height, image::ExtendedColorType::Rgba8)
             .unwrap();
         out
+    }
+
+    #[test]
+    fn large_avatar_migrates_once_survives_failed_replacement_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.txt");
+        let payload = "AQID".repeat(8192);
+        let sidecar = avatar_path(&path, &avatar_digest(&payload));
+        std::fs::write(&path, format!("avatarPng={payload}\nfuture=opaque\n")).unwrap();
+        let settings = ConnectSettings::load(path.clone());
+        settings.persist();
+        flush_persist_worker();
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains("future=opaque"));
+        assert!(body.contains("avatarSha256="));
+        assert!(!body.contains(&payload));
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), payload);
+        #[cfg(unix)]
+        for file in [&path, &sidecar] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        let mut settings = ConnectSettings::load(path.clone());
+        assert_eq!(settings.avatar_png_b64.as_ref(), payload);
+        let mut writes = 0;
+        write_profile(&settings.clone(), |file, _| {
+            assert_eq!(file, path);
+            writes += 1;
+            true
+        });
+        assert_eq!(writes, 1, "unchanged payload must not be written again");
+        settings.avatar_png_b64 = "BAUG".repeat(8192).into();
+        write_profile(&settings, |file, body| file != path && write_settings_file(file, body));
+        assert_eq!(ConnectSettings::load(path.clone()).avatar_png_b64.as_ref(), payload);
+        settings.persist();
+        flush_persist_worker();
+        assert!(!sidecar.exists());
+        let next = avatar_path(&path, &avatar_digest(&settings.avatar_png_b64));
+        assert_eq!(ConnectSettings::load(path.clone()).avatar_png_b64, settings.avatar_png_b64);
+        settings.clear_avatar();
+        flush_persist_worker();
+        assert!(!next.exists());
+        assert!(ConnectSettings::load(path).avatar_png_b64.is_empty());
+    }
+
+    #[test]
+    fn missing_or_invalid_avatar_survives_unrelated_saves_until_replaced_or_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.txt");
+        let payload = "AQID".repeat(8192);
+        let id = avatar_digest(&payload);
+        let sidecar = avatar_path(&path, &id);
+        std::fs::write(&path, format!("avatarSha256={id}\n")).unwrap();
+        for corrupt in [false, true] {
+            if corrupt {
+                std::fs::write(&sidecar, "BAUG".repeat(8192)).unwrap();
+            }
+            let mut settings = ConnectSettings::load(path.clone());
+            assert!(settings.avatar_png_b64.is_empty());
+            settings.set_profile_name(if corrupt { "Second" } else { "First" });
+            flush_persist_worker();
+            assert!(std::fs::read_to_string(&path).unwrap().contains(&format!("avatarSha256={id}")));
+        }
+        std::fs::write(&sidecar, &payload).unwrap();
+        assert_eq!(ConnectSettings::load(path.clone()).avatar_png_b64.as_ref(), payload);
+        std::fs::remove_file(&sidecar).unwrap();
+        let mut settings = ConnectSettings::load(path.clone());
+        settings.clear_avatar();
+        flush_persist_worker();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("avatarSha256="));
+
+        std::fs::write(&path, format!("avatarSha256={id}\n")).unwrap();
+        let mut settings = ConnectSettings::load(path.clone());
+        settings.set_avatar_b64("BAUG".to_owned());
+        flush_persist_worker();
+        assert_eq!(ConnectSettings::load(path).avatar_png_b64.as_ref(), "BAUG");
+    }
+
+    #[test]
+    fn large_avatar_falls_back_to_inline_when_sidecar_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.txt");
+        let mut settings = ConnectSettings::load(path.clone());
+        settings.avatar_png_b64 = "AQID".repeat(8192).into();
+        write_profile(&settings, |file, body| file == path && write_settings_file(file, body));
+        assert_eq!(ConnectSettings::load(path).avatar_png_b64, settings.avatar_png_b64);
     }
 
     #[test]

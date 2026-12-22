@@ -130,14 +130,10 @@ pub(crate) fn startup_plan(
     }
 }
 
-fn apply_intents(conn: &Connection, link: &mut dyn Link, intents: Vec<ConnIntent>) {
+fn apply_intents(conn: &mut Connection, link: &mut dyn Link, intents: Vec<ConnIntent>) {
     for intent in intents {
         match intent {
-            ConnIntent::Dial(msg) => {
-                if let Some(params) = conn.params() {
-                    link.connect(&params.host.clone(), params.port, &msg);
-                }
-            }
+            ConnIntent::Dial(msg) => conn.dispatch_dial(link, &msg),
             ConnIntent::Drop => link.disconnect(),
         }
     }
@@ -168,7 +164,7 @@ fn setup(s: &mut State, waker: Waker) {
         // Window size/position/maximized memory (Dart `WindowMemory`),
         // persisted beside the settings file. Skipped under headless
         // tooling so snapshots and trees never touch the user's window.
-        s.window_memory = Some(platform::window_memory::RuntimeWindowMemory::load_default());
+        s.window_memory = platform::window::take_startup_memory();
     }
     // A clicked system notification lands off-thread: note it and
     // wake the poll (which raises the window / opens the chat).
@@ -187,7 +183,7 @@ fn setup(s: &mut State, waker: Waker) {
     // daily-check if present (Dart `warmUp`).
     s.start_ytdlp_update(false);
     s.pasteboard.set_waker(waker.clone());
-    s.health_prober = state::HealthProber::start(waker.clone());
+    s.health_prober = state::HealthProber::new(waker.clone());
     s.image_cache = Some(rune::ImageCache::new(waker.clone()));
     // The only place audio turns on: windowed runs without the
     // headless/no-audio gates (`State::default` stays false, and
@@ -254,7 +250,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.prefill_from_settings();
     s.identity = Some(IdentityStore::load_default());
     // Jellyfin (spike wiring like the env auto-join): load linked
-    // accounts + track prefs, start the worker, validate stored
+    // accounts + track prefs, validate stored
     // tokens and authenticate any STARSYNC_JELLYFIN env entries.
     // The sign-in UI lands with the library-shell slice.
     s.jellyfin_accounts = Some(std::sync::Arc::new(std::sync::Mutex::new(
@@ -265,14 +261,17 @@ fn setup(s: &mut State, waker: Waker) {
     )));
     let jellyfin_service = jellyfin::JellyfinService::new(waker.clone());
     s.jellyfin_service = Some(jellyfin_service.clone());
-    s.thumb_service = Some(files::ThumbService::new_with_grabbers(
-        files::thumbnails::default_cache_dir(),
-        vec![
-            Box::new(files::thumbnails::MpvGrabber),
-            Box::new(files::thumbnails::MpvGrabber),
-        ],
-        waker.clone(),
-    ));
+    let thumb_waker = waker.clone();
+    s.thumb_factory = Some(Box::new(move || {
+        files::ThumbService::new_with_grabbers(
+            files::thumbnails::default_cache_dir(),
+            vec![
+                Box::new(files::thumbnails::MpvGrabber),
+                Box::new(files::thumbnails::MpvGrabber),
+            ],
+            thumb_waker,
+        )
+    }));
     s.seed_jellyfin_env(&jellyfin_service);
     // Restore the saved route stack only when no snap scene seeded one.
     if s.browse_stack.len() == 1 && matches!(s.browse_stack[0], state::library::BrowseRoute::Home) {
@@ -2825,17 +2824,9 @@ fn main() {
     // Window memory (Dart `WindowMemory`): open at the last normal
     // size, restore the saved position/maximized state; headless
     // tooling always opens at Flutter's default 1280×720.
-    let window_startup = if headless_tooling_requested() {
-        platform::window::remember_startup(None, false);
-        platform::window_memory::Startup::default()
-    } else {
-        let memory = platform::window_memory::WindowMemory::new(
-            platform::window_memory::bounds_path_current(),
-            platform::window_memory::can_place_current(),
-        );
-        platform::window::remember_startup(memory.saved().cloned(), memory.can_place());
-        memory.startup()
-    };
+    let window_startup = platform::window::remember_startup(
+        (!headless_tooling_requested()).then(platform::window_memory::RuntimeWindowMemory::load_default),
+    );
     let startup_placement = window_startup
         .placement
         .as_ref()

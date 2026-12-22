@@ -2,9 +2,9 @@
 //! link's resolved tracks) served to the server's buffer over the
 //! source channel (`ws://<host>/r/default/<token>/source`), a port
 //! of Dart `RelaySource` (relay.dart:336-560) behind the `WsLink`
-//! thread pattern (`sync/link.rs`).
+//! task pattern (`sync/link.rs`).
 //!
-//! One dedicated thread owns the tungstenite socket: it dials,
+//! One client task owns the tungstenite socket: it dials,
 //! sends `info` FIRST (the server closes with 4001 unless it
 //! matches the swap's declared tracks — `relay_routes.dart`
 //! `_channelInfo`), then reads server frames. Each `pull` runs on
@@ -14,7 +14,7 @@
 //! 198-267: in-flight budget from delivery rate × min RTT, fed by
 //! the server's `ack`s), and ending with `end` — or `fail` with the
 //! reason. A `cancel` marks the pull; workers check before every
-//! frame and the socket thread drops queued frames of cancelled
+//! frame and the socket task drops queued frames of cancelled
 //! pulls. Drops that are not the stop codes (4001/4002/4003)
 //! reconnect after Dart's relay backoff ([`relay_backoff_ms`]) and
 //! resend the identical `info`, so the server continues the same
@@ -39,7 +39,6 @@ use tokio::time::timeout;
 use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rune::Waker;
@@ -140,7 +139,7 @@ impl ServeSpec {
     }
 }
 
-/// What the source thread tells the app (in order).
+/// What the source task tells the app (in order).
 #[derive(Debug, Clone, PartialEq)]
 pub enum SourceEvent {
     /// Channel up, `info` sent (also after each reconnect).
@@ -319,12 +318,11 @@ impl PullState {
     }
 }
 
-/// The app's handle on the source thread (mirrors `WsLink`).
+/// The app's handle on the source task (mirrors `WsLink`).
 pub struct RelaySourceHandle {
     cmd_tx: channel::UnboundedSender<SourceCmd>,
     event_rx: mpsc::Receiver<SourceEvent>,
     serving: bool,
-    join: Option<JoinHandle<()>>,
 }
 
 impl RelaySourceHandle {
@@ -337,32 +335,15 @@ impl RelaySourceHandle {
     fn new_inner(waker: Waker, ping_interval: Duration, silence: Duration) -> Self {
         let (cmd_tx, cmd_rx) = channel::unbounded_channel::<SourceCmd>();
         let (event_tx, event_rx) = mpsc::channel::<SourceEvent>();
-        let join = std::thread::Builder::new()
-            .name("starsync-relay-source".to_owned())
-            .spawn(move || {
-                match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => {
-                        runtime.block_on(source_thread(
-                            cmd_rx,
-                            event_tx,
-                            waker,
-                            ping_interval,
-                            silence,
-                        ));
-                        runtime.shutdown_background();
-                    }
-                    Err(e) => emit(&event_tx, &waker, SourceEvent::Failed(e.to_string())),
-                }
-            })
-            .ok();
+        if let Some(runtime) = crate::client_runtime::runtime() {
+            runtime.spawn(source_task(cmd_rx, event_tx, waker, ping_interval, silence));
+        } else {
+            emit(&event_tx, &waker, SourceEvent::Failed("source worker unavailable".into()));
+        }
         Self {
             cmd_tx,
             event_rx,
             serving: false,
-            join,
         }
     }
 
@@ -372,7 +353,7 @@ impl RelaySourceHandle {
         let _ = self.cmd_tx.send(SourceCmd::Start(spec));
     }
 
-    /// Stop serving now (the thread survives for a later `start`).
+    /// Stop serving now (the task survives for a later `start`).
     pub fn stop(&mut self) {
         self.serving = false;
         let _ = self.cmd_tx.send(SourceCmd::Stop);
@@ -402,9 +383,6 @@ impl RelaySourceHandle {
 impl Drop for RelaySourceHandle {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(SourceCmd::Shutdown);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
     }
 }
 
@@ -439,7 +417,7 @@ fn stop_detail(code: i64) -> String {
     }
 }
 
-async fn source_thread(
+async fn source_task(
     mut commands: channel::UnboundedReceiver<SourceCmd>,
     events: mpsc::Sender<SourceEvent>,
     waker: Waker,
@@ -1000,6 +978,34 @@ mod tests {
         assert_eq!(result.unwrap_err(), "cancelled");
         assert_eq!(forward_frames(&mut input, Some(1), 5, &AtomicBool::new(false),
             "early", |_, _| unreachable!()).unwrap_err(), "early");
+    }
+
+    #[test]
+    fn dropping_one_source_retires_its_task_while_another_keeps_serving() {
+        let (path, _) = temp_bytes("shared-runtime", 100);
+        let relay = fake_relay();
+        let mut first = RelaySourceHandle::new(waker());
+        first.start(file_spec(relay.port, &path, "first"));
+        let mut a = next_conn(&relay);
+        read_text(&mut a, "info");
+        let mut second = RelaySourceHandle::new(waker());
+        second.start(file_spec(relay.port, &path, "second"));
+        let mut b = next_conn(&relay);
+        read_text(&mut b, "info");
+        drop(first);
+        a.get_mut().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        match a.read() {
+            Err(tungstenite::Error::Io(e)) => {
+                assert!(!matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+            }
+            Err(_) | Ok(Message::Close(_)) => {}
+            other => panic!("first source still active: {other:?}"),
+        }
+        b.get_mut().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        b.send(Message::Ping(vec![9].into())).unwrap();
+        assert_eq!(b.read().unwrap(), Message::Pong(vec![9].into()));
+        drop(second);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

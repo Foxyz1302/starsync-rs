@@ -11,6 +11,7 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use starsync_core::constants::{CloseCodes, PROTO_MAX, PROTO_MIN};
@@ -19,7 +20,7 @@ use starsync_core::{
     Caps, ClientMsg, ErrCode, ErrorFrame, Health, HelloMessage, ServerMsg, User, WelcomeMessage,
 };
 
-use super::link::LinkEvent;
+use super::link::{Link, LinkEvent, PersistAck};
 use super::{XorShift64, now_ms};
 
 /// What hello says about this build (`hello.app`).
@@ -166,6 +167,10 @@ impl IdentityStore {
     }
 
     pub fn load(path: PathBuf) -> Self {
+        Self::load_profile(path, false)
+    }
+
+    fn load_profile(path: PathBuf, background: bool) -> Self {
         let mut id: Option<String> = None;
         let mut seq: i64 = 0;
         if let Ok(text) = std::fs::read_to_string(&path) {
@@ -197,13 +202,17 @@ impl IdentityStore {
             path: Some(path),
         };
         if !valid {
-            store.persist();
+            if background {
+                drop(crate::state::settings::persist_identity(store.clone()));
+            } else {
+                let _ = store.persist();
+            }
         }
         store
     }
 
     pub fn load_default() -> Self {
-        Self::load(Self::default_path())
+        Self::load_profile(Self::default_path(), true)
     }
 
     /// `<data dir>/identity.txt` via the one platform resolver
@@ -227,16 +236,14 @@ impl IdentityStore {
     /// at once.
     pub fn next_seq(&mut self) -> i64 {
         self.seq += 1;
-        self.persist();
+        let _ = self.persist();
         self.seq
     }
 
-    fn persist(&self) {
-        let Some(path) = &self.path else { return };
-        let Some(parent) = path.parent() else { return };
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
+    pub(crate) fn persist(&self) -> std::io::Result<()> {
+        let Some(path) = &self.path else { return Ok(()) };
+        let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        std::fs::create_dir_all(parent)?;
         let tmp = parent.join(format!(
             "identity.txt.tmp-{}",
             std::process::id()
@@ -258,6 +265,7 @@ impl IdentityStore {
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
+        written
     }
 }
 
@@ -422,6 +430,7 @@ pub struct Connection {
     params: Option<ConnectParams>,
     state: ConnState,
     identity: IdentityStore,
+    pending_persist: Option<PersistAck>,
     caps: Caps,
     rng: XorShift64,
     closed: bool,
@@ -441,7 +450,7 @@ pub struct Connection {
     /// the app's stored picture (base64, '' none) and colour wire
     /// (None = omit). Set by the app before `begin` (like
     /// `set_jellyfin_capability`); every (re)dial reads them.
-    hello_avatar: String,
+    hello_avatar: Arc<str>,
     hello_color: Option<String>,
     /// The host key sent in hello (own server): empty/none for friends.
     hello_host_key: Option<String>,
@@ -460,6 +469,7 @@ impl Connection {
             params: Some(params),
             state: ConnState::Closed,
             identity,
+            pending_persist: None,
             caps: Caps {
                 source: true,
                 resolve: true,
@@ -478,7 +488,7 @@ impl Connection {
             member_id: String::new(),
             instance: String::new(),
             last_feed_seq: 0,
-            hello_avatar: String::new(),
+            hello_avatar: Arc::from(""),
             hello_color: None,
             hello_host_key: None,
         }
@@ -537,8 +547,8 @@ impl Connection {
 
     /// The picture/colour `hello.user` carries from the next dial
     /// on (the app's stored profile; Dart sends both in every hello).
-    pub fn set_hello_profile(&mut self, avatar_b64: &str, color_wire: Option<String>) {
-        self.hello_avatar = avatar_b64.to_owned();
+    pub fn set_hello_profile(&mut self, avatar_b64: impl Into<Arc<str>>, color_wire: Option<String>) {
+        self.hello_avatar = avatar_b64.into();
         self.hello_color = color_wire;
     }
 
@@ -586,9 +596,27 @@ impl Connection {
         vec![ConnIntent::Drop]
     }
 
+    /// Hand the exact reservation to this dial. Never let a stale intent
+    /// consume a newer dial's acknowledgement or send a hello twice.
+    pub fn dispatch_dial(&mut self, link: &mut dyn Link, msg: &ClientMsg) {
+        let Some(params) = &self.params else { return };
+        let ClientMsg::Hello(hello) = msg else { return };
+        if hello.seq != self.identity.seq || self.closed {
+            return;
+        }
+        let ack = self.pending_persist.take();
+        if self.identity.path.is_some() && ack.is_none() {
+            return;
+        }
+        link.connect_after(&params.host, params.port, msg, ack);
+    }
+
     fn hello(&mut self, reconnect: bool) -> ClientMsg {
         let params = self.params.clone().unwrap_or_default_params();
-        let seq = self.identity.next_seq();
+        self.identity.seq += 1;
+        let seq = self.identity.seq;
+        self.pending_persist = self.identity.path.as_ref()
+            .map(|_| crate::state::settings::persist_identity(self.identity.clone()));
         let feed_after = if reconnect && !self.instance.is_empty() && self.last_feed_seq > 0 {
             Some(self.last_feed_seq)
         } else {
@@ -600,7 +628,7 @@ impl Connection {
             secret: params.secret,
             user: User {
                 name: params.name,
-                avatar: self.hello_avatar.clone(),
+                avatar: self.hello_avatar.to_string(),
                 color: self.hello_color.clone(),
             },
             media: serde_json::json!({}),
@@ -1220,6 +1248,47 @@ mod tests {
         );
         assert!(matches!(c.state(), ConnState::Refused { code, .. } if code == "version"));
         assert!(c.tick(60_000, false).is_empty(), "health refusal is terminal");
+    }
+
+    #[test]
+    fn identity_reservations_survive_cancelled_dials_and_reconnect_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.txt");
+        let identity = IdentityStore::load_profile(path.clone(), true);
+        let mut c = Connection::new(params(), identity);
+        let first = hello_of(&c.begin(0));
+        c.cancel();
+        drop(c.pending_persist.take());
+        crate::state::settings::flush_persist_worker();
+        assert_eq!(IdentityStore::load(path.clone()).seq(), first.seq);
+
+        // A new connection inherits the last reservation even when the
+        // previous socket never sent its hello.
+        let mut replacement = Connection::new(params(), c.identity().clone());
+        for _ in 0..8 {
+            replacement.begin(1);
+        }
+        assert!(replacement.pending_persist.take().unwrap().blocking_recv().unwrap());
+        let loaded = IdentityStore::load(path);
+        assert_eq!(loaded.client_id(), c.identity().client_id());
+        assert_eq!(loaded.seq(), first.seq + 8);
+    }
+
+    #[test]
+    fn identity_failed_write_refuses_reservation_and_ephemeral_needs_no_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, b"fixture").unwrap();
+        let mut c = Connection::new(params(), IdentityStore::load(blocker.join("identity.txt")));
+        c.begin(0);
+        assert!(!c.pending_persist.take().unwrap().blocking_recv().unwrap());
+
+        let mut c = conn();
+        let first = hello_of(&c.begin(0));
+        assert!(c.pending_persist.is_none());
+        let mut link = crate::sync::link::FakeLink::new();
+        c.dispatch_dial(&mut link, &ClientMsg::Hello(first));
+        assert_eq!(link.connects.len(), 1);
     }
 
     #[test]

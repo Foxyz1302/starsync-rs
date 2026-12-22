@@ -405,6 +405,7 @@ mod tests {
         assert!(s.identification.episodes.entries.contains_key(&114308));
         assert_eq!(wire(&s)["anilistEp"], 2);
         assert_eq!(wire(&s)["anilistId"], 114308);
+        crate::state::settings::flush_persist_worker();
         s.identification = Identification::default();
         s.identification.load(Some(dir.path()));
         if !live {

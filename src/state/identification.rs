@@ -5,7 +5,7 @@ use starsync_core::library::{LocalEpisode, LocalKind, LocalShow, match_key, norm
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver},
+    sync::{Arc, Mutex, mpsc::{self, Receiver}},
     time::{Duration, Instant},
 };
 
@@ -57,10 +57,46 @@ pub(crate) struct EpisodeNumbersState {
     pub rows: Vec<EpisodeNumberRow>,
 }
 
+/// Keep one pending snapshot per profile and let the existing settings
+/// worker drain it. Never hold this lock during serialization or I/O.
+#[derive(Clone, Default)]
+pub(super) struct PendingCorrections(Arc<Mutex<CorrectionWrites>>);
+
+#[derive(Default)]
+struct CorrectionWrites {
+    next: Option<(Corrections, mpsc::Sender<bool>)>,
+    // Last durable matches while a change is outstanding. A failed save
+    // rolls back optimistic match edits, including any coalesced edits.
+    rollback: Option<Matches>,
+}
+
+impl PendingCorrections {
+    pub(super) fn write_latest(self, path: PathBuf) {
+        let next = self.0.lock().unwrap_or_else(|e| e.into_inner()).next.take();
+        let Some((mut data, done)) = next else { return };
+        let mut saved = anilist::save_corrections(&path, &data).is_ok();
+        // Downloaded detail rows are disposable. Never let them crowd
+        // out user corrections in the size-limited matcher store.
+        if !saved && !data.entries.is_empty() {
+            data.entries.clear();
+            saved = anilist::save_corrections(&path, &data).is_ok();
+        }
+        if saved {
+            let mut writes = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if writes.rollback.is_some() {
+                writes.rollback = Some(data.matches);
+            }
+        }
+        let _ = done.send(saved);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Identification {
     episodes: episodes::Episodes,
     file: Option<PathBuf>,
+    pending_save: PendingCorrections,
+    save_result: Option<Receiver<bool>>,
     pub matches: Matches,
     pub show_pins: BTreeMap<String, Entry>,
     pub folder_pins: BTreeMap<String, Entry>,
@@ -129,28 +165,40 @@ impl Identification {
         self.active.is_some() || !self.pending.is_empty()
     }
 
-    fn persist(&mut self) -> bool {
-        let Some(file) = &self.file else { return true };
-        let mut data = Corrections {
+    fn persist(&mut self) {
+        let Some(file) = &self.file else { return };
+        let data = Corrections {
             entries: self.episodes.entries.clone(),
             matches: self.matches.clone(),
             show_pins: self.show_pins.clone(),
             folder_pins: self.folder_pins.clone(),
             offsets: self.offsets.clone(),
         };
-        // Downloaded detail rows are disposable. Never let them crowd out
-        // user corrections in the size-limited matcher store.
-        if anilist::save_corrections(file, &data).is_err() {
-            if !data.entries.is_empty() {
-                data.entries.clear();
-                if anilist::save_corrections(file, &data).is_ok() {
-                    return true;
-                }
+        let (done, result) = mpsc::channel();
+        self.save_result = Some(result);
+        let old = self.pending_save.0.lock().unwrap_or_else(|e| e.into_inner())
+            .next.replace((data, done));
+        if old.is_none() {
+            super::settings::persist_corrections(file.clone(), self.pending_save.clone());
+        }
+    }
+
+    fn poll_save(&mut self) -> bool {
+        let Some(result) = &self.save_result else { return false };
+        let saved = match result.try_recv() {
+            Ok(saved) => saved,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => false,
+        };
+        self.save_result = None;
+        let previous = self.pending_save.0.lock().unwrap_or_else(|e| e.into_inner()).rollback.take();
+        if !saved {
+            if let Some(previous) = previous {
+                self.matches = previous;
             }
             self.message = "Could not save AniList matches".into();
-            return false;
         }
-        true
+        !saved
     }
 
     pub fn edit(&mut self, target: &Target) {
@@ -179,7 +227,13 @@ impl Identification {
         0
     }
 
+    #[cfg(test)]
     pub fn set_season_offset(&mut self, show_key: &str, season: Option<i32>, offset: i32) {
+        self.update_season_offset(show_key, season, offset);
+        self.persist();
+    }
+
+    fn update_season_offset(&mut self, show_key: &str, season: Option<i32>, offset: i32) {
         let key = offset_key(show_key, season);
         if offset == 0 {
             self.offsets.remove(&key);
@@ -190,12 +244,12 @@ impl Identification {
             "{show_key}|{}|",
             season.map(|n| n.to_string()).unwrap_or_default()
         );
-        for (k, m) in self.matches.iter_mut() {
-            if k.starts_with(&prefix) {
-                m.offset = offset;
+        for (k, m) in self.matches.range_mut(prefix.clone()..) {
+            if !k.starts_with(&prefix) {
+                break;
             }
+            m.offset = offset;
         }
-        self.persist();
     }
 
     /// Inline ± offset control: updates the season offset and the
@@ -347,18 +401,16 @@ impl Identification {
     }
 
     pub fn change(&mut self, key: &str, value: Option<Match>) {
-        let mut updated = self.matches.clone();
+        if self.file.is_some() {
+            let mut writes = self.pending_save.0.lock().unwrap_or_else(|e| e.into_inner());
+            writes.rollback.get_or_insert_with(|| self.matches.clone());
+        }
         if let Some(value) = value {
-            updated.insert(key.into(), value);
+            self.matches.insert(key.into(), value);
         } else {
-            updated.remove(key);
+            self.matches.remove(key);
         }
-        let before = self.matches.clone();
-        self.matches = updated;
-        if !self.persist() {
-            self.matches = before;
-            return;
-        }
+        self.persist();
         self.editing.clear();
         self.results.clear();
         self.queue_art(key);
@@ -565,11 +617,16 @@ impl Identification {
     /// (Dart `_save`).
     pub fn save_episode_numbers(&mut self) {
         let Some(dialog) = self.episode_numbers.take() else { return };
+        let mut edited = false;
         for row in &dialog.rows {
             let want = row.field.text.trim().parse::<i32>().ok();
             if let Some(want) = want.filter(|n| *n > 0) {
-                self.set_season_offset(&dialog.show_key, row.season, want - row.first_file_episode);
+                self.update_season_offset(&dialog.show_key, row.season, want - row.first_file_episode);
+                edited = true;
             }
+        }
+        if edited {
+            self.persist();
         }
     }
 
@@ -814,8 +871,12 @@ impl State {
     }
 
     pub fn poll_identification(&mut self, tx: &mut rune::Tx) -> bool {
+        let save_failed = self.identification.poll_save();
+        if self.identification.save_result.is_some() {
+            tx.wake_after(Duration::from_millis(50));
+        }
         let Some(wake) = self.waker.clone() else {
-            let mut changed = self.identification.poll_dialog_search();
+            let mut changed = self.identification.poll_dialog_search() | save_failed;
             if self.identification.search_override.is_some()
                 && self.identification.active.is_none()
                 && !self.identification.pending.is_empty()
@@ -824,7 +885,7 @@ impl State {
             }
             return changed;
         };
-        let mut changed = self.poll_episodes(tx, wake.clone());
+        let mut changed = self.poll_episodes(tx, wake.clone()) | save_failed;
         let i = &mut self.identification;
         if let Some((_, rx)) = &i.active {
             let reply = match rx.try_recv() {
@@ -928,6 +989,33 @@ impl State {
 mod tests {
     use super::*;
     use starsync_core::library::{LocalFile, read_local_file};
+    #[test]
+    fn anilist_persistence_keeps_latest_offsets_and_rolls_back_failed_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut i = Identification::default();
+        i.load(Some(dir.path()));
+        let entry = Entry::parse(&serde_json::json!({
+            "title": {"english": "Blue"}, "id": 7, "format": "TV"
+        })).unwrap();
+        i.change("blue|1|1", Some(Match { entry, offset: 0 }));
+        for offset in 1..=40 {
+            i.set_season_offset("blue", Some(1), offset);
+        }
+        crate::state::settings::flush_persist_worker();
+        assert!(!i.poll_save());
+        let saved = anilist::load_corrections(i.file.as_ref().unwrap());
+        assert_eq!(saved.matches["blue|1|1"].offset, 40);
+        assert_eq!(saved.offsets["offset:blue|1"], 40);
+
+        // The current file cannot also be a directory.
+        i.file = Some(i.file.as_ref().unwrap().join("unwritable"));
+        i.change("blue|1|1", None);
+        crate::state::settings::flush_persist_worker();
+        assert!(i.poll_save());
+        assert!(i.message.contains("Could not save"));
+        assert_eq!(i.matches["blue|1|1"].offset, 40);
+    }
+
     #[test]
     fn anilist_matches_loaded_after_scan_queue_both_images_once() {
         let mut s = State::default();

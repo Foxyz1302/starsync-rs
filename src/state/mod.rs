@@ -1065,7 +1065,9 @@ pub(crate) struct State {
     /// Device watch history for local files (persisted after setup).
     room_watch: room_watch::RoomWatch,
     pub(crate) watch_store: crate::files::WatchStore,
-    /// The thumbnail worker (created in `setup`; tests inject fakes).
+    /// Armed in setup. The first visible tile or room-art request starts
+    /// the grabbers. Tests can instead inject an existing service.
+    pub(crate) thumb_factory: Option<Box<dyn FnOnce() -> crate::files::ThumbService + Send>>,
     pub(crate) thumb_service: Option<crate::files::ThumbService>,
     /// Landed posters by file path.
     pub(crate) thumbs: std::collections::HashMap<String, files::ThumbEntry>,
@@ -1620,6 +1622,7 @@ impl Default for State {
             files_metadata: Default::default(),
             room_watch: Default::default(),
             watch_store: crate::files::WatchStore::ephemeral(),
+            thumb_factory: None,
             thumb_service: None,
             thumbs: std::collections::HashMap::new(),
             thumb_order: Default::default(),
@@ -2367,7 +2370,7 @@ impl State {
         // picture + colour here, like Dart's every-hello profile) and
         // the coordinator starts from the stored auto-advance.
         side.conn
-            .set_hello_profile(&self.hello_avatar(), Some(self.hello_color()));
+            .set_hello_profile(self.settings.avatar_for_hello(), Some(self.hello_color()));
         if let Some(key) = next_host_key {
             side.conn.set_host_key(&key);
         }
@@ -2754,15 +2757,6 @@ impl State {
         self.settings.profile_color.clone()
     }
 
-    /// The avatar `hello.user` carries: the stored picture as sent
-    /// (`avatarWireBase64`: as-is under the cap, else shrunk).
-    pub(crate) fn hello_avatar(&self) -> String {
-        match self.settings.avatar_png_bytes() {
-            Some(png) => crate::state::settings::avatar_wire_base64(&png).unwrap_or_default(),
-            None => String::new(),
-        }
-    }
-
     /// Open the join popover, prefilling untouched fields from the
     /// last-used settings (Dart `JoinFields` starts from the form).
     pub(crate) fn open_join_popover(&mut self) {
@@ -2940,6 +2934,21 @@ impl State {
             self.health_next_poll = None;
             return changed;
         }
+        if self.health_fake.is_none() {
+            for (key, result) in self.health_prober.drain() {
+                self.health_inflight.retain(|k| k != &key);
+                self.recent_health.insert(key, RecentHealth::from_result(&result));
+                changed = true;
+            }
+            if let Some(next) = self.health_next_poll.filter(|&next| now < next) {
+                tx.wake_after(std::time::Duration::from_secs_f64((next - now).min(health::HEALTH_POLL_SECS)));
+                return changed;
+            }
+            if !self.health_inflight.is_empty() {
+                // The worker wakes us after the current batch.
+                return changed;
+            }
+        }
         let mut wanted: Vec<(String, String, u16)> = Vec::new();
         for recent in &self.settings.recents {
             if let Some((host, port)) = parse_address(&recent.address) {
@@ -2967,30 +2976,17 @@ impl State {
                 self.recent_health.insert(key.clone(), RecentHealth::from_result(&result));
                 changed = true;
             }
-        } else {
-            for (key, result) in self.health_prober.drain() {
-                self.health_inflight.retain(|k| k != &key);
-                self.recent_health.insert(key, RecentHealth::from_result(&result));
-                changed = true;
-            }
-            let due = self.health_next_poll.is_none_or(|t| now >= t);
-            if due && self.health_inflight.is_empty() && self.health_prober.is_started() && !wanted.is_empty() {
-                for (key, _, _) in &wanted {
-                    if !self.recent_health.contains_key(key) {
-                        self.recent_health.insert(key.clone(), RecentHealth::Checking);
-                        changed = true;
-                    }
+        } else if !wanted.is_empty() && self.health_prober.ensure_started() {
+            for (key, _, _) in &wanted {
+                if !self.recent_health.contains_key(key) {
+                    self.recent_health.insert(key.clone(), RecentHealth::Checking);
+                    changed = true;
                 }
-                self.health_inflight = wanted.iter().map(|(k, _, _)| k.clone()).collect();
-                self.health_prober.probe(wanted);
-                self.health_next_poll = Some(now + health::HEALTH_POLL_SECS);
             }
-        }
-        if let Some(next) = self.health_next_poll {
-            let wait = (next - now).clamp(0.05, health::HEALTH_POLL_SECS);
-            tx.wake_after(std::time::Duration::from_secs_f64(wait));
-        } else if self.health_fake.is_none() && self.health_prober.is_started() {
-            tx.wake_after(std::time::Duration::from_millis(250));
+            self.health_inflight = wanted.iter().map(|(k, _, _)| k.clone()).collect();
+            self.health_prober.probe(wanted);
+            self.health_next_poll = Some(now + health::HEALTH_POLL_SECS);
+            tx.wake_after(std::time::Duration::from_secs_f64(health::HEALTH_POLL_SECS));
         }
         changed
     }
@@ -3041,11 +3037,7 @@ impl State {
 /// Apply one `Connection` intent to a side's link.
 pub(crate) fn apply_conn_intent(side: &mut SyncSide, intent: ConnIntent) {
     match intent {
-        ConnIntent::Dial(msg) => {
-            if let Some(params) = side.conn.params() {
-                side.link.connect(&params.host.clone(), params.port, &msg);
-            }
-        }
+        ConnIntent::Dial(msg) => side.conn.dispatch_dial(&mut *side.link, &msg),
         ConnIntent::Drop => side.link.disconnect(),
     }
 }

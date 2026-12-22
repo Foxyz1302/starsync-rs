@@ -476,6 +476,12 @@ impl State {
         self.thumb_order.retain(|p| self.thumb_bytes.contains_key(p));
     }
 
+    pub(super) fn ensure_thumb_service(&mut self) {
+        if self.thumb_service.is_none() && let Some(start) = self.thumb_factory.take() {
+            self.thumb_service = Some(start());
+        }
+    }
+
     /// Viewport observer callback (tile became visible): start the
     /// 120 ms on-screen timer. The first report marks observer mode
     /// and drops any provisional entries.
@@ -516,7 +522,7 @@ impl State {
     /// order; headless state tests without a view keep the eager
     /// behavior.
     fn request_thumbs(&mut self) {
-        if self.thumb_service.is_none() {
+        if self.thumb_service.is_none() && self.thumb_factory.is_none() {
             return;
         }
         let now = self.ui_clock;
@@ -602,6 +608,10 @@ impl State {
             }
             wanted.push((path, size, modified_ms, key));
         }
+        if wanted.is_empty() {
+            return;
+        }
+        self.ensure_thumb_service();
         if observer_mode {
             wanted.sort_by(|a, b| {
                 let pa = self.thumb_visible_pos.get(&a.0).copied().unwrap_or(f32::MAX);
@@ -1262,6 +1272,46 @@ mod tests {
                 .collect(),
             ..FolderScan::default()
         }
+    }
+
+    #[test]
+    fn thumbnail_workers_wait_for_a_due_tile_or_known_room_art_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "/lib/Blue - 01.mkv";
+        let make_state = || {
+            let mut s = State::default();
+            let cache = dir.path().to_owned();
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.thumb_factory = Some(Box::new(move || {
+                let wake = Arc::new(move || { let _ = tx.send(()); });
+                crate::files::ThumbService::new(cache, Box::new(OneFrameGrabber), wake)
+            }));
+            s.files_metadata.insert(path.to_owned(), (10, 7));
+            (s, rx)
+        };
+        let (mut s, ready) = make_state();
+        s.tab = ShellTab::Library;
+        s.library_source = LibrarySource::Files;
+        s.request_thumbs();
+        assert!(s.thumb_service.is_none());
+        s.thumb_shown(path, 1.0, 0.0);
+        s.ui_clock = 1.05;
+        s.request_thumbs();
+        assert!(s.thumb_service.is_none());
+        s.ui_clock = 1.13;
+        s.request_thumbs();
+        assert!(s.thumb_factory.is_none());
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 1);
+        s.request_file_thumb(path);
+        assert_eq!(s.thumb_service.as_ref().unwrap().request_count(), 1);
+
+        ready.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        let (mut art, ready) = make_state();
+        art.request_file_thumb("unknown");
+        assert!(art.thumb_service.is_none());
+        art.request_file_thumb(path);
+        assert_eq!(art.thumb_service.as_ref().unwrap().request_count(), 1);
+        ready.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
     }
 
     #[test]
