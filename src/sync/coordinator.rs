@@ -233,7 +233,7 @@ pub struct Coordinator {
     pending_resume: Option<resume::PendingResume>,
     seek_gate: UserSeekGate,
     seek_retry: SeekRetry,
-    last_state: Option<StateBroadcast>,
+    last_state: Option<std::sync::Arc<StateBroadcast>>,
     own_member_id: String,
     own_token: String,
     /// The dialled server's host:port, as the connection holds it; the
@@ -293,6 +293,7 @@ pub struct Coordinator {
     /// viewer plan's `ownJellyfin` predicate and `report.jf`'s
     /// linked set.
     jf_servers: Vec<String>,
+    jf_revision: Option<std::sync::Arc<()>>,
     /// (server id, media id) of the Jellyfin media last planned
     /// here, for `report.jf`'s current-item override.
     jf_current: Option<(String, i64)>,
@@ -430,6 +431,7 @@ impl Coordinator {
             serving_media_id: None,
             source_actions: Vec::new(),
             jf_servers: Vec::new(),
+            jf_revision: None,
             jf_current: None,
             jf_blocked_sig: None,
             last_jf_tick_at: None,
@@ -464,6 +466,19 @@ impl Coordinator {
     /// (the app refreshes from its account store each drain).
     pub fn set_jellyfin_servers(&mut self, servers: Vec<String>) {
         self.jf_servers = servers;
+        self.jf_revision = None;
+    }
+
+    pub(crate) fn refresh_jellyfin_servers(
+        &mut self,
+        revision: &std::sync::Arc<()>,
+        linked: impl FnOnce() -> Vec<String>,
+    ) -> bool {
+        if !self.jf_revision.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(r, revision)) {
+            self.set_jellyfin_servers(linked());
+            self.jf_revision = Some(revision.clone());
+        }
+        !self.jf_servers.is_empty()
     }
 
     /// `report.jf` for [state] (Dart `_jfAccessFor`,
@@ -499,7 +514,12 @@ impl Coordinator {
     }
 
     pub fn last_state(&self) -> Option<&StateBroadcast> {
-        self.last_state.as_ref()
+        self.last_state.as_deref()
+    }
+
+    /// Keep a stable view across callbacks without copying media and queue data.
+    pub(crate) fn room_snapshot(&self) -> Option<std::sync::Arc<StateBroadcast>> {
+        self.last_state.clone()
     }
 
     /// An empty room only needs the next heartbeat. Keep the shorter
@@ -529,7 +549,7 @@ impl Coordinator {
     /// connection's params each drain): `/m/`, `/j/` and `/r/` URLs
     /// are built against it with `own_token`.
     pub fn set_server_endpoint(&mut self, host: &str, port: u16) {
-        self.server_host = host.to_owned();
+        if self.server_host != host { host.clone_into(&mut self.server_host); }
         self.server_port = port;
     }
 
@@ -656,10 +676,10 @@ impl Coordinator {
     }
 
     /// Everyone in the room, as last broadcast (empty before any state).
-    pub fn members(&self) -> Vec<starsync_core::Member> {
+    pub fn members(&self) -> &[starsync_core::Member] {
         self.last_state
             .as_ref()
-            .map(|s| s.members.clone())
+            .map(|s| s.members.as_slice())
             .unwrap_or_default()
     }
 
@@ -968,7 +988,7 @@ impl Coordinator {
         // Keep presence current while waiting. An empty restart room
         // suspends media and queue changes only.
         if self.restart.is_some() && state.media.is_none() {
-            self.last_state = Some(state.clone());
+            self.last_state = Some(std::sync::Arc::new(state.clone()));
             return Vec::new();
         }
         let restored = self.land_restart(state, now_ms, sink);
@@ -977,7 +997,7 @@ impl Coordinator {
         // `_noteLiveResume(_liveBefore, r)`; a new media starts the
         // growing-length watch and the stream-start cache over).
         let before = self.last_state.clone();
-        self.note_live_resume(before.as_ref(), state, now_ms);
+        self.note_live_resume(before.as_deref(), state, now_ms);
         if state.media.is_none() || is_live_state(state)
             || self.opened_media_id != Some(state.media_id)
         {
@@ -1070,7 +1090,7 @@ impl Coordinator {
                     .as_ref()
                     .filter(|(id, _)| *id == state.media_id)
                     .map(|(_, origin)| origin.clone());
-                let jf_servers = self.jf_servers.clone();
+                let jf_servers = &self.jf_servers;
                 let plan = plan_viewer_media(&ViewerPlanInput {
                     media: Some(media),
                     media_id: state.media_id,
@@ -1130,7 +1150,7 @@ impl Coordinator {
                 // our upload still need it when this viewer sits out.
                 if self.playback_unloaded {
                     self.jf_current = None;
-                    self.last_state = Some(state.clone());
+                    self.last_state = Some(std::sync::Arc::new(state.clone()));
                     return;
                 }
                 let is_opened = self.opened_media_id == Some(state.media_id);
@@ -1323,7 +1343,7 @@ impl Coordinator {
         }
 
         if self.playback_unloaded {
-            self.last_state = Some(state.clone());
+            self.last_state = Some(std::sync::Arc::new(state.clone()));
             return;
         }
         self.seek_gate.observe(state, &self.own_member_id.clone());
@@ -1333,7 +1353,7 @@ impl Coordinator {
         // `_applyLive`, session_coordinator.dart:888-980).
         if is_live_state(state) {
             self.apply_live(state, now_ms, sink);
-            self.last_state = Some(state.clone());
+            self.last_state = Some(std::sync::Arc::new(state.clone()));
             return;
         }
 
@@ -1389,7 +1409,7 @@ impl Coordinator {
             }
         }
 
-        self.last_state = Some(state.clone());
+        self.last_state = Some(std::sync::Arc::new(state.clone()));
     }
 
     /// A live stream in a state (Dart `_applyLive`,
@@ -1609,7 +1629,8 @@ impl Coordinator {
         // A Jellyfin resolve that settled blocked since the state
         // that started it: say so, and free the media id so a later
         // account change retries (Dart `_onAccountsChanged`).
-        if let Some((server_id, media_id)) = self.jf_current.clone() {
+        if let Some((server_id, media_id)) = &self.jf_current {
+            let media_id = *media_id;
             let for_current = self
                 .last_state
                 .as_ref()
@@ -1619,9 +1640,10 @@ impl Coordinator {
                     if self.opened_media_id == Some(media_id) {
                         self.opened_media_id = None;
                     }
-                    let sig = (media_id, server_id, self.jf_servers.clone());
-                    if self.jf_blocked_sig.as_ref() != Some(&sig) {
-                        self.jf_blocked_sig = Some(sig);
+                    if !self.jf_blocked_sig.as_ref().is_some_and(|(id, server, linked)| {
+                        *id == media_id && server == server_id && *linked == self.jf_servers
+                    }) {
+                        self.jf_blocked_sig = Some((media_id, server_id.clone(), self.jf_servers.clone()));
                         self.set_pending_note(media_id, &message);
                     }
                 }
@@ -1891,7 +1913,7 @@ impl Coordinator {
         }
         // Live: the player time is no group time; rewinds go through
         // [`Coordinator::seek_live`] (Dart `_userSeek`, :1269-1270).
-        if self.last_state.as_ref().is_some_and(is_live_state) {
+        if self.last_state.as_deref().is_some_and(is_live_state) {
             return Vec::new();
         }
         self.pending_resume = None;
@@ -2608,7 +2630,7 @@ impl Coordinator {
 
     /// What plays is a live stream (`media.live`).
     pub fn is_live(&self) -> bool {
-        self.last_state.as_ref().is_some_and(is_live_state)
+        self.last_state.as_deref().is_some_and(is_live_state)
     }
 
     /// This player opens the live stream again at a seek's moment.
@@ -3409,6 +3431,30 @@ mod tests {
     }
 
     #[test]
+    fn room_snapshots_share_members_and_survive_replacement() {
+        let mut c = welcomed();
+        let mut sink = FakePlayer::default();
+        c.on_server_msg(&ServerMsg::State(state(7, "playing", 100.0, 2)), t0(), &mut sink);
+        let snapshot = c.room_snapshot().unwrap();
+        assert!(std::ptr::eq(c.members(), snapshot.members.as_slice()));
+        c.tick(t0() + 1000, &mut sink);
+        assert!(std::sync::Arc::ptr_eq(&snapshot, &c.room_snapshot().unwrap()));
+        c.on_server_msg(&ServerMsg::State(state(8, "held", 0.0, 3)), t0()+1001, &mut sink);
+        assert_eq!(snapshot.transport, "playing");
+        assert_eq!(c.last_state().unwrap().transport, "held");
+    }
+
+    #[test]
+    fn linked_servers_refresh_only_after_a_revision_change() {
+        let mut c = Coordinator::new();
+        let rev = std::sync::Arc::new(());
+        assert!(c.refresh_jellyfin_servers(&rev, || vec!["srv".into()]));
+        assert!(c.refresh_jellyfin_servers(&rev, || panic!("unchanged account list")));
+        assert!(!c.refresh_jellyfin_servers(&std::sync::Arc::new(()), Vec::new));
+        assert!(c.jf_servers.is_empty());
+    }
+
+    #[test]
     fn report_and_ping_tick_after_one_second_with_sink_values() {
         let mut c = welcomed();
         let mut sink = FakePlayer {
@@ -4020,7 +4066,7 @@ mod tests {
     #[test]
     fn solo_resume_waits_for_swap_then_follows_only_the_server_seek() {
         let (mut c, mut sink, item, mut echo) = solo_pick();
-        let before = c.last_state.clone().unwrap();
+        let before = c.last_state().cloned().unwrap();
         assert!(matches!(
             c.play_library_item("srv1", &item, t0()).as_slice(),
             [ClientMsg::Swap(_)]
@@ -4050,10 +4096,7 @@ mod tests {
             let (mut c, mut sink, mut item, mut echo) = solo_pick();
             let valid = echo.clone();
             match case {
-                "shared" => c
-                    .last_state
-                    .as_mut()
-                    .unwrap()
+                "shared" => std::sync::Arc::make_mut(c.last_state.as_mut().unwrap())
                     .members
                     .push(member("m2", "Bob", "in")),
                 "played" => item.user_data.played = true,

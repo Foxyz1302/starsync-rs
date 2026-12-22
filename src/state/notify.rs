@@ -780,7 +780,7 @@ impl State {
     /// a session; cost is a members scan per poll (rooms are small).
     pub(crate) fn poll_notice_detectors(&mut self, now: f64) -> bool {
         let Some(side) = &self.sync else { return false };
-        let Some(state) = side.coord.last_state().cloned() else {
+        let Some(state) = side.coord.room_snapshot() else {
             return false;
         };
         let own = side.coord.own_member_id().to_owned();
@@ -790,7 +790,7 @@ impl State {
         for m in &state.members {
             if let Some(error) = m.error.as_deref().filter(|e| !e.is_empty()) {
                 errors.insert(m.id.clone(), error.to_owned());
-                if m.id != own && self.notice_member_errors.get(&m.id) != Some(&error.to_owned()) {
+                if m.id != own && self.notice_member_errors.get(&m.id).map(String::as_str) != Some(error) {
                     events.push(NoticeEvent::MemberCantPlay {
                         name: m.name.clone(),
                         error: error.to_owned(),
