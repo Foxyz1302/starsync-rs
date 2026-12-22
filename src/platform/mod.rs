@@ -131,7 +131,7 @@ pub struct InstanceGuard {
     listener: Option<IpcListener>,
     #[cfg(any(target_family = "unix", windows))]
     conns: Vec<Conn>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     watch: Option<ListenerWatch>,
     #[cfg(windows)]
     token: String,
@@ -514,14 +514,76 @@ impl ListenerWatch {
     }
 }
 
+// Windows IPC uses loopback TCP. Accept one connection on the client
+// runtime, then park until the UI has room for another. Authentication,
+// line framing and partial-connection timeouts stay in poll_handoffs.
+#[cfg(any(windows, test))]
+struct TcpWatch {
+    task: tokio::task::JoinHandle<()>,
+    ready: std::sync::mpsc::Receiver<(std::net::TcpStream, tokio::sync::oneshot::Sender<()>)>,
+    ack: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+#[cfg(any(windows, test))]
+impl TcpWatch {
+    fn start(listener: &std::net::TcpListener, wake: rune::Waker) -> std::io::Result<Self> {
+        let rt = crate::client_runtime::runtime()
+            .ok_or_else(|| std::io::Error::other("client runtime unavailable"))?;
+        let listener = {
+            let _entered = rt.enter();
+            tokio::net::TcpListener::from_std(listener.try_clone()?)?
+        };
+        let (tx, ready) = std::sync::mpsc::channel();
+        let task = rt.spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(stream) = stream.into_std() else { break };
+                let (ack, resume) = tokio::sync::oneshot::channel();
+                if tx.send((stream, ack)).is_err() { return; }
+                wake();
+                if resume.await.is_err() { return; }
+            }
+            // Fall back to polling the original listener on failure.
+            drop(tx);
+            wake();
+        });
+        Ok(Self { task, ready, ack: None })
+    }
+
+    fn accept(&mut self) -> std::io::Result<std::net::TcpStream> {
+        use std::sync::mpsc::TryRecvError;
+        match self.ready.try_recv() {
+            Ok((stream, ack)) => {
+                self.ack = Some(ack);
+                Ok(stream)
+            }
+            Err(TryRecvError::Empty) => Err(std::io::ErrorKind::WouldBlock.into()),
+            Err(TryRecvError::Disconnected) => Err(std::io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    fn rearm(&mut self) -> bool {
+        self.ack.take().is_none_or(|ack| ack.send(()).is_ok())
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for TcpWatch {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[cfg(windows)]
+type ListenerWatch = TcpWatch;
+
 impl InstanceGuard {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn watch(&mut self, wake: rune::Waker) {
         self.watch = self.listener.as_ref().and_then(|l| ListenerWatch::start(l, wake).ok());
     }
 
     pub fn needs_timer(&self) -> bool {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if self.watch.is_some() {
             return !self.conns.is_empty();
         }
@@ -543,7 +605,7 @@ impl InstanceGuard {
             token,
             #[cfg(any(target_family = "unix", windows))]
             conns: Vec::new(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             watch: None,
         }
     }
@@ -559,7 +621,7 @@ impl InstanceGuard {
             token: String::new(),
             #[cfg(any(target_family = "unix", windows))]
             conns: Vec::new(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             watch: None,
         }
     }
@@ -594,15 +656,26 @@ impl InstanceGuard {
             let mut lines: Vec<String> = Vec::new();
             if let Some(listener) = &self.listener {
                 while self.conns.len() < MAX_CONNECTIONS {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
+                    #[cfg(unix)]
+                    let incoming = listener.accept().map(|(stream, _)| stream);
+                    #[cfg(windows)]
+                    let incoming = match self.watch.as_mut() {
+                        Some(watch) => watch.accept(),
+                        None => listener.accept().map(|(stream, _)| stream),
+                    };
+                    match incoming {
+                        Ok(stream) => {
                             if stream.set_nonblocking(true).is_err() { break; }
                             self.conns.push(Conn {
                                 stream, buf: Vec::new(), opened: std::time::Instant::now(),
                             });
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(_) => break,
+                        Err(_) => {
+                            #[cfg(windows)]
+                            { self.watch = None; }
+                            break;
+                        }
                     }
                 }
             }
@@ -649,7 +722,6 @@ impl InstanceGuard {
             self.conns = live;
             // Leave the watcher parked under backpressure. The partial
             // connection timer will rearm it when a slot opens up.
-            #[cfg(unix)]
             if self.conns.len() < MAX_CONNECTIONS && self.watch.as_mut().is_some_and(|w| !w.rearm()) {
                 self.watch = None;
             }
@@ -768,6 +840,31 @@ mod tests {
         assert_eq!(got, vec!["starsync://h:1".to_owned()]);
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tcp_watch_sleeps_until_accept_and_waits_for_capacity() {
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut watch = TcpWatch::start(&listener, std::sync::Arc::new(move || {
+            let _ = tx.send(());
+        })).unwrap();
+        assert_eq!(watch.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        let a = TcpStream::connect(addr).unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let b = TcpStream::connect(addr).unwrap();
+        assert_eq!(watch.accept().unwrap().peer_addr().unwrap(), a.local_addr().unwrap());
+        assert_eq!(rx.recv_timeout(Duration::from_millis(30)), Err(RecvTimeoutError::Timeout));
+        assert!(watch.rearm());
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(watch.accept().unwrap().peer_addr().unwrap(), b.local_addr().unwrap());
+        assert!(watch.rearm());
+        drop(watch);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Err(RecvTimeoutError::Disconnected));
     }
 
     #[cfg(unix)]
@@ -944,15 +1041,23 @@ mod tests {
             panic!("expected primary");
         };
         assert!(guard.listening(), "loopback listener bound + port file written");
+        let (tx, rx) = std::sync::mpsc::channel();
+        guard.watch(std::sync::Arc::new(move || { let _ = tx.send(()); }));
+        assert!(!guard.needs_timer());
         let (port, _) = read_port_file(&port_file).unwrap();
         {
             use std::io::Write;
             let mut stranger = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
-            stranger.write_all(b"untrusted\n").unwrap();
+            stranger.write_all(b"untrusted").unwrap();
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(guard.poll_lines().is_empty());
+            assert!(guard.needs_timer(), "partial line must keep its timeout");
+            stranger.write_all(b"\n").unwrap();
         }
         assert!(guard.poll_lines().is_empty());
         let url = "starsync://127.0.0.1:18099/?name=Probe&pw=s3cret";
         assert!(forward_once(&port_file, url), "forward connect+write");
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let mut got = Vec::new();
         for _ in 0..200 {
             got.extend(guard.poll_lines());
@@ -962,6 +1067,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(got, vec![url.to_owned()]);
+        assert!(!guard.needs_timer(), "no work left after authenticated delivery");
         drop(guard);
         assert!(!port_file.exists(), "port file removed on drop");
         let _ = std::fs::remove_dir_all(&dir);

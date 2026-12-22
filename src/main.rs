@@ -150,7 +150,7 @@ fn setup(s: &mut State, waker: Waker) {
     // The guard claimed pre-run in `main()` (lock held since before
     // the window existed) moves into the state here.
     s.instance_guard = platform::take_stashed();
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some(guard) = &mut s.instance_guard {
         guard.watch(waker.clone());
     }
