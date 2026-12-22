@@ -1026,3 +1026,41 @@ fn streaming_counters_do_not_retain_the_hub() {
     jellyfin(30);
     assert_eq!(hub.lock().session().total_bytes_served(), 60);
 }
+
+#[test]
+fn heartbeat_coalesces_playing_reports_but_buffer_holds_are_immediate() {
+    use starsync_core::protocol::ReportMessage;
+    use starsync_core::sync_engine::Transport;
+
+    let mut hub = hub_at("", base_time());
+    let (a, ah, mut alice) = join(&mut hub, "", "alice", "", 0);
+    let (b, bh, mut bob) = join(&mut hub, "", "bob", "", 0);
+    assert!(hub.engine.apply_swap(&alice.token, HelloMedia::new("movie", 123, 600.)));
+    hub.engine.group.as_mut().unwrap().wants_play = true;
+    let report = |hub: &mut ServerHub, who: &mut WelcomeResult, ws: &SocketHandle, buffered| {
+        let mut sample = ReportMessage::new(0., buffered, hub.engine.event_id);
+        sample.media_id = hub.engine.media_id;
+        handle_sync_text(hub, &mut who.state, ws, &sample.to_json().to_string());
+    };
+    report(&mut hub, &mut alice, &ah, 30.);
+    report(&mut hub, &mut bob, &bh, 30.);
+    assert_eq!(hub.engine.transport, Transport::Playing);
+    a.clear();
+    b.clear();
+    for buffered in [28., 29., 32.] {
+        report(&mut hub, &mut alice, &ah, buffered);
+        report(&mut hub, &mut bob, &bh, buffered);
+    }
+    assert_eq!(hub.engine.members[&alice.token].buffered, 32.);
+    assert!(a.frames().is_empty() && b.frames().is_empty());
+    hub.heartbeat();
+    for socket in [&a, &b] {
+        let states = frames_of_type(&socket.frames(), "state");
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0]["members"][0]["buffered"], 32.);
+        socket.clear();
+    }
+    report(&mut hub, &mut bob, &bh, 0.);
+    assert_eq!(hub.engine.transport, Transport::Held);
+    assert_eq!(last_of_type(&a.frames(), "state").unwrap()["transport"], "held");
+}

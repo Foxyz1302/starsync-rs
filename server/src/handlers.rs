@@ -24,7 +24,7 @@ use starsync_core::protocol::{
     captions_json, clean_member_name, decode_picture, parse_client_frame_str, pick_proto,
 };
 use starsync_core::queue::{QueueHow, QueueIntent, QueueItem, clean_queue_text};
-use starsync_core::sync_engine::{JoinOptions, PreparedArt, PreparedAvatar};
+use starsync_core::sync_engine::{JoinOptions, PreparedArt, PreparedAvatar, Transport};
 
 use crate::hub::{
     ActiveRelay, FailFn, HubEvent, RelayFetchRequest, RelayLiveNotifier, RelayMemberRequest,
@@ -617,8 +617,28 @@ fn dispatch_frame(
                 };
                 create_logger("server_hub").warning(line);
             }
-            hub.engine.receive_report(token, &intent);
-            hub.changed();
+            // Every report still updates the gate immediately. During steady
+            // VOD playback the heartbeat can fan out buffer/position samples
+            // once per room instead of once per viewer. Loading, errors,
+            // access changes, new durations and live windows need prompt updates.
+            let engine = &mut hub.engine;
+            let routine = engine.transport == Transport::Playing
+                && intent.event_id == engine.event_id
+                && intent.media_id == engine.media_id
+                && !engine.live()
+                && intent.edge <= 0.
+                && (intent.duration <= 0. || engine.duration().is_some())
+                && intent.error == before
+                && engine.members.get(token).is_some_and(|member| {
+                    intent.jf.as_ref().is_none_or(|jf| jf == &member.jf)
+                        && engine.group.as_ref()
+                            .and_then(|group| group.viewers.get(&member.id))
+                            .is_some_and(|view| !view.loading)
+                });
+            engine.receive_report(token, &intent);
+            if !routine || engine.event_id != intent.event_id || engine.transport != Transport::Playing {
+                hub.changed();
+            }
         }
         ClientFrame::Ping(intent) => {
             let pong = PongMessage::new(intent.client_ms, hub.engine.now().timestamp_millis());

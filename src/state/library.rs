@@ -8,7 +8,7 @@
 //! inject answers through [`LibraryFake`] instead.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rune::{Image, ImageCache, TextEdit, Tx};
 use starsync_core::jellyfin::{ItemKind, UserData as JfUserData};
@@ -209,18 +209,71 @@ fn continue_key(item: &JellyfinItem) -> String {
 
 const CONTINUE_MAX_AGE_MS: i64 = 60 * 24 * 3600 * 1000;
 
+/// Derived rows belong to one response. Any in-place user-data edit
+/// invalidates both the poster request and rendered versions together.
+pub(crate) struct CachedHome {
+    data: HomeData,
+    latest_rows: [OnceLock<Vec<Vec<LatestCard>>>; 2],
+    continuing: OnceLock<ContinueRow>,
+}
+
+impl From<HomeData> for CachedHome {
+    fn from(data: HomeData) -> Self {
+        Self { data, latest_rows: Default::default(), continuing: OnceLock::new() }
+    }
+}
+
+impl std::ops::Deref for CachedHome {
+    type Target = HomeData;
+    fn deref(&self) -> &HomeData {
+        &self.data
+    }
+}
+
+impl std::ops::DerefMut for CachedHome {
+    fn deref_mut(&mut self) -> &mut HomeData {
+        self.latest_rows = Default::default();
+        self.continuing.take();
+        &mut self.data
+    }
+}
+
+impl CachedHome {
+    pub(crate) fn latest_rows(&self, hide: bool) -> &[Vec<LatestCard>] {
+        self.latest_rows[usize::from(hide)].get_or_init(|| {
+            self.latest.iter().map(|(_, _, items)| {
+                latest_cards(items, hide, &self.series_created)
+            }).collect()
+        })
+    }
+}
+
+struct ContinueRow {
+    items: Vec<JellyfinItem>,
+    played: Vec<Option<i64>>,
+}
+
+impl ContinueRow {
+    fn visible(&self, now_ms: i64) -> &[JellyfinItem] {
+        // Timestamps are newest first. Recheck the age boundary even if
+        // the same screen remains open across the 60-day cutoff.
+        let oldest = now_ms.saturating_sub(CONTINUE_MAX_AGE_MS);
+        let count = self.played.partition_point(|at| at.is_some_and(|t| t >= oldest));
+        if count == 0 { &self.items } else { &self.items[..count] }
+    }
+}
+
 /// The Continue row merge (home_rows.dart mergeContinue): one card
 /// per series, most recently played first; series untouched >60 days
 /// drop out unless nothing else is left; a [dismissed] series
 /// (continueKey -> dismissed-at epoch ms) stays out until played
 /// again after that moment.
-pub(crate) fn merge_continue(
+fn continue_row(
     resume: &[JellyfinItem],
     next_up: &[JellyfinItem],
     recently_played: &[JellyfinItem],
     dismissed: &HashMap<String, i64>,
-    now_ms: i64,
-) -> Vec<JellyfinItem> {
+) -> ContinueRow {
     let later = |a: Option<i64>, b: Option<i64>| -> Option<i64> {
         match (a, b) {
             (Some(x), Some(y)) => Some(x.max(y)),
@@ -293,15 +346,19 @@ pub(crate) fn merge_continue(
         (Some(_), None) => std::cmp::Ordering::Less,
         (Some(x), Some(y)) => y.cmp(&x).then(a.2.cmp(&b.2)),
     });
-    let fresh: Vec<JellyfinItem> = cards
-        .iter()
-        .filter(|c| c.1.is_some_and(|at| now_ms - at <= CONTINUE_MAX_AGE_MS))
-        .map(|c| c.0.clone())
-        .collect();
-    if !fresh.is_empty() {
-        return fresh;
-    }
-    cards.into_iter().map(|c| c.0).collect()
+    let (items, played) = cards.into_iter().map(|(item, at, _)| (item, at)).unzip();
+    ContinueRow { items, played }
+}
+
+#[cfg(test)]
+fn merge_continue(
+    resume: &[JellyfinItem],
+    next_up: &[JellyfinItem],
+    recently_played: &[JellyfinItem],
+    dismissed: &HashMap<String, i64>,
+    now_ms: i64,
+) -> Vec<JellyfinItem> {
+    continue_row(resume, next_up, recently_played, dismissed).visible(now_ms).to_vec()
 }
 
 const RERELEASE_AGE_MS: i64 = 30 * 24 * 3600 * 1000;
@@ -3512,7 +3569,7 @@ impl State {
             None => {
                 if let Some(fake) = &self.library_fake {
                     if self.home.is_none() {
-                        self.home = Some(fake.home.clone());
+                        self.home = Some(fake.home.clone().into());
                         self.home_server = Some(String::new());
                         self.library_offline_error = None;
                         return true;
@@ -3525,7 +3582,7 @@ impl State {
             return false;
         }
         if let Some(fake) = &self.library_fake {
-            self.home = Some(fake.home.clone());
+            self.home = Some(fake.home.clone().into());
             self.home_server = Some(server_id);
             self.home_error = None;
             self.library_offline_error = None;
@@ -3537,6 +3594,9 @@ impl State {
         self.jf_home_gen += 1;
         let generation = self.jf_home_gen;
         self.home_loading = true;
+        if let Some(home) = &mut self.home {
+            home.continuing.take();
+        }
         self.home_server = Some(server_id);
         service.start_browse_home(generation, snap);
         true
@@ -3552,7 +3612,7 @@ impl State {
                 self.library_refresh_at = self.ui_clock + 180.;
                 match result {
                     Ok(data) => {
-                        self.home = Some(data);
+                        self.home = Some(data.into());
                         self.home_error = None;
                         self.library_offline_error = None;
                     }
@@ -3801,8 +3861,7 @@ impl State {
                 }
                 y += row_block_stride_h(true);
             }
-            for (view_id, _, items) in home.latest.iter() {
-                let cards_list = latest_cards(items, self.settings.hide_re_releases, &home.series_created);
+            for ((view_id, _, _), cards_list) in home.latest.iter().zip(home.latest_rows(self.settings.hide_re_releases)) {
                 if cards_list.is_empty() {
                     continue;
                 }
@@ -3995,14 +4054,16 @@ impl State {
 
     /// Continue row items (merged) for the current home data,
     /// with the server's dismissed map applied (home_page.dart:118-124).
-    pub(crate) fn continue_items(&self) -> Vec<JellyfinItem> {
-        let Some(home) = &self.home else { return Vec::new() };
-        let now_ms = crate::sync::now_ms();
-        let dismissed = match (&self.jellyfin_accounts, &self.home_server) {
-            (Some(store), Some(server)) => lock_store(store).continue_dismissed(server),
-            _ => HashMap::new(),
-        };
-        merge_continue(&home.resume, &home.next_up, &home.recently_played, &dismissed, now_ms)
+    pub(crate) fn continue_items(&self) -> &[JellyfinItem] {
+        let Some(home) = &self.home else { return &[] };
+        let row = home.continuing.get_or_init(|| {
+            let dismissed = match (&self.jellyfin_accounts, &self.home_server) {
+                (Some(store), Some(server)) => lock_store(store).continue_dismissed(server),
+                _ => HashMap::new(),
+            };
+            continue_row(&home.resume, &home.next_up, &home.recently_played, &dismissed)
+        });
+        row.visible(crate::sync::now_ms())
     }
 
     /// The details subject's Continue key (its show's, else its own).
@@ -4533,7 +4594,7 @@ mod continue_tests {
         let mut home = HomeData::default();
         assert!(!s.continue_subtitle(&item).contains("after"));
         home.series_remaining.insert("show".into(), 8);
-        s.home = Some(home);
+        s.home = Some(home.into());
         assert!(s.continue_subtitle(&item).ends_with("7 eps after"));
         item.user_data.played = true;
         assert!(s.continue_subtitle(&item).ends_with("8 eps after"));
@@ -4550,7 +4611,7 @@ mod continue_tests {
         home.resume.push(first.clone());
         home.next_up.push(ep("two", "show", NOW));
         home.latest.push(("tv".into(), "TV".into(), vec![first]));
-        s.home = Some(home.clone());
+        s.home = Some(home.clone().into());
         s.home_server = Some("srv".into());
         let stop = |server: &str, ticks| LibraryStop { server: server.into(), item: "one".into(), ticks };
         s.apply_library_stop(stop("other", None));
@@ -4613,6 +4674,26 @@ mod continue_tests {
     }
 
     #[test]
+    fn cached_rows_follow_age_boundaries_and_home_edits() {
+        let fresh = ep("e2", "show2", NOW);
+        let old = ep("e1", "show1", NOW - CONTINUE_MAX_AGE_MS - 1);
+        let row = continue_row(&[old, fresh.clone()], &[], &[], &HashMap::new());
+        assert_eq!(row.visible(NOW + CONTINUE_MAX_AGE_MS).len(), 1);
+        assert_eq!(row.visible(NOW + CONTINUE_MAX_AGE_MS + 1).len(), 2);
+
+        let mut home = CachedHome::from(HomeData {
+            latest: vec![("lib".into(), "TV".into(), vec![fresh])],
+            ..Default::default()
+        });
+        let first = home.latest_rows(false).as_ptr();
+        assert_eq!(home.latest_rows(false).as_ptr(), first);
+        assert_eq!(home.latest_rows(true)[0].len(), 1);
+        home.latest[0].2.clear();
+        assert!(home.latest_rows(false)[0].is_empty());
+        assert!(home.latest_rows(true)[0].is_empty());
+    }
+
+    #[test]
     fn remove_from_continue_dismisses_and_clears_resume() {
         use starsync_core::UserData as UD;
         let mut resume_ep = ep("e1", "show1", 100);
@@ -4637,7 +4718,7 @@ mod continue_tests {
         s.library_fake = Some(Arc::new(fake));
         s.home_server = Some("srv1".to_owned());
         s.open_details("srv1", "show1");
-        s.home = s.library_fake.as_ref().map(|f| f.home.clone());
+        s.home = s.library_fake.as_ref().map(|f| f.home.clone().into());
         assert!(s.details_in_continue(), "the show is in Continue");
         assert_eq!(s.continue_items().len(), 1);
 
@@ -5291,7 +5372,7 @@ mod image_pipeline_tests {
         s.jellyfin_accounts = Some(Arc::new(std::sync::Mutex::new(store)));
         let service = crate::jellyfin::JellyfinService::new(Arc::new(|| {}));
         s.jellyfin_service = Some(service.clone());
-        s.home = Some(home);
+        s.home = Some(home.into());
         s.home_server = Some("srv1".to_owned());
         s.render_scale = 1.0;
         (s, service)
@@ -5415,7 +5496,7 @@ mod image_pipeline_tests {
         // Refresh drops the browse memo/reloads details but keeps
         // landed images: neither poster nor banner is fetched again.
         s.refresh_library();
-        s.home = Some(home);
+        s.home = Some(home.into());
         s.home_server = Some("srv1".to_owned());
         let _ = s.request_posters();
         assert_eq!(
@@ -5466,7 +5547,7 @@ mod image_pipeline_tests {
         let item = test_item("missing", "tag1");
         let home = test_home(vec![item]);
         s.refresh_library();
-        s.home = Some(home);
+        s.home = Some(home.into());
         s.home_server = Some("srv1".to_owned());
         assert!(s.request_posters(), "refresh retried the failed URL once");
         wait_failure_recorded(&mut s, &service, &url);

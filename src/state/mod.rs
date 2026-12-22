@@ -889,9 +889,8 @@ pub(crate) struct State {
     /// The stacked transient toasts (copy/join/chat feedback);
     /// see `state::toasts`.
     pub(crate) toasts: toasts::ToastStack,
-    /// The app-sound player holding the current cue (replaced per
-    /// cue; dropped when the next one plays).
-    pub(crate) sfx_player: Option<rune::AudioClipPlayer>,
+    /// Started lazily by the first audible cue.
+    pub(crate) sfx_player: Option<sfx::SoundWorker>,
     /// Clipboard copies with honest sizes, from `leaf-pasteboard`.
     pub(crate) pasteboard: Pasteboard<State>,
     // -- join popover -------------------------------------------------
@@ -931,7 +930,7 @@ pub(crate) struct State {
     /// 300 ms deadline (`None` = no debounce armed).
     pub(crate) library_search_typed: String,
     pub(crate) library_search_debounce: Option<f64>,
-    pub(crate) home: Option<crate::jellyfin::HomeData>,
+    pub(crate) home: Option<library::CachedHome>,
     pub(crate) home_loading: bool,
     pub(crate) library_visible: bool,
     pub(crate) library_refresh_at: f64,
