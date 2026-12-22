@@ -267,14 +267,24 @@ impl EngineMember {
         avatar: &str,
         now: DateTime<Utc>,
     ) -> Self {
-        let mut member = Self {
+        Self::with_avatar(id, token, name, PreparedAvatar::decode(avatar), now)
+    }
+
+    fn with_avatar(
+        id: impl Into<String>,
+        token: impl Into<String>,
+        name: impl Into<String>,
+        avatar: PreparedAvatar,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
             id: id.into(),
             token: token.into(),
             client: String::new(),
             seq: 0,
             name: name.into(),
-            avatar_bytes: None,
-            avatar_hash: String::new(),
+            avatar_bytes: avatar.bytes,
+            avatar_hash: avatar.hash,
             ready: false,
             in_set: false,
             buffered: 0.0,
@@ -290,9 +300,7 @@ impl EngineMember {
             gone_noticed: false,
             away_before_gone: false,
             last_seen: now,
-        };
-        member.set_avatar(avatar);
-        member
+        }
     }
 
     /// Sets the picture from base64 (empty or undecodable: none). Returns
@@ -925,6 +933,17 @@ impl SyncEngine {
         avatar: &str,
         options: JoinOptions,
     ) -> String {
+        self.apply_prepared_join(token, name, PreparedAvatar::decode(avatar), options)
+    }
+
+    /// Join with a picture already decoded and hashed by the socket reader.
+    pub fn apply_prepared_join(
+        &mut self,
+        token: &str,
+        name: &str,
+        avatar: PreparedAvatar,
+        options: JoinOptions,
+    ) -> String {
         let id = format!("m{}", self.next_id);
         self.next_id += 1;
         // Joining while not playing: in the set, so the start waits for them
@@ -932,7 +951,7 @@ impl SyncEngine {
         // ready (a late joiner never pauses).
         let now = self.now();
         let arriving = self.arriving();
-        let mut member = EngineMember::new(id.clone(), token, name, avatar, now);
+        let mut member = EngineMember::with_avatar(id.clone(), token, name, avatar, now);
         member.client = options.client;
         member.seq = options.seq;
         member.app = options.app;

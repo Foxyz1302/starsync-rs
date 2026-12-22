@@ -225,6 +225,11 @@ impl Session {
         if avatar_too_large(avatar) {
             return Err(AuthException::new("avatar too large"));
         }
+        Ok(self.issue_checked_token(name))
+    }
+
+    /// The hello reader already checked the avatar size before decoding it.
+    pub(crate) fn issue_checked_token(&mut self, name: &str) -> String {
         let mut bytes = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut bytes);
         let token = hex::encode(bytes);
@@ -232,7 +237,7 @@ impl Session {
             token.clone(),
             ViewerToken::new(&token, clean_member_name(name)),
         );
-        Ok(token)
+        token
     }
 
     /// Whether `token` may read this session's bytes: [`MediaGate::Ok`]

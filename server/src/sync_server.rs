@@ -1299,7 +1299,9 @@ async fn run_sync_socket(
                         } else {
                             // Decode before taking the shared room lock. Recheck the
                             // listener permit under the lock before admitting anyone.
-                            let parsed = handlers::parse_hello(&socket_handle, text.as_str());
+                            let parsed = handlers::parse_hello(&socket_handle, text.as_str(), |hello| {
+                                handlers::valid_secret(&hub.lock(), hello)
+                            });
                             let mut hub = hub.lock();
                             if permit.as_ref().is_some_and(|p| p.0.upgrade().is_none()) {
                                 break;
