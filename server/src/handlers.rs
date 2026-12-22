@@ -24,7 +24,7 @@ use starsync_core::protocol::{
     captions_json, clean_member_name, decode_picture, parse_client_frame_str, pick_proto,
 };
 use starsync_core::queue::{QueueHow, QueueIntent, QueueItem, clean_queue_text};
-use starsync_core::sync_engine::{JoinOptions, Transport};
+use starsync_core::sync_engine::{JoinOptions, PreparedArt, PreparedAvatar, Transport};
 
 use crate::hub::{
     ActiveRelay, FailFn, HubEvent, RelayFetchRequest, RelayLiveNotifier, RelayMemberRequest,
@@ -397,7 +397,38 @@ pub fn handle_sync_text(
     ws: &SocketHandle,
     text: &str,
 ) {
-    handle_sync_frame(hub, state, ws, parse_client_frame_str(text));
+    handle_sync_frame(hub, state, ws, prepare_sync_frame(text));
+}
+
+#[derive(Default)]
+struct Pictures {
+    avatar: Option<PreparedAvatar>,
+    art: PreparedArt,
+}
+
+pub(crate) struct PreparedFrame {
+    parsed: ParseResult<ClientFrame>,
+    pictures: Pictures,
+}
+
+/// Decode and hash before acquiring the room lock. Release the encoded
+/// strings here so dispatch only moves the validated bytes into place.
+pub(crate) fn prepare_sync_frame(text: &str) -> PreparedFrame {
+    let mut parsed = parse_client_frame_str(text);
+    let mut pictures = Pictures::default();
+    match &mut parsed {
+        ParseResult::Frame(ClientFrame::Profile(intent)) => {
+            pictures.avatar = intent.avatar.take().as_deref().map(PreparedAvatar::decode);
+        }
+        ParseResult::Frame(ClientFrame::Art(intent)) => {
+            pictures.art = PreparedArt::decode(
+                intent.poster.take().as_deref(),
+                intent.banner.take().as_deref(),
+            );
+        }
+        _ => {}
+    }
+    PreparedFrame { parsed, pictures }
 }
 
 /// Parsing needs no room state. Check ownership after parsing so a socket
@@ -406,7 +437,7 @@ pub(crate) fn handle_sync_frame(
     hub: &mut ServerHub,
     state: &mut SyncConnectionState,
     ws: &SocketHandle,
-    parsed: ParseResult<ClientFrame>,
+    PreparedFrame { parsed, pictures }: PreparedFrame,
 ) {
     if !state.welcomed {
         return;
@@ -468,6 +499,7 @@ pub(crate) fn handle_sync_frame(
         viewer_name.as_deref(),
         ws,
         frame,
+        pictures,
     );
     hub.poll_events();
 }
@@ -479,6 +511,7 @@ fn dispatch_frame(
     viewer_name: Option<&str>,
     ws: &SocketHandle,
     frame: ClientFrame,
+    pictures: Pictures,
 ) {
     match frame {
         ClientFrame::Hello(_) => {}
@@ -550,19 +583,14 @@ fn dispatch_frame(
                 viewer.name = name.clone();
             }
             hub.engine
-                .apply_profile(token, intent.name.as_deref(), intent.avatar.as_deref());
+                .apply_prepared_profile(token, intent.name.as_deref(), pictures.avatar);
             hub.changed();
         }
         ClientFrame::Art(intent) => {
             let Some(token) = token else {
                 return;
             };
-            if hub.engine.apply_art(
-                token,
-                intent.media_id,
-                intent.poster.as_deref(),
-                intent.banner.as_deref(),
-            ) {
+            if hub.engine.apply_prepared_art(token, intent.media_id, pictures.art) {
                 hub.broadcast_state();
             }
         }

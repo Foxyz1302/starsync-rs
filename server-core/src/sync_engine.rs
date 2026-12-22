@@ -298,21 +298,15 @@ impl EngineMember {
     /// Sets the picture from base64 (empty or undecodable: none). Returns
     /// whether it changed.
     pub fn set_avatar(&mut self, base64: &str) -> bool {
-        let decoded = if base64.is_empty() {
-            None
-        } else {
-            decode_base64(base64)
-        };
-        let bytes = decoded.filter(|bytes| avatar_image_type(bytes).is_some());
-        let hash = match &bytes {
-            Some(bytes) if !bytes.is_empty() => avatar_hash_of(bytes),
-            _ => String::new(),
-        };
-        if hash == self.avatar_hash {
+        self.install_avatar(PreparedAvatar::decode(base64))
+    }
+
+    fn install_avatar(&mut self, avatar: PreparedAvatar) -> bool {
+        if avatar.hash == self.avatar_hash {
             return false;
         }
-        self.avatar_hash = hash.clone();
-        self.avatar_bytes = if hash.is_empty() { None } else { bytes };
+        self.avatar_hash = avatar.hash;
+        self.avatar_bytes = avatar.bytes;
         true
     }
 
@@ -357,6 +351,38 @@ impl ArtImage {
     pub fn new(bytes: Vec<u8>) -> Self {
         let hash = avatar_hash_of(&bytes);
         Self { hash, bytes }
+    }
+}
+
+/// A supplied avatar, including an explicit removal. A missing field
+/// is represented separately by None at the call site.
+pub struct PreparedAvatar {
+    hash: String,
+    bytes: Option<Vec<u8>>,
+}
+
+impl PreparedAvatar {
+    pub fn decode(value: &str) -> Self {
+        let bytes = decode_base64(value).filter(|bytes| avatar_image_type(bytes).is_some());
+        let hash = bytes.as_deref().map(avatar_hash_of).unwrap_or_default();
+        Self { hash, bytes }
+    }
+}
+
+/// Validated and hashed images. The engine still checks the sender and
+/// current media at the time of installation.
+#[derive(Default)]
+pub struct PreparedArt {
+    poster: Option<ArtImage>,
+    banner: Option<ArtImage>,
+}
+
+impl PreparedArt {
+    pub fn decode(poster: Option<&str>, banner: Option<&str>) -> Self {
+        Self {
+            poster: poster.and_then(|s| decode_picture(s, RelayConstants::MAX_POSTER_BYTES)).map(ArtImage::new),
+            banner: banner.and_then(|s| decode_picture(s, RelayConstants::MAX_BANNER_BYTES)).map(ArtImage::new),
+        }
     }
 }
 
@@ -1142,6 +1168,10 @@ impl SyncEngine {
     /// Name and/or picture change (`ProfileIntent`); `None` leaves it, an
     /// empty `avatar` removes the picture. `name` is already cleaned.
     pub fn apply_profile(&mut self, token: &str, name: Option<&str>, avatar: Option<&str>) {
+        self.apply_prepared_profile(token, name, avatar.map(PreparedAvatar::decode));
+    }
+
+    pub fn apply_prepared_profile(&mut self, token: &str, name: Option<&str>, avatar: Option<PreparedAvatar>) {
         if !self.members.contains_key(token) {
             return;
         }
@@ -1155,7 +1185,7 @@ impl SyncEngine {
         if renamed && let Some(new_name) = name {
             member.name = new_name.to_string();
         }
-        let pictured = avatar.is_some_and(|value| member.set_avatar(value));
+        let pictured = avatar.is_some_and(|value| member.install_avatar(value));
         let member_id = member.id.clone();
         let new_name = member.name.clone();
         if renamed {
@@ -1208,6 +1238,10 @@ impl SyncEngine {
         poster: Option<&str>,
         banner: Option<&str>,
     ) -> bool {
+        self.apply_prepared_art(token, for_media_id, PreparedArt::decode(poster, banner))
+    }
+
+    pub fn apply_prepared_art(&mut self, token: &str, for_media_id: i64, art: PreparedArt) -> bool {
         let Some(member) = self.members.get(token) else {
             return false;
         };
@@ -1221,12 +1255,8 @@ impl SyncEngine {
         if let Some(member) = self.members.get_mut(token) {
             member.last_seen = now;
         }
-        let poster_bytes =
-            poster.and_then(|value| decode_picture(value, RelayConstants::MAX_POSTER_BYTES));
-        let banner_bytes =
-            banner.and_then(|value| decode_picture(value, RelayConstants::MAX_BANNER_BYTES));
-        self.poster = poster_bytes.map(ArtImage::new);
-        self.banner = banner_bytes.map(ArtImage::new);
+        self.poster = art.poster;
+        self.banner = art.banner;
         true
     }
 

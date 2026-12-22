@@ -587,6 +587,22 @@ fn host_key_takeover_and_stale_hello() {
 }
 
 #[test]
+fn profile_picture_survives_rename_and_clears_on_explicit_removal() {
+    let mut hub = hub_at("", base_time());
+    let (_sock, handle, mut result) = join(&mut hub, "", "alice", "", 0);
+    let hash = starsync_core::sync_engine::avatar_hash_of(b"\x89PNG");
+    for text in [
+        r#"{"t":"profile","avatar":"iVBORw=="}"#,
+        r#"{"t":"profile","name":"alice2"}"#,
+    ] {
+        handle_sync_text(&mut hub, &mut result.state, &handle, text);
+        assert_eq!(hub.engine.avatar_for(&hash), Some(b"\x89PNG".as_slice()));
+    }
+    handle_sync_text(&mut hub, &mut result.state, &handle, r#"{"t":"profile","avatar":""}"#);
+    assert!(hub.engine.avatar_for(&hash).is_none());
+}
+
+#[test]
 fn validation_errors_keep_the_socket_open_and_state_unchanged() {
     let t = base_time();
     let mut hub = hub_at("", t);
