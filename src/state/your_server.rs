@@ -49,7 +49,6 @@ struct PendingInvite {
 struct PendingLookup {
     generation: u64,
     rx: std::sync::mpsc::Receiver<Option<String>>,
-    done: bool,
 }
 
 /// The app's own server state.
@@ -754,7 +753,6 @@ impl State {
                             self.your_server.pending_lookup = Some(PendingLookup {
                                 generation,
                                 rx: lookup_rx,
-                                done: false,
                             });
                         } else {
                             self.your_server.lookup_result = Some(None);
@@ -938,23 +936,17 @@ impl State {
         }
 
         // Lookup result for the current share generation.
-        if let Some(lookup) = &mut self.your_server.pending_lookup {
-            if !lookup.done {
-                match lookup.rx.try_recv() {
-                    Ok(ip) => {
-                        lookup.done = true;
-                        if lookup.generation == self.your_server.share_generation {
-                            self.your_server.lookup_result = Some(ip);
-                        }
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        lookup.done = true;
-                        if lookup.generation == self.your_server.share_generation {
-                            self.your_server.lookup_result = Some(None);
-                        }
-                    }
+        if let Some(lookup) = &self.your_server.pending_lookup {
+            let result = match lookup.rx.try_recv() {
+                Ok(ip) => Some(ip),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(ip) = result {
+                if lookup.generation == self.your_server.share_generation {
+                    self.your_server.lookup_result = Some(ip);
                 }
+                self.your_server.pending_lookup = None;
             }
         }
 
@@ -982,30 +974,22 @@ impl State {
             }
         } else if self.your_server.shared.is_some() {
             if let Some(result) = self.your_server.lookup_result.take() {
-                let generation = self
-                    .your_server
-                    .pending_lookup
-                    .as_ref()
-                    .map(|l| l.generation)
-                    .unwrap_or(0);
-                if generation == self.your_server.share_generation {
-                    if let Some(reach) = &mut self.your_server.reach {
-                        reach.looking = false;
-                        reach.public = result.clone();
-                    }
-                    if let Some(ip) = result {
-                        let best = self
-                            .your_server
-                            .reach
-                            .as_ref()
-                            .and_then(|r| r.best())
-                            .unwrap_or(ip);
-                        if let Some(shared) = &mut self.your_server.shared {
-                            shared.host = best;
-                        }
-                    }
-                    changed = true;
+                if let Some(reach) = &mut self.your_server.reach {
+                    reach.looking = false;
+                    reach.public = result.clone();
                 }
+                if let Some(ip) = result {
+                    let best = self
+                        .your_server
+                        .reach
+                        .as_ref()
+                        .and_then(|r| r.best())
+                        .unwrap_or(ip);
+                    if let Some(shared) = &mut self.your_server.shared {
+                        shared.host = best;
+                    }
+                }
+                changed = true;
             }
         }
 
@@ -2467,10 +2451,21 @@ mod tests {
         });
         let shared = rt.state.your_server.shared.clone().unwrap();
         assert_eq!(shared.host, "203.0.113.7");
+        // A lookup finishing after the local invite updates the address
+        // and retires its receiver so it cannot keep scheduling wakes.
+        let (tx, rx) = std::sync::mpsc::channel();
+        rt.state.your_server.pending_lookup = Some(PendingLookup {
+            generation: rt.state.your_server.share_generation,
+            rx,
+        });
+        tx.send(Some("203.0.113.8".to_owned())).unwrap();
+        rt.frame(0.1);
+        assert!(rt.state.your_server.pending_lookup.is_none());
+        assert_eq!(rt.state.your_server.shared.as_ref().unwrap().host, "203.0.113.8");
         assert_eq!(shared.port, share_port);
         assert!(shared.password);
         let reach = rt.state.your_server.reach.clone().unwrap();
-        assert_eq!(reach.public.as_deref(), Some("203.0.113.7"));
+        assert_eq!(reach.public.as_deref(), Some("203.0.113.8"));
         assert!(!reach.looking);
         assert!(reach.forwarding(), "public address is the router's (not a local interface)");
         assert_eq!(

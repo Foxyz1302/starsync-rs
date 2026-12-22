@@ -500,6 +500,21 @@ impl Coordinator {
         self.last_state.as_ref()
     }
 
+    /// An empty room only needs the next heartbeat. Keep the shorter
+    /// polling interval for active playback, queue timers and reconnects.
+    pub fn idle_wake_ms(&self, now_ms: i64) -> Option<u64> {
+        if self.own_token.is_empty() || self.restart.is_some()
+            || self.last_state.as_ref().is_some_and(|s| s.media.is_some() || !s.queue.is_empty())
+        {
+            return None;
+        }
+        let mut last = self.last_ping_at?;
+        if self.last_state.is_some() {
+            last = last.min(self.last_report_at?);
+        }
+        Some(last.saturating_add(1000).saturating_sub(now_ms).clamp(1, 1000) as u64)
+    }
+
     pub fn own_member_id(&self) -> &str {
         &self.own_member_id
     }
@@ -3336,6 +3351,20 @@ mod tests {
         c.on_server_msg(&ServerMsg::State(st), t0() + 6_000, &mut sink);
         assert!(!sink.is_playing(), "flip to held pauses");
         assert!(sink.pauses > pauses);
+    }
+
+    #[test]
+    fn idle_wakes_follow_the_ping_deadline() {
+        let mut c = welcomed();
+        let mut sink = FakePlayer::default();
+        assert_eq!(c.idle_wake_ms(t0() + 700), Some(300));
+        let msgs = c.tick(t0() + 1000, &mut sink);
+        assert!(matches!(msgs.as_slice(), [ClientMsg::Ping(_)]));
+        assert_eq!(c.idle_wake_ms(t0() + 1000), Some(1000));
+        let mut active = state(7, "playing", 100.0, 2);
+        active.media = Some(url_media());
+        c.on_server_msg(&ServerMsg::State(active), t0() + 1100, &mut sink);
+        assert_eq!(c.idle_wake_ms(t0() + 1100), None);
     }
 
     #[test]
