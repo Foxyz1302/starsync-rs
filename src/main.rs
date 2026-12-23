@@ -14033,7 +14033,7 @@ mod tests {
     }
 
     #[test]
-    fn mini_player_thin_bar_hides_on_hover_paint_only() {
+    fn mini_player_seek_bar_stays_steady_on_hover_paint_only() {
         let mut rt = online_runtime(&RecordingLink::default());
         rt.check_live_only(false);
         tap(&mut rt, "tab-library");
@@ -14052,7 +14052,7 @@ mod tests {
         let track_rect = rt.presented("mini-seek-track").expect("track").0;
         let thin_rect = rt.presented("mini-thin-bar").expect("thin bar").0;
         assert!((seek_rect[3] - 16.0).abs() <= 0.5, "seek drag box kept 16pt: {seek_rect:?}");
-        assert!((track_rect[3] - 4.0).abs() <= 0.5, "hover seek bar 4px: {track_rect:?}");
+        assert!((track_rect[3] - 3.0).abs() <= 0.5, "hover seek bar 3px (no height jump): {track_rect:?}");
         assert!(
             (track_rect[1] + track_rect[3] - (my + mh)).abs() <= 1.0,
             "hover seek bar sits on the bottom edge: {track_rect:?} mini {my}+{mh}"
@@ -14071,7 +14071,7 @@ mod tests {
         frames(&mut rt, 30);
         let thin_hover = opacity(&rt, "mini-thin-bar");
         let seek_hover = opacity(&rt, "mini-seek");
-        assert!(thin_hover <= 0.02, "thin line hidden on hover: {thin_hover}");
+        assert!((thin_hover - 1.0).abs() <= 0.02, "played fill stays visible under the hover bar: {thin_hover}");
         assert!((seek_hover - 1.0).abs() <= 0.02, "hover seek bar shown: {seek_hover}");
         let commits = rt.stats.commits;
         rt.pointer_move(mx + mw * 0.42, my + mh * 0.6);

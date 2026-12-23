@@ -202,7 +202,7 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32, body_
                 }
             })
             .child(
-                row().key("mini-seek-track").w_full().h(4.0).fill(Color::WHITE.alpha(0.18)).a11y_hidden()
+                row().key("mini-seek-track").w_full().h(3.0).fill(Color::WHITE.alpha(0.18)).a11y_hidden()
                     .child(el().grow(frac.max(0.0001)).h_full().fill(primary(dark)))
                     .child(
                         el().grow((cached_frac - frac).max(0.0001)).h_full()
@@ -212,12 +212,14 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32, body_
             ),
     );
 
+    // Rest-state played fill only (Flutter's thin _MiniSeekBar has no
+    // track/cached part). It stays visible under the hover bar so the
+    // played purple never fades or composites twice while the overlay
+    // crossfades; the hover bar shares its 3 px height so nothing jumps.
     let thin_bar = row().key("mini-thin-bar")
         .absolute(0.0, (h - 3.0).max(0.0)).w(w).h(3.0)
-        .group_opacity(1.0, 0.0)
         .a11y_hidden()
-        .child(el().w((w * frac).max(0.001)).h_full().fill(primary(dark)))
-        .child(el().grow(1.0).h_full().fill(Color::WHITE.alpha(0.18)));
+        .child(el().w((w * frac).max(0.001)).h_full().fill(primary(dark)));
     let mut root = el().key("mini-player")
         .absolute(x, y)
         .size(w, h)
