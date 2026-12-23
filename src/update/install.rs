@@ -4,7 +4,7 @@
 //!
 //! Staging and backups live inside the install root (same filesystem, so
 //! every move is a rename; `/tmp` may be tmpfs). Nothing from a download
-//! is trusted before its byte length and SHA-256 match the signed manifest;
+//! is trusted before its byte length and SHA-256 match the selected source metadata;
 //! archive entries are checked so they cannot escape the staging folder.
 use super::{
     Result,
@@ -213,12 +213,21 @@ pub(crate) fn download_https(
     if response.status().as_u16() != 200 {
         return Err(DOWNLOAD);
     }
+    write_verified(response.body_mut().as_reader(), dest, expected_bytes, expected_sha, progress)
+}
+
+pub(super) fn write_verified(
+    mut reader: impl Read,
+    dest: &Path,
+    expected_bytes: u64,
+    expected_sha: &str,
+    progress: &mut dyn FnMut(u8),
+) -> Result<()> {
     let mut file = fs::File::create(dest).map_err(|_| WRITE)?;
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     let mut received = 0u64;
     let mut last = 0u8;
-    let mut reader = response.body_mut().as_reader();
     loop {
         let n = reader.read(&mut buffer).map_err(|_| DOWNLOAD)?;
         if n == 0 {
@@ -307,13 +316,11 @@ pub(crate) fn download_and_apply_with(
         let _ = fs::remove_file(&file);
         let result = (|| -> Result<Installed> {
             say(&format!("downloading {} ...", bundle.url));
-            download(
-                &bundle.url,
-                &file,
-                bundle.bytes,
-                &bundle.sha256,
-                &mut |p| progress(p),
-            )?;
+            if let Some(id) = bundle.actions_id {
+                super::actions::download(id, &file, bundle.bytes, &bundle.sha256, progress)?;
+            } else {
+                download(&bundle.url, &file, bundle.bytes, &bundle.sha256, progress)?;
+            }
             say(&format!("verified, applying over {} ...", root.display()));
             apply_bundle(&file, root)?;
             Ok(Installed {
@@ -1371,6 +1378,7 @@ mod tests {
         let bytes = gzip(&tar);
         let mut release = fixture().1;
         release.bundle = Some(super::super::feed::Bundle {
+            actions_id: None,
             url: "https://example.org/bundle.tar.gz".into(),
             bytes: bytes.len() as u64,
             sha256: format!("{:x}", Sha256::digest(&bytes)),

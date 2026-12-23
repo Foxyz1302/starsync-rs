@@ -6,6 +6,7 @@
 //! the signed manifest, progress/error/retry, Update and restart, and the
 //! `--upgrade` / `--check-update` CLI. Each operation owns a receiver;
 //! dropping a check cannot deliver a stale offer to another feed.
+mod actions;
 mod feed;
 mod install;
 mod notes;
@@ -35,6 +36,7 @@ pub(crate) const UPDATE_CHECK_EVERY_SECS: f64 = 4.0 * 3600.0;
 pub(crate) enum UpdateChannel {
     Stable,
     Dev,
+    Actions,
 }
 
 impl UpdateChannel {
@@ -42,6 +44,7 @@ impl UpdateChannel {
         match self {
             UpdateChannel::Stable => "stable",
             UpdateChannel::Dev => "dev",
+            UpdateChannel::Actions => "actions",
         }
     }
 
@@ -49,6 +52,7 @@ impl UpdateChannel {
         match value {
             "stable" => Some(UpdateChannel::Stable),
             "dev" => Some(UpdateChannel::Dev),
+            "actions" => Some(UpdateChannel::Actions),
             _ => None,
         }
     }
@@ -547,6 +551,10 @@ impl State {
     /// Manual Check now / config submit. Validates the config-address field
     /// first (Dart `ConfigAddressSetting` + the updater's address rule).
     pub(crate) fn check_updates(&mut self) {
+        if self.updater_channel() == UpdateChannel::Actions {
+            self.spawn_check(true);
+            return;
+        }
         let mirror = self.config_address_text.text.trim().to_owned();
         if !mirror.is_empty() && !valid_address(&mirror) {
             self.updater.last_check = Some(
@@ -657,7 +665,7 @@ impl State {
     }
 
     pub(crate) fn choose_update_channel(&mut self, channel: &str) {
-        if channel != "dev" && channel != "stable" {
+        if self.updater.installing() || UpdateChannel::from_setting(channel).is_none() {
             return;
         }
         if self.settings.update_channel == channel {
@@ -821,7 +829,7 @@ impl State {
                     }
                     return;
                 }
-                if !feed::is_newer_version(&current, &release.version) {
+                if !release.newer_than(&current) {
                     eprintln!(
                         "starsync: update: up to date ({current}, latest {})",
                         release.version

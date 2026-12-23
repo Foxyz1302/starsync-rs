@@ -2780,11 +2780,15 @@ fn main() {
         return;
     }
     // `--upgrade` / `--check-update` (Dart main + `runUpgrade`): check or
-    // install the signed release and exit without opening a window.
+    // install an update and exit without opening a window.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--upgrade" || arg == "--check-update") {
         let check_only = !args.iter().any(|arg| arg == "--upgrade");
-        let code = update::run_upgrade(update::UpgradeOptions::app(check_only));
+        let mut options = update::UpgradeOptions::app(check_only);
+        if args.iter().any(|arg| arg == "--actions") {
+            options.channel = Some(update::UpdateChannel::Actions);
+        }
+        let code = update::run_upgrade(options);
         std::process::exit(code);
     }
     // Single instance first (Dart `InstanceLock.claim` at the top of
@@ -16132,6 +16136,36 @@ mod tests {
             element_label(&rt, "about-whats-new"),
             Some(format!("What's new in {}", sync::APP_VERSION))
         );
+    }
+
+    #[test]
+    fn settings_actions_channel_checks_main_without_config_mirror() {
+        let mut state = State::default();
+        state.updater.current_version = Some("0.1.0-dev.1".to_owned());
+        let root = tempfile::tempdir().unwrap();
+        state.updater.root_override = Some(Some(root.path().to_path_buf()));
+        state.tab = state::ShellTab::Settings;
+        state.settings_section = state::SettingsSection::Updates;
+        state.settings_open_folds.push("updates-more");
+        state.updater.test_check = Some(std::sync::Arc::new(|channel, _| {
+            assert_eq!(channel, crate::update::UpdateChannel::Actions);
+            Ok(update_test_release("0.1.0-dev.2", 17, "Unsigned GitHub Actions build", None, &[]))
+        }));
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(state, view::view, (960.0, 720.0), env);
+        rt.poll = Some(poll);
+        frames(&mut rt, 3);
+        tap(&mut rt, "update-channel-actions");
+        wait_update_rt(&mut rt, "Actions offer", |rt| rt.state.updater.status.phase == crate::update::UpdatePhase::Available);
+        assert_eq!(rt.state.settings.update_channel, "actions");
+        assert!(rt.find("config-address").is_none());
+        assert!(any_text(&rt, "Unsigned builds from main"));
+        tap(&mut rt, "updates-show");
+        frames(&mut rt, 3);
+        assert!(rt.find("update-banner-later").is_some());
+        tap(&mut rt, "update-banner-later");
+        frames(&mut rt, 3);
+        assert_eq!(rt.state.updater.status.phase, crate::update::UpdatePhase::Idle);
     }
 
     #[test]

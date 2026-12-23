@@ -893,7 +893,11 @@ fn update_band(s: &State, t: &tok::Theme, dark: bool) -> Option<El> {
                 detail = manifest.notes.clone();
                 preview = told;
             } else {
-                title = format!("Starsync RS {} is ready", manifest.version);
+                title = if manifest.is_actions() {
+                    format!("Unsigned GitHub Actions build {} is ready", manifest.version)
+                } else {
+                    format!("Starsync RS {} is ready", manifest.version)
+                };
                 detail = manifest.notes.clone();
                 preview = told;
             }
