@@ -2,7 +2,7 @@
 //!
 //! Fidelity (Dart `shell/party_strip.dart`, `shell/person_card.dart`):
 //! one chip per member — coloured initial, name, a standing badge
-//! (BRB/AFK/out/reconnecting/can't play/loading), the host medal —
+//! (BRB/AFK/out/reconnecting/can't play/loading), the host crown —
 //! and a click pins the person's card with the same actions the Dart
 //! members card offers (`memberActions`): Don't wait for / Wait for,
 //! Back, Set out, Nudge. `in` is only ever sent for oneself (the
@@ -230,15 +230,13 @@ fn avatar_edge_ring(
 /// One person's avatar (Dart `StatusAvatar`, avatar.dart:285-392):
 /// their picture filling the shape when fetched, else the initial
 /// on their colour; AFK/Out darken the picture (0.62 black); the
-/// host wears a tilted amber medal top-left, the one passing the
+/// host wears a tilted amber crown top-left, the one passing the
 /// video on a tower badge bottom-left, an error a red "!" top-right;
 /// BRB/AFK/Out wear the dark state tile a third over the
 /// bottom-right corner (cup / "Zz" / eye-off icons, or words per
 /// Settings → Party → Badges). Loading/reconnecting draw an edge
 /// ring along the shape (`AvatarEdge`); [avatar_el] is the unknown
 /// loading-progress form kept for callers without a session state.
-/// The tower glyph is `server` (lucide's radio-tower is not in the
-/// bundled subset font and no regen tooling lives in this repo).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn avatar_el(
     key: String,
@@ -333,7 +331,7 @@ pub(crate) fn avatar_el_with_progress(
                 .absolute(-4.0, -6.0)
                 .rotate(-0.4)
                 .a11y_hidden()
-                .child(icon_text(glyphs::AWARD, mark, argb(0xFFFFC107))),
+                .child(icon_text(glyphs::CROWN, mark, argb(0xFFFFC107))),
         );
     }
     if relaying {
@@ -345,7 +343,7 @@ pub(crate) fn avatar_el_with_progress(
                 .fill(Color { r: 0.008, g: 0.008, b: 0.01, a: 1.0 })
                 .center()
                 .a11y_hidden()
-                .child(icon_text(glyphs::SERVER, mark * 0.8, argb(0xFF40C4FF))),
+                .child(icon_text(glyphs::RADIO_TOWER, mark * 0.66, argb(0xFF40C4FF))),
         );
     }
     if let Some(p) = if gone { None } else { Some(presence) }.filter(|p| *p != Presence::In) {

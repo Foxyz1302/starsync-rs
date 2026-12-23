@@ -16672,7 +16672,7 @@ mod tests {
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,
-            "6bcf281d6bc5c5598281a966215e6eaf0e14d868e9e038d82cf39a4d2d8ed24f",
+            "4f3984688fb73870585134a61df408df341db8c5c583f3ba3cea34b5305f5e26",
             "lucide.ttf changed: check hmtx lsb/advance centering and update this pin"
         );
     }

@@ -67,17 +67,12 @@ TOASTS = """
 wifi crop
 """.split()
 
-# 2026-12-23: host badge replaces the crown glyph with a cleaner medal
-# (Dart `Icons.workspace_premium`).
-HOST = """
-award
-""".split()
 
 
 def main() -> None:
     src = sys.argv[1] if len(sys.argv) > 1 else "/tmp/lucide469/package/font/lucide.ttf"
     out = sys.argv[2] if len(sys.argv) > 2 else "src/assets/lucide.ttf"
-    names = OLD + NEW + PARITY2 + TOASTS + HOST
+    names = OLD + NEW + PARITY2 + TOASTS
     font = TTFont(src)
     order = set(font.getGlyphOrder())
     missing = [n for n in names if n not in order]

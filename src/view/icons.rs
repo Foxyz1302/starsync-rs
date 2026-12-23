@@ -27,7 +27,6 @@ pub(crate) mod glyphs {
     pub const EYE_OFF: &str = "\u{e0bf}";
     pub const COFFEE: &str = "\u{e09a}";
     pub const CROWN: &str = "\u{e1d5}";
-    pub const AWARD: &str = "\u{e053}";
     pub const VOLUME_ON: &str = "\u{e1aa}";
     pub const VOLUME_OFF: &str = "\u{e1ab}";
     pub const MAXIMIZE: &str = "\u{e115}";

@@ -928,7 +928,7 @@ dependencies = [
 [[package]]
 name = "leaf-pasteboard"
 version = "0.1.0"
-source = "git+https://github.com/Foxyz1302/leaf-rune-stuff?rev=8f34bbd5d06541b6050120596b7ebc3b9f09eedc#8f34bbd5d06541b6050120596b7ebc3b9f09eedc"
+source = "git+https://github.com/Foxyz1302/leaf-rune-stuff?rev=8ee7229ffa2d447b8b951552824528f81fb1471e#8ee7229ffa2d447b8b951552824528f81fb1471e"
 dependencies = [
  "image",
  "rune",
@@ -937,7 +937,7 @@ dependencies = [
 [[package]]
 name = "leaf-ui"
 version = "0.1.0"
-source = "git+https://github.com/Foxyz1302/leaf-rune-stuff?rev=8f34bbd5d06541b6050120596b7ebc3b9f09eedc#8f34bbd5d06541b6050120596b7ebc3b9f09eedc"
+source = "git+https://github.com/Foxyz1302/leaf-rune-stuff?rev=8ee7229ffa2d447b8b951552824528f81fb1471e#8ee7229ffa2d447b8b951552824528f81fb1471e"
 dependencies = [
  "rune",
 ]
@@ -1043,7 +1043,7 @@ dependencies = [
 [[package]]
 name = "mpv-engine"
 version = "0.2.1"
-source = "git+https://github.com/Foxyz1302/leaf-rune-stuff?rev=8f34bbd5d06541b6050120596b7ebc3b9f09eedc#8f34bbd5d06541b6050120596b7ebc3b9f09eedc"
+source = "git+https://github.com/Foxyz1302/leaf-rune-stuff?rev=8ee7229ffa2d447b8b951552824528f81fb1471e#8ee7229ffa2d447b8b951552824528f81fb1471e"
 dependencies = [
  "libc",
  "parking_lot",
@@ -1055,7 +1055,7 @@ dependencies = [
 [[package]]
 name = "mpv-session"
 version = "0.1.0"
-source = "git+https://github.com/Foxyz1302/leaf-rune-stuff?rev=8f34bbd5d06541b6050120596b7ebc3b9f09eedc#8f34bbd5d06541b6050120596b7ebc3b9f09eedc"
+source = "git+https://github.com/Foxyz1302/leaf-rune-stuff?rev=8ee7229ffa2d447b8b951552824528f81fb1471e#8ee7229ffa2d447b8b951552824528f81fb1471e"
 dependencies = [
  "mpv-engine",
  "rune",
