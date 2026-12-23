@@ -12069,54 +12069,6 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_stripe_run_tracks_buffer_and_hides_when_expanded() {
-        let mut state = State::default();
-        state.local_clip_mode = true;
-        let mut rt = Runtime::new(state, view::view, (960.0, 600.0), Env { system_dark: true, scale: 1.25 });
-        rt.poll = Some(poll);
-        rt.frame(0.0);
-        rt.update(|s, tx| {
-            s.settings.controls_skin = starsync_core::settings_schema::ControlsSkin::Minimal;
-            s.settings.progress_line = true;
-            s.last_pointer_at = Some(tx.clock() - 4.0);
-            s.transport_visible = false;
-            s.paused = false;
-            s.position = 0.0;
-            s.duration = 100.0;
-            s.buffered = 5.0;
-        });
-        frames(&mut rt, 15);
-        rt.update(|s, _| s.buffered = 10.0);
-        frames(&mut rt, 15);
-        let ([origin, _, viewport, _], _) = rt.presented("seek-bar").unwrap();
-        let ([left, _, width, _], _) = rt.presented("minimal-stripe-run").expect("tiled stripe run");
-        let expected = origin + (viewport * 0.1).floor();
-        assert!((expected..expected + 7.0).contains(&left),
-            "stripe left={left}, width={width}, viewport={viewport}, origin={origin}, expected={expected}, position={}, buffered={}",
-            rt.state.position, rt.state.buffered);
-        assert!(left + width <= origin + viewport);
-        rt.update(|s, _| {
-            s.cached_ranges = starsync_core::CachedRanges {
-                ranges: vec![(35.0, 65.0)], to_end: false,
-            };
-        });
-        for ticks in [1, 3, 11] {
-            frames(&mut rt, ticks);
-            assert_eq!(rt.state.render_scale, 1.25);
-            let ([a, _, w, _], _) = rt.presented("minimal-stripe-run").unwrap();
-            let ([b, _, v, _], _) = rt.presented("minimal-stripe-run-1").unwrap();
-            assert!(a >= origin && a + w <= origin + (viewport * 0.35).ceil(), "first {a}+{w} in {origin}+{viewport}");
-            assert!(b >= origin + (viewport * 0.65).floor() && b + v <= origin + viewport, "last {b}+{v} in {origin}+{viewport}");
-        }
-        rt.update(|s, tx| {
-            s.last_pointer_at = Some(tx.clock());
-            s.transport_visible = true;
-        });
-        rt.frame(0.0);
-        assert!(rt.find("minimal-stripe-run").is_none());
-    }
-
-    #[test]
     fn standard_auto_hide_honours_progress_setting() {
         let mut rt = session_runtime();
         rt.update(|s, _| {
