@@ -215,7 +215,6 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32, body_
     let thin_bar = row().key("mini-thin-bar")
         .absolute(0.0, (h - 3.0).max(0.0)).w(w).h(3.0)
         .group_opacity(1.0, 0.0)
-        .group_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
         .a11y_hidden()
         .child(el().w((w * frac).max(0.001)).h_full().fill(primary(dark)))
         .child(el().grow(1.0).h_full().fill(Color::WHITE.alpha(0.18)));

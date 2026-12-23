@@ -218,6 +218,7 @@ fn sender_avatar_el(s: &State, who: &Sender, seq: u64) -> El {
 fn toast_card(s: &State, t: &Theme, dark: bool, item: &ToastItem, max_w: f32) -> El {
     let seq = item.seq;
     let accent = primary(dark);
+    let text_cap = (max_w - 76.0).max(1.0);
     let split = split(s, item);
     // Clicks: chat toasts open the chat, a toast with its own action
     // runs it; the rest let clicks through (toasts.dart:180-190).
@@ -251,7 +252,7 @@ fn toast_card(s: &State, t: &Theme, dark: bool, item: &ToastItem, max_w: f32) ->
 
     // Name line (bold 15 + the kind icon) over the body; chat bodies
     // are 15, the rest 14 (toasts.dart:292-317).
-    let mut text_col = col().min_w(0.0).gap(2.0);
+    let mut text_col = col().grow(1.0).min_w(0.0).max_w(text_cap).gap(2.0);
     if let Some(who) = &split.who {
         let mut name_row = row().gap(6.0).items_center().child(
             text(who.name.clone())
@@ -272,6 +273,7 @@ fn toast_card(s: &State, t: &Theme, dark: bool, item: &ToastItem, max_w: f32) ->
         text(split.body.clone())
             .key(format!("toast-body-{seq}"))
             .min_w(0.0)
+            .max_w(text_cap)
             .wrap()
             .max_lines(3)
             .font(TextStyle::new(if item.chat { 15.0 } else { 14.0 }, 400.0))

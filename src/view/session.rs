@@ -1437,7 +1437,11 @@ fn timeline_canvas(s: &State, expanded: bool, accent: Color, model: BarModel) ->
     // (`_hoveredChapter` returns null while `_dragging`).
     let hover_fraction = if expanded { s.timeline_hover } else { None };
     let dragging = s.scrub_pos.is_some() || s.live_scrub.is_some();
-    let visibility = if expanded { 1.0_f32 } else { 0.0_f32 };
+    // The band's height animates between the 3 pt line and the 36 pt
+    // band; read visibility from the current height so stripes, dots
+    // and the position line fade/move with the resize instead of
+    // switching sharply when `expanded` flips.
+    let full_band_h = 36.0 * s.settings.controls_size.scale();
     // Tile each gap independently. Coordinates are local to the seek
     // bar, including when a side panel reduces the available width.
     let layout = rune::memo::layout("seek-bar");
@@ -1473,6 +1477,13 @@ fn timeline_canvas(s: &State, expanded: bool, accent: Color, model: BarModel) ->
     }
     let marks = canvas_with(move |size, _scale| {
         let (w, h) = (size[0], size[1]);
+        let visibility = if full_band_h > 3.0 {
+            ((h - 3.0) / (full_band_h - 3.0)).clamp(0.0, 1.0)
+        } else if expanded {
+            1.0
+        } else {
+            0.0
+        };
         let period = 7.0;
         let stripes = if !runs.is_empty() { 10 * uncached.len() } else {
             uncached.iter().map(|(a, b)| {
