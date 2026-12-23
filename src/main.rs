@@ -16661,4 +16661,47 @@ mod tests {
             fresh.opacity
         );
     }
+    #[test]
+    fn bundled_lucide_font_keeps_centred_glyph_metrics() {
+        // Guards the hmtx fix (lsb = xMin, advance = xMin + xMax): the
+        // 2026-12-20 regen silently dropped it and every icon shifted
+        // inside its box (#202). Regenerate only via
+        // `python3 src/assets/subset-lucide.py <pinned lucide.ttf>`.
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(include_bytes!("assets/lucide.ttf"));
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "6bcf281d6bc5c5598281a966215e6eaf0e14d868e9e038d82cf39a4d2d8ed24f",
+            "lucide.ttf changed: check hmtx lsb/advance centering and update this pin"
+        );
+    }
+
+    #[test]
+    fn strip_avatar_hides_host_badge_when_alone() {
+        use starsync_core::{Member, ServerMsg, StateBroadcast};
+        let rec = RecordingLink::default();
+        let mut rt = online_runtime(&rec);
+        rt.state.place = state::Place::Home;
+        let st = StateBroadcast {
+            event_id: 2,
+            transport: "held".to_owned(),
+            position: 10.0,
+            server_time: "2026-01-01T12:00:00Z".to_owned(),
+            media_id: 1,
+            wish: "pause".to_owned(),
+            members: vec![Member {
+                id: "m1".to_owned(),
+                name: "Me".to_owned(),
+                presence: "in".to_owned(),
+                host: true,
+                ..Member::default()
+            }],
+            ..StateBroadcast::default()
+        };
+        rec.push(sync::link::LinkEvent::Frame(ServerMsg::State(st)));
+        frames(&mut rt, 3);
+        assert!(rt.find("host-crown").is_none(), "solo playback has no host medal on own avatar");
+    }
+
 }

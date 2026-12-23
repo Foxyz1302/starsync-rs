@@ -108,6 +108,24 @@ pub(crate) fn mini_player(s: &State, dark: bool, body_w: f32, body_h: f32, body_
     let is_out = s.self_is_out();
     let mut out_el: Option<El> = None;
     let mut overlay = col().key("mini-overlay").w_full().h_full().group_opacity(0.0, 1.0);
+    // Dart `_miniOverlay` scrim: top/bottom darkening behind the hover
+    // chrome, transparent through the middle so the picture stays clear.
+    overlay = overlay.child(
+        el().key("mini-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .a11y_hidden()
+            .linear_gradient(
+                std::f32::consts::PI,
+                [
+                    (0.0, Color::BLACK.alpha(0.6)),
+                    (0.35, Color::TRANSPARENT),
+                    (0.55, Color::TRANSPARENT),
+                    (1.0, Color::BLACK.alpha(0.8)),
+                ],
+            ),
+    );
     overlay = overlay.child(
         row().w_full().pl(12.0).pr(6.0).pt(6.0).items_start().gap(4.0)
             .child(

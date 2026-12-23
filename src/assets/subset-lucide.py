@@ -67,11 +67,17 @@ TOASTS = """
 wifi crop
 """.split()
 
+# 2026-12-23: host badge replaces the crown glyph with a cleaner medal
+# (Dart `Icons.workspace_premium`).
+HOST = """
+award
+""".split()
+
 
 def main() -> None:
     src = sys.argv[1] if len(sys.argv) > 1 else "/tmp/lucide469/package/font/lucide.ttf"
     out = sys.argv[2] if len(sys.argv) > 2 else "src/assets/lucide.ttf"
-    names = OLD + NEW + PARITY2 + TOASTS
+    names = OLD + NEW + PARITY2 + TOASTS + HOST
     font = TTFont(src)
     order = set(font.getGlyphOrder())
     missing = [n for n in names if n not in order]
@@ -80,6 +86,12 @@ def main() -> None:
     ss = subset.Subsetter(options=subset.Options())
     ss.populate(glyphs=names)
     ss.subset(font)
+    # Compile once and reload: pyftsubset leaves glyph bounds lazy and
+    # stale (xMin/xMax can read 0 until the glyf table is compiled), so
+    # the hmtx fix below must run on the compiled font or it writes
+    # zero lsb / wrong advances.
+    font.save(out)
+    font = TTFont(out)
     # pyftsubset zeroes every lsb; shaping then places each glyph's
     # ink at the text box's left edge instead of at its bearing, so
     # icons render left-of-centre in their boxes (measured on snaps,
@@ -98,6 +110,14 @@ def main() -> None:
             advance = glyph.xMin + glyph.xMax
             if advance > 0:
                 hmtx[name] = (advance, glyph.xMin)
+    # Guard: the shipped font must carry the fix (the 2026-12-20 regen
+    # dropped it and every icon shifted left inside its box).
+    for name in font.getGlyphOrder():
+        glyph = glyf[name]
+        if getattr(glyph, "numberOfContours", 0) != 0 and hasattr(glyph, "xMin"):
+            advance, lsb = hmtx[name]
+            if advance > 0:
+                assert lsb == glyph.xMin and advance == glyph.xMin + glyph.xMax, f"{name}: lsb/advance not centred"
     font.save(out)
     print(f"wrote {out}: {len(font.getGlyphOrder())} glyphs")
 

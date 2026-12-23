@@ -2,7 +2,7 @@
 //!
 //! Fidelity (Dart `shell/party_strip.dart`, `shell/person_card.dart`):
 //! one chip per member — coloured initial, name, a standing badge
-//! (BRB/AFK/out/reconnecting/can't play/loading), the host crown —
+//! (BRB/AFK/out/reconnecting/can't play/loading), the host medal —
 //! and a click pins the person's card with the same actions the Dart
 //! members card offers (`memberActions`): Don't wait for / Wait for,
 //! Back, Set out, Nudge. `in` is only ever sent for oneself (the
@@ -230,7 +230,7 @@ fn avatar_edge_ring(
 /// One person's avatar (Dart `StatusAvatar`, avatar.dart:285-392):
 /// their picture filling the shape when fetched, else the initial
 /// on their colour; AFK/Out darken the picture (0.62 black); the
-/// host wears a tilted amber crown top-left, the one passing the
+/// host wears a tilted amber medal top-left, the one passing the
 /// video on a tower badge bottom-left, an error a red "!" top-right;
 /// BRB/AFK/Out wear the dark state tile a third over the
 /// bottom-right corner (cup / "Zz" / eye-off icons, or words per
@@ -333,7 +333,7 @@ pub(crate) fn avatar_el_with_progress(
                 .absolute(-4.0, -6.0)
                 .rotate(-0.4)
                 .a11y_hidden()
-                .child(icon_text(glyphs::CROWN, mark, argb(0xFFFFC107))),
+                .child(icon_text(glyphs::AWARD, mark, argb(0xFFFFC107))),
         );
     }
     if relaying {
@@ -791,8 +791,8 @@ pub(crate) fn party_strip(
         s.settings.badge_style == starsync_core::settings_schema::BadgeStyle::Words,
         s.settings.avatar_circle,
         48.0,
-        own_member.is_some_and(|m| m.host),
-        own_member.is_some_and(|m| !relay_source.is_empty() && relay_source == m.id),
+        social && own_member.is_some_and(|m| m.host),
+        social && own_member.is_some_and(|m| !relay_source.is_empty() && relay_source == m.id),
         own_loading,
         own_progress,
     )
