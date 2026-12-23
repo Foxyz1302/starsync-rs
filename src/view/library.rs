@@ -2167,33 +2167,28 @@ fn link_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
             .child(link_mode_card(s, t, dark, starsync_core::LinkRelay::Me, false));
         let open = s.link_other_ways || s.link_relay != starsync_core::LinkRelay::Me;
         modes = modes.child(
-            el().key("link-other-ways")
-                .role("button")
-                .label("Other ways".to_owned())
-                .focusable(true)
-                .self_start()
-                .radius(13.0)
-                .px(8.0)
-                .py(4.0)
-                .cursor(rune::Cursor::Pointer)
-                .hover(ix::HOVER)
-                .pressable()
-                .on_press(|s: &mut State| {
+            leaf_ui::text_button(
+                "link-other-ways",
+                "Other ways",
+                row().gap(4.0).items_center()
+                    .child(text("Other ways").font(type_::LABEL).color(t.text_secondary))
+                    .child(icon_text(
+                        if open { glyphs::CHEVRON_DOWN } else { glyphs::CHEVRON_RIGHT },
+                        14.0,
+                        t.text_secondary,
+                    )),
+                8.0,
+                4.0,
+                leaf_ui::ButtonStyle::new(13.0),
+                |s: &mut State, _tx: &mut rune::Tx| {
                     let was_open = s.link_other_ways || s.link_relay != starsync_core::LinkRelay::Me;
                     s.link_other_ways = !was_open;
                     if was_open {
                         s.link_relay = starsync_core::LinkRelay::Me;
                     }
-                })
-                .child(
-                    row().gap(4.0).items_center()
-                        .child(text("Other ways").font(type_::LABEL).color(t.text_secondary))
-                        .child(icon_text(
-                            if open { glyphs::CHEVRON_DOWN } else { glyphs::CHEVRON_RIGHT },
-                            14.0,
-                            t.text_secondary,
-                        )),
-                ),
+                },
+            )
+            .self_start(),
         );
         if open {
             if inner_w < 560.0 {

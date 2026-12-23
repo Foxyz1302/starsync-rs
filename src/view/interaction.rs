@@ -1,6 +1,10 @@
 //! Shared hover, press and cursor feedback matching Flutter's Material
 //! defaults and the app's custom MouseRegion/InkWell overrides.
 //!
+//! Generic Material state-layer colours, press curves and the
+//! [`PressFeedback`] helper live in `leaf-ui`; the app-specific overlay
+//! constants (menu, strip, cards, player buttons) stay here.
+//!
 //! All hover and press styles are paint-only Rune primitives (`hover`,
 //! `hover_fill`, `press`, `press_fill`, `press_color`, `press_border`,
 //! `press_brightness`, `hover_group`/`group_*`, `press_motion`), so neither
@@ -8,9 +12,9 @@
 
 use rune::Color;
 
-/// Flutter dark `ThemeData()` Material InkWell/button hover overlay:
-/// `colorScheme.onSurface` at 8% (white ~0x14FFFFFF) on dark surfaces.
-pub(crate) const HOVER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 20.0 / 255.0 };
+pub(crate) use leaf_ui::{
+    HOVER, PRESS, PressFeedback, lerp_color, motion_120, motion_160, press_down, press_up,
+};
 
 /// `AppMenuStyle.hover` (0x14FFFFFF): menu rows, queue rows.
 pub(crate) const MENU_HOVER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 20.0 / 255.0 };
@@ -29,59 +33,6 @@ pub(crate) const CARD_HOVER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 34.0 / 2
 
 /// Party strip server-label InkWell hover (white 6%).
 pub(crate) const STRIP_LABEL_HOVER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 15.0 / 255.0 };
-
-/// Flutter Material InkWell/button pressed highlight on dark surfaces:
-/// `AppMenuStyle.focus` (0x24FFFFFF, 14%) — the app's InkWell
-/// `highlightColor`; composited over the 8% hover wash it reads ~21% like
-/// Material's dark `highlightColor` (0x40CCCCCC effective). M3 state layers
-/// use 10–12%; this keeps the app's own highlight constant.
-pub(crate) const PRESS: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 36.0 / 255.0 };
-
-/// Pressed highlight fade-in: 120 ms ease-out, matching the app's hover
-/// fades while staying snappier than Flutter's 200 ms InkHighlight ramp.
-pub(crate) fn press_down() -> rune::Curve {
-    rune::Curve::tween(0.12, rune::Easing::EASE_OUT)
-}
-
-/// Pressed highlight release: 200 ms ease-out (`InkHighlight`'s
-/// `_kDefaultHighlightFadeDuration` reverse, eased like the app's hovers).
-pub(crate) fn press_up() -> rune::Curve {
-    rune::Curve::tween(0.2, rune::Easing::EASE_OUT)
-}
-
-/// InkWell-style press feedback for a pressable element: the Material
-/// pressed overlay plus the down/up curves. Rune handles press purely as
-/// paint tracks (no view commits), skips disabled/inert elements, and under
-/// Reduce Motion turns press scale/offset off and reduces these curves.
-pub(crate) trait PressFeedback: Sized {
-    fn pressable(self) -> Self;
-}
-
-impl PressFeedback for rune::El {
-    fn pressable(self) -> Self {
-        self.press(PRESS).press_motion(press_down(), press_up())
-    }
-}
-
-/// `AnimatedContainer` 120 ms hover fade (Minimal buttons, queue rows).
-pub(crate) fn motion_120() -> rune::Curve {
-    rune::Curve::tween(0.12, rune::Easing::EASE_OUT)
-}
-
-/// `AnimatedOpacity` 160 ms hover reveal (mini player overlay).
-pub(crate) fn motion_160() -> rune::Curve {
-    rune::Curve::tween(0.16, rune::Easing::EASE_OUT)
-}
-
-/// Dart `Color.lerp(a, b, t)` over Rune's colour channels.
-pub(crate) fn lerp_color(a: Color, b: Color, t: f32) -> Color {
-    Color {
-        r: a.r + (b.r - a.r) * t,
-        g: a.g + (b.g - a.g) * t,
-        b: a.b + (b.b - a.b) * t,
-        a: a.a + (b.a - a.a) * t,
-    }
-}
 
 #[cfg(test)]
 mod tests {

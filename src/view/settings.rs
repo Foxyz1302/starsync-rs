@@ -278,19 +278,15 @@ pub(crate) fn action_button(
     press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     let (fill, fg) = if filled { (primary(dark), Color::WHITE) } else { (t.control_track, t.text) };
-    el().key(key.to_owned())
-        .role("button")
-        .label(label.to_owned())
-        .focusable(true)
-        .px(14.0)
-        .py(7.0)
-        .radius(8.0)
-        .fill(fill)
-        .cursor(rune::Cursor::Pointer)
-        .hover(ix::HOVER)
-        .pressable()
-        .on_press(press)
-        .child(text(label.to_owned()).font(type_::LABEL).color(fg))
+    leaf_ui::text_button(
+        key,
+        label,
+        text(label.to_owned()).font(type_::LABEL).color(fg),
+        14.0,
+        7.0,
+        leaf_ui::ButtonStyle::new(8.0).fill(fill),
+        press,
+    )
 }
 
 pub(crate) fn text_field(

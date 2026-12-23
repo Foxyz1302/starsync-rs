@@ -122,19 +122,15 @@ fn recent_row(s: &State, t: &tok::Theme, index: usize, enabled: bool) -> El {
                 .child(subtitle),
         )
         .child(
-            el().key(format!("recent-forget-{index}"))
-                .role("button")
-                .label("Forget".to_owned())
-                .help("Forget")
-                .focusable(true)
-                .px(5.0)
-                .py(3.0)
-                .radius(8.0)
-                .cursor(rune::Cursor::Pointer)
-                .hover(ix::HOVER)
-                .pressable()
-                .on_press(move |s: &mut State| s.forget_recent(index))
-                .child(icon_text(glyphs::CLOSE, 16.0, t.text_secondary)),
+            leaf_ui::icon_button(
+                format!("recent-forget-{index}"),
+                "Forget",
+                icon_text(glyphs::CLOSE, 16.0, t.text_secondary),
+                24.0,
+                leaf_ui::ButtonStyle::new(8.0),
+                move |s: &mut State, _tx: &mut rune::Tx| s.forget_recent(index),
+            )
+            .help("Forget"),
         )
         .child(icon_text(glyphs::LOG_IN, 18.0, t.text_secondary))
 }

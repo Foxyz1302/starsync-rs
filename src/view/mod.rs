@@ -739,34 +739,27 @@ fn problem_prompt(s: &State, t: &Theme, dark: bool, width: f32) -> El {
 }
 
 fn text_button(key: &str, label: &str, color: rune::Color, press: impl Fn(&mut State, &mut rune::Tx) + 'static) -> El {
-    el().key(key.to_owned())
-        .role("button")
-        .label(label.to_owned())
-        .focusable(true)
-        .px(10.0)
-        .py(6.0)
-        .radius(8.0)
-        .cursor(rune::Cursor::Pointer)
-        .hover(interaction::HOVER)
-        .pressable()
-        .on_press(press)
-        .child(text(label.to_owned()).font(type_::LABEL).color(color))
+    leaf_ui::text_button(
+        key,
+        label,
+        text(label.to_owned()).font(type_::LABEL).color(color),
+        10.0,
+        6.0,
+        leaf_ui::ButtonStyle::new(8.0),
+        press,
+    )
 }
 
 fn filled_button(key: &str, label: &str, _t: &tok::Theme, dark: bool, press: impl Fn(&mut State, &mut rune::Tx) + 'static) -> El {
-    el().key(key.to_owned())
-        .role("button")
-        .label(label.to_owned())
-        .focusable(true)
-        .px(14.0)
-        .py(8.0)
-        .radius(8.0)
-        .fill(primary(dark))
-        .cursor(rune::Cursor::Pointer)
-        .hover(interaction::HOVER)
-        .pressable()
-        .on_press(press)
-        .child(text(label.to_owned()).font(type_::LABEL).color(rune::Color::WHITE))
+    leaf_ui::text_button(
+        key,
+        label,
+        text(label.to_owned()).font(type_::LABEL).color(rune::Color::WHITE),
+        14.0,
+        8.0,
+        leaf_ui::ButtonStyle::new(8.0).fill(primary(dark)),
+        press,
+    )
 }
 
 fn tonal_button(key: &str, label: &str, t: &tok::Theme, press: impl Fn(&mut State, &mut rune::Tx) + 'static) -> El {
