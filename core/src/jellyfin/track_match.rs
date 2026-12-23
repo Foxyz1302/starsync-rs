@@ -19,6 +19,10 @@ pub struct TrackPreference {
     pub channels: Option<i64>,
     pub is_forced: bool,
     pub is_hearing_impaired: bool,
+    /// 0-based position among same-type, same-language candidates when
+    /// several tracks share every trait (e.g. two untitled "English ·
+    /// VobSub" streams); breaks the otherwise-arbitrary first-index tie.
+    pub ordinal: Option<u32>,
 }
 
 impl TrackPreference {
@@ -31,6 +35,7 @@ impl TrackPreference {
             channels: s.channels,
             is_forced: s.is_forced,
             is_hearing_impaired: s.is_hearing_impaired,
+            ordinal: None,
         }
     }
 }
@@ -45,6 +50,7 @@ struct Score {
     hearing_impaired: i64,
     codec: i64,
     channels: i64,
+    ordinal: i64,
     is_default: i64,
     neg_index: i64,
 }
@@ -57,6 +63,7 @@ fn compare(a: &Score, b: &Score) -> std::cmp::Ordering {
         .then(a.hearing_impaired.cmp(&b.hearing_impaired))
         .then(a.codec.cmp(&b.codec))
         .then(a.channels.cmp(&b.channels))
+        .then(a.ordinal.cmp(&b.ordinal))
         .then(a.is_default.cmp(&b.is_default))
         .then(a.neg_index.cmp(&b.neg_index))
 }
@@ -80,7 +87,7 @@ pub fn match_track<'a>(preference: &TrackPreference, candidates: &'a [MediaStrea
     let pref_tokens = title_tokens(preference.title.as_deref());
     let pref_title = norm_title(preference.title.as_deref());
 
-    let score = |s: &MediaStream| Score {
+    let score = |s: &MediaStream, pos: usize| Score {
         title: if norm_title(s.title.as_deref()) == pref_title {
             2.0
         } else {
@@ -93,14 +100,15 @@ pub fn match_track<'a>(preference: &TrackPreference, candidates: &'a [MediaStrea
             (Some(want), Some(got)) => -(got - want).abs(),
             _ => 0,
         },
+        ordinal: i64::from(preference.ordinal == Some(pos as u32)),
         is_default: i64::from(s.is_default),
         neg_index: -s.index,
     };
 
     let mut best: Option<&MediaStream> = None;
     let mut best_score: Option<Score> = None;
-    for s in pool {
-        let sc = score(s);
+    for (pos, s) in pool.into_iter().enumerate() {
+        let sc = score(s, pos);
         if best_score.is_none_or(|bs| compare(&sc, &bs) == std::cmp::Ordering::Greater) {
             best = Some(s);
             best_score = Some(sc);
@@ -316,6 +324,24 @@ mod tests {
 
     fn e7_same() -> Vec<MediaStream> {
         e6()
+    }
+
+    #[test]
+    fn duplicate_identical_tracks_use_the_saved_ordinal() {
+        // Two untitled "English · VobSub" streams with identical traits:
+        // a saved second-pick must not collapse back to the first.
+        let dup = vec![
+            sub(3, Some("eng"), None, "dvd_subtitle", false, false, false),
+            sub(4, Some("eng"), None, "dvd_subtitle", false, false, false),
+        ];
+        let mut pref = TrackPreference::from_stream(&dup[1]);
+        assert_eq!(match_track(&pref, &dup).unwrap().index, 3, "no ordinal: first");
+        pref.ordinal = Some(1);
+        assert_eq!(match_track(&pref, &dup).unwrap().index,4, "ordinal 1 picks second");
+        pref.ordinal = Some(0);
+        assert_eq!(match_track(&pref, &dup).unwrap().index, 3, "ordinal 0 picks first");
+        pref.ordinal = Some(7);
+        assert_eq!(match_track(&pref, &dup).unwrap().index, 3, "missing ordinal falls back");
     }
 
     #[test]

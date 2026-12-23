@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde_json::{Map as JsonMap, Value};
-use starsync_core::{MediaSource, MediaStream, StreamType, TrackPreference, match_track};
+use starsync_core::{MediaSource, MediaStream, StreamType, TrackPreference, match_track, normalize_language};
 
 use super::accounts::write_atomic_0600;
 use crate::sync::IdentityStore;
@@ -53,6 +53,9 @@ fn pref_to_json(p: &TrackPreference) -> Value {
     if p.is_hearing_impaired {
         map.insert("hi".into(), Value::Bool(true));
     }
+    if let Some(ordinal) = p.ordinal {
+        map.insert("ordinal".into(), Value::from(ordinal));
+    }
     Value::Object(map)
 }
 
@@ -73,6 +76,7 @@ fn pref_from_json(j: Option<&Value>, stream_type: StreamType) -> Option<TrackPre
         },
         is_forced: matches!(map.get("forced"), Some(Value::Bool(true))),
         is_hearing_impaired: matches!(map.get("hi"), Some(Value::Bool(true))),
+        ordinal: map.get("ordinal").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()),
     })
 }
 
@@ -107,6 +111,12 @@ impl TrackChoice {
             let id = id?;
             let track = tracks.iter().find(|t| t.ty == kind && t.id == id)?;
             let text = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+            let lang = normalize_language(text(&track.lang).as_deref());
+            let pool: Vec<&mpv_session::Track> = tracks
+                .iter()
+                .filter(|t| t.ty == kind && normalize_language(text(&t.lang).as_deref()) == lang)
+                .collect();
+            let ordinal = pool.iter().position(|t| t.id == track.id).filter(|pos| *pos > 0);
             Some(TrackPreference {
                 stream_type: match kind {
                     mpv_session::TrackKind::Audio => StreamType::Audio,
@@ -118,6 +128,7 @@ impl TrackChoice {
                 channels: track.channels,
                 is_forced: track.is_forced,
                 is_hearing_impaired: track.is_hearing_impaired,
+                ordinal: ordinal.map(|pos| pos as u32),
             })
         };
         let (aid, sid) = tracks
@@ -145,7 +156,20 @@ impl TrackChoice {
             let id = id?;
             let source = source?;
             let index = source.jellyfin_index_for_mpv_track(stream_type, id)?;
-            source.stream_at(index).map(TrackPreference::from_stream)
+            let stream = source.stream_at(index)?;
+            let mut pref = TrackPreference::from_stream(stream);
+            let lang = normalize_language(stream.language.as_deref());
+            let ordinal = source
+                .media_streams
+                .iter()
+                .filter(|s| {
+                    s.stream_type == stream_type
+                        && normalize_language(s.language.as_deref()) == lang
+                })
+                .position(|s| s.index == stream.index)
+                .filter(|pos| *pos > 0);
+            pref.ordinal = ordinal.map(|pos| pos as u32);
+            Some(pref)
         };
         Self {
             audio: pref(StreamType::Audio, aid),
@@ -374,4 +398,37 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn duplicate_vobsub_choice_keeps_its_ordinal() {
+        let mut src = source();
+        src.media_streams = vec![
+            stream(3, StreamType::Subtitle, "eng", None),
+            stream(4, StreamType::Subtitle, "eng", None),
+        ];
+        for s in &mut src.media_streams {
+            s.codec = Some("dvd_subtitle".to_owned());
+        }
+        let track = |id: i64, selected: bool| mpv_session::Track {
+            id,
+            ty: mpv_session::TrackKind::Sub,
+            title: String::new(),
+            lang: "eng".to_owned(),
+            codec: "dvd_subtitle".to_owned(),
+            channels: None,
+            selected,
+            external: false,
+            is_default: false,
+            is_forced: false,
+            is_hearing_impaired: false,
+        };
+        let tracks = vec![track(1, false), track(2, true)];
+        let choice = TrackChoice::of_mpv(&tracks);
+        assert_eq!(choice.subtitle.as_ref().unwrap().ordinal, Some(1));
+        let json = choice.to_json_value();
+        assert_eq!(json["subtitle"]["ordinal"], serde_json::json!(1));
+        let back = TrackChoice::from_json_value(&json).expect("round trip");
+        assert_eq!(back, choice);
+        assert_eq!(choose_tracks(&back, Some(&src)), (None, Some(2), false));
+    }
+
 }

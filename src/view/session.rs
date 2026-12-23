@@ -398,6 +398,25 @@ pub(crate) fn track_label(track: &mpv_session::Track) -> String {
     parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
+/// Menu labels for [tracks], numbering duplicates " (1)", " (2)", … so
+/// two streams the container names identically (e.g. two untitled
+/// "English · VobSub" tracks) are distinguishable in the picker.
+fn track_labels(tracks: &[&mpv_session::Track]) -> Vec<String> {
+    let base: Vec<String> = tracks.iter().map(|t| track_label(t)).collect();
+    base.iter()
+        .enumerate()
+        .map(|(i, label)| {
+            let count = base.iter().filter(|other| *other == label).count();
+            if count > 1 {
+                let index = base[..=i].iter().filter(|other| *other == label).count();
+                format!("{label} ({index})")
+            } else {
+                label.clone()
+            }
+        })
+        .collect()
+}
+
 fn language_name(code: &str) -> Option<String> {
     if code.is_empty() {
         return None;
@@ -3077,9 +3096,10 @@ fn track_menu(s: &State, kind: mpv_session::TrackKind) -> Option<El> {
             }
         }
     }
+    let labels = track_labels(&tracks);
     for (pos, track) in tracks.iter().enumerate() {
         let id = track.id;
-        let label = track_label(track);
+        let label = labels[pos].clone();
         let autofocus =
             selected == Some(id) || (selected.is_none() && pos == 0 && kind == mpv_session::TrackKind::Audio);
         rows.push(menu_row(
@@ -3227,11 +3247,12 @@ fn track_pick_rows(s: &State, kind: mpv_session::TrackKind, key_prefix: &'static
             noop_press,
         ));
     }
-    for track in tracks {
+    let labels = track_labels(&tracks);
+    for (pos, track) in tracks.iter().enumerate() {
         let id = track.id;
         col_el = col_el.child(menu_row(
             format!("{key_prefix}-{id}"),
-            track_label(track),
+            labels[pos].clone(),
             None,
             track.selected,
             true,
