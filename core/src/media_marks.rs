@@ -262,10 +262,17 @@ pub fn cached_spans(
     }
     let clamp = |d: f64| if d < 0.0 { 0.0 } else if d > duration { duration } else { d };
     if cached.ranges.is_empty() {
+        // Only the read-ahead window is known: don't pretend everything
+        // from 0 is cached (it made the bar show more past than future).
         if buffered_end <= 0.0 {
             return Vec::new();
         }
-        return vec![(0.0, clamp(buffered_end.max(position)))];
+        let start = clamp(position.max(0.0));
+        let end = clamp(buffered_end.max(position));
+        if end <= start {
+            return Vec::new();
+        }
+        return vec![(start, end)];
     }
     let mut out: Vec<MediaSpan> = Vec::new();
     for &(start, end) in &cached.ranges {
@@ -434,7 +441,7 @@ mod tests {
     #[test]
     fn cached_spans_close_slivers_and_stripe_the_rest() {
         // No ranges: start to the cache ahead (at least the position).
-        assert_eq!(cached_spans(&CachedRanges::default(), 10.0, 40.0, 100.0), vec![(0.0, 40.0)]);
+        assert_eq!(cached_spans(&CachedRanges::default(), 10.0, 40.0, 100.0), vec![(10.0, 40.0)]);
         assert!(cached_spans(&CachedRanges::default(), 10.0, 0.0, 100.0).is_empty());
         let cached = CachedRanges { ranges: vec![(0.0, 30.0), (30.3, 50.0), (80.0, 90.0)], to_end: true };
         let spans = cached_spans(&cached, 0.0, 0.0, 100.0);

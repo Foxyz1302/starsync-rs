@@ -239,6 +239,12 @@ pub fn xdg_pictures_dir(user_dirs: &str, home: &str) -> Option<String> {
 
 // -- real-environment wrappers --------------------------------------
 
+/// Directory for mpv's on-disk demuxer cache. Must be
+/// disk-backed, never a RAM tmpfs.
+pub fn mpv_cache_dir_current() -> PathBuf {
+    cache_dir(current(), env()).join("mpv")
+}
+
 pub fn data_dir_current() -> PathBuf {
     data_dir(current(), env())
 }

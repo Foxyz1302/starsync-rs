@@ -317,7 +317,8 @@ impl QueuePreload {
                             live: false,
                             start_paused: true,
                             ..Default::default()
-                        },
+                        }
+                        .with_cache_dir(crate::platform::paths::mpv_cache_dir_current()),
                     )
                     .ok()?;
                     Some(Prepared {

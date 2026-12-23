@@ -209,6 +209,7 @@ impl SessionBackend for RealBackend<'_> {
             live: self.live,
             start_paused: true,
             fixed_export: true,
+            cache_dir: Some(std::sync::Arc::new(crate::platform::paths::mpv_cache_dir_current())),
         };
         let load = load.to_owned();
         let headers = headers.to_vec();
