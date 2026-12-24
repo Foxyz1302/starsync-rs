@@ -196,10 +196,14 @@ impl SessionBackend for RealBackend<'_> {
         // Raw destination: the session fits its render size itself
         // (capped, or screen-size when sharp video is on).
         let target = self.target;
-        if let Some(mut session) = self.preload.promote(load, headers, self.live) {
-            session.set_fixed_export(true);
-            session.set_target(target);
+        if let Some(session) = self.preload.promote(load, headers, self.live) {
+            // Follow-destination sizing (not fixed-export): install
+            // applies the sharp-video render cap first, then the
+            // target lands once at the right cap.
             self.install(session);
+            if let Some(session) = self.session.as_mut() {
+                session.set_target(target);
+            }
             return Ok(());
         }
         // The coordinator owns transport. Even live opens must stay silent
@@ -208,8 +212,8 @@ impl SessionBackend for RealBackend<'_> {
             audio: self.audio,
             live: self.live,
             start_paused: true,
-            fixed_export: true,
             cache_dir: Some(std::sync::Arc::new(crate::platform::paths::mpv_cache_dir_current())),
+            ..Default::default()
         };
         let load = load.to_owned();
         let headers = headers.to_vec();

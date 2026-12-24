@@ -71,9 +71,9 @@ path = "src/main.rs"
 async-trait.workspace = true
 rune.workspace = true
 rune-notify.workspace = true
-mpv-session = { git = "https://github.com/Foxyz1302/leaf-rune-stuff", rev = "84997abd4378abf1f061f54665e31d6d6fd5ed73" }
-leaf-ui = { git = "https://github.com/Foxyz1302/leaf-rune-stuff", rev = "84997abd4378abf1f061f54665e31d6d6fd5ed73" }
-leaf-pasteboard = { git = "https://github.com/Foxyz1302/leaf-rune-stuff", rev = "84997abd4378abf1f061f54665e31d6d6fd5ed73" }
+mpv-session = { git = "https://github.com/Foxyz1302/leaf-rune-stuff", rev = "fecb922636b4fc9be1d155b87b3a22d20269c622" }
+leaf-ui = { git = "https://github.com/Foxyz1302/leaf-rune-stuff", rev = "fecb922636b4fc9be1d155b87b3a22d20269c622" }
+leaf-pasteboard = { git = "https://github.com/Foxyz1302/leaf-rune-stuff", rev = "fecb922636b4fc9be1d155b87b3a22d20269c622" }
 starsync-core = { path = "core" }
 starsync-server = { path = "server" }
 starsync-server-core = { path = "server-core" }
