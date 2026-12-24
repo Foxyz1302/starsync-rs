@@ -386,6 +386,24 @@ pub(crate) fn context_menu_layer(s: &State, t: &tok::Theme, dark: bool, win_w: f
             }
             rows
         }
+        MenuKind::Theme => {
+            let current = s.settings.theme_mode;
+            starsync_core::settings_schema::ThemeMode::ALL
+                .into_iter()
+                .map(|mode| {
+                    menu_row(
+                        format!("theme-{}", mode.wire()),
+                        mode.label().to_owned(),
+                        (mode == current).then_some(glyphs::CHECK),
+                        t,
+                        move |s: &mut State, _tx: &mut Tx| {
+                            s.settings.set_theme_mode(mode);
+                            s.close_context_menu();
+                        },
+                    )
+                })
+                .collect()
+        }
         MenuKind::NowPlaying { title, link, page } => {
             let title_owned = title.clone();
             let link_owned = link.clone();
@@ -456,6 +474,7 @@ pub(crate) fn context_menu_layer(s: &State, t: &tok::Theme, dark: bool, win_w: f
         MenuKind::Servers => "servers-menu",
         MenuKind::WrongShowFolders => "wrong-show-folders-menu",
         MenuKind::NowPlaying { .. } => "now-playing-menu",
+        MenuKind::Theme => "theme-menu",
     };
     Some(
         el().key("context-menu-layer")

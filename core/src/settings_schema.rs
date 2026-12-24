@@ -282,6 +282,54 @@ impl ChatPopups {
     pub const ALL: [ChatPopups; 3] = [ChatPopups::All, ChatPopups::Paused, ChatPopups::Off];
 }
 
+/// The app's colour scheme (`ThemeMode`): follow the system appearance,
+/// or force light/dark. This is a Rune-port enhancement (Flutter is
+/// dark-only today); the default keeps following the system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn wire(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        }
+    }
+
+    pub fn from_wire(s: &str) -> Self {
+        match s {
+            "light" => ThemeMode::Light,
+            "dark" => ThemeMode::Dark,
+            _ => ThemeMode::System,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::System => "System",
+            ThemeMode::Light => "Light",
+            ThemeMode::Dark => "Dark",
+        }
+    }
+
+    /// Whether the light/dark palette is dark for [system_dark].
+    pub fn is_dark(self, system_dark: bool) -> bool {
+        match self {
+            ThemeMode::System => system_dark,
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+        }
+    }
+
+    pub const ALL: [ThemeMode; 3] = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
+}
+
 /// The controls' look (`ControlsSkin`, controls_prefs.dart). Dart's
 /// default is Standard; the Rust port ships Minimal only (Standard is
 /// a deferred design), so the app store defaults to Minimal — a

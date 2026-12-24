@@ -108,7 +108,7 @@ fn row_el(lab_row: &LabRow, t: &tok::Theme) -> El {
 }
 
 pub(crate) fn image_lab_view(s: &State, cx: &rune::Cx<State>) -> El {
-    let dark = cx.system_dark();
+    let dark = s.settings.is_dark(cx.system_dark());
     let t = theme(dark);
     let mut inner = col().key("image-lab-scroll").w_full().grow(1.0).min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false })

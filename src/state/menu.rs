@@ -55,6 +55,8 @@ pub(crate) enum MenuKind {
         link: Option<String>,
         page: Option<String>,
     },
+    /// Look & Feel → Theme dropdown: System / Light / Dark.
+    Theme,
 }
 
 #[derive(Clone)]

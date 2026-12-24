@@ -39,7 +39,7 @@ pub use afk_watch::{AFK_GUARD_MS, AFK_IDLE_MS, AFK_MINIMISED_MS, AfkStep, AfkWat
 pub use clock_sync::ClockSync;
 pub use settings_schema::{
     ANIME4K_VERSION, BadgeStyle, ChatPopups, ControlsSize, ControlsSkin, HwdecMode, NotifyStyle,
-    OptionalControl, ShaderPreset, ShaderQuality, WaitDisplay, anime4k_all_files, anime4k_files,
+    OptionalControl, ShaderPreset, ShaderQuality, ThemeMode, WaitDisplay, anime4k_all_files, anime4k_files,
     auto_hwdec, color_from_hex, highp_anime4k, join_shader_paths, shader_label, shader_list_matches,
     subtitle_lift_pos,
 };

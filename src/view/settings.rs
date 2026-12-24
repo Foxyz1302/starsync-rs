@@ -356,6 +356,38 @@ fn seconds_text(ms: i64) -> String {
     format!("{:.1} s", ms as f64 / 1000.0)
 }
 
+fn theme_row(s: &State, t: &tok::Theme) -> El {
+    let current = s.settings.theme_mode.label();
+    let control = el().key("theme-select")
+        .role("button")
+        .label(current.to_owned())
+        .focusable(true)
+        .px(10.0)
+        .py(7.0)
+        .radius(8.0)
+        .fill(t.control_track)
+        .cursor(rune::Cursor::Pointer)
+        .hover(ix::HOVER)
+        .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
+        .pressable()
+        .on_press(|s: &mut State, _tx: &mut Tx| {
+            let (x, y) = s.menu_anchor;
+            s.open_context_menu(x, y, crate::state::menu::MenuKind::Theme);
+        })
+        .child(
+            row().gap(4.0).items_center()
+                .child(text(current.to_owned()).font(type_::LABEL).color(t.text))
+                .child(icon_text(glyphs::CHEVRON_DOWN, 14.0, t.text_secondary)),
+        );
+    setting_row(
+        "Theme",
+        Some("Follow your system's light or dark look, or keep one always"),
+        control,
+        None,
+        t,
+    )
+}
+
 pub(crate) fn player_design(s: &State, t: &tok::Theme) -> El {
     use starsync_core::settings_schema::ControlsSkin;
     cycle_select(
@@ -377,6 +409,8 @@ fn player_page(s: &State, t: &tok::Theme, dark: bool) -> El {
             .color(t.text_secondary)
             .wrap(),
     );
+
+    page = page.child(panel("player-look", "Look & Feel", t, theme_row(s, t)));
 
     // Sound (VideoVolumeSetting: the video's own volume, kept for
     // every start; amber above 100 %).
