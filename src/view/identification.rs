@@ -333,12 +333,11 @@ fn wrong_show_dialog(s: &State, t: &tok::Theme, dark: bool) -> El {
             .cursor(rune::Cursor::Pointer)
             .hover(crate::view::interaction::HOVER)
             .pressable()
-            .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| {
-                crate::view::menu::note_anchor(s, p)
+            .on_any_press(|s: &mut State, b, p, _tx: &mut Tx| {
+                crate::view::menu::note_anchor(s, b, p)
             })
-            .on_press(|s: &mut State, _tx: &mut Tx| {
-                let (x, y) = s.menu_anchor;
-                s.open_context_menu(x, y, crate::state::menu::MenuKind::WrongShowFolders);
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                crate::view::menu::open_at_press(s, tx, crate::state::menu::MenuKind::WrongShowFolders);
             })
             .child(
                 row().gap(4.0).items_center()

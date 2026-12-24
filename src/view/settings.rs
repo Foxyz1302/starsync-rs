@@ -368,11 +368,10 @@ fn theme_row(s: &State, t: &tok::Theme) -> El {
         .fill(t.control_track)
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
-        .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
+        .on_any_press(|s: &mut State, b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, b, p))
         .pressable()
-        .on_press(|s: &mut State, _tx: &mut Tx| {
-            let (x, y) = s.menu_anchor;
-            s.open_context_menu(x, y, crate::state::menu::MenuKind::Theme);
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            crate::view::menu::open_at_press(s, tx, crate::state::menu::MenuKind::Theme);
         })
         .child(
             row().gap(4.0).items_center()

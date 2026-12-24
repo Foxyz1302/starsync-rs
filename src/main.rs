@@ -686,6 +686,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let mut out_msgs: Vec<starsync_core::ClientMsg> = std::mem::take(&mut s.pending_out);
         let sub_pos_now = s.current_sub_pos();
         let mut notice_events: Vec<state::notify::NoticeEvent> = Vec::new();
+        let mut fun_requests: Vec<String> = Vec::new();
         let mut wake_ms = 250;
         let mut viewer_unloaded = false;
         {
@@ -827,6 +828,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             s.chat_count = coord.chat_lines().len();
             notice_events.extend(coord.take_notice_events());
+            fun_requests.extend(coord.take_fun_requests());
+        }
+        if !fun_requests.is_empty() {
+            #[cfg(not(test))]
+            for message in fun_requests {
+                crate::sync::fun::launch_run_terminal(&message);
+            }
         }
         if viewer_unloaded {
             // The out card reads the room clock. Clear samples belonging
@@ -6588,6 +6596,27 @@ mod tests {
         frames(&mut rt, 2);
         assert!(rt.find("player-look").is_some(), "Look & Feel section mounted");
         assert_eq!(rt.state.settings.theme_mode, starsync_core::ThemeMode::System);
+        // A side-button push-to-talk chord must not make the dropdown
+        // open at the side button's press; it opens at the primary click.
+        let (tx_x, tx_y) = rt.find("theme-select").expect("theme select mounted");
+        rt.pointer_move(28.0, 420.0);
+        rt.button_down(28.0, 420.0, rune::PointerButton::Back);
+        rt.frame(0.0);
+        rt.pointer_move(tx_x, tx_y);
+        rt.pointer_down(tx_x, tx_y);
+        rt.pointer_up(tx_x, tx_y);
+        frames(&mut rt, 2);
+        rt.button_up(28.0, 420.0, rune::PointerButton::Back);
+        rt.frame(0.0);
+        let menu = rt.state.context_menu.as_ref().expect("Theme dropdown opens during the chord");
+        assert_eq!(
+            (menu.x, menu.y),
+            (tx_x, tx_y),
+            "dropdown anchors at the primary click, not the side-button press"
+        );
+        tap(&mut rt, "theme-system");
+        frames(&mut rt, 1);
+        assert!(rt.find("theme-menu").is_none());
         tap(&mut rt, "theme-select");
         assert!(rt.find("theme-menu").is_some(), "Theme dropdown opens");
         for key in ["theme-system", "theme-light", "theme-dark"] {
@@ -11403,6 +11432,32 @@ mod tests {
             rt.frame(0.);
             assert_eq!(me(&rt), expected);
         }
+    }
+
+    /// Windowed player: LMB drag anywhere on the picture past the 8 pt
+    /// slop starts a native window move, while a stationary click still
+    /// reaches the double-click fullscreen toggle.
+    #[test]
+    fn video_lmb_drag_starts_window_move_past_slop() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        let ([x, y, w, h], _) = rt.presented("video-area").expect("video area presented");
+        let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.frame(0.0);
+        assert_eq!(rt.take_titlebar_action(), None, "press alone does not move the window");
+        rt.pointer_move(cx + 4.0, cy);
+        rt.frame(0.0);
+        assert_eq!(rt.take_titlebar_action(), None, "below the drag slop");
+        rt.pointer_move(cx + 12.0, cy);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.take_titlebar_action(),
+            Some(rune::TitlebarAction::Drag),
+            "LMB drag past slop moves the window"
+        );
+        rt.pointer_up(cx + 12.0, cy);
+        rt.frame(0.0);
     }
 
     #[test]

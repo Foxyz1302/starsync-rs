@@ -1226,10 +1226,10 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
             .fill(t.control_track)
             .cursor(rune::Cursor::Pointer)
             .hover(ix::HOVER)
-            .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
+            .on_any_press(|s: &mut State, b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, b, p))
             .pressable()
-            .on_press(move |s: &mut State, _tx: &mut Tx| {
-                s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                crate::view::menu::open_at_press(s, tx, crate::state::menu::MenuKind::Jellyfin {
                     server_id: series_more_server.clone(),
                     item: series_more_item.clone(),
                     details: false,
@@ -1342,10 +1342,10 @@ fn series_page_view(s: &State, t: &tok::Theme, dark: bool, pane_w: f32, top_inse
                 .fill(t.control_track)
                 .cursor(rune::Cursor::Pointer)
                 .hover(ix::HOVER)
-                .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
+                .on_any_press(|s: &mut State, b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, b, p))
                 .pressable()
-                .on_press(move |s: &mut State, _tx: &mut Tx| {
-                    s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    crate::view::menu::open_at_press(s, tx, crate::state::menu::MenuKind::Jellyfin {
                         server_id: season_more_server.clone(),
                         item: season_more_item.clone(),
                         details: false,

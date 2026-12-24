@@ -178,6 +178,11 @@ pub(crate) fn window_corners(el: El, cx: &Cx<State>) -> El {
 }
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let dark = s.settings.is_dark(cx.system_dark());
+    let t = theme(dark);
+    // Rune's own-frame caption buttons (minimize/maximize/close) follow
+    // the app's Look & Feel palette instead of the OS scheme.
+    cx.caption_color(t.text);
     // Debug Image Lab owns the whole window when opened with
     // `--scene image-lab`; normal navigation never sets it.
     if s.image_lab.is_some() {
@@ -188,11 +193,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // pin's press_cursor gives every on_press element that cursor unless
     // it sets its own (disabled controls stay arrow).
     cx.press_cursor(rune::Cursor::Pointer);
-    // The theme follows Look & Feel: System follows the OS appearance
-    // (`cx.system_dark()`), Light/Dark override it.
-    let dark = s.settings.is_dark(cx.system_dark());
     cx.help_look(rune::HelpLook::system(dark).fade(0.12, 0.08, 0.96));
-    let t = theme(dark);
     let (win_w, win_h) = cx.window_size();
     let compact = win_w < STRIP_COMPACT_BELOW;
     let insets = cx.chrome_insets();
