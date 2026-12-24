@@ -439,8 +439,8 @@ fn card_frame(key: &str, tint: Color, glass: bool, child: El) -> El {
 #[allow(clippy::too_many_arguments)]
 fn card_view(
     s: &State,
-    t: &tok::Theme,
-    dark: bool,
+    _t: &tok::Theme,
+    _dark: bool,
     info: &MemberCardInfo,
     here: bool,
     away: Option<&str>,
@@ -453,6 +453,11 @@ fn card_view(
     swatch_prefix: &str,
     surface: CardSurface,
 ) -> El {
+    // Profile cards sit on their fixed dark tinted surface, so their
+    // contents always use the dark palette (white text) even in light mode.
+    let dark_theme = crate::view::theme(true);
+    let t = &dark_theme;
+    let dark = true;
     let muted = t.text_secondary;
     let has_picture = !s.settings.avatar_png_b64.is_empty();
     let spec = AvatarSpec {
@@ -820,7 +825,10 @@ where
     row_el
 }
 
-fn profile_footer(s: &State, t: &tok::Theme, _dark: bool) -> Vec<El> {
+fn profile_footer(s: &State, _t: &tok::Theme, _dark: bool) -> Vec<El> {
+    // The profile card's footer is part of the same dark card surface.
+    let dark_theme = crate::view::theme(true);
+    let t = &dark_theme;
     let small = || TextStyle::new(12.0, 400.0);
     let linked = s
         .jellyfin_accounts
@@ -1202,7 +1210,12 @@ pub(crate) fn picker_layer(s: &State, t: &tok::Theme, dark: bool, _win_w: f32, _
 /// name field (prefilled with the suggested name), the colour swatches
 /// and picker, the explainer, Cancel/OK. Esc or a click outside drops
 /// the waiting join.
-pub(crate) fn name_card(s: &State, t: &tok::Theme, dark: bool) -> El {
+pub(crate) fn name_card(s: &State, _t: &tok::Theme, _dark: bool) -> El {
+    // The first-join name card uses the dark glass frame, so always
+    // render its contents with the dark palette (white text).
+    let dark_theme = crate::view::theme(true);
+    let t = &dark_theme;
+    let dark = true;
     let prim = primary(dark);
     let color = color_from_wire(&s.hello_color()).unwrap_or(prim);
     let typed = s.name_prompt_text.text.trim().to_owned();
