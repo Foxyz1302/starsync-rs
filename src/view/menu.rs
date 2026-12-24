@@ -47,14 +47,21 @@ where
         .px(10.0)
         .radius(8.0)
         .cursor(rune::Cursor::Pointer)
-        .hover_fill(crate::view::interaction::MENU_HOVER)
-        .press_fill(crate::view::interaction::MENU_FOCUS)
+        .hover_fill(t.hover)
+        .press_fill(t.press)
         .press_motion(ix::press_down(), ix::press_up())
         .on_press(press)
         .child(inner)
 }
 
-fn menu_card(key: &str, rows: Vec<El>, x: f32, y: f32, t: &tok::Theme) -> El {
+fn menu_card(key: &str, rows: Vec<El>, x: f32, y: f32, t: &tok::Theme, dark: bool) -> El {
+    // Dropdowns are glass over the page: the same dark glass in the dark
+    // theme, the theme's card surface in light so themed text stays readable.
+    let (fill, border) = if dark {
+        (glass(), border())
+    } else {
+        (t.card, t.card_border)
+    };
     let mut card = col()
         .key(key)
         .absolute(x, y)
@@ -62,15 +69,14 @@ fn menu_card(key: &str, rows: Vec<El>, x: f32, y: f32, t: &tok::Theme) -> El {
         .padding(4.0)
         .radius(12.0)
         .backdrop_blur(rune::BackdropBlur::new(16.0))
-        .fill(glass())
-        .border(0.5, border())
+        .fill(fill)
+        .border(0.5, border)
         .shadow(0.0, 8.0, Color::BLACK.alpha(0.4))
         .role("menu")
         .modal(true, |s: &mut State| s.close_context_menu());
     for row_el in rows {
         card = card.child(row_el);
     }
-    let _ = t;
     card.pop_in()
 }
 
@@ -320,8 +326,8 @@ pub(crate) fn context_menu_layer(s: &State, t: &tok::Theme, dark: bool, win_w: f
                         .gap(8.0)
                         .radius(8.0)
                         .cursor(rune::Cursor::Pointer)
-                        .hover_fill(crate::view::interaction::MENU_HOVER)
-                        .press_fill(crate::view::interaction::MENU_FOCUS)
+                        .hover_fill(t.hover)
+                        .press_fill(t.press)
                         .press_motion(ix::press_down(), ix::press_up())
                         .on_press(move |s: &mut State, _tx: &mut Tx| {
                             s.close_context_menu();
@@ -385,6 +391,24 @@ pub(crate) fn context_menu_layer(s: &State, t: &tok::Theme, dark: bool, win_w: f
                 }
             }
             rows
+        }
+        MenuKind::Theme => {
+            let current = s.settings.theme_mode;
+            starsync_core::settings_schema::ThemeMode::ALL
+                .into_iter()
+                .map(|mode| {
+                    menu_row(
+                        format!("theme-{}", mode.wire()),
+                        mode.label().to_owned(),
+                        (mode == current).then_some(glyphs::CHECK),
+                        t,
+                        move |s: &mut State, _tx: &mut Tx| {
+                            s.settings.set_theme_mode(mode);
+                            s.close_context_menu();
+                        },
+                    )
+                })
+                .collect()
         }
         MenuKind::NowPlaying { title, link, page } => {
             let title_owned = title.clone();
@@ -456,6 +480,7 @@ pub(crate) fn context_menu_layer(s: &State, t: &tok::Theme, dark: bool, win_w: f
         MenuKind::Servers => "servers-menu",
         MenuKind::WrongShowFolders => "wrong-show-folders-menu",
         MenuKind::NowPlaying { .. } => "now-playing-menu",
+        MenuKind::Theme => "theme-menu",
     };
     Some(
         el().key("context-menu-layer")
@@ -472,7 +497,7 @@ pub(crate) fn context_menu_layer(s: &State, t: &tok::Theme, dark: bool, win_w: f
                     .cursor(rune::Cursor::Default)
                     .on_press(|s: &mut State| s.close_context_menu()),
             )
-            .child(menu_card(menu_key, rows, x, y, t)),
+            .child(menu_card(menu_key, rows, x, y, t, dark)),
     )
 }
 

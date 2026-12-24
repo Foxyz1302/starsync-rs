@@ -33,8 +33,8 @@ use std::sync::{Arc, Mutex};
 
 use starsync_core::settings_schema::{
     BadgeStyle, ChatPopups, ControlsSize, ControlsSkin, HwdecMode, NotifyStyle, OptionalControl,
-    ShaderPreset, ShaderQuality, WaitDisplay, BRB_HOLD_RANGE, CONTINUE_HOLD_RANGE, PLAYER_VOLUME_DEFAULT,
-    PLAYER_VOLUME_MAX, SUB_SCALE_DEFAULT, SUB_SCALE_MAX, SUB_SCALE_MIN,
+    ShaderPreset, ShaderQuality, ThemeMode, WaitDisplay, BRB_HOLD_RANGE, CONTINUE_HOLD_RANGE,
+    PLAYER_VOLUME_DEFAULT, PLAYER_VOLUME_MAX, SUB_SCALE_DEFAULT, SUB_SCALE_MAX, SUB_SCALE_MIN,
 };
 use starsync_core::SpaceTiming;
 use starsync_core::protocol::clean_member_color;
@@ -192,6 +192,9 @@ pub struct ConnectSettings {
     pub share_diagnostics: bool,
     /// How notifications show over the full player (default toasts).
     pub notify_style: NotifyStyle,
+    /// Look & Feel: follow the system colour scheme or force light/dark
+    /// (Rune-port setting; defaults to System).
+    pub theme_mode: ThemeMode,
     /// How danmaku lines look, as a JSON object.
     pub danmaku_style: String,
     pub chat_popups: ChatPopups,
@@ -319,6 +322,7 @@ impl ConnectSettings {
             progress_line: true,
             share_diagnostics: true,
             notify_style: NotifyStyle::Toasts,
+            theme_mode: ThemeMode::System,
             danmaku_style: String::new(),
             chat_popups: ChatPopups::All,
             notify_people: false,
@@ -521,6 +525,7 @@ impl ConnectSettings {
                     "progressLine" => settings.progress_line = parse_bool(&value),
                     "shareDiagnostics" => settings.share_diagnostics = parse_bool(&value),
                     "notifyStyle" => settings.notify_style = NotifyStyle::from_wire(&value),
+                    "themeMode" => settings.theme_mode = ThemeMode::from_wire(&value),
                     "danmakuStyle" => settings.danmaku_style = value,
                     "chatPopups" => settings.chat_popups = ChatPopups::from_wire(&value),
                     "seekPopups" => settings.seek_popups = parse_bool(&value),
@@ -984,6 +989,16 @@ impl ConnectSettings {
         self.persist();
     }
 
+    pub fn set_theme_mode(&mut self, mode: ThemeMode) {
+        self.theme_mode = mode;
+        self.persist();
+    }
+
+    /// Whether to paint the dark palette for [system_dark].
+    pub fn is_dark(&self, system_dark: bool) -> bool {
+        self.theme_mode.is_dark(system_dark)
+    }
+
     pub fn set_chat_popups(&mut self, mode: ChatPopups) {
         self.chat_popups = mode;
         self.persist();
@@ -1357,6 +1372,7 @@ impl ConnectSettings {
         body.push_str(&format!("progressLine={}\n", flag(self.progress_line)));
         body.push_str(&format!("shareDiagnostics={}\n", flag(self.share_diagnostics)));
         body.push_str(&format!("notifyStyle={}\n", self.notify_style.wire()));
+        body.push_str(&format!("themeMode={}\n", self.theme_mode.wire()));
         body.push_str(&format!("danmakuStyle={}\n", escape(&self.danmaku_style)));
         body.push_str(&format!("chatPopups={}\n", self.chat_popups.wire()));
         body.push_str(&format!("seekPopups={}\n", flag(self.seek_popups)));
@@ -2109,6 +2125,7 @@ mod tests {
         assert!(s.hide_re_releases);
         assert!(s.share_diagnostics);
         assert_eq!(s.notify_style, NotifyStyle::Toasts);
+        assert_eq!(s.theme_mode, ThemeMode::System);
         assert_eq!(s.chat_popups, ChatPopups::All);
         assert!(!s.notify_people);
         assert_eq!(s.sound_volume, 1.0);
@@ -2259,6 +2276,7 @@ mod tests {
         s.set_control_shown(OptionalControl::Chat, false);
         s.set_progress_line(false);
         s.set_notify_style(NotifyStyle::Danmaku);
+        s.set_theme_mode(ThemeMode::Dark);
         s.set_chat_popups(ChatPopups::Paused);
         s.set_notify_people(true);
         s.set_seek_popups(false);
@@ -2296,6 +2314,11 @@ mod tests {
         assert_eq!(r.hidden_controls, [OptionalControl::Chat]);
         assert!(!r.progress_line);
         assert_eq!(r.notify_style, NotifyStyle::Danmaku);
+        assert_eq!(r.theme_mode, ThemeMode::Dark);
+        assert!(r.is_dark(false), "forced dark ignores the system");
+        assert!(!ThemeMode::Light.is_dark(true));
+        assert!(ThemeMode::System.is_dark(true));
+        assert!(!ThemeMode::System.is_dark(false));
         assert_eq!(r.chat_popups, ChatPopups::Paused);
         assert!(r.notify_people);
         assert!(!r.seek_popups);

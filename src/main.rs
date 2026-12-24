@@ -6578,6 +6578,39 @@ mod tests {
     }
 
     #[test]
+    fn settings_player_look_and_feel_theme_dropdown() {
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(State::default(), view::view, (1280.0, 1000.0), env);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        tap(&mut rt, "tab-settings");
+        frames(&mut rt, 2);
+        assert!(rt.find("player-look").is_some(), "Look & Feel section mounted");
+        assert_eq!(rt.state.settings.theme_mode, starsync_core::ThemeMode::System);
+        tap(&mut rt, "theme-select");
+        assert!(rt.find("theme-menu").is_some(), "Theme dropdown opens");
+        for key in ["theme-system", "theme-light", "theme-dark"] {
+            assert!(rt.find(key).is_some(), "Theme option {key} mounted");
+        }
+        tap(&mut rt, "theme-dark");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.settings.theme_mode, starsync_core::ThemeMode::Dark);
+        assert!(rt.state.settings.is_dark(false), "Dark forces the dark palette");
+        assert!(rt.find("theme-menu").is_none(), "picking closes the dropdown");
+        tap(&mut rt, "theme-select");
+        tap(&mut rt, "theme-light");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.settings.theme_mode, starsync_core::ThemeMode::Light);
+        assert!(!rt.state.settings.is_dark(true), "Light forces the light palette");
+        tap(&mut rt, "theme-select");
+        tap(&mut rt, "theme-system");
+        frames(&mut rt, 2);
+        assert_eq!(rt.state.settings.theme_mode, starsync_core::ThemeMode::System);
+        assert!(rt.state.settings.is_dark(true), "System follows the appearance");
+    }
+
+    #[test]
     fn library_card_titles_elide_to_card_width() {
         // Dart MediaCard: title/sub maxLines 1 + ellipsis
         // (cards.dart). Long English and CJK titles must elide

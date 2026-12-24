@@ -78,11 +78,12 @@ impl PopTransition for El {
     }
 }
 
-/// The theme follows the system appearance (`cx.system_dark()`),
-/// replacing the hard-coded dark. Flutter itself is dark-only today
-/// (`ThemeData.dark()`, app.dart:17), so light mode follows Rune's
-/// light theme roles; the exact Flutter ColorScheme hexes are
-/// version defaults and remain unsampled (audit Unknowns #1).
+/// The theme follows the Look & Feel setting (System tracks
+/// `cx.system_dark()`; Light/Dark force it), replacing the hard-coded
+/// dark. Flutter itself is dark-only today (`ThemeData.dark()`,
+/// app.dart:17), so light mode follows Rune's light theme roles; the
+/// exact Flutter ColorScheme hexes are version defaults and remain
+/// unsampled (audit Unknowns #1).
 pub(crate) fn theme(dark: bool) -> Theme {
     rune::tok::theme(dark)
 }
@@ -187,7 +188,9 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // pin's press_cursor gives every on_press element that cursor unless
     // it sets its own (disabled controls stay arrow).
     cx.press_cursor(rune::Cursor::Pointer);
-    let dark = cx.system_dark();
+    // The theme follows Look & Feel: System follows the OS appearance
+    // (`cx.system_dark()`), Light/Dark override it.
+    let dark = s.settings.is_dark(cx.system_dark());
     cx.help_look(rune::HelpLook::system(dark).fade(0.12, 0.08, 0.96));
     let t = theme(dark);
     let (win_w, win_h) = cx.window_size();
