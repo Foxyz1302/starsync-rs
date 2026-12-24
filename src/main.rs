@@ -3091,6 +3091,57 @@ mod tests {
         }
     }
 
+    /// Full player: wheel over the settings panel scrolls the panel
+    /// (the panel is a child of video-area, so the volume wheel
+    /// handler must decline inside its rect); wheel on the bare
+    /// picture still steps volume with the panel open.
+    #[test]
+    fn full_player_panel_wheel_scrolls_panel_not_volume() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.update(|s, _| {
+            s.settings.controls_skin = starsync_core::settings_schema::ControlsSkin::Standard;
+            s.player_panel_open = true;
+            s.set_volume_to(50.0);
+        });
+        frames(&mut rt, 15);
+        let (panel, _) = rt.presented("player-panel").expect("panel presented");
+        let (_, max_y) = rt.scroll_max_f64("panel-sections").expect("panel viewport");
+        assert!(max_y > 40.0, "panel content overflows: {max_y}");
+        rt.set_wheel_glide(false);
+        let (px, py) = (panel[0] + panel[2] * 0.5, panel[1] + 120.0);
+        for _ in 0..3 {
+            rt.wheel(px, py, -300.0);
+            frames(&mut rt, 6);
+        }
+        assert_eq!(rt.state.volume, 50.0, "wheel over panel must not step volume");
+        let (_, off_y) = rt.scroll_offset_f64("panel-sections").expect("panel scroll offset");
+        assert!(off_y > 0.0, "wheel over panel scrolled it: {off_y}");
+        let ([vx, vy, _vw, _vh], _) = rt.presented("video-area").expect("video area");
+        rt.wheel_event(rune::WheelEvent::new(0.0, -100.0).at(vx + 60.0, vy + 140.0));
+        rt.frame(0.0);
+        assert_eq!(rt.state.volume, 45.0, "wheel on bare picture steps volume");
+    }
+
+    /// The panel volume readout widens at 100 %; its box is fixed
+    /// width so the slider does not shift.
+    #[test]
+    fn panel_volume_readout_width_keeps_slider_still_at_100() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        rt.update(|s, _| {
+            s.player_panel_open = true;
+            s.set_volume_to(95.0);
+        });
+        frames(&mut rt, 10);
+        let at95 = key_rect(&rt, "panel-volume");
+        rt.update(|s, _| s.set_volume_to(100.0));
+        frames(&mut rt, 10);
+        let at100 = key_rect(&rt, "panel-volume");
+        assert!(
+            (at95[0] - at100[0]).abs() < 0.6 && (at95[2] - at100[2]).abs() < 0.6,
+            "slider moved at 100 %: {at95:?} -> {at100:?}"
+        );
+    }
+
     #[test]
     fn minimal_menus_and_panel_open_and_sharp_toggles() {
         let rec = RecordingLink::default();

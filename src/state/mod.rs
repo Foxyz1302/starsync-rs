@@ -6111,6 +6111,17 @@ impl State {
         {
             return false;
         }
+        // The settings panel is a child of video-area (the wheel
+        // chain reaches this handler over it too): decline inside
+        // its rect (312 wide at the right edge, top at 80 — see the
+        // panel placement in session_view) so its scroll viewport
+        // takes the wheel. Bare picture still steps volume.
+        if self.player_panel_open
+            && ev.x >= self.video_size.0 - 324.0
+            && ev.y >= 80.0
+        {
+            return false;
+        }
         let dy = f64::from(ev.dy);
         if dy == 0.0 || dy.abs() <= f64::from(ev.dx).abs() {
             return false;

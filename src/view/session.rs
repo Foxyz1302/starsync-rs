@@ -3426,7 +3426,9 @@ fn player_panel(s: &State, dark: bool) -> El {
                     .child(text("Volume").font(TextStyle::new(13.0, 400.0)).color(WHITE))
                     .child(el().grow(1.0))
                     .child(volume_bar(s, &t, dark, 140.0, "panel-volume"))
-                    .child(text(format!("{:.0} %", s.volume)).font(TextStyle::new(12.0, 400.0)).color(dim())),
+                    // Fixed-width readout: widening at 100 % must not
+                    // shift the slider.
+                    .child(el().w(36.0).justify_end().child(text(format!("{:.0} %", s.volume)).font(TextStyle::new(12.0, 400.0)).color(dim()))),
             )
             .child(panel_slider(
                 s,
