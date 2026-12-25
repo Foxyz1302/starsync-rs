@@ -15,6 +15,12 @@ first run; see the app's packaging notes).
 - Right-click a Bilibili page → **Open in Starsync** (context menu,
   shown only on `*.bilibili.com` and `b23.tv` pages), or click the
   toolbar button and then **Open in Starsync** in the popup.
+- Right-click any Bilibili video card/link → **Open link in
+  Starsync** (sends the link target, not the current page).
+- Over the video player itself there is no entry: Bilibili replaces
+  the browser context menu there with its own, so use the toolbar
+  button (or the userscript's Tampermonkey menu, see below) on
+  watch pages.
 - The extension navigates the tab to
   `starsync://open?url=<percent-encoded page URL>`. The browser may
   ask once whether to open Starsync (external-protocol prompt);
