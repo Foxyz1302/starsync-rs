@@ -15,10 +15,27 @@ use crate::view::{PopTransition, primary};
 const MENU_WIDTH: f32 = 280.0;
 const ROW_HEIGHT: f32 = 36.0;
 
-/// Capture the pointer's window position into `menu_anchor` on any
-/// press over a button (paired with `on_press` opening the menu at it).
-pub(crate) fn note_anchor(s: &mut State, p: rune::PointerEvent) {
-    s.menu_anchor = (p.window_x, p.window_y);
+/// Capture the pointer's window position into `menu_anchor` on a
+/// primary press over a button (paired with `open_at_press` for menus).
+pub(crate) fn note_anchor(s: &mut State, button: rune::PointerButton, p: rune::PointerEvent) {
+    if button == rune::PointerButton::Primary {
+        s.menu_anchor = (p.window_x, p.window_y);
+    }
+}
+
+/// Open a context menu at the press that activated its trigger.
+///
+/// `on_any_press` observers ignore a chorded press while another mouse
+/// button is held (for example a side-button push-to-talk chord), so
+/// the real press point comes from `Tx::press_point()` in the press
+/// handler; `menu_anchor` is only the keyboard-activation fallback.
+pub(crate) fn open_at_press(s: &mut State, tx: &rune::Tx, kind: crate::state::menu::MenuKind) {
+    let at = match tx.press_point() {
+        Some(p) => (p.window_x, p.window_y),
+        None => s.menu_anchor,
+    };
+    s.menu_anchor = at;
+    s.open_context_menu(at.0, at.1, kind);
 }
 
 fn glass() -> Color {

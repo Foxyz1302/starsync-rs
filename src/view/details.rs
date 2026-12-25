@@ -74,10 +74,10 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                     .radius(8.0)
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
-                    .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
+                    .on_any_press(|s: &mut State, b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, b, p))
                     .pressable()
-                    .on_press(move |s: &mut State, _tx: &mut Tx| {
-                        s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        crate::view::menu::open_at_press(s, tx, crate::state::menu::MenuKind::Jellyfin {
                             server_id: server_menu.clone(),
                             item: subject_menu.clone(),
                             details: true,
@@ -441,10 +441,10 @@ pub(crate) fn details_panel(s: &State, t: &tok::Theme, dark: bool, floating: boo
                 season_more = season_more
                     .cursor(rune::Cursor::Pointer)
                     .hover(ix::HOVER)
-                    .on_any_press(|s: &mut State, _b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, p))
+                    .on_any_press(|s: &mut State, b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, b, p))
                     .pressable()
-                    .on_press(move |s: &mut State, _tx: &mut Tx| {
-                        s.open_menu_at_last_anchor(crate::state::menu::MenuKind::Jellyfin {
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        crate::view::menu::open_at_press(s, tx, crate::state::menu::MenuKind::Jellyfin {
                             server_id: season_server_more.clone(),
                             item: season_item_more.clone(),
                             details: true,

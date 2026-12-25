@@ -164,11 +164,6 @@ impl State {
         );
     }
 
-    pub(crate) fn open_menu_at_last_anchor(&mut self, kind: MenuKind) {
-        let (x, y) = self.menu_anchor;
-        self.open_context_menu(x, y, kind);
-    }
-
     /// `Continue` key membership for any item (item_actions.dart:147-148):
     /// playable+resumable, or its show/self in the Continue row.
     pub(crate) fn item_in_continue(&self, item: &JellyfinItem) -> bool {

@@ -259,6 +259,7 @@ pub struct Coordinator {
     last_event_id: i64,
     chat_lines: Vec<ChatNotice>,
     notices: Vec<String>,
+    fun_requests: Vec<String>,
     /// The merged activity log (Dart `feedLog`): feed lines plus
     /// chat lines synthesized from chat frames, oldest first, last
     /// [`FEED_CAP`] kept.
@@ -415,6 +416,7 @@ impl Coordinator {
             was_play_allowed: false,
             last_event_id: -1,
             chat_lines: Vec::new(),
+            fun_requests: Vec::new(),
             notice_events: Vec::new(),
             notices: Vec::new(),
             feed_log: Vec::new(),
@@ -667,6 +669,10 @@ impl Coordinator {
         std::mem::take(&mut self.notice_events)
     }
 
+    pub fn take_fun_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.fun_requests)
+    }
+
     pub fn feed_after(&self) -> i64 {
         self.feed_after
     }
@@ -855,6 +861,11 @@ impl Coordinator {
                 // The activity log (everything is logged; the chat
                 // dup is dropped by push_server_feed).
                 self.push_server_feed(feed);
+                // The textless chat dup carries no text; the Chat frame
+                // (or the reason-bearing form below) is the notice.
+                if feed.action == "chat" && feed.reason.is_empty() {
+                    return Vec::new();
+                }
                 self.notice_events
                     .push(crate::state::notify::NoticeEvent::Feed {
                         feed: feed.clone(),
@@ -885,6 +896,10 @@ impl Coordinator {
             }
             ServerMsg::Captions(_) => Vec::new(), // handled alongside the local player
             ServerMsg::Chat(chat) => {
+                if let Some(message) = crate::sync::fun::run_message(&chat.text) {
+                    self.fun_requests.push(message.to_owned());
+                    return Vec::new();
+                }
                 self.notice_events
                     .push(crate::state::notify::NoticeEvent::Chat(chat.clone()));
                 // Synthesize the feed line Dart synthesizes from the
