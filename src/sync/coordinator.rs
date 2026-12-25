@@ -259,6 +259,7 @@ pub struct Coordinator {
     last_event_id: i64,
     chat_lines: Vec<ChatNotice>,
     notices: Vec<String>,
+    fun_requests: Vec<String>,
     /// The merged activity log (Dart `feedLog`): feed lines plus
     /// chat lines synthesized from chat frames, oldest first, last
     /// [`FEED_CAP`] kept.
@@ -415,6 +416,7 @@ impl Coordinator {
             was_play_allowed: false,
             last_event_id: -1,
             chat_lines: Vec::new(),
+            fun_requests: Vec::new(),
             notice_events: Vec::new(),
             notices: Vec::new(),
             feed_log: Vec::new(),
@@ -667,6 +669,10 @@ impl Coordinator {
         std::mem::take(&mut self.notice_events)
     }
 
+    pub fn take_fun_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.fun_requests)
+    }
+
     pub fn feed_after(&self) -> i64 {
         self.feed_after
     }
@@ -890,6 +896,10 @@ impl Coordinator {
             }
             ServerMsg::Captions(_) => Vec::new(), // handled alongside the local player
             ServerMsg::Chat(chat) => {
+                if let Some(message) = crate::sync::fun::run_message(&chat.text) {
+                    self.fun_requests.push(message.to_owned());
+                    return Vec::new();
+                }
                 self.notice_events
                     .push(crate::state::notify::NoticeEvent::Chat(chat.clone()));
                 // Synthesize the feed line Dart synthesizes from the
@@ -3762,7 +3772,7 @@ mod tests {
     }
 
     #[test]
-    fn chat_commands_are_ordinary_chat_and_textless_chat_feed_dup_is_ignored() {
+    fn run_command_queues_fun_request_and_textless_chat_feed_dup_is_ignored() {
         let mut c = Coordinator::new();
         let mut sink = FakePlayer::default();
         c.on_server_msg(
@@ -3788,14 +3798,9 @@ mod tests {
             t0(),
             &mut sink,
         );
-        assert_eq!(c.chat_lines().len(), 1);
-        assert_eq!(c.chat_lines()[0].text, "!run hello");
-        let events = c.take_notice_events();
-        assert_eq!(events.len(), 1);
-        assert!(matches!(
-            &events[0],
-            crate::state::notify::NoticeEvent::Chat(chat) if chat.text == "!run hello"
-        ));
+        assert!(c.chat_lines().is_empty(), "!run is not shown as chat");
+        assert!(c.take_notice_events().is_empty());
+        assert_eq!(c.take_fun_requests(), vec!["hello".to_owned()]);
     }
 
     #[test]
