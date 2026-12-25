@@ -122,6 +122,9 @@ pub(crate) fn classify_handoff(paths: &[String], text: Option<&str>) -> Option<H
         if is_link(t) {
             return Some(HandoffItem::Link(t.to_owned()));
         }
+        if let Some(open) = starsync_core::OpenLink::parse(t) {
+            return Some(HandoffItem::Link(open.url));
+        }
         let lines: Vec<String> = t
             .split(|c| c == '\r' || c == '\n')
             .map(str::trim)
@@ -190,6 +193,10 @@ impl State {
 
     pub(crate) fn drop_media_text(&mut self, text: &str, tx: &mut Tx) {
         let text = text.trim();
+        if let Some(open) = starsync_core::OpenLink::parse(text) {
+            self.receive_drop(Some(HandoffItem::Link(open.url)), true, tx.clock());
+            return;
+        }
         if let Some(invite) = starsync_core::invite_in(text) {
             self.offer_invite(invite);
             return;
@@ -454,6 +461,16 @@ mod tests {
         assert_eq!(
             classify_handoff(&[], Some("  https://Example.org/watch  ")),
             Some(HandoffItem::Link("https://Example.org/watch".to_owned()))
+        );
+        // An open link pastes as its inner link, never as an invite.
+        assert_eq!(
+            classify_handoff(
+                &[],
+                Some("starsync://open?url=https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1xx411c7mD")
+            ),
+            Some(HandoffItem::Link(
+                "https://www.bilibili.com/video/BV1xx411c7mD".to_owned()
+            ))
         );
         // Absolute path lines.
         assert_eq!(

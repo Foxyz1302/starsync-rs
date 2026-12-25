@@ -2805,7 +2805,12 @@ impl State {
     pub(crate) fn on_join_address_edited(&mut self) {
         self.join_error = None;
         let value = self.join_address.text.clone();
-        if let Some(link) = InviteLink::parse(&value) {
+        let parsed = if starsync_core::looks_like_open_link(&value) {
+            None
+        } else {
+            InviteLink::parse(&value)
+        };
+        if let Some(link) = parsed {
             let host = if link.host.contains(':') {
                 format!("[{}]", link.host)
             } else {

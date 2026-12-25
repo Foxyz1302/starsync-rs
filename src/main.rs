@@ -4697,6 +4697,13 @@ mod tests {
         s.dismiss_offer();
         assert!(s.settings.seen_invites.is_empty());
         assert!(s.offer_from_clipboard_text("copy: starsync://example.org:9000"));
+
+        // An open link in the clipboard is not an invite for host "open".
+        let mut s = State::default();
+        assert!(!s.offer_from_clipboard_text(
+            "starsync://open?url=https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1xx411c7mD"
+        ));
+        assert!(s.offer.is_none());
     }
 
     #[test]

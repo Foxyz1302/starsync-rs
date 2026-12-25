@@ -394,6 +394,11 @@ pub fn invite_in(text: &str) -> Option<InviteLink> {
             .chars()
             .take_while(|c| !(c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`')))
             .collect();
+        // An open link would otherwise read as an invite for host
+        // `open` (the clipboard-offer and drop paths land here).
+        if looks_like_open_link(&token) {
+            return None;
+        }
         return InviteLink::parse(&token);
     }
     let marker = "Join me on Starsync:";
@@ -665,6 +670,20 @@ mod tests {
         // Scheme case does not matter; trailing copy stops at quotes.
         let quoted = invite_in("\"STARSYNC://H.EXAMPLE:1\"");
         assert_eq!(quoted.map(|l| l.host), Some("h.example".to_owned()));
+    }
+
+    #[test]
+    fn invite_in_ignores_open_links() {
+        // An open link must never read as an invite for host `open`
+        // (clipboard-offer and drop paths land here).
+        assert_eq!(
+            invite_in("starsync://open?url=https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1"),
+            None
+        );
+        assert_eq!(
+            invite_in("watch starsync://open?url=https%3A%2F%2Fb23.tv%2Fx later"),
+            None
+        );
     }
 
     #[test]
