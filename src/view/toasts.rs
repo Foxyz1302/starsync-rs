@@ -218,8 +218,31 @@ fn sender_avatar_el(s: &State, who: &Sender, seq: u64) -> El {
 fn toast_card(s: &State, t: &Theme, dark: bool, item: &ToastItem, max_w: f32) -> El {
     let seq = item.seq;
     let accent = primary(dark);
-    let text_cap = (max_w - 76.0).max(1.0);
     let split = split(s, item);
+    // The text column's cap must reserve the whole row: padding
+    // (10+16), the leading visual, one gap per extra child, the
+    // trailing queue thumb and the crop action. A flat reserve
+    // overflows max_w on sender+thumb cards and paints the thumb
+    // outside the card.
+    let leading_w = if split.who.is_some() {
+        AVATAR_SIZE
+    } else if item.picture.is_some() || !item.thumb.is_empty() {
+        68.0
+    } else {
+        AVATAR_SIZE
+    };
+    let trailing_thumb = split.who.is_some() && !item.thumb.is_empty();
+    let mut gaps = 12.0;
+    if trailing_thumb {
+        gaps += 12.0;
+    }
+    if item.action.is_some() {
+        gaps += 12.0;
+    }
+    let text_cap = (max_w - 26.0 - gaps - leading_w
+        - if trailing_thumb { 68.0 } else { 0.0 }
+        - if item.action.is_some() { 18.0 } else { 0.0 })
+        .max(1.0);
     // Clicks: chat toasts open the chat, a toast with its own action
     // runs it; the rest let clicks through (toasts.dart:180-190).
     let clickable = item.chat || item.action.is_some();
@@ -299,7 +322,7 @@ fn toast_card(s: &State, t: &Theme, dark: bool, item: &ToastItem, max_w: f32) ->
     // A queue thumb rides at the right of a sender's toast
     // (toasts.dart:322-325); a screenshot's crop affordance marks
     // its click-to-edit (326-330).
-    if split.who.is_some() && !item.thumb.is_empty() {
+    if trailing_thumb {
         content = content.child(thumb_el(s, t, item));
     }
     if item.action.is_some() {

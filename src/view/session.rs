@@ -3730,6 +3730,15 @@ fn player_panel(s: &State, dark: bool) -> El {
                     let on = !s.settings.progress_line;
                     s.settings.set_progress_line(on);
                 },
+            ))
+            .child(toggle_switch(
+                "panel-drag-video-window",
+                s.settings.drag_video_moves_window,
+                "Drag picture to move window",
+                |s: &mut State| {
+                    let on = !s.settings.drag_video_moves_window;
+                    s.settings.set_drag_video_moves_window(on);
+                },
             ));
         let mut buttons = col().w_full().gap(2.0)
             .child(text("Buttons in the bar (hidden ones are in the top bar's ⋯)")

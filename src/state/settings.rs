@@ -152,6 +152,9 @@ pub struct ConnectSettings {
     /// Bottom subtitles also move up above the control bar while it
     /// is up (`liftSubtitles`, default off).
     pub lift_subtitles: bool,
+    /// Dragging the picture moves the window (`dragVideoMovesWindow`,
+    /// default on).
+    pub drag_video_moves_window: bool,
     /// The video output renders at the player's size on screen
     /// (`screenResVideo`, Dart default ON; the pre-8a Rust key
     /// `sharp-video` defaulted off and migrates when present).
@@ -302,6 +305,7 @@ impl ConnectSettings {
             player_volume: PLAYER_VOLUME_DEFAULT,
             sub_scale: SUB_SCALE_DEFAULT,
             lift_subtitles: false,
+            drag_video_moves_window: true,
             screen_res_video: true,
             inverse_tone_mapping: false,
             hwdec_mode: HwdecMode::Auto,
@@ -483,6 +487,9 @@ impl ConnectSettings {
                         }
                     }
                     "liftSubtitles" => settings.lift_subtitles = parse_bool(&value),
+                    "dragVideoMovesWindow" => {
+                        settings.drag_video_moves_window = parse_bool(&value)
+                    }
                     "hwdecMode" => settings.hwdec_mode = HwdecMode::from_wire(&value),
                     "hwdecCustom" => settings.hwdec_custom = value,
                     "shaderPreset" => settings.shader_preset = ShaderPreset::from_wire(&value),
@@ -828,6 +835,11 @@ impl ConnectSettings {
 
     pub fn set_lift_subtitles(&mut self, on: bool) {
         self.lift_subtitles = on;
+        self.persist();
+    }
+
+    pub fn set_drag_video_moves_window(&mut self, on: bool) {
+        self.drag_video_moves_window = on;
         self.persist();
     }
 
@@ -1343,6 +1355,10 @@ impl ConnectSettings {
         body.push_str(&format!("playerVolume={}\n", self.player_volume));
         body.push_str(&format!("subScale={}\n", self.sub_scale));
         body.push_str(&format!("liftSubtitles={}\n", flag(self.lift_subtitles)));
+        body.push_str(&format!(
+            "dragVideoMovesWindow={}\n",
+            flag(self.drag_video_moves_window)
+        ));
         body.push_str(&format!("screenResVideo={}\n", flag(self.screen_res_video)));
         body.push_str(&format!("inverseToneMapping={}\n", flag(self.inverse_tone_mapping)));
         body.push_str(&format!("hwdecMode={}\n", self.hwdec_mode.wire()));
@@ -2107,6 +2123,7 @@ mod tests {
         assert_eq!(s.player_volume, 100.0);
         assert_eq!(s.sub_scale, 1.0);
         assert!(!s.lift_subtitles);
+        assert!(s.drag_video_moves_window, "drag-to-move defaults on");
         assert!(s.screen_res_video, "Dart screenResVideo defaults on");
         assert!(!s.inverse_tone_mapping);
         assert_eq!(s.hwdec_mode, HwdecMode::Auto);
@@ -2259,6 +2276,7 @@ mod tests {
         assert_eq!(s.sub_scale, 2.0, "sub-scale clamped to Dart's range");
         s.set_sub_scale(1.25);
         s.set_lift_subtitles(true);
+        s.set_drag_video_moves_window(false);
         s.set_screen_res_video(false);
         s.set_inverse_tone_mapping(true);
         s.set_hwdec_mode(HwdecMode::Custom);
@@ -2296,6 +2314,7 @@ mod tests {
         assert_eq!(r.player_volume, 137.5);
         assert_eq!(r.sub_scale, 1.25);
         assert!(r.lift_subtitles);
+        assert!(!r.drag_video_moves_window);
         assert!(!r.screen_res_video);
         assert!(r.inverse_tone_mapping);
         assert_eq!(r.hwdec_mode, HwdecMode::Custom);

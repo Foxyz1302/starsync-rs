@@ -11511,6 +11511,46 @@ mod tests {
         rt.frame(0.0);
     }
 
+    /// The window-move drag respects its setting, never fires for
+    /// touch, and never starts from the control bars.
+    #[test]
+    fn video_drag_window_respects_option_touch_and_bars() {
+        let mut rt = online_runtime(&RecordingLink::default());
+        let ([x, y, w, h], _) = rt.presented("video-area").expect("video area presented");
+        let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+        // Option off: no window move.
+        rt.update(|s, _| s.settings.drag_video_moves_window = false);
+        frames(&mut rt, 3);
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.frame(0.0);
+        rt.pointer_move(cx + 12.0, cy);
+        rt.frame(0.0);
+        assert_eq!(rt.take_titlebar_action(), None, "option off: no window move");
+        rt.pointer_up(cx + 12.0, cy);
+        rt.frame(0.0);
+        // Touch drag never moves the window.
+        rt.update(|s, _| s.settings.drag_video_moves_window = true);
+        frames(&mut rt, 3);
+        rt.touch(1, rune::TouchPhase::Started, cx, cy, 0.0);
+        rt.frame(0.0);
+        rt.touch(1, rune::TouchPhase::Moved, cx + 12.0, cy, 0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.take_titlebar_action(), None, "touch drag: no window move");
+        rt.touch(1, rune::TouchPhase::Ended, cx + 12.0, cy, 0.0);
+        rt.frame(0.0);
+        // Drag starting on the top bar does not move the window.
+        let ty = y + 10.0;
+        rt.pointer_move(cx, ty);
+        rt.pointer_down(cx, ty);
+        rt.frame(0.0);
+        rt.pointer_move(cx + 12.0, ty);
+        rt.frame(0.0);
+        assert_eq!(rt.take_titlebar_action(), None, "drag from top bar: no window move");
+        rt.pointer_up(cx + 12.0, ty);
+        rt.frame(0.0);
+    }
+
     #[test]
     fn double_click_video_toggles_fullscreen() {
         let mut rt = online_runtime(&RecordingLink::default());
@@ -11907,7 +11947,7 @@ mod tests {
             s.note_image_shown(&img);
             let now = tx.clock();
             s.toasts.show_notice(
-                "Bob added Ep 07 to Up next",
+                "Bob added The Absolutely Incredibly Long Episode Title Of The Christmas Special To Up next",
                 Some("Bob".to_owned()),
                 "m2".to_owned(),
                 false,
@@ -11925,6 +11965,10 @@ mod tests {
         assert!(
             thumb[0] > card[0] + card[2] * 0.5 && thumb[0] + thumb[2] <= card[0] + card[2] - 10.0,
             "thumb rides at the card's right edge: card {card:?} thumb {thumb:?}"
+        );
+        assert!(
+            card[2] <= 380.5,
+            "long title keeps the card within its max width: card {card:?}"
         );
     }
 

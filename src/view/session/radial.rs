@@ -129,12 +129,16 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 pub(super) fn drag(s: &mut State, d: &mut Drag, tx: &mut Tx) {
     if tx.button() == PointerButton::Primary {
         // Windowed player: LMB-drag anywhere on the picture moves the
-        // whole window. Wait for the same 8 pt slop the titlebar uses so
-        // a stationary click still reaches video_primary_press for the
-        // double-click fullscreen toggle, and leave fullscreen/screenshot
-        // gestures alone.
+        // whole window (opt-out in the player settings). Wait for the
+        // same 8 pt slop the titlebar uses so a stationary click still
+        // reaches video_primary_press for the double-click fullscreen
+        // toggle, and leave fullscreen/screenshot gestures, touches
+        // and drags starting on the control bars alone.
         const WINDOW_DRAG_SLOP: f32 = 8.0;
-        if !s.fullscreen
+        if s.settings.drag_video_moves_window
+            && !d.touch()
+            && !s.on_player_bars(d.start_y)
+            && !s.fullscreen
             && s.player_mode() == PlayerMode::Full
             && s.shot.is_none()
             && d.phase == Phase::Move

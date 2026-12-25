@@ -6070,6 +6070,13 @@ impl State {
     /// <24 pt from the first, outside the top/bottom bars while the
     /// controls are up, toggles fullscreen; single presses do
     /// nothing (app code defines no single-click-on-picture action).
+    /// Whether a video-area-local y sits on the top/bottom control
+    /// bars (the bands video_primary_press skips for clicks).
+    pub(crate) fn on_player_bars(&self, y: f32) -> bool {
+        self.transport_visible
+            && (y < 72.0 || y > self.video_size.1 - self.controls_height())
+    }
+
     pub(crate) fn video_primary_press(&mut self, tx: &rune::Tx) {
         let Some(point) = tx.press_point() else {
             return;

@@ -520,6 +520,18 @@ fn player_page(s: &State, t: &tok::Theme, dark: bool) -> El {
             s.settings.set_progress_line(on);
         },
     ));
+    controls = controls.child(switch_row(
+        "drag-video-window",
+        "Drag picture to move window",
+        "Drag the video itself to move the window (windowed player only)",
+        s.settings.drag_video_moves_window,
+        t,
+        dark,
+        |s: &mut State, _tx: &mut Tx| {
+            let on = !s.settings.drag_video_moves_window;
+            s.settings.set_drag_video_moves_window(on);
+        },
+    ));
     let mut buttons = col().w_full().gap(2.0)
         .child(muted_text("Buttons in the bar (hidden ones are in the top bar's ⋯)", t));
     for control in OptionalControl::ALL {
