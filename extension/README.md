@@ -16,16 +16,29 @@ review.
 1. Install Tampermonkey (or Violentmonkey) for your browser.
 2. Open `open-in-starsync.user.js` from this directory in the browser
    (or drag it onto the Tampermonkey dashboard) and confirm Install.
-3. On any `bilibili.com` / `b23.tv` page, click the Tampermonkey
-   toolbar icon → **Open in Starsync**.
+3. On any `bilibili.com` / `b23.tv` page, use one of the
+   integrated entries below.
 
 Requires a Starsync desktop build with `starsync://open` handling
 (current `main`; Linux/Windows release builds register the scheme
 handler on first run).
 
+## Entries
+
+- **Watch page:** an *Open in Starsync* button inside Bilibili's own
+  action toolbar (next to like/coin/collect/share); if the toolbar
+  cannot be found it falls back to a floating pill bottom-right.
+- **Any video card/link:** hovering it shows an *Open in Starsync*
+  button at its top-right corner (sends that link, not the page).
+- **Right-click a video link/card:** a small menu with *Open in
+  Starsync* for that link (other right-clicks keep Bilibili's and
+  the browser's menus untouched, including over the player).
+- **Fallback:** the Tampermonkey toolbar menu entry of the same
+  name (sends the current page).
+
 ## How it works
 
-The menu command navigates the tab to
+Each entry navigates the tab to
 `starsync://open?url=<percent-encoded page URL>`; the browser may ask
 once whether to open Starsync (external-protocol prompt) — ticking
 "remember" silences it. The app validates the URL (http/https only,
