@@ -3772,6 +3772,38 @@ mod tests {
     }
 
     #[test]
+    fn run_command_queues_fun_request_and_textless_chat_feed_dup_is_ignored() {
+        let mut c = Coordinator::new();
+        let mut sink = FakePlayer::default();
+        c.on_server_msg(
+            &starsync_core::ServerMsg::Feed(starsync_core::FeedMessage {
+                seq: 1,
+                actor: "Bob".to_owned(),
+                action: "chat".to_owned(),
+                ..starsync_core::FeedMessage::default()
+            }),
+            t0(),
+            &mut sink,
+        );
+        assert!(
+            c.take_notice_events().is_empty(),
+            "textless chat feed dup must not emit a blank chat notice"
+        );
+        c.on_server_msg(
+            &starsync_core::ServerMsg::Chat(starsync_core::ChatNotice {
+                text: "!run hello".to_owned(),
+                from: "Bob".to_owned(),
+                ..starsync_core::ChatNotice::default()
+            }),
+            t0(),
+            &mut sink,
+        );
+        assert!(c.chat_lines().is_empty(), "!run is not shown as chat");
+        assert!(c.take_notice_events().is_empty());
+        assert_eq!(c.take_fun_requests(), vec!["hello".to_owned()]);
+    }
+
+    #[test]
     fn profile_intent_shapes_clear_and_cap_like_dart() {
         let mut c = Coordinator::new();
         // Nothing to change: no frame.
