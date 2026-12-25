@@ -217,6 +217,19 @@ impl State {
         self.receive_drop(paths.and_then(classify_local), false, tx.clock());
     }
 
+    /// An externally triggered open link (`starsync://open?url=…`
+    /// from the browser extension): validation already happened at
+    /// the parser; show the handoff confirm card exactly like a
+    /// dropped link text, but never auto-queue on an open panel —
+    /// the card's choice is the second gate.
+    pub(crate) fn offer_open_link(&mut self, url: String) {
+        self.diag(&format!(
+            "open link handoff for {}",
+            handoff_name(&url)
+        ));
+        self.handoff = Some(HandoffItem::Link(url));
+    }
+
     fn receive_drop(&mut self, item: Option<HandoffItem>, queue: bool, now: f64) {
         let Some(item) = item else {
             self.show_toast_at(now, "Drop a video, folder, link or invite");
@@ -410,6 +423,22 @@ mod tests {
         assert_eq!(items, vec![a.display().to_string(), b.display().to_string(),
             "https://example.org/1".into(), "https://example.org/2".into()]);
         assert_eq!(queue_paste_items(&[a, b], &text), items);
+    }
+
+    #[test]
+    fn open_link_offer_shows_card_without_queueing() {
+        let mut s = State::default();
+        s.queue_panel_open = true;
+        s.offer_open_link("https://www.bilibili.com/video/BV1xx411c7mD".to_owned());
+        assert_eq!(
+            s.handoff,
+            Some(HandoffItem::Link(
+                "https://www.bilibili.com/video/BV1xx411c7mD".to_owned()
+            ))
+        );
+        // Nothing queued or played: the card awaits the user's choice.
+        assert!(s.queue_add_pending.is_none());
+        assert!(s.session.is_none());
     }
 
     #[test]

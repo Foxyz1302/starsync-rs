@@ -48,15 +48,51 @@ pub fn socket_path(data_dir: &Path) -> PathBuf {
 }
 
 /// What a second start sends: its `starsync://…` argument when it
-/// carries one (the first parseable invite), else an empty line
-/// (focus only — a file argument never starts a second player).
+/// carries one (the first parseable invite or open link), else an
+/// empty line (focus only — a file argument never starts a second
+/// player).
 pub fn forward_line_from_args<I: IntoIterator<Item = String>>(args: I) -> String {
     for arg in args {
-        if starsync_core::InviteLink::parse(&arg).is_some() {
+        if starsync_core::OpenLink::parse(&arg).is_some() {
+            return arg;
+        }
+        // An open-shaped but invalid line forwards as focus-only,
+        // never as an invite for host `open`.
+        if !starsync_core::looks_like_open_link(&arg)
+            && starsync_core::InviteLink::parse(&arg).is_some()
+        {
             return arg;
         }
     }
     String::new()
+}
+
+/// How a forwarded line routes in the running app. An open link is
+/// checked before an invite: `starsync://open?url=…` would otherwise
+/// parse as an invite for host `open`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardLine {
+    Invite(starsync_core::InviteLink),
+    Open(String),
+    Focus,
+}
+
+/// Classify one handoff line (`Focus` for empty or unparseable).
+pub fn classify_forward_line(line: &str) -> ForwardLine {
+    let line = line.trim();
+    if line.is_empty() {
+        return ForwardLine::Focus;
+    }
+    if starsync_core::looks_like_open_link(line) {
+        return match starsync_core::OpenLink::parse(line) {
+            Some(open) => ForwardLine::Open(open.url),
+            None => ForwardLine::Focus,
+        };
+    }
+    match starsync_core::InviteLink::parse(line) {
+        Some(link) => ForwardLine::Invite(link),
+        None => ForwardLine::Focus,
+    }
 }
 
 /// What a second start hands to the running app: its invite line (or
@@ -1003,6 +1039,44 @@ mod tests {
         assert!(guard.poll_lines().is_empty());
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forward_line_picks_first_invite_or_open_else_empty() {
+        let open = "starsync://open?url=https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1xx411c7mD";
+        assert_eq!(
+            forward_line_from_args(vec!["/some/file.mkv".to_owned(), open.to_owned()]),
+            open
+        );
+        // Invalid open links forward as focus-only, like invalid invites.
+        assert_eq!(
+            forward_line_from_args(vec![
+                "starsync://open?url=https%3A%2F%2Fexample.com%2Fwatch".to_owned()
+            ]),
+            ""
+        );
+        assert_eq!(
+            forward_line_from_args(vec!["starsync://open?url=".to_owned()]),
+            ""
+        );
+        // Classification routes open before invite (host `open` trap).
+        assert_eq!(
+            classify_forward_line(open),
+            ForwardLine::Open("https://www.bilibili.com/video/BV1xx411c7mD".to_owned())
+        );
+        assert!(matches!(
+            classify_forward_line("starsync://example.org:9000/?name=Bob"),
+            ForwardLine::Invite(_)
+        ));
+        assert_eq!(
+            classify_forward_line(
+                "starsync://open?url=https%3A%2F%2Fexample.com%2Fwatch"
+            ),
+            ForwardLine::Focus,
+            "invalid open lines never route as invites"
+        );
+        assert_eq!(classify_forward_line(""), ForwardLine::Focus);
+        assert_eq!(classify_forward_line("nonsense"), ForwardLine::Focus);
     }
 
     #[test]

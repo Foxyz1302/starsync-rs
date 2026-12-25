@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "Open in Starsync",
+  "version": "1.0.0",
+  "description": "Send a Bilibili video page to the Starsync desktop app.",
+  "permissions": ["contextMenus", "activeTab"],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "open-in-starsync@foxyz1302.github.io",
+      "strict_min_version": "121.0"
+    }
+  },
+  "action": {
+    "default_title": "Open in Starsync",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
