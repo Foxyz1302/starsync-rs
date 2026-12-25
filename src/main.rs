@@ -30,7 +30,7 @@ mod your_server;
 
 use mpv_session::{Session, SessionOptions};
 use rune::{AppSpec, Tx, Waker};
-use starsync_core::InviteLink;
+use starsync_core::{InviteLink, OpenLink};
 
 use state::{State, SyncSide, TargetStep, refresh_status, toggle_mute};
 use sync::link::{Link, WsLink};
@@ -67,11 +67,13 @@ fn audio_for_run() -> (bool, bool, bool) {
 
 /// What startup decided, parsed purely from argv + env values (so the
 /// invite-offer path is testable without a process): the clip to open,
-/// an env auto-join, or an invite-link offer awaiting Join.
+/// an env auto-join, an invite-link offer awaiting Join, or an open
+/// link (`starsync://open?url=…`) awaiting its handoff card.
 pub(crate) struct StartupPlan {
     pub clip: Option<String>,
     pub auto_join: Option<ConnectParams>,
     pub offer: Option<InviteLink>,
+    pub open_link: Option<String>,
 }
 
 /// `STARSYNC_SERVER=host:port` (valid only with a port) auto-joins and
@@ -90,7 +92,16 @@ pub(crate) fn startup_plan(
         .find(|arg| !arg.is_empty() && !arg.starts_with('-') && !arg.starts_with("starsync://"))
         .cloned()
         .or_else(|| env_clip.filter(|value| !value.is_empty()).map(str::to_owned));
-    let link = args.iter().find_map(|arg| InviteLink::parse(arg));
+    let open_link = args
+        .iter()
+        .find_map(|arg| OpenLink::parse(arg))
+        .map(|open| open.url);
+    // An open link is not an invite for host `open`: skip open-shaped
+    // args (valid or not) when looking for an invite.
+    let link = args
+        .iter()
+        .filter(|arg| !starsync_core::looks_like_open_link(arg))
+        .find_map(|arg| InviteLink::parse(arg));
     let from_env = env_server
         .filter(|value| !value.trim().is_empty())
         .and_then(|value| {
@@ -121,11 +132,13 @@ pub(crate) fn startup_plan(
                 name,
             }),
             offer: None,
+            open_link,
         },
         None => StartupPlan {
             clip,
             auto_join: None,
             offer: link,
+            open_link,
         },
     }
 }
@@ -318,6 +331,12 @@ fn setup(s: &mut State, waker: Waker) {
     } else if let Some(offer) = plan.offer.clone() {
         eprintln!("starsync: invite offer for {}", offer.address());
         s.offer_invite(offer);
+    }
+    // A cold-start open link (browser extension, app not running yet):
+    // hand it to the confirm card like the clipboard invite check
+    // below, never via the clip/local-open path.
+    if let Some(url) = plan.open_link.clone() {
+        s.offer_open_link(url);
     }
     // Your server (Dart `AppGraph` + `Navigation.start`): the app always
     // runs its own server; boot it early on loopback and connect home
@@ -4583,6 +4602,26 @@ mod tests {
         assert_eq!(auto.host, "192.168.1.5");
         assert_eq!(auto.secret, "envpw");
         assert_eq!(auto.name, "Rune");
+    }
+
+    #[test]
+    fn startup_plan_open_link_is_not_a_clip_or_invite() {
+        let args = vec![
+            "starsync://open?url=https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1xx411c7mD".to_owned()
+        ];
+        let plan = startup_plan(&args, None, None, None, None);
+        assert_eq!(plan.clip, None, "open links never take the clip path");
+        assert_eq!(plan.offer, None, "host `open` is not an invite");
+        assert_eq!(
+            plan.open_link.as_deref(),
+            Some("https://www.bilibili.com/video/BV1xx411c7mD")
+        );
+        // An invalid open link is ignored entirely (focus-only start).
+        let bad = vec!["starsync://open?url=https%3A%2F%2Fexample.com%2Fwatch".to_owned()];
+        let plan = startup_plan(&bad, None, None, None, None);
+        assert_eq!(plan.open_link, None);
+        assert_eq!(plan.clip, None);
+        assert_eq!(plan.offer, None, "invalid open lines are not invites");
     }
 
     #[test]

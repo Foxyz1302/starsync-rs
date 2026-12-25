@@ -162,6 +162,109 @@ impl InviteLink {
     }
 }
 
+/// An open link (`starsync://open?url=…`): a browser extension (or any
+/// local sender) hands a web page URL to the running app, which shows
+/// the handoff confirm card for it — never playing or queueing it
+/// unauthenticated. The sender is local but unauthenticated input, so
+/// validation here is the gate: http(s) only, the Bilibili host
+/// allowlist (the same hosts `is_bili` treats specially app-side),
+/// no whitespace or control characters, and a length cap. `url` is
+/// percent-decoded once and kept verbatim (part/timestamp params pass
+/// through to yt-dlp untouched).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenLink {
+    pub url: String,
+}
+
+/// Cap on a decoded open-link URL (the wire line cap is 64 KiB; a
+/// page URL never needs anywhere near this).
+pub const OPEN_LINK_MAX_URL_BYTES: usize = 8 * 1024;
+
+impl OpenLink {
+    /// `None` unless [text] is a `starsync://open?url=…` link (host
+    /// `open` with an empty/`/` path, or any host with path `/open`)
+    /// carrying exactly one `url` query parameter whose decoded
+    /// value is an allowlisted http(s) URL. Unknown query keys are
+    /// ignored, like invites. A fragment is ignored.
+    pub fn parse(text: &str) -> Option<OpenLink> {
+        if text.contains(['\r', '\n']) {
+            return None;
+        }
+        let trimmed = text.trim();
+        let rest = strip_scheme(trimmed)?;
+        let before_fragment = rest.split('#').next().unwrap_or(rest);
+        let query_at = before_fragment.find('?')?;
+        let (before_query, query) = (&before_fragment[..query_at], &before_fragment[query_at + 1..]);
+        let (authority, path) = match before_query.find('/') {
+            Some(index) => (&before_query[..index], &before_query[index..]),
+            None => (before_query, ""),
+        };
+        let action_ok = (authority.eq_ignore_ascii_case("open") && (path.is_empty() || path == "/"))
+            || path == "/open";
+        if !action_ok {
+            return None;
+        }
+        let mut found: Option<String> = None;
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (key, value) = match pair.find('=') {
+                Some(index) => (&pair[..index], &pair[index + 1..]),
+                None => (pair, ""),
+            };
+            if percent_decode(key, true) == "url" {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(percent_decode(value, true));
+            }
+        }
+        let url = found?;
+        if url.is_empty() || url.len() > OPEN_LINK_MAX_URL_BYTES {
+            return None;
+        }
+        if url.chars().any(|c| c.is_whitespace() || (c as u32) < 0x20 || (c as u32) == 0x7f) {
+            return None;
+        }
+        let parsed = url::Url::parse(&url).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = parsed.host_str()?;
+        if host.is_empty() || !is_open_link_host(host) {
+            return None;
+        }
+        Some(OpenLink { url })
+    }
+}
+
+/// Whether [text] is shaped like an open link (host `open` or path
+/// `/open`, valid or not). Such lines must never fall through to
+/// invite parsing, which would read `starsync://open?url=…` as an
+/// invite for host `open`.
+pub fn looks_like_open_link(text: &str) -> bool {
+    if text.contains(['\r', '\n']) {
+        return false;
+    }
+    let Some(rest) = strip_scheme(text.trim()) else {
+        return false;
+    };
+    let before_fragment = rest.split('#').next().unwrap_or(rest);
+    let before_query = before_fragment.split('?').next().unwrap_or(before_fragment);
+    let (authority, path) = match before_query.find('/') {
+        Some(index) => (&before_query[..index], &before_query[index..]),
+        None => (before_query, ""),
+    };
+    authority.eq_ignore_ascii_case("open") || path == "/open" || path.starts_with("/open/")
+}
+
+/// The MVP allowlist for open links: Bilibili's own hosts, mirroring
+/// the app-side `is_bili` host rule.
+fn is_open_link_host(host: &str) -> bool {
+    matches!(host, "bilibili.com" | "b23.tv") || host.ends_with(".bilibili.com")
+}
+
 impl fmt::Display for InviteLink {
     /// The redacted link: the password never shows.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -629,6 +732,99 @@ mod tests {
         // The password changes the fingerprint (it is included).
         let no_pw = InviteLink { password: None, ..with_pw.clone() };
         assert_ne!(invite_fingerprint(&with_pw), invite_fingerprint(&no_pw));
+    }
+
+    fn open(uri: &str) -> Option<String> {
+        OpenLink::parse(uri).map(|link| link.url)
+    }
+
+    #[test]
+    fn open_link_accepts_allowlisted_pages() {
+        // BV video, percent-encoded once.
+        assert_eq!(
+            open("starsync://open?url=https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1xx411c7mD"),
+            Some("https://www.bilibili.com/video/BV1xx411c7mD".to_owned())
+        );
+        // Bangumi episode.
+        assert_eq!(
+            open("starsync://open?url=https%3A%2F%2Fwww.bilibili.com%2Fbangumi%2Fplay%2Fep21495"),
+            Some("https://www.bilibili.com/bangumi/play/ep21495".to_owned())
+        );
+        // b23.tv short link.
+        assert_eq!(
+            open("starsync://open?url=https%3A%2F%2Fb23.tv%2Fabc123"),
+            Some("https://b23.tv/abc123".to_owned())
+        );
+        // Mobile host and multi-part query pass through verbatim.
+        assert_eq!(
+            open("starsync://open?url=https%3A%2F%2Fm.bilibili.com%2Fvideo%2FBV1xx411c7mD%3Fp%3D2"),
+            Some("https://m.bilibili.com/video/BV1xx411c7mD?p=2".to_owned())
+        );
+        // Raw (unencoded) inner URL and the `/open` path spelling.
+        assert_eq!(
+            open("starsync://open?url=https://www.bilibili.com/video/BV1xx411c7mD?t=65"),
+            Some("https://www.bilibili.com/video/BV1xx411c7mD?t=65".to_owned())
+        );
+        assert_eq!(
+            open("starsync://host.example/open?url=https%3A%2F%2Fb23.tv%2Fabc123"),
+            Some("https://b23.tv/abc123".to_owned())
+        );
+    }
+
+    #[test]
+    fn open_link_rejects_bad_shapes() {
+        let good = "https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1xx411c7mD";
+        // Wrong action path / host.
+        assert_eq!(open(&format!("starsync://open/evil?url={good}")), None);
+        assert_eq!(open(&format!("starsync://example.org?url={good}")), None);
+        assert_eq!(open(&format!("starsync://openx?url={good}")), None);
+        // Missing or duplicate url param; no query at all.
+        assert_eq!(open("starsync://open?other=1"), None);
+        assert_eq!(open("starsync://open"), None);
+        assert_eq!(open(&format!("starsync://open?url={good}&url={good}")), None);
+        assert_eq!(open("starsync://open?url="), None);
+        // Non-http(s) inner scheme.
+        assert_eq!(
+            open("starsync://open?url=ftp%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1"),
+            None
+        );
+        assert_eq!(open("starsync://open?url=file%3A%2F%2F%2Fetc%2Fpasswd"), None);
+        // Off-allowlist hosts, including lookalikes.
+        assert_eq!(
+            open("starsync://open?url=https%3A%2F%2Fexample.com%2Fvideo%2FBV1"),
+            None
+        );
+        assert_eq!(
+            open("starsync://open?url=https%3A%2F%2Fbilibili.com.evil.com%2Fvideo%2FBV1"),
+            None
+        );
+        assert_eq!(
+            open("starsync://open?url=https%3A%2F%2Fevilbilibili.com%2Fvideo%2FBV1"),
+            None
+        );
+        // Whitespace / control injection, raw newline framing.
+        assert_eq!(
+            open("starsync://open?url=https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1%20x"),
+            None
+        );
+        assert_eq!(
+            open("starsync://open?url=https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1%0Aevil"),
+            None
+        );
+        assert_eq!(open(&format!("starsync://open?url={good}\n")), None);
+        // Over the length cap.
+        let long = format!("starsync://open?url=https://www.bilibili.com/{}", "a".repeat(9000));
+        assert_eq!(open(&long), None);
+        // An invite is not an open link (host `open` only via the action).
+        assert_eq!(open("starsync://example.org:9000/?name=Bob"), None);
+        // Open-shaped but invalid lines are still open attempts (they
+        // must never be re-read as invites for host `open`).
+        assert!(looks_like_open_link(
+            "starsync://open?url=https%3A%2F%2Fexample.com%2Fwatch"
+        ));
+        assert!(looks_like_open_link("starsync://open/evil?url=x"));
+        assert!(!looks_like_open_link("starsync://example.org:9000/?name=Bob"));
+        assert!(!looks_like_open_link("https://www.bilibili.com/video/BV1xx411c7mD"));
     }
 
     #[test]

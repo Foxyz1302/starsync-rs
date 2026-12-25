@@ -2243,9 +2243,10 @@ impl State {
         expired
     }
 
-    /// Drain single-instance handoffs (a second start's invite or
-    /// bare focus request): raise the window and offer the link
-    /// (Dart `InstanceLock.handoffs` → `focus` + `fromArgs`).
+    /// Drain single-instance handoffs (a second start's invite,
+    /// open link, or bare focus request): raise the window and
+    /// offer the link (Dart `InstanceLock.handoffs` → `focus` +
+    /// `fromArgs`).
     pub(crate) fn poll_instance(&mut self, tx: &mut Tx) -> bool {
         let Some(guard) = &mut self.instance_guard else {
             return false;
@@ -2269,8 +2270,8 @@ impl State {
                 changed = true;
                 continue;
             }
-            match InviteLink::parse(line) {
-                Some(link) => {
+            match crate::platform::classify_forward_line(line) {
+                crate::platform::ForwardLine::Invite(link) => {
                     eprintln!("starsync: forwarded invite offer for {}", link.address());
                     self.diag(&format!(
                         "single-instance: forwarded invite {}",
@@ -2279,7 +2280,15 @@ impl State {
                     self.try_offer(link, OfferSource::Link);
                     changed = true;
                 }
-                None => {
+                crate::platform::ForwardLine::Open(url) => {
+                    eprintln!(
+                        "starsync: forwarded open link for {}",
+                        handoff::handoff_name(&url)
+                    );
+                    self.offer_open_link(url);
+                    changed = true;
+                }
+                crate::platform::ForwardLine::Focus => {
                     self.diag("single-instance: unparseable handoff dropped");
                 }
             }
