@@ -705,7 +705,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let mut out_msgs: Vec<starsync_core::ClientMsg> = std::mem::take(&mut s.pending_out);
         let sub_pos_now = s.current_sub_pos();
         let mut notice_events: Vec<state::notify::NoticeEvent> = Vec::new();
-        let mut fun_requests: Vec<String> = Vec::new();
         let mut wake_ms = 250;
         let mut viewer_unloaded = false;
         {
@@ -847,13 +846,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             s.chat_count = coord.chat_lines().len();
             notice_events.extend(coord.take_notice_events());
-            fun_requests.extend(coord.take_fun_requests());
-        }
-        if !fun_requests.is_empty() {
-            #[cfg(not(test))]
-            for message in fun_requests {
-                crate::sync::fun::launch_run_terminal(&message);
-            }
         }
         if viewer_unloaded {
             // The out card reads the room clock. Clear samples belonging

@@ -147,6 +147,7 @@ pub(super) fn drag(s: &mut State, d: &mut Drag, tx: &mut Tx) {
             s.video_click = None;
             tx.drag_window();
         }
+        tx.live_only();
         return;
     }
     if tx.button() != PointerButton::Secondary {

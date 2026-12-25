@@ -227,7 +227,7 @@ fn library_server_button(s: &State, t: &tok::Theme) -> El {
         .fill(t.control_track)
         .cursor(rune::Cursor::Pointer)
         .hover(ix::HOVER)
-        .on_any_press(|s: &mut State, b, p, _tx: &mut Tx| crate::view::menu::note_anchor(s, b, p))
+        .on_any_press(crate::view::menu::note_anchor)
         .pressable()
         .on_press(|s: &mut State, tx: &mut Tx| {
             crate::view::menu::open_at_press(s, tx, crate::state::menu::MenuKind::Servers);

@@ -17,10 +17,16 @@ const ROW_HEIGHT: f32 = 36.0;
 
 /// Capture the pointer's window position into `menu_anchor` on a
 /// primary press over a button (paired with `open_at_press` for menus).
-pub(crate) fn note_anchor(s: &mut State, button: rune::PointerButton, p: rune::PointerEvent) {
+pub(crate) fn note_anchor(
+    s: &mut State,
+    button: rune::PointerButton,
+    p: rune::PointerEvent,
+    tx: &mut Tx,
+) {
     if button == rune::PointerButton::Primary {
         s.menu_anchor = (p.window_x, p.window_y);
     }
+    tx.live_only();
 }
 
 /// Open a context menu at the press that activated its trigger.
