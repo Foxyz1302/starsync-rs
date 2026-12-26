@@ -25,6 +25,18 @@ use crate::link_probe::{has_media_extension, scheme_of};
 use crate::protocol::{JellyfinRef, Media, MediaRelay, Member, RelayTrackSpec};
 use crate::relay::{DEFAULT_SID, hosted_file_url, jellyfin_relay_url, relay_url};
 
+/// Room state is supplied by other members (or a compatible server). Never
+/// hand an arbitrary mpv/FFmpeg protocol to the player from `media.url`.
+pub fn safe_room_url(raw: &str) -> bool {
+    if raw.trim() != raw || raw.chars().any(char::is_control) {
+        return false;
+    }
+    url::Url::parse(raw).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some_and(|host| !host.is_empty())
+    })
+}
+
 /// Where this app's server is, as this member dialled it (Dart
 /// `ServerAddress`, media_plan.dart:41-64). `token` is this member's
 /// `welcome.token` (empty before welcome).
@@ -386,6 +398,11 @@ pub fn plan_viewer_media(input: &ViewerPlanInput<'_>) -> ViewerSource {
     }
 
     if let Some(url) = media.url.as_deref().filter(|u| !u.is_empty()) {
+        if !safe_room_url(url) {
+            return ViewerSource::Unresolvable {
+                reason: "This room link has an unsupported URL".to_owned(),
+            };
+        }
         let web = matches!(scheme_of(url).as_deref(), Some("http" | "https"));
         let page = web && !has_media_extension(url);
         if page && !input.can_resolve_pages {
@@ -854,6 +871,47 @@ mod tests {
             described(&got),
             "Unresolvable This device can't open web pages; ask someone to pass it on (Through me)"
         );
+    }
+
+    #[test]
+    fn room_url_rejects_player_protocols_and_controls() {
+        let members = [member("m1"), member("m2")];
+        for url in [
+            "av://lavfi:color=size=16x16",
+            "file:///tmp/video.mkv",
+            "edl://!no_clip;anything",
+            "https://example.test/video.mkv\n",
+        ] {
+            let source = plan(
+                Some(Media {
+                    name: "video".to_owned(),
+                    url: Some(url.to_owned()),
+                    ..Media::default()
+                }),
+                &members,
+                false,
+                true,
+                &[],
+            );
+            assert!(
+                matches!(source, ViewerSource::Unresolvable { .. }),
+                "{url:?}: {source:?}"
+            );
+        }
+        assert!(matches!(
+            plan(
+                Some(Media {
+                    name: "video".to_owned(),
+                    url: Some("https://example.test/video.mkv".to_owned()),
+                    ..Media::default()
+                }),
+                &members,
+                false,
+                true,
+                &[],
+            ),
+            ViewerSource::Direct { .. }
+        ));
     }
 
     fn plan_with_origin(media: Media, members: &[Member], origin: &MediaOrigin) -> ViewerSource {

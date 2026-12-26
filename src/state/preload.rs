@@ -95,6 +95,9 @@ fn source_for(
         return None;
     }
     let direct = |url: &str| {
+        if !starsync_core::media_plan::safe_room_url(url) {
+            return None;
+        }
         if starsync_core::is_page_url(url) {
             if crate::sync::session_sink::url_is_on_server(url, &endpoint.host, endpoint.port) {
                 return None;
@@ -502,7 +505,12 @@ mod tests {
             Some(Source::Load(url)) => Some(url),
             _ => None,
         };
-        for url in ["https://site/watch", "file:///tmp/foreign.mkv", "edl://foo"] {
+        for url in [
+            "https://site/watch",
+            "file:///tmp/foreign.mkv",
+            "edl://foo",
+            "https://site/clip.mp4\n",
+        ] {
             item.media.url = Some(url.into());
             assert_eq!(load(&item, false, None), None);
         }

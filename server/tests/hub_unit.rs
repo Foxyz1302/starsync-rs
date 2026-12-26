@@ -728,6 +728,31 @@ fn validation_errors_keep_the_socket_open_and_state_unchanged() {
 }
 
 #[test]
+fn direct_swap_rejects_unsafe_room_urls() {
+    let mut hub = hub_at("", base_time());
+    let (sock, handle, mut result) = join(&mut hub, "", "alice", "", 0);
+    let media_id = hub.engine.media_id;
+    for url in [
+        "av://lavfi:color=size=16x16",
+        "file:///tmp/video.mkv",
+        "edl://!no_clip;anything",
+        "https://example.test/video.mkv\n",
+    ] {
+        sock.clear();
+        let frame = json!({
+            "t": "swap",
+            "media": {"name": "video", "size": 0, "duration": 0, "url": url},
+        })
+        .to_string();
+        handle_sync_text(&mut hub, &mut result.state, &handle, &frame);
+        let err = last_of_type(&sock.frames(), "err").expect("unsafe URL rejected");
+        assert_eq!(err["message"], "swap needs an http(s) url", "{url:?}");
+        assert_eq!(hub.engine.media_id, media_id, "{url:?}");
+        assert!(!sock.close_info().0);
+    }
+}
+
+#[test]
 fn seek_ping_chat_and_swap_name_sanitizing() {
     let t = base_time();
     let mut hub = hub_at("", t);
