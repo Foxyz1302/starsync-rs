@@ -63,6 +63,9 @@ pub const LEGACY_SERVER_BINARY_NAME: &str = "watch-together-server";
 const STAGING_DIR: &str = ".update-staging";
 const BACKUP_DIR: &str = ".update-backup";
 const DOWNLOAD_FILE: &str = ".update-download";
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_UNPACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 16_384;
 const EXECUTABLE_DELETED_SUFFIX: &str = " (deleted)";
 
 /// Manifest assets are keyed by platform, e.g. `linux-x64`, `windows-x64`.
@@ -563,6 +566,13 @@ pub async fn fetch_latest_manifest_default(
 /// Progress callback: bytes received so far and total length when known.
 pub type DownloadProgress<'a> = dyn FnMut(u64, Option<u64>) + 'a;
 
+fn bounded_download_total(received: u64, chunk: usize) -> Result<u64, UpdaterError> {
+    received
+        .checked_add(chunk as u64)
+        .filter(|bytes| *bytes <= MAX_DOWNLOAD_BYTES)
+        .ok_or_else(|| UpdaterError::Format("update download too large".to_string()))
+}
+
 /// Streams `url` into `dest` (truncating it). Leaves a partial file behind
 /// on failure; [`download_and_apply`] removes it in its cleanup path.
 pub async fn download_file(
@@ -595,13 +605,16 @@ pub async fn download_file(
         )));
     }
     let total = response.content_length();
+    if total.is_some_and(|bytes| bytes > MAX_DOWNLOAD_BYTES) {
+        return Err(UpdaterError::Format("update download too large".to_string()));
+    }
     let mut file = tokio::fs::File::create(dest).await?;
     let mut stream = response.bytes_stream();
     let mut received: u64 = 0;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| UpdaterError::Http(error.to_string()))?;
+        received = bounded_download_total(received, chunk.len())?;
         file.write_all(&chunk).await?;
-        received += chunk.len() as u64;
         if let Some(callback) = on_progress.as_mut() {
             let callback: &mut DownloadProgress<'_> = &mut **callback;
             callback(received, total);
@@ -813,6 +826,9 @@ struct ArchiveEntry {
 }
 
 fn decode_archive(raw: &[u8]) -> Result<Vec<ArchiveEntry>, UpdaterError> {
+    if raw.len() as u64 > MAX_DOWNLOAD_BYTES {
+        return Err(UpdaterError::Format("update download too large".to_string()));
+    }
     if raw.len() > 2 && raw[0] == 0x1f && raw[1] == 0x8b {
         return decode_tar_gz(raw);
     }
@@ -824,14 +840,30 @@ fn decode_archive(raw: &[u8]) -> Result<Vec<ArchiveEntry>, UpdaterError> {
     ))
 }
 
+fn read_entry_bounded(reader: &mut impl Read, remaining: u64) -> Result<Vec<u8>, UpdaterError> {
+    let mut content = Vec::new();
+    reader
+        .take(remaining + 1)
+        .read_to_end(&mut content)
+        .map_err(|error| UpdaterError::Format(error.to_string()))?;
+    if content.len() as u64 > remaining {
+        return Err(UpdaterError::Format("update archive expands past the size limit".to_string()));
+    }
+    Ok(content)
+}
+
 fn decode_tar_gz(raw: &[u8]) -> Result<Vec<ArchiveEntry>, UpdaterError> {
     let decoder = GzDecoder::new(Cursor::new(raw));
     let mut archive = tar::Archive::new(decoder);
     let mut entries = Vec::new();
+    let mut unpacked = 0u64;
     let iterator = archive
         .entries()
         .map_err(|error| UpdaterError::Format(error.to_string()))?;
     for entry in iterator {
+        if entries.len() >= MAX_ARCHIVE_ENTRIES {
+            return Err(UpdaterError::Format("update archive has too many entries".to_string()));
+        }
         let mut entry = entry.map_err(|error| UpdaterError::Format(error.to_string()))?;
         let name = {
             let bytes = entry.path_bytes();
@@ -852,10 +884,8 @@ fn decode_tar_gz(raw: &[u8]) -> Result<Vec<ArchiveEntry>, UpdaterError> {
         } else if is_dir {
             ArchiveEntryKind::Directory
         } else {
-            let mut content = Vec::new();
-            entry
-                .read_to_end(&mut content)
-                .map_err(|error| UpdaterError::Format(error.to_string()))?;
+            let content = read_entry_bounded(&mut entry, MAX_UNPACKED_BYTES - unpacked)?;
+            unpacked += content.len() as u64;
             ArchiveEntryKind::File(content)
         };
         entries.push(ArchiveEntry { name, kind, mode });
@@ -866,7 +896,11 @@ fn decode_tar_gz(raw: &[u8]) -> Result<Vec<ArchiveEntry>, UpdaterError> {
 fn decode_zip(raw: &[u8]) -> Result<Vec<ArchiveEntry>, UpdaterError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(raw))
         .map_err(|error| UpdaterError::Format(error.to_string()))?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(UpdaterError::Format("update archive has too many entries".to_string()));
+    }
     let mut entries = Vec::with_capacity(archive.len());
+    let mut unpacked = 0u64;
     for index in 0..archive.len() {
         let mut file = archive
             .by_index(index)
@@ -875,9 +909,8 @@ fn decode_zip(raw: &[u8]) -> Result<Vec<ArchiveEntry>, UpdaterError> {
         let is_directory = name.ends_with('/') || name.ends_with('\\');
         let mode = file.unix_mode().unwrap_or(0);
         let kind = if file.is_symlink() {
-            let mut content = Vec::new();
-            file.read_to_end(&mut content)
-                .map_err(|error| UpdaterError::Format(error.to_string()))?;
+            let content = read_entry_bounded(&mut file, MAX_UNPACKED_BYTES - unpacked)?;
+            unpacked += content.len() as u64;
             if content.is_empty() {
                 if is_directory {
                     ArchiveEntryKind::Directory
@@ -892,9 +925,8 @@ fn decode_zip(raw: &[u8]) -> Result<Vec<ArchiveEntry>, UpdaterError> {
         } else if is_directory {
             ArchiveEntryKind::Directory
         } else {
-            let mut content = Vec::new();
-            file.read_to_end(&mut content)
-                .map_err(|error| UpdaterError::Format(error.to_string()))?;
+            let content = read_entry_bounded(&mut file, MAX_UNPACKED_BYTES - unpacked)?;
+            unpacked += content.len() as u64;
             ArchiveEntryKind::File(content)
         };
         entries.push(ArchiveEntry { name, kind, mode });
@@ -952,7 +984,7 @@ fn wrapper_depth(entries: &[Vec<String>]) -> usize {
 
 // Symlink targets must stay inside the bundle.
 fn link_stays_inside(link_dir: &[String], target: &str) -> bool {
-    if target.starts_with('/') || target.contains('\\') {
+    if target.starts_with('/') || target.contains(['\\', ':']) {
         return false;
     }
     let mut stack: Vec<&str> = link_dir.iter().map(String::as_str).collect();
@@ -1012,6 +1044,7 @@ async fn extract(raw: &[u8], stage: &Path, posix: bool) -> Result<(), UpdaterErr
         .collect::<Result<Vec<_>, _>>()?;
     let depth = wrapper_depth(&segments);
     let mut modes: Vec<(u32, Vec<PathBuf>)> = Vec::new();
+    let mut links: Vec<(PathBuf, String)> = Vec::new();
     for (entry, segments) in entries.iter().zip(segments.iter()) {
         if segments.len() <= depth {
             continue;
@@ -1032,8 +1065,7 @@ async fn extract(raw: &[u8], stage: &Path, posix: bool) -> Result<(), UpdaterErr
                 if let Some(parent) = path.parent() {
                     tokio::fs::create_dir_all(parent).await?;
                 }
-                create_symlink(target, &path)
-                    .map_err(|error| UpdaterError::FileSystem(error.to_string()))?;
+                links.push((path, target.clone()));
             }
             ArchiveEntryKind::Directory => {
                 tokio::fs::create_dir_all(&path).await?;
@@ -1058,6 +1090,15 @@ async fn extract(raw: &[u8], stage: &Path, posix: bool) -> Result<(), UpdaterErr
             set_file_permissions(&path, mode)
                 .map_err(|error| UpdaterError::FileSystem(format!("chmod failed: {error}")))?;
         }
+    }
+    // Create links only after all regular files and real parent directories.
+    // An archive link cannot redirect a later extraction write.
+    for (path, target) in links {
+        if tokio::fs::symlink_metadata(&path).await.is_ok() {
+            return Err(UpdaterError::Format("unsafe symlink: archive entry collision".to_string()));
+        }
+        create_symlink(&target, &path)
+            .map_err(|error| UpdaterError::FileSystem(error.to_string()))?;
     }
     Ok(())
 }
@@ -1310,7 +1351,12 @@ pub async fn apply_update(
     tokio::fs::create_dir(&stage).await?;
     let mut hook = hook;
     let result: Result<(), UpdaterError> = async {
-        let raw = tokio::fs::read(archive).await?;
+        let mut source = tokio::fs::File::open(archive).await?;
+        let mut raw = Vec::new();
+        source.take(MAX_DOWNLOAD_BYTES + 1).read_to_end(&mut raw).await?;
+        if raw.len() as u64 > MAX_DOWNLOAD_BYTES {
+            return Err(UpdaterError::Format("update download too large".to_string()));
+        }
         extract(&raw, &stage, !win).await?;
         let missing_binary = match executable_name {
             Some(name) => !has_binary(&stage, name),
@@ -2106,7 +2152,26 @@ mod tests {
         assert!(!link_stays_inside(&dir, "a/../../../b"));
         assert!(!link_stays_inside(&dir, "/etc/passwd"));
         assert!(!link_stays_inside(&dir, r"a\b"));
+        assert!(!link_stays_inside(&dir, "C:/outside"));
+        assert!(!link_stays_inside(&dir, "C:outside"));
         assert!(!link_stays_inside(&[], "../x"));
+    }
+
+    #[test]
+    fn archive_entry_reader_stops_at_the_remaining_budget() {
+        assert_eq!(read_entry_bounded(&mut &b"abc"[..], 3).unwrap(), b"abc");
+        assert_eq!(
+            read_entry_bounded(&mut &b"abc"[..], 2).unwrap_err(),
+            UpdaterError::Format("update archive expands past the size limit".to_string())
+        );
+    }
+
+    #[test]
+    fn download_count_rejects_oversized_and_overflowing_streams() {
+        assert_eq!(bounded_download_total(MAX_DOWNLOAD_BYTES - 1, 1).unwrap(), MAX_DOWNLOAD_BYTES);
+        let too_large = UpdaterError::Format("update download too large".to_string());
+        assert_eq!(bounded_download_total(MAX_DOWNLOAD_BYTES, 1).unwrap_err(), too_large);
+        assert_eq!(bounded_download_total(u64::MAX, 1).unwrap_err(), too_large);
     }
 
     #[test]
@@ -2287,6 +2352,28 @@ mod tests {
         cleanup_update_leftovers(&root.join("missing"))
             .await
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn archive_link_cannot_redirect_a_later_file_write() {
+        let work = tempfile::tempdir().unwrap();
+        let stage = work.path().join("stage");
+        tokio::fs::create_dir(&stage).await.unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        append_file(&mut builder, "w/inside/keep", b"keep", 0o644);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        builder.append_link(&mut header, "w/lib", "inside").unwrap();
+        append_file(&mut builder, "w/lib/injected", b"bad", 0o644);
+        let raw = gzip(&builder.into_inner().unwrap());
+        assert_eq!(
+            extract(&raw, &stage, true).await.unwrap_err(),
+            UpdaterError::Format("unsafe symlink: archive entry collision".to_string())
+        );
+        assert!(!stage.join("inside/injected").exists());
     }
 
     #[tokio::test]
