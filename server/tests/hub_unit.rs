@@ -736,6 +736,7 @@ fn direct_swap_rejects_unsafe_room_urls() {
         "av://lavfi:color=size=16x16",
         "file:///tmp/video.mkv",
         "edl://!no_clip;anything",
+        "http:relative",
         "https://example.test/video.mkv\n",
     ] {
         sock.clear();

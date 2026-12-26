@@ -31,6 +31,11 @@ pub fn safe_room_url(raw: &str) -> bool {
     if raw.trim() != raw || raw.chars().any(char::is_control) {
         return false;
     }
+    if !raw.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        && !raw.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        return false;
+    }
     url::Url::parse(raw).is_ok_and(|url| {
         matches!(url.scheme(), "http" | "https")
             && url.host_str().is_some_and(|host| !host.is_empty())
@@ -880,6 +885,7 @@ mod tests {
             "av://lavfi:color=size=16x16",
             "file:///tmp/video.mkv",
             "edl://!no_clip;anything",
+            "http:relative",
             "https://example.test/video.mkv\n",
         ] {
             let source = plan(

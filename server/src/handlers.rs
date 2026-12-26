@@ -1086,6 +1086,8 @@ fn apply_swap_intent(hub: &mut ServerHub, token: &str, ws: &SocketHandle, swap: 
     if let Some(raw) = intent_media.url.as_deref().filter(|url| !url.is_empty()) {
         let safe = raw.trim() == raw
             && !raw.chars().any(char::is_control)
+            && (raw.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+                || raw.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://")))
             && Url::parse(raw).is_ok_and(|url| {
                 matches!(url.scheme(), "http" | "https")
                     && url.host_str().is_some_and(|host| !host.is_empty())
