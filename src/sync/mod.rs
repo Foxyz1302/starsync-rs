@@ -7,6 +7,7 @@
 
 pub(crate) mod captions;
 pub mod coordinator;
+pub(crate) mod fun;
 pub mod link;
 pub mod session_sink;
 
