@@ -10,10 +10,9 @@
 //! fetch-facing parts of `packages/server/lib/src/server_hub.dart`
 //! (open-server and URL refusals, `fetchFailText`, `sanitizeMediaName`, the
 //! warm-fetch wiring) and `packages/server/lib/src/queue_ops.dart`'s URL
-//! rules (SRV-16). The bytes come from `starsync_core`'s
-//! [`LinkRelayMedia`](starsync_core::link_probe::LinkRelayMedia): a media
-//! file range-read as is, a web page through yt-dlp (one file, separate
-//! video + audio tracks, or HLS/DASH pieces).
+//! rules (SRV-16). Server fetch now accepts public direct HTTP(S) media
+//! only. It refuses private addresses and redirects, and never runs yt-dlp
+//! on a room member's URL.
 //!
 //! # Hub / route wiring (integration seams)
 //!
@@ -53,6 +52,7 @@
 //! the integration pass (its header note says the same).
 
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -60,17 +60,17 @@ use std::time::{Duration, Instant};
 use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use tokio::sync::watch;
-use url::Url;
+use url::{Host, Url};
 
 use starsync_core::constants::RelayConstants;
 use starsync_core::link_probe::{
-    LinkRelayMedia, NOT_A_VIDEO_PAGE_TEXT, NOT_FOUND_TEXT, UNREACHABLE_TEXT, YtDlpResolver,
+    NOT_A_VIDEO_PAGE_TEXT, NOT_FOUND_TEXT, UNREACHABLE_TEXT, YtDlpResolver,
     play_error_text,
 };
 use starsync_core::logging::{create_logger, log_url};
 use starsync_core::protocol::{ErrCode, MediaRelay, RelayTrackSpec};
 use starsync_core::relay::{
-    RelayError, RelayMedia, RelayTrack, relay_budgets, relay_budgets_with, relay_track_specs,
+    HttpRelayBytes, RelayError, RelayMedia, RelayTrack, relay_budgets, relay_budgets_with, relay_track_specs,
 };
 use starsync_core::relay_pieces::RelayPieceList;
 use starsync_core::yt_dlp::YtDlp;
@@ -88,6 +88,75 @@ pub const FETCH_NEEDS_HTTPS_URL: &str = "relay fetch needs an http(s) url";
 /// A server fetch on an open server (`err { code: "rejected" }`): it would
 /// fetch any address it can reach (its own network, a VPN) for whoever asks.
 pub const FETCH_NEEDS_PASSWORD: &str = "server fetch needs a server password";
+
+/// Server fetch is available to room members, so it must never connect to
+/// services on the host's own network. Be conservative about special ranges.
+fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !(a == 0 || a == 10 || a == 127 || a >= 224
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && (b == 168 || (b == 0 && c == 0)
+                    || (b == 0 && c == 2) || (b == 88 && c == 99)))
+                || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
+                || (a == 203 && b == 0 && c == 113))
+        }
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            (segments[0] & 0xe000) == 0x2000
+                && segments[0] != 0x2002 // 6to4 embeds an IPv4 destination.
+                && !(segments[0] == 0x2001 && segments[1] == 0)
+                && !(segments[0] == 0x2001 && segments[1] == 0x0db8)
+        }
+    }
+}
+
+async fn public_fetch_client(url: &Url) -> Result<reqwest::Client, RelayError> {
+    let port = url.port_or_known_default().ok_or_else(|| RelayError::from("invalid fetch port"))?;
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10));
+    match url.host().ok_or_else(|| RelayError::from("missing fetch host"))? {
+        Host::Domain(host) => {
+            let mut addresses = tokio::net::lookup_host((host, port)).await
+                .map_err(|_| RelayError::from("cannot resolve fetch host"))?;
+            let first = addresses.next().ok_or_else(|| RelayError::from("cannot resolve fetch host"))?;
+            if !public_ip(first.ip()) || addresses.any(|addr| !public_ip(addr.ip())) {
+                return Err(RelayError::from("server fetch refused a private address"));
+            }
+            // reqwest uses this pinned address for every range request.
+            builder = builder.resolve(host, first);
+        }
+        Host::Ipv4(ip) if !public_ip(IpAddr::V4(ip)) => {
+            return Err(RelayError::from("server fetch refused a private address"));
+        }
+        Host::Ipv6(ip) if !public_ip(IpAddr::V6(ip)) => {
+            return Err(RelayError::from("server fetch refused a private address"));
+        }
+        _ => {}
+    }
+    builder.build().map_err(|_| RelayError::from("cannot configure server fetch"))
+}
+
+struct PublicFetchMedia(Url);
+
+#[async_trait::async_trait]
+impl RelayMedia for PublicFetchMedia {
+    async fn open(&self) -> Result<Vec<RelayTrack>, RelayError> {
+        let client = public_fetch_client(&self.0).await?;
+        let bytes = HttpRelayBytes::with_options(
+            self.0.clone(), indexmap::IndexMap::new(),
+            RelayConstants::RELAY_UPSTREAM_CHUNK_BYTES as u64, Some(client),
+        );
+        Ok(vec![RelayTrack::bytes(String::new(), Arc::new(bytes))])
+    }
+
+    async fn close(&self) -> Result<(), RelayError> { Ok(()) }
+}
 
 /// The head of what the swapper reads when the server cannot fetch a link.
 pub const FETCH_FAIL_HEAD: &str = "The server can't fetch this link";
@@ -389,7 +458,7 @@ impl ServerFetch {
         media_id: i64,
         name: impl Into<String>,
         url: Url,
-        yt_dlp: Option<Arc<dyn YtDlpResolver>>,
+        _yt_dlp: Option<Arc<dyn YtDlpResolver>>,
         queue_id: Option<String>,
         on_live_changed: OnLiveChanged,
         on_fail: Option<OnFail>,
@@ -410,7 +479,7 @@ impl ServerFetch {
             "relay fetch of \"{name}\"{warm_note}: {}",
             log_url(url.as_str())
         ));
-        let media: Arc<dyn RelayMedia> = Arc::new(LinkRelayMedia::new(url, yt_dlp));
+        let media: Arc<dyn RelayMedia> = Arc::new(PublicFetchMedia(url));
         *fetch.media.lock() = Some(Arc::clone(&media));
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
@@ -1056,6 +1125,29 @@ mod tests {
             parse_fetch_url(None).unwrap_err().message,
             FETCH_NEEDS_HTTPS_URL
         );
+    }
+
+    #[test]
+    fn server_fetch_refuses_internal_ip_ranges() {
+        for text in [
+            "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1",
+            "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1",
+            "::1", "fe80::1", "fc00::1", "::ffff:127.0.0.1",
+            "2001:db8::1", "2002:c0a8:101::1",
+        ] {
+            assert!(!public_ip(text.parse().unwrap()), "{text}");
+        }
+        for text in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(public_ip(text.parse().unwrap()), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn public_fetch_client_rejects_private_literals_before_connecting() {
+        for text in ["http://127.0.0.1/video.mp4", "http://169.254.169.254/latest/meta-data/", "http://[::1]/video.mp4"] {
+            assert!(public_fetch_client(&Url::parse(text).unwrap()).await.is_err(), "{text}");
+        }
+        assert!(public_fetch_client(&Url::parse("https://1.1.1.1/video.mp4").unwrap()).await.is_ok());
     }
 
     #[test]
