@@ -24,6 +24,9 @@ use super::{MediaOpener, ProbeOutcome, ProbedLink, ProbedTrack, ResolveOutcome};
 /// Subprocess timeout: Dart `YtDlp.resolve`'s default
 /// (yt_dlp.dart:696) — killed past this, with its error text.
 pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(25);
+/// yt-dlp prints page-controlled metadata. Bound both pipes before JSON parsing.
+const MAX_DUMP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ERROR_BYTES: usize = 1024 * 1024;
 /// Binary-missing error, plain words.
 pub const NOT_FOUND_TEXT: &str = "yt-dlp not found: install yt-dlp or set STARSYNC_YTDLP";
 
@@ -608,10 +611,20 @@ fn run_dump(
         .map_err(|e| format!("yt-dlp could not start: {e}"))?;
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
-    let out_thread = std::thread::spawn(move || read_all(stdout));
-    let err_thread = std::thread::spawn(move || read_all(stderr));
+    let overflow = Arc::new(AtomicBool::new(false));
+    let out_overflow = Arc::clone(&overflow);
+    let err_overflow = Arc::clone(&overflow);
+    let out_thread = std::thread::spawn(move || read_bounded(stdout, MAX_DUMP_BYTES, &out_overflow));
+    let err_thread = std::thread::spawn(move || read_bounded(stderr, MAX_ERROR_BYTES, &err_overflow));
     let deadline = Instant::now() + RESOLVE_TIMEOUT;
     let status: Result<std::process::ExitStatus, String> = loop {
+        if overflow.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_thread.join();
+            let _ = err_thread.join();
+            return Err("yt-dlp output exceeded the size limit".to_owned());
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {
@@ -637,6 +650,9 @@ fn run_dump(
     let status = status?;
     let out = out_thread.join().unwrap_or_default();
     let err_text = errors_text(err_thread.join().unwrap_or_default());
+    if overflow.load(Ordering::Acquire) {
+        return Err("yt-dlp output exceeded the size limit".to_owned());
+    }
     if !status.success() {
         return Err(err_text);
     }
@@ -645,10 +661,23 @@ fn run_dump(
     Ok(parsed)
 }
 
-fn read_all<R: Read>(mut pipe: R) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let _ = pipe.read_to_end(&mut buf);
-    buf
+fn read_bounded<R: Read>(mut pipe: R, limit: usize, overflow: &AtomicBool) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let count = match pipe.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => count,
+        };
+        let remaining = limit - captured.len();
+        captured.extend_from_slice(&chunk[..count.min(remaining)]);
+        if count > remaining {
+            overflow.store(true, Ordering::Release);
+        }
+        // Keep draining both pipes until the subprocess exits, even after
+        // either limit is reached. Otherwise it can block on a full pipe.
+    }
+    captured
 }
 
 fn errors_text(bytes: Vec<u8>) -> String {
@@ -659,6 +688,45 @@ fn errors_text(bytes: Vec<u8>) -> String {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn bounded_pipe_reader_drains_after_limit() {
+        let input = b"abcdefghij".to_vec();
+        let mut reader = std::io::Cursor::new(input);
+        let overflow = AtomicBool::new(false);
+        assert_eq!(read_bounded(&mut reader, 4, &overflow), b"abcd");
+        assert!(overflow.load(Ordering::Acquire));
+        assert_eq!(reader.position(), 10);
+
+        let overflow = AtomicBool::new(false);
+        assert_eq!(read_bounded(&b"abcd"[..], 4, &overflow), b"abcd");
+        assert!(!overflow.load(Ordering::Acquire));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_output_stops_yt_dlp_without_waiting_for_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("fake-yt-dlp");
+        std::fs::write(dir.path().join("stdout"), vec![b'x'; MAX_DUMP_BYTES + 1]).unwrap();
+        std::fs::write(dir.path().join("stderr"), vec![b'x'; MAX_ERROR_BYTES + 1]).unwrap();
+        std::fs::write(&exe, "#!/bin/sh\nroot=${0%/*}\nwhile [ \"$1\" != -- ]; do shift; done\ncase \"$2\" in\n  *stderr) cat \"$root/stderr\" 1>&2 ;;\n  *) cat \"$root/stdout\" ;;\nesac\nexec sleep 10\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for stream in ["stdout", "stderr"] {
+            let start = Instant::now();
+            let error = run_dump(
+                &exe,
+                &format!("https://example.test/{stream}"),
+                None,
+                None,
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+            assert_eq!(error, "yt-dlp output exceeded the size limit", "{stream}");
+            assert!(start.elapsed() < Duration::from_secs(10), "{stream} stalled");
+        }
+    }
 
     #[test]
     fn dart_resolve_args_mirrored() {
