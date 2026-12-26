@@ -220,6 +220,9 @@ fn format_id_of(map: &Map<String, Value>) -> String {
 
 fn format_from_map(map: &Map<String, Value>) -> Option<YtDlpFormat> {
     let url_str = map.get("url")?.as_str()?;
+    if !safe_web_url(url_str) {
+        return None;
+    }
     let url = Url::parse(url_str).ok()?;
     let mut headers: HashMap<String, String> = HashMap::new();
     if let Some(Value::Object(hs)) = map.get("http_headers") {
@@ -270,14 +273,16 @@ fn fragments_from_map(map: &Map<String, Value>) -> Option<Vec<YtDlpFragment>> {
             None => String::new(),
         },
     };
-    let base = Url::parse(&base_str).ok();
+    let base = safe_web_url(&base_str).then(|| Url::parse(&base_str).ok()).flatten();
     let mut out = Vec::with_capacity(arr.len());
     for fr in arr {
         let fm = fr.as_object()?;
         let u = if let Some(Value::String(s)) = fm.get("url") {
-            Url::parse(s).ok()
+            safe_web_url(s).then(|| Url::parse(s).ok()).flatten()
         } else if let Some(Value::String(p)) = fm.get("path") {
-            base.as_ref().and_then(|b| b.join(p).ok())
+            (!p.chars().any(char::is_control))
+                .then(|| base.as_ref().and_then(|b| b.join(p).ok()))
+                .flatten()
         } else {
             None
         }?;
@@ -558,6 +563,21 @@ fn is_mp4(map: &Map<String, Value>) -> bool {
 
 // ------------------------------------------------------ relayable check
 
+fn safe_web_url(raw: &str) -> bool {
+    if raw.trim() != raw || raw.chars().any(char::is_control) {
+        return false;
+    }
+    if !raw.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        && !raw.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        return false;
+    }
+    Url::parse(raw).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some_and(|host| !host.is_empty())
+    })
+}
+
 /// A plain http(s) format with a URL, not DRM-protected.
 fn http_url(f: &Value) -> bool {
     let Some(map) = f.as_object() else {
@@ -575,10 +595,7 @@ fn http_url(f: &Value) -> bool {
     if protocol != "http" && protocol != "https" {
         return false;
     }
-    match Url::parse(url) {
-        Ok(u) => u.scheme() == "http" || u.scheme() == "https",
-        Err(_) => false,
-    }
+    safe_web_url(url)
 }
 
 /// A segmented format (HLS playlist or DASH fragments) over http(s), not
@@ -599,10 +616,7 @@ fn pieces_url(f: &Value) -> bool {
     let Some(url) = map.get("url").and_then(|v| v.as_str()) else {
         return false;
     };
-    let Ok(parsed) = Url::parse(url) else {
-        return false;
-    };
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+    if !safe_web_url(url) {
         return false;
     }
     if protocol == "http_dash_segments" && fragments_from_map(map).is_none() {
@@ -1171,12 +1185,12 @@ fn play_url(f: &Map<String, Value>) -> Option<String> {
     if protocol.starts_with("http_dash") {
         let manifest = f.get("manifest_url").and_then(|v| v.as_str());
         return match manifest {
-            Some(m) if m.starts_with("http") => Some(m.to_string()),
+            Some(m) if safe_web_url(m) => Some(m.to_string()),
             _ => None,
         };
     }
     let url = f.get("url").and_then(|v| v.as_str())?;
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    if !safe_web_url(url) {
         return None;
     }
     match protocol {
@@ -2199,6 +2213,22 @@ mod tests {
             "url": format!("https://cdn.example/{}", id),
             "http_headers": {"User-Agent": "UA"},
         })
+    }
+
+    #[test]
+    fn resolved_formats_require_explicit_control_free_web_urls() {
+        for bad in ["httpx://host/video", "http:relative", "https://cdn.example/video\n", "av://lavfi:color"] {
+            let mut format = f("video", "https", Some("avc1"), Some("mp4a"), Some(720));
+            format["url"] = json!(bad);
+            assert!(!http_url(&format), "{bad:?}");
+            assert!(!pieces_url(&format), "{bad:?}");
+            assert!(YtDlpFormat::from_value(&format).is_none(), "{bad:?}");
+            assert!(play_url(format.as_object().unwrap()).is_none(), "{bad:?}");
+            format["protocol"] = json!("http_dash_segments");
+            format["manifest_url"] = json!(bad);
+            assert!(play_url(format.as_object().unwrap()).is_none(), "{bad:?}");
+        }
+        assert!(safe_web_url("https://cdn.example/video.mp4"));
     }
 
     fn with_ext_tbr(mut v: Value, ext: &str, tbr: i64) -> Value {
