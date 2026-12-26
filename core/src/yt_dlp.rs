@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::link_probe::scheme_of;
+use crate::media_plan::safe_room_url;
 
 /// The formats a player opens for a page: the best video up to 1080p
 /// with the best audio, else the best single file (Dart `playFormat`,
@@ -208,7 +208,7 @@ fn fragments_of(f: &serde_json::Map<String, Value>) -> Option<Vec<YtDlpFragment>
                 resolve_reference(base, path)?
             }
         };
-        if !matches!(scheme_of(&url).as_deref(), Some("http" | "https")) {
+        if !safe_room_url(&url) {
             return None;
         }
         out.push(YtDlpFragment {
@@ -331,16 +331,10 @@ fn play_url(f: &serde_json::Map<String, Value>) -> Option<String> {
     let protocol = f.get("protocol").and_then(Value::as_str).unwrap_or("https");
     if protocol.starts_with("http_dash") {
         let manifest = f.get("manifest_url")?.as_str()?;
-        if manifest.contains(char::is_control) {
-            return None;
-        }
-        let parsed = url::Url::parse(manifest).ok()?;
-        return (matches!(parsed.scheme(), "http" | "https") && parsed.has_host()
-            && manifest.get(parsed.scheme().len()..)?.starts_with("://"))
-            .then(|| manifest.to_owned());
+        return safe_room_url(manifest).then(|| manifest.to_owned());
     }
     let url = f.get("url")?.as_str()?;
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    if !safe_room_url(url) {
         return None;
     }
     ["http", "https", "m3u8", "m3u8_native"]
@@ -432,7 +426,7 @@ fn http_url(f: &Value) -> bool {
     if protocol != "http" && protocol != "https" {
         return false;
     }
-    matches!(scheme_of(url).as_deref(), Some("http" | "https"))
+    safe_room_url(url)
 }
 
 /// A segmented format (HLS playlist or DASH fragments) over http(s),
@@ -451,7 +445,7 @@ fn pieces_url(f: &Value) -> bool {
     let Some(url) = f.get("url").and_then(Value::as_str) else {
         return false;
     };
-    if !matches!(scheme_of(url).as_deref(), Some("http" | "https")) {
+    if !safe_room_url(url) {
         return false;
     }
     protocol != "http_dash_segments" || fragments_of(f).is_some()
@@ -1018,6 +1012,17 @@ mod tests {
         for url in ["httpx://host", "http", "http:relative", "https://", "https://bad host"] {
             let format = serde_json::json!({"protocol":"http_dash_segments","manifest_url":url});
             assert!(play_url(format.as_object().unwrap()).is_none());
+        }
+    }
+
+    #[test]
+    fn player_formats_reject_non_web_and_control_urls() {
+        for url in ["av://lavfi:color", "https://cdn.example/video.mp4\n", "http:relative"] {
+            let direct = serde_json::json!({"protocol":"https", "url":url});
+            let pieces = serde_json::json!({"protocol":"m3u8_native", "url":url});
+            assert!(!http_url(&direct), "{url:?}");
+            assert!(!pieces_url(&pieces), "{url:?}");
+            assert!(play_url(direct.as_object().unwrap()).is_none(), "{url:?}");
         }
     }
 

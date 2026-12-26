@@ -1081,6 +1081,22 @@ fn apply_swap_intent(hub: &mut ServerHub, token: &str, ws: &SocketHandle, swap: 
         relay: None,
         r#ref: parsed.r#ref.clone(),
     };
+    // This URL is broadcast to other members and opened directly in mpv.
+    // Local files and member relays take the branches above instead.
+    if let Some(raw) = intent_media.url.as_deref().filter(|url| !url.is_empty()) {
+        let safe = raw.trim() == raw
+            && !raw.chars().any(char::is_control)
+            && (raw.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+                || raw.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://")))
+            && Url::parse(raw).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.host_str().is_some_and(|host| !host.is_empty())
+            });
+        if !safe {
+            ws_err(ws, ErrCode::Bad, "swap needs an http(s) url", Some("swap"));
+            return;
+        }
+    }
     let current = hub.session().media.clone();
     let matches_file = current.as_ref().is_some_and(|current| {
         current.file.is_some()
