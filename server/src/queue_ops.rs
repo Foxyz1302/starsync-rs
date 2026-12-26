@@ -48,16 +48,7 @@ pub struct QueueOutcome {
 /// Whether `url` is a link the server or every member can open
 /// (`_httpUrl`): parseable, `http`/`https`, with a host.
 fn http_url(url: Option<&str>) -> bool {
-    let Some(url) = url else {
-        return false;
-    };
-    match url::Url::parse(url) {
-        Ok(u) => {
-            let http = u.scheme() == "http" || u.scheme() == "https";
-            http && !u.host_str().unwrap_or_default().is_empty()
-        }
-        Err(_) => false,
-    }
+    crate::relay_fetch::parse_fetch_url(url).is_ok()
 }
 
 /// An adder-only item's `key`: 8 to 64 of `[A-Za-z0-9_-]` (the Dart

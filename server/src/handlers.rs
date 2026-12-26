@@ -950,9 +950,8 @@ fn apply_swap_intent(hub: &mut ServerHub, token: &str, ws: &SocketHandle, swap: 
         } else {
             &parsed.name
         });
-        let link = parsed.url.as_deref().and_then(|raw| Url::parse(raw).ok());
         let fetch_url = if relay_req.fetch {
-            let Some(url) = link.as_ref() else {
+            let Ok(url) = crate::relay_fetch::parse_fetch_url(parsed.url.as_deref()) else {
                 ws_err(
                     ws,
                     ErrCode::Bad,
@@ -961,18 +960,7 @@ fn apply_swap_intent(hub: &mut ServerHub, token: &str, ws: &SocketHandle, swap: 
                 );
                 return;
             };
-            let valid = (url.scheme() == "http" || url.scheme() == "https")
-                && url.host_str().is_some_and(|host| !host.is_empty());
-            if !valid {
-                ws_err(
-                    ws,
-                    ErrCode::Bad,
-                    "relay fetch needs an http(s) url",
-                    Some("swap"),
-                );
-                return;
-            }
-            Some(url.clone())
+            Some(url)
         } else {
             None
         };

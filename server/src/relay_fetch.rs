@@ -216,7 +216,10 @@ pub fn parse_fetch_url(raw: Option<&str>) -> Result<Url, FetchRefusal> {
         message: FETCH_NEEDS_HTTPS_URL,
     };
     match raw {
-        Some(text) => match Url::parse(text) {
+        Some(text) if text.trim() == text
+            && !text.chars().any(char::is_control)
+            && (text.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+                || text.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))) => match Url::parse(text) {
             Ok(url)
                 if matches!(url.scheme(), "http" | "https")
                     && url.host_str().is_some_and(|host| !host.is_empty()) =>
@@ -225,7 +228,7 @@ pub fn parse_fetch_url(raw: Option<&str>) -> Result<Url, FetchRefusal> {
             }
             _ => Err(refusal),
         },
-        None => Err(refusal),
+        _ => Err(refusal),
     }
 }
 
@@ -1113,6 +1116,8 @@ mod tests {
             "http://",
             "/etc/passwd",
             "example.com/x",
+            "http:relative",
+            "https://example.com/video\n",
         ] {
             let err = parse_fetch_url(Some(bad)).unwrap_err();
             assert_eq!(
