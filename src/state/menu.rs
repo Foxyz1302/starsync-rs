@@ -164,16 +164,11 @@ impl State {
         );
     }
 
-    /// `Continue` key membership for any item (item_actions.dart:147-148):
-    /// playable+resumable, or its show/self in the Continue row.
+    /// An episode can have a resume point alongside others from the same series.
     pub(crate) fn item_in_continue(&self, item: &JellyfinItem) -> bool {
-        if is_playable(item) && item.user_data.is_resumable() {
-            return true;
-        }
-        let key = item.series_id.clone().unwrap_or_else(|| item.id.clone());
-        self.continue_items().iter().any(|i| {
-            i.series_id.clone().unwrap_or_else(|| i.id.clone()) == key
-        })
+        (is_playable(item) && item.user_data.is_resumable())
+            || self.continue_items().iter().any(|i| i.id == item.id
+                || (item.kind() == ItemKind::Series && i.series_id.as_ref() == Some(&item.id)))
     }
 
     fn item_on_show_page(&self, server_id: &str, item: &JellyfinItem) -> bool {
@@ -483,26 +478,22 @@ impl State {
         }
     }
 
-    /// Remove [item] from Continue (browse_scope.dart:320-338): dismiss
-    /// its show key, clear every resumable item's position, refresh
-    /// local state.
+    /// Only a series action may clear more than one episode.
     pub(crate) fn remove_from_continue_item(&mut self, server_id: &str, item: &JellyfinItem) {
-        let key = item.series_id.clone().unwrap_or_else(|| item.id.clone());
-        let now_ms = crate::sync::now_ms();
         if let Some(store) = &self.jellyfin_accounts {
-            lock(store).dismiss_continue(server_id, &key, now_ms);
+            lock(store).dismiss_continue(server_id, &item.id, crate::sync::now_ms());
         }
-        let mut resumable: Vec<String> = Vec::new();
-        if item.user_data.is_resumable() {
-            resumable.push(item.id.clone());
-        }
-        if let Some(home) = &self.home {
-            for r in &home.resume {
-                let rk = r.series_id.clone().unwrap_or_else(|| r.id.clone());
-                if rk == key && r.user_data.is_resumable() && !resumable.contains(&r.id) {
-                    resumable.push(r.id.clone());
+        let mut resumable = Vec::new();
+        if item.kind() == ItemKind::Series {
+            if let Some(home) = &self.home {
+                for r in &home.resume {
+                    if r.series_id.as_ref() == Some(&item.id) && r.user_data.is_resumable() {
+                        resumable.push(r.id.clone());
+                    }
                 }
             }
+        } else if is_playable(item) {
+            resumable.push(item.id.clone());
         }
         for id in &resumable {
             self.jf_cleared_resume.push(id.clone());
@@ -511,32 +502,13 @@ impl State {
                 service.enqueue_report(snap, crate::jellyfin::progress::ReportKind::ClearResume, report);
             }
         }
-        let mut clear = |item: &mut JellyfinItem| {
-            if resumable.contains(&item.id) {
-                item.user_data.playback_position_ticks = 0;
+        self.visit_loaded_items(|candidate| {
+            if resumable.contains(&candidate.id) {
+                candidate.user_data.playback_position_ticks = 0;
             }
-        };
+        });
         if let Some(home) = &mut self.home {
-            home.resume.iter_mut().for_each(&mut clear);
-            home.next_up.iter_mut().for_each(&mut clear);
-            for (_, _, items) in &mut home.latest {
-                items.iter_mut().for_each(&mut clear);
-            }
-        }
-        if let Some(d) = &mut self.details {
-            clear(&mut d.item);
-            if let Some(n) = &mut d.next {
-                clear(n);
-            }
-            d.episodes.iter_mut().for_each(&mut clear);
-        }
-        for route in &mut self.browse_stack {
-            if let crate::state::library::BrowseRoute::Series(page) = route {
-                page.episodes.iter_mut().for_each(&mut clear);
-                if let Some(n) = &mut page.next {
-                    clear(n);
-                }
-            }
+            home.resume.retain(|i| !resumable.contains(&i.id));
         }
     }
 

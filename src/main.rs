@@ -1427,13 +1427,11 @@ fn scene_library_bright(s: &mut State) {
     let mut fake = state::library::demo_fake_library();
     for it in &mut fake.home.resume { tag(it); }
     for it in &mut fake.home.next_up { tag(it); }
-    for it in &mut fake.home.recently_played { tag(it); }
     for (_, _, items) in &mut fake.home.latest { for it in items { tag(it); } }
     for it in &mut fake.browse { tag(it); }
     let mut refs: Vec<(String, ImageRef)> = Vec::new();
     let items = fake.home.resume.iter()
         .chain(fake.home.next_up.iter())
-        .chain(fake.home.recently_played.iter())
         .chain(fake.home.latest.iter().flat_map(|(_, _, list)| list.iter()));
     for it in items {
         let Some(ref_) = it.image(ImageType::Primary) else { continue };
@@ -5636,7 +5634,6 @@ mod tests {
             views: vec![view],
             resume: vec![ep.clone()],
             next_up: vec![],
-            recently_played: vec![ep.clone()],
             latest: vec![("view1".to_owned(), "Shows".to_owned(), vec![ep.clone(), movie])],
             series_created: std::collections::HashMap::new(),
             series_remaining: Default::default(),
@@ -5655,6 +5652,28 @@ mod tests {
         ep10.user_data = UserData { played: true, ..UserData::default() };
         fake.episodes = vec![ep, ep10];
         fake
+    }
+
+    #[test]
+    fn library_next_up_is_independent_and_opens_the_selected_episode() {
+        let mut fake = fake_library();
+        let mut next = fake.episodes[1].clone();
+        next.user_data = Default::default();
+        fake.home.next_up.push(next.clone());
+        fake.episodes[1] = next;
+        let mut rt = library_runtime(fake.clone());
+        assert!(key_rect(&rt, "row-continue-title")[1] < key_rect(&rt, "row-next-up-title")[1]);
+        tap(&mut rt, "jf-card-ep10");
+        assert_eq!(rt.state.details_target().unwrap().id, "ep10");
+        tap(&mut rt, "tab-library");
+        frames(&mut rt, 6);
+        assert!(rt.state.details.is_none());
+        fake.home.resume.clear();
+        fake.home.latest.clear();
+        let rt = library_runtime(fake);
+        assert!(rt.find("row-continue-title").is_none());
+        assert!(rt.find("row-next-up-title").is_some());
+        assert!(rt.find("jf-card-ep10").is_some());
     }
 
     #[test]
@@ -8497,7 +8516,6 @@ mod tests {
         }
         fake.home.resume = resume;
         fake.home.next_up.clear();
-        fake.home.recently_played.clear();
         let mut latest = Vec::new();
         for i in 0..24 {
             let mut item = jf_item(&format!("m{i}"), &format!("Film {i}"), "Movie");
