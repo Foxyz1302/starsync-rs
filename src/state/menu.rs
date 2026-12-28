@@ -487,12 +487,13 @@ impl State {
         if item.kind() == ItemKind::Series {
             if let Some(home) = &self.home {
                 for r in &home.resume {
-                    if r.series_id.as_ref() == Some(&item.id) && r.user_data.is_resumable() {
+                    if r.series_id.as_ref() == Some(&item.id) && r.user_data.is_resumable() && !resumable.contains(&r.id) {
                         resumable.push(r.id.clone());
                     }
                 }
             }
-        } else if is_playable(item) {
+        } else if is_playable(item) && (item.user_data.is_resumable()
+            || self.home.as_ref().is_some_and(|h| h.resume.iter().any(|r| r.id == item.id))) {
             resumable.push(item.id.clone());
         }
         for id in &resumable {
@@ -508,7 +509,10 @@ impl State {
             }
         });
         if let Some(home) = &mut self.home {
-            home.resume.retain(|i| !resumable.contains(&i.id));
+            let keep = |i: &JellyfinItem| i.id != item.id
+                && !(item.kind() == ItemKind::Series && i.series_id.as_ref() == Some(&item.id));
+            home.resume.retain(keep);
+            home.next_up.retain(keep);
         }
     }
 

@@ -5655,14 +5655,15 @@ mod tests {
     }
 
     #[test]
-    fn library_next_up_is_independent_and_opens_the_selected_episode() {
+    fn library_next_up_shares_continue_and_opens_the_selected_episode() {
         let mut fake = fake_library();
         let mut next = fake.episodes[1].clone();
         next.user_data = Default::default();
         fake.home.next_up.push(next.clone());
         fake.episodes[1] = next;
         let mut rt = library_runtime(fake.clone());
-        assert!(key_rect(&rt, "row-continue-title")[1] < key_rect(&rt, "row-next-up-title")[1]);
+        assert!(rt.find("row-continue-title").is_some());
+        assert!(rt.find("row-next-up-title").is_none());
         tap(&mut rt, "jf-card-ep10");
         assert_eq!(rt.state.details_target().unwrap().id, "ep10");
         tap(&mut rt, "tab-library");
@@ -5671,8 +5672,8 @@ mod tests {
         fake.home.resume.clear();
         fake.home.latest.clear();
         let rt = library_runtime(fake);
-        assert!(rt.find("row-continue-title").is_none());
-        assert!(rt.find("row-next-up-title").is_some());
+        assert!(rt.find("row-continue-title").is_some());
+        assert!(rt.find("row-next-up-title").is_none());
         assert!(rt.find("jf-card-ep10").is_some());
     }
 
