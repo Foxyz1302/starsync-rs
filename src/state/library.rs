@@ -1,9 +1,7 @@
 //! Library state: Jellyfin home/search/details browsing, the Link
 //! tab's open path, and the Files folder store list.
 //!
-//! Format/merge helpers are ports of Dart `jellyfin/format.dart`
-//! and `jellyfin/home_rows.dart` (Continue merge without the
-//! dismissed map — continue-dismissal is a settings affordance).
+//! Home keeps Jellyfin’s Resume and Next Up results in server order.
 //! The worker transport is `JellyfinService`'s browse jobs; tests
 //! inject answers through [`LibraryFake`] instead.
 
@@ -83,7 +81,6 @@ impl Default for HomeData {
             views: Vec::new(),
             resume: Vec::new(),
             next_up: Vec::new(),
-            recently_played: Vec::new(),
             latest: Vec::new(),
             series_created: HashMap::new(),
             series_remaining: HashMap::new(),
@@ -209,14 +206,12 @@ fn continue_key(item: &JellyfinItem) -> String {
     item.series_id.clone().unwrap_or_else(|| item.id.clone())
 }
 
-const CONTINUE_MAX_AGE_MS: i64 = 60 * 24 * 3600 * 1000;
-
 /// Derived rows belong to one response. Any in-place user-data edit
 /// invalidates both the poster request and rendered versions together.
 pub(crate) struct CachedHome {
     data: HomeData,
     latest_rows: [OnceLock<Vec<Vec<LatestCard>>>; 2],
-    continuing: OnceLock<ContinueRow>,
+    continuing: OnceLock<Vec<JellyfinItem>>,
     pub(crate) poster_scan: PosterScan,
 }
 
@@ -243,7 +238,7 @@ impl std::ops::DerefMut for CachedHome {
 }
 
 /// Gate the home-only poll. The clock is a fallback for failed URL
-/// backoff and the Continue age cutoff, never a new wakeup.
+/// backoff, never a new wakeup.
 #[derive(Default)]
 pub(crate) struct PosterScan {
     pub(crate) moved: Arc<std::sync::atomic::AtomicBool>,
@@ -292,117 +287,14 @@ impl CachedHome {
     }
 }
 
-struct ContinueRow {
-    items: Vec<JellyfinItem>,
-    played: Vec<Option<i64>>,
-}
-
-impl ContinueRow {
-    fn visible(&self, now_ms: i64) -> &[JellyfinItem] {
-        // Timestamps are newest first. Recheck the age boundary even if
-        // the same screen remains open across the 60-day cutoff.
-        let oldest = now_ms.saturating_sub(CONTINUE_MAX_AGE_MS);
-        let count = self.played.partition_point(|at| at.is_some_and(|t| t >= oldest));
-        if count == 0 { &self.items } else { &self.items[..count] }
-    }
-}
-
-/// The Continue row merge (home_rows.dart mergeContinue): one card
-/// per series, most recently played first; series untouched >60 days
-/// drop out unless nothing else is left; a [dismissed] series
-/// (continueKey -> dismissed-at epoch ms) stays out until played
-/// again after that moment.
-fn continue_row(
-    resume: &[JellyfinItem],
-    next_up: &[JellyfinItem],
-    recently_played: &[JellyfinItem],
-    dismissed: &HashMap<String, i64>,
-) -> ContinueRow {
-    let later = |a: Option<i64>, b: Option<i64>| -> Option<i64> {
-        match (a, b) {
-            (Some(x), Some(y)) => Some(x.max(y)),
-            (Some(x), None) => Some(x),
-            (None, y) => y,
-        }
-    };
-    let mut finished: HashMap<String, i64> = HashMap::new();
-    for p in recently_played {
-        if let Some(at) = p.user_data.last_played_date_ms {
-            let k = continue_key(p);
-            finished.insert(k.clone(), later(finished.get(&k).copied(), Some(at)).unwrap_or(at));
-        }
-    }
-    let mut resume_by: HashMap<String, JellyfinItem> = HashMap::new();
-    let mut next_by: HashMap<String, JellyfinItem> = HashMap::new();
-    let mut order: Vec<String> = Vec::new();
-    for r in resume {
-        let k = continue_key(r);
-        let had = resume_by.get(&k);
-        if had.is_none() {
-            order.push(k.clone());
-        }
-        let at = r.user_data.last_played_date_ms;
-        let better = match had {
-            None => true,
-            Some(old) => at.is_some_and(|a| old.user_data.last_played_date_ms.is_none_or(|o| a > o)),
-        };
-        if better {
-            resume_by.insert(k, r.clone());
-        }
-    }
-    for n in next_up {
-        let k = continue_key(n);
-        if next_by.contains_key(&k) {
-            continue;
-        }
-        next_by.insert(k.clone(), n.clone());
-        if !resume_by.contains_key(&k) {
-            order.push(k);
-        }
-    }
-    let mut cards: Vec<(JellyfinItem, Option<i64>, usize)> = Vec::new();
-    for (i, k) in order.iter().enumerate() {
-        let r = resume_by.get(k);
-        let n = next_by.get(k);
-        let done = finished.get(k).copied();
-        let resumed_at = r.and_then(|x| x.user_data.last_played_date_ms);
-        let item = match (r, n) {
-            (Some(r), Some(_n)) => {
-                if resumed_at.is_some_and(|at| done.is_none_or(|d| at >= d)) { r.clone() } else { next_by[k].clone() }
-            }
-            (Some(r), None) => r.clone(),
-            (None, Some(n)) => n.clone(),
-            (None, None) => continue,
-        };
-        let at = later(resumed_at, done);
-        // Dismissed: hidden until played again after the dismissal
-        // (home_rows.dart:72-73 — at == hiddenAt still hides).
-        if let Some(hidden_at) = dismissed.get(k) {
-            if at.is_none_or(|a| a <= *hidden_at) {
-                continue;
-            }
-        }
-        cards.push((item, at, i));
-    }
-    cards.sort_by(|a, b| match (a.1, b.1) {
-        (None, None) => a.2.cmp(&b.2),
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (Some(x), Some(y)) => y.cmp(&x).then(a.2.cmp(&b.2)),
-    });
-    let (items, played) = cards.into_iter().map(|(item, at, _)| (item, at)).unzip();
-    ContinueRow { items, played }
-}
-
-#[cfg(test)]
-fn merge_continue(
-    resume: &[JellyfinItem],
-    next_up: &[JellyfinItem],
-    recently_played: &[JellyfinItem],
-    dismissed: &HashMap<String, i64>,
-    now_ms: i64,
-) -> Vec<JellyfinItem> {
-    continue_row(resume, next_up, recently_played, dismissed).visible(now_ms).to_vec()
+/// Keep every resume point in server order, including multiple episodes
+/// of a show. Only an explicit local dismissal can hide a resume point.
+fn continue_row(resume: &[JellyfinItem], dismissed: &HashMap<String, i64>) -> Vec<JellyfinItem> {
+    resume.iter().filter(|item| {
+        let visible = |key: &str| dismissed.get(key)
+            .is_none_or(|at| item.user_data.last_played_date_ms.is_some_and(|t| t > *at));
+        visible(&item.id) && item.series_id.as_deref().is_none_or(visible)
+    }).cloned().collect()
 }
 
 const RERELEASE_AGE_MS: i64 = 30 * 24 * 3600 * 1000;
@@ -2861,6 +2753,9 @@ impl State {
         match result {
             Ok(user_data) => {
                 self.apply_played_local(item_id, &user_data);
+                // Only Jellyfin knows which episode should replace a watched
+                // one. Refresh both rows when the mark has been acknowledged.
+                self.library_dirty = true;
                 if let Some((pending, _)) = &self.details_mark_pending {
                     if pending.id == item_id {
                         self.details_mark_pending = None;
@@ -3595,14 +3490,9 @@ impl State {
             }
             home.resume.retain(|i| i.id != stop.item);
             home.next_up.retain(|i| i.id != stop.item);
-            if let Some(item) = updated {
-                if stop.ticks.is_some() {
-                    home.resume.insert(0, item);
-                } else {
-                    home.recently_played.retain(|i| i.id != stop.item);
-                    home.recently_played.insert(0, item);
-                    home.recently_played.truncate(150);
-                }
+            if let Some(item) = updated.filter(|_| stop.ticks.is_some()) {
+                home.resume.insert(0, item);
+                home.resume.truncate(crate::jellyfin::client::HOME_RESUME_LIMIT);
             }
         }
     }
@@ -3998,11 +3888,11 @@ impl State {
                 LIBRARY_BAR_SINGLE_ROW_MIN_PANE
             };
             let mut y = if banner { 0.0 } else { jellyfin_top_inset(pane_w) };
-            let cont = self.continue_items();
-            if !cont.is_empty() {
+            for (row_key, _, _, cont) in self.playback_rows() {
+                if cont.is_empty() { continue; }
                 let total = row_block_total_h(true);
                 if block_intersects(y, total, view_y, view_h) {
-                    let (s, e) = visible_card_range(cont.len(), 260.0, self.scroll_values("row-continue-cards"));
+                    let (s, e) = visible_card_range(cont.len(), 260.0, self.scroll_values(row_key));
                     for item in cont[s..e].iter() {
                         consider_ref(
                             &base_url, card_image_ref(item, true), THUMB_CARD_BOX, scale,
@@ -4205,95 +4095,33 @@ impl State {
         self.image_url_for(server_id, &ref_, 176.0)
     }
 
-    /// Continue row items (merged) for the current home data,
-    /// with the server's dismissed map applied (home_page.dart:118-124).
+    /// Rendering and poster prefetch must agree on row order and scroll keys.
+    pub(crate) fn playback_rows(&self) -> [(&'static str, &'static str, &'static str, &[JellyfinItem]); 2] {
+        [
+            ("row-continue-cards", "row-continue-title", "Continue Watching", self.continue_items()),
+            ("row-next-up-cards", "row-next-up-title", "Next Up", self.home.as_ref().map_or(&[], |h| h.next_up.as_slice())),
+        ]
+    }
+
     pub(crate) fn continue_items(&self) -> &[JellyfinItem] {
         let Some(home) = &self.home else { return &[] };
-        let row = home.continuing.get_or_init(|| {
+        home.continuing.get_or_init(|| {
             let dismissed = match (&self.jellyfin_accounts, &self.home_server) {
                 (Some(store), Some(server)) => lock_store(store).continue_dismissed(server),
                 _ => HashMap::new(),
             };
-            continue_row(&home.resume, &home.next_up, &home.recently_played, &dismissed)
-        });
-        row.visible(crate::sync::now_ms())
+            continue_row(&home.resume, &dismissed)
+        })
     }
 
-    /// The details subject's Continue key (its show's, else its own).
-    fn details_subject_key(&self, item: &JellyfinItem) -> String {
-        continue_key(item)
-    }
-
-    /// Whether the details subject is in the Continue row or has a
-    /// resume point (item_actions.dart `inContinue`): the Remove
-    /// from Continue button's visibility rule.
     pub(crate) fn details_in_continue(&self) -> bool {
-        let Some(subject) = self.details_subject() else { return false };
-        if is_playable(&subject) && subject.user_data.is_resumable() {
-            return true;
-        }
-        let key = self.details_subject_key(&subject);
-        self.continue_items().iter().any(|i| continue_key(i) == key)
+        self.details_subject().is_some_and(|item| self.item_in_continue(&item))
     }
 
-    /// Remove from Continue (browse_scope.dart `removeFromContinue`):
-    /// dismiss the subject's series on this server (persisted), clear
-    /// the resume position of its resumable items — its own, or the
-    /// resume list's for that series — off-thread, and clear them
-    /// locally so the row updates at once. The clear-resume call is
-    /// recorded in `jf_cleared_resume` (the test seam) and enqueued
-    /// through the report path (`ReportKind::ClearResume` →
-    /// `client.clear_resume_position`).
     pub(crate) fn remove_from_continue_details(&mut self) {
         let Some(d) = &self.details else { return };
         let Some(subject) = self.details_subject() else { return };
-        let server_id = d.server_id.clone();
-        let key = continue_key(&subject);
-        let now_ms = crate::sync::now_ms();
-        if let Some(store) = &self.jellyfin_accounts {
-            lock_store(store).dismiss_continue(&server_id, &key, now_ms);
-        }
-        let mut resumable: Vec<String> = Vec::new();
-        if subject.user_data.is_resumable() {
-            resumable.push(subject.id.clone());
-        } else if let Some(home) = &self.home {
-            for r in &home.resume {
-                if continue_key(r) == key && r.user_data.is_resumable() {
-                    resumable.push(r.id.clone());
-                }
-            }
-        }
-        for id in &resumable {
-            self.jf_cleared_resume.push(id.clone());
-            if let (Some(service), Some(snap)) = (self.jellyfin_service.clone(), self.account_snap(&server_id)) {
-                let report = starsync_core::PlaybackReport {
-                    item_id: id.clone(),
-                    ..Default::default()
-                };
-                service.enqueue_report(snap, crate::jellyfin::progress::ReportKind::ClearResume, report);
-            }
-        }
-        // Locally at once: the resume points are gone (Dart reloads
-        // the lists; the dismissed map hides the series either way).
-        let mut clear = |item: &mut JellyfinItem| {
-            if resumable.contains(&item.id) {
-                item.user_data.playback_position_ticks = 0;
-            }
-        };
-        if let Some(home) = &mut self.home {
-            home.resume.iter_mut().for_each(&mut clear);
-            home.next_up.iter_mut().for_each(&mut clear);
-            for (_, _, items) in &mut home.latest {
-                items.iter_mut().for_each(&mut clear);
-            }
-        }
-        if let Some(d) = &mut self.details {
-            clear(&mut d.item);
-            if let Some(n) = &mut d.next {
-                clear(n);
-            }
-            d.episodes.iter_mut().for_each(&mut clear);
-        }
+        self.remove_from_continue_item(&d.server_id.clone(), &subject);
     }
 }
 
@@ -4484,7 +4312,6 @@ pub(crate) fn demo_fake_library() -> LibraryFake {
             views: vec![home_view, movies_view, view],
             resume: continue_videos,
             next_up: vec![],
-            recently_played: vec![ep.clone()],
             latest: vec![
                 ("view0".to_owned(), "Home Videos and Photos".to_owned(), home_videos),
                 ("view2".to_owned(), "Movies".to_owned(), movies),
@@ -4786,63 +4613,43 @@ mod continue_tests {
         assert!(!s.apply_browse_event(BrowseEvent::Home { generation, result: Ok(home) }));
         assert!(s.home.as_ref().unwrap().resume.is_empty());
         assert!(s.home.as_ref().unwrap().latest[0].2[0].user_data.played);
-        assert_eq!(s.continue_items()[0].id, "two");
+        assert!(s.continue_items().is_empty());
+        assert_eq!(s.home.as_ref().unwrap().next_up[0].id, "two");
         assert!(s.library_dirty && !s.home_loading);
     }
 
     #[test]
-    fn recently_played_picks_next_up_and_orders() {
-        // home_rows.dart: the resume point was the last thing played
-        // in the series → its card; a later finish → the next-up card.
-        let resume = ep("e1", "show1", 100);
-        let next = ep("e2", "show1", 0);
-        let finished = ep("e1", "show1", 200);
-        let out = merge_continue(&[resume.clone()], &[next.clone()], &[finished], &HashMap::new(), NOW);
-        assert_eq!(out[0].id, "e2", "finished after the resume point → next up");
-
-        let out = merge_continue(&[resume], &[next], &[], &HashMap::new(), NOW);
-        assert_eq!(out[0].id, "e1", "no later finish → the resume item");
+    fn acknowledged_watch_mark_requests_fresh_home_rows() {
+        let mut state = State::default();
+        state.library_dirty = false;
+        state.apply_mark_result("episode", true, Ok(CoreUserData { played: true, ..Default::default() }));
+        assert!(state.library_dirty);
     }
 
     #[test]
-    fn dismissed_hides_until_played_after() {
-        let resume = ep("e1", "show1", 100);
-        let mut dismissed = HashMap::new();
-        dismissed.insert("show1".to_owned(), 150);
-        let out = merge_continue(&[resume.clone()], &[], &[], &dismissed, NOW);
-        assert!(out.is_empty(), "played before the dismissal → hidden");
-        // at == dismissed still hides (Dart !isAfter).
-        dismissed.insert("show1".to_owned(), 100);
-        assert!(merge_continue(&[resume.clone()], &[], &[], &dismissed, NOW).is_empty());
-        // Played again after → shown.
-        dismissed.insert("show1".to_owned(), 50);
-        let out = merge_continue(&[resume], &[], &[], &dismissed, NOW);
-        assert_eq!(out.len(), 1);
+    fn playback_rows_preserve_server_order_and_separate_dismissals() {
+        let mut s = State::default();
+        s.home = Some(HomeData {
+            resume: vec![ep("old", "a", 1), ep("recent", "a", NOW), ep("other", "b", 20)],
+            next_up: vec![ep("next", "a", 0), ep("first", "c", 0)],
+            ..Default::default()
+        }.into());
+        let [(_, _, _, resume), (_, _, _, next)] = s.playback_rows();
+        let ids = |items: &[JellyfinItem]| items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(resume), ["old", "recent", "other"]);
+        assert_eq!(ids(next), ["next", "first"]);
+        let dismissed = HashMap::from([("a".to_owned(), 1)]);
+        assert_eq!(ids(&continue_row(resume, &dismissed)), ["recent", "other"]);
+        assert!(!s.item_in_continue(&next[0]));
+        let item = resume[0].clone();
+        s.remove_from_continue_item("srv", &item);
+        assert_eq!(ids(s.continue_items()), ["recent", "other"]);
+        assert_eq!(s.jf_cleared_resume, ["old"]);
     }
 
     #[test]
-    fn stale_series_drop_out_unless_nothing_fresh() {
-        let old = ep("e1", "show1", 0);
-        let fresh = ep("e2", "show2", NOW - 1000);
-        let mut old_fresh = fresh.clone();
-        old_fresh.user_data.last_played_date_ms = Some(0);
-        // Both stale: the row keeps them (nothing fresher exists).
-        let out = merge_continue(&[old.clone(), old_fresh], &[], &[], &HashMap::new(), NOW);
-        assert_eq!(out.len(), 2);
-        // One fresh: only it survives.
-        let out = merge_continue(&[old, fresh], &[], &[], &HashMap::new(), NOW);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].id, "e2");
-    }
-
-    #[test]
-    fn cached_rows_follow_age_boundaries_and_home_edits() {
+    fn cached_rows_follow_home_edits() {
         let fresh = ep("e2", "show2", NOW);
-        let old = ep("e1", "show1", NOW - CONTINUE_MAX_AGE_MS - 1);
-        let row = continue_row(&[old, fresh.clone()], &[], &[], &HashMap::new());
-        assert_eq!(row.visible(NOW + CONTINUE_MAX_AGE_MS).len(), 1);
-        assert_eq!(row.visible(NOW + CONTINUE_MAX_AGE_MS + 1).len(), 2);
-
         let mut home = CachedHome::from(HomeData {
             latest: vec![("lib".into(), "TV".into(), vec![fresh])],
             ..Default::default()
@@ -4869,7 +4676,6 @@ mod continue_tests {
             views: vec![],
             resume: vec![resume_ep.clone()],
             next_up: vec![],
-            recently_played: vec![],
             latest: vec![],
             series_created: HashMap::new(),
             series_remaining: HashMap::new(),
@@ -5511,7 +5317,6 @@ mod image_pipeline_tests {
             views: vec![],
             resume: vec![],
             next_up: vec![],
-            recently_played: vec![],
             latest: vec![("lib1".to_owned(), "Movies".to_owned(), items)],
             series_created: HashMap::new(),
             series_remaining: HashMap::new(),
