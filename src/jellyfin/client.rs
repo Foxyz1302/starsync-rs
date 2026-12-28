@@ -1011,7 +1011,7 @@ pub enum ResolveEvent {
     },
 }
 
-pub(crate) const HOME_RESUME_LIMIT: usize = 12;
+pub(crate) const HOME_RESUME_LIMIT: usize = 40;
 
 /// One library-home load (views, Continue Watching, Next Up and Latest):
 /// the library shell's start page (home_page.dart).
@@ -3376,7 +3376,7 @@ mod tests {
             "latest request present: {heads:?}"
         );
         let resume = heads.iter().find(|h| h.starts_with("GET /UserItems/Resume?")).unwrap();
-        assert!(resume.contains("limit=12") && resume.contains("mediaTypes=Video") && resume.contains("recursive=true"));
+        assert!(resume.contains("limit=40") && resume.contains("mediaTypes=Video") && resume.contains("recursive=true"));
         let next = heads.iter().find(|h| h.starts_with("GET /Shows/NextUp?")).unwrap();
         assert!(next.contains("limit=24") && next.contains("enableResumable=false"));
         assert!(next.contains("enableRewatching=false") && next.contains("disableFirstEpisode=false"));

@@ -4619,6 +4619,25 @@ mod continue_tests {
     }
 
     #[test]
+    fn stopping_next_up_keeps_forty_resume_cards() {
+        let mut s = State::default();
+        s.home_server = Some("srv".into());
+        s.home = Some(HomeData {
+            resume: (0..40).map(|i| ep(&i.to_string(), "show", NOW)).collect(),
+            next_up: vec![ep("new", "show", NOW)],
+            ..Default::default()
+        }.into());
+        s.apply_library_stop(crate::sync::session_sink::LibraryStop {
+            server: "srv".into(), item: "new".into(), ticks: Some(123),
+        });
+        let [(_, _, _, resume), (_, _, _, next)] = s.playback_rows();
+        assert!(next.is_empty());
+        assert_eq!(resume.len(), 40);
+        assert_eq!(resume[0].id, "new");
+        assert_eq!(resume[39].id, "38");
+    }
+
+    #[test]
     fn acknowledged_watch_mark_requests_fresh_home_rows() {
         let mut state = State::default();
         state.library_dirty = false;
