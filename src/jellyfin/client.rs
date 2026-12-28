@@ -1011,7 +1011,7 @@ pub enum ResolveEvent {
     },
 }
 
-pub(crate) const HOME_RESUME_LIMIT: usize = 40;
+pub(crate) const HOME_PLAYBACK_LIMIT: usize = 40;
 
 /// One library-home load (views, Continue Watching, Next Up and Latest):
 /// the library shell's start page (home_page.dart).
@@ -1879,8 +1879,8 @@ fn run_home(account: &AccountSnap, memo: &Arc<Mutex<RequestMemo>>) -> Result<Hom
     type Load = fn(&JellyfinClient) -> JResult<Vec<JellyfinItem>>;
     let requests: [(&str, Load); 3] = [
         ("views", JellyfinClient::user_views),
-        ("resume", |c| c.resume(HOME_RESUME_LIMIT as i64, None)),
-        ("nextup", |c| c.next_up(24, None, None, false)),
+        ("resume", |c| c.resume(HOME_PLAYBACK_LIMIT as i64, None)),
+        ("nextup", |c| c.next_up(HOME_PLAYBACK_LIMIT as i64, None, None, false)),
     ];
     let mut required = [Ok(Vec::new()), Ok(Vec::new()), Ok(Vec::new())];
     let mut missing = Vec::new();
@@ -3378,7 +3378,7 @@ mod tests {
         let resume = heads.iter().find(|h| h.starts_with("GET /UserItems/Resume?")).unwrap();
         assert!(resume.contains("limit=40") && resume.contains("mediaTypes=Video") && resume.contains("recursive=true"));
         let next = heads.iter().find(|h| h.starts_with("GET /Shows/NextUp?")).unwrap();
-        assert!(next.contains("limit=24") && next.contains("enableResumable=false"));
+        assert!(next.contains("limit=40") && next.contains("enableResumable=false"));
         assert!(next.contains("enableRewatching=false") && next.contains("disableFirstEpisode=false"));
         let url = url::Url::parse(&format!("http://localhost{}", next.split_whitespace().nth(1).unwrap())).unwrap();
         let cutoff = url.query_pairs().find(|(key, _)| key == "nextUpDateCutoff").unwrap().1;

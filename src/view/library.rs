@@ -1,6 +1,6 @@
 //! The Library tab body: source segmented control (Jellyfin /
 //! Link / Files), the Jellyfin browser header (server selector,
-//! search, refresh), home rows (Continue Watching, Next Up and Latest), search
+//! search, refresh), home rows (Continue Watching and Latest), search
 //! results, the Link tab, and the Files tab.
 //!
 //! Geometry from Dart: segmented header pad L20/T16 (`library_tab.dart`),
@@ -138,7 +138,7 @@ pub(crate) fn jellyfin_server_info(s: &State) -> (String, bool, bool, bool) {
 
 /// The Library tab body: source segmented control (Jellyfin / Link /
 /// Files), the floating glass bar with the Jellyfin browser controls,
-/// home rows (Continue Watching, Next Up and Latest), search results, the Link tab, and
+/// home rows (Continue Watching and Latest), search results, the Link tab, and
 /// the Files tab.
 pub(crate) fn library_view(s: &State, dark: bool, body_w: f32) -> El {
     let t = theme(dark);
@@ -549,9 +549,9 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
         y += 40.0;
     }
 
-    let playback_rows = s.playback_rows();
-    for (row_key, title_key, title, items) in playback_rows {
-        if items.is_empty() { continue; }
+    let items = s.continue_items();
+    if !items.is_empty() {
+        let row_key = "row-continue-cards";
         let total = lib_vis::row_block_total_h(true);
         if lib_vis::block_intersects(y, total, page[1], page[3]) {
             let (start, end) = lib_vis::visible_card_range(items.len(), 260.0, s.scroll_values(row_key));
@@ -584,7 +584,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                 row_viewport_w,
             );
             rows = rows
-                .child(row().h(lib_vis::ROW_HEADLINE_H).items_center().child(headline(t, title, title_key)))
+                .child(row().h(lib_vis::ROW_HEADLINE_H).items_center().child(headline(t, "Continue Watching", "row-continue-title")))
                 .child(row_el)
                 .child(el().h(16.0).a11y_hidden());
         } else {
@@ -691,7 +691,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
         y += lib_vis::row_block_stride_h(thumb);
     }
 
-    if playback_rows.iter().all(|(_, _, _, items)| items.is_empty()) && home.latest.iter().all(|(_, _, i)| i.is_empty()) {
+    if items.is_empty() && home.latest.iter().all(|(_, _, i)| i.is_empty()) {
         rows = rows.child(
             text("Nothing here yet — press Play on something in a room, or browse a library above.").font(type_::BODY).color(t.text_secondary),
         );

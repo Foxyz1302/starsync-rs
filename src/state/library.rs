@@ -287,10 +287,12 @@ impl CachedHome {
     }
 }
 
-/// Keep every resume point in server order, including multiple episodes
-/// of a show. Only an explicit local dismissal can hide a resume point.
-fn continue_row(resume: &[JellyfinItem], dismissed: &HashMap<String, i64>) -> Vec<JellyfinItem> {
-    resume.iter().filter(|item| {
+/// Resume cards first, then upcoming episodes in server order. Prefer the
+/// resume copy when both responses contain the same episode.
+fn continue_row(resume: &[JellyfinItem], next_up: &[JellyfinItem], dismissed: &HashMap<String, i64>) -> Vec<JellyfinItem> {
+    let mut seen = HashSet::new();
+    resume.iter().chain(next_up).filter(|item| {
+        if !seen.insert(&item.id) { return false; }
         let visible = |key: &str| dismissed.get(key)
             .is_none_or(|at| item.user_data.last_played_date_ms.is_some_and(|t| t > *at));
         visible(&item.id) && item.series_id.as_deref().is_none_or(visible)
@@ -3492,7 +3494,7 @@ impl State {
             home.next_up.retain(|i| i.id != stop.item);
             if let Some(item) = updated.filter(|_| stop.ticks.is_some()) {
                 home.resume.insert(0, item);
-                home.resume.truncate(crate::jellyfin::client::HOME_RESUME_LIMIT);
+                home.resume.truncate(crate::jellyfin::client::HOME_PLAYBACK_LIMIT);
             }
         }
     }
@@ -3888,8 +3890,9 @@ impl State {
                 LIBRARY_BAR_SINGLE_ROW_MIN_PANE
             };
             let mut y = if banner { 0.0 } else { jellyfin_top_inset(pane_w) };
-            for (row_key, _, _, cont) in self.playback_rows() {
-                if cont.is_empty() { continue; }
+            let cont = self.continue_items();
+            if !cont.is_empty() {
+                let row_key = "row-continue-cards";
                 let total = row_block_total_h(true);
                 if block_intersects(y, total, view_y, view_h) {
                     let (s, e) = visible_card_range(cont.len(), 260.0, self.scroll_values(row_key));
@@ -4095,14 +4098,6 @@ impl State {
         self.image_url_for(server_id, &ref_, 176.0)
     }
 
-    /// Rendering and poster prefetch must agree on row order and scroll keys.
-    pub(crate) fn playback_rows(&self) -> [(&'static str, &'static str, &'static str, &[JellyfinItem]); 2] {
-        [
-            ("row-continue-cards", "row-continue-title", "Continue Watching", self.continue_items()),
-            ("row-next-up-cards", "row-next-up-title", "Next Up", self.home.as_ref().map_or(&[], |h| h.next_up.as_slice())),
-        ]
-    }
-
     pub(crate) fn continue_items(&self) -> &[JellyfinItem] {
         let Some(home) = &self.home else { return &[] };
         home.continuing.get_or_init(|| {
@@ -4110,7 +4105,7 @@ impl State {
                 (Some(store), Some(server)) => lock_store(store).continue_dismissed(server),
                 _ => HashMap::new(),
             };
-            continue_row(&home.resume, &dismissed)
+            continue_row(&home.resume, &home.next_up, &dismissed)
         })
     }
 
@@ -4613,7 +4608,7 @@ mod continue_tests {
         assert!(!s.apply_browse_event(BrowseEvent::Home { generation, result: Ok(home) }));
         assert!(s.home.as_ref().unwrap().resume.is_empty());
         assert!(s.home.as_ref().unwrap().latest[0].2[0].user_data.played);
-        assert!(s.continue_items().is_empty());
+        assert_eq!(s.continue_items()[0].id, "two");
         assert_eq!(s.home.as_ref().unwrap().next_up[0].id, "two");
         assert!(s.library_dirty && !s.home_loading);
     }
@@ -4630,8 +4625,8 @@ mod continue_tests {
         s.apply_library_stop(crate::sync::session_sink::LibraryStop {
             server: "srv".into(), item: "new".into(), ticks: Some(123),
         });
-        let [(_, _, _, resume), (_, _, _, next)] = s.playback_rows();
-        assert!(next.is_empty());
+        let resume = s.continue_items();
+        assert!(s.home.as_ref().unwrap().next_up.is_empty());
         assert_eq!(resume.len(), 40);
         assert_eq!(resume[0].id, "new");
         assert_eq!(resume[39].id, "38");
@@ -4646,23 +4641,24 @@ mod continue_tests {
     }
 
     #[test]
-    fn playback_rows_preserve_server_order_and_separate_dismissals() {
+    fn continue_combines_both_sources_and_deduplicates_by_id() {
         let mut s = State::default();
         s.home = Some(HomeData {
             resume: vec![ep("old", "a", 1), ep("recent", "a", NOW), ep("other", "b", 20)],
-            next_up: vec![ep("next", "a", 0), ep("first", "c", 0)],
+            next_up: vec![ep("old", "a", 0), ep("next", "a", 0), ep("first", "c", 0)],
             ..Default::default()
         }.into());
-        let [(_, _, _, resume), (_, _, _, next)] = s.playback_rows();
         let ids = |items: &[JellyfinItem]| items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
-        assert_eq!(ids(resume), ["old", "recent", "other"]);
-        assert_eq!(ids(next), ["next", "first"]);
+        assert_eq!(ids(s.continue_items()), ["old", "recent", "other", "next", "first"]);
+        let home = s.home.as_ref().unwrap();
         let dismissed = HashMap::from([("a".to_owned(), 1)]);
-        assert_eq!(ids(&continue_row(resume, &dismissed)), ["recent", "other"]);
-        assert!(!s.item_in_continue(&next[0]));
-        let item = resume[0].clone();
+        assert_eq!(ids(&continue_row(&home.resume, &home.next_up, &dismissed)), ["recent", "other", "first"]);
+        let item = home.resume[0].clone();
         s.remove_from_continue_item("srv", &item);
-        assert_eq!(ids(s.continue_items()), ["recent", "other"]);
+        assert_eq!(ids(s.continue_items()), ["recent", "other", "next", "first"]);
+        let next = s.continue_items()[2].clone();
+        s.remove_from_continue_item("srv", &next);
+        assert_eq!(ids(s.continue_items()), ["recent", "other", "first"]);
         assert_eq!(s.jf_cleared_resume, ["old"]);
     }
 
