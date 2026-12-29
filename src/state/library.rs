@@ -1,9 +1,12 @@
 //! Library state: Jellyfin home/search/details browsing, the Link
 //! tab's open path, and the Files folder store list.
 //!
-//! Home keeps Jellyfin’s Resume and Next Up results in server order.
-//! The worker transport is `JellyfinService`'s browse jobs; tests
-//! inject answers through [`LibraryFake`] instead.
+//! Home merges Jellyfin’s Resume and Next Up results into one
+//! Continue row (home_rows.dart `mergeContinue`): one card per
+//! series, latest activity wins, no age cutoff — every started
+//! series stays visible. The worker transport is
+//! `JellyfinService`'s browse jobs; tests inject answers through
+//! [`LibraryFake`] instead.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -81,6 +84,7 @@ impl Default for HomeData {
             views: Vec::new(),
             resume: Vec::new(),
             next_up: Vec::new(),
+            recently_played: Vec::new(),
             latest: Vec::new(),
             series_created: HashMap::new(),
             series_remaining: HashMap::new(),
@@ -287,16 +291,101 @@ impl CachedHome {
     }
 }
 
-/// Resume cards first, then upcoming episodes in server order. Prefer the
-/// resume copy when both responses contain the same episode.
-fn continue_row(resume: &[JellyfinItem], next_up: &[JellyfinItem], dismissed: &HashMap<String, i64>) -> Vec<JellyfinItem> {
-    let mut seen = HashSet::new();
-    resume.iter().chain(next_up).filter(|item| {
-        if !seen.insert(&item.id) { return false; }
-        let visible = |key: &str| dismissed.get(key)
-            .is_none_or(|at| item.user_data.last_played_date_ms.is_some_and(|t| t > *at));
-        visible(&item.id) && item.series_id.as_deref().is_none_or(visible)
-    }).cloned().collect()
+/// The Continue row merge (home_rows.dart mergeContinue): one card
+/// per series, most recently active first; series untouched for a
+/// long time stay in the row (no age cutoff). A series dismissed by
+/// hand (its key, or the picked episode's id for Next Up dismissals)
+/// stays out until played again after that moment.
+fn continue_row(
+    resume: &[JellyfinItem],
+    next_up: &[JellyfinItem],
+    recently_played: &[JellyfinItem],
+    dismissed: &HashMap<String, i64>,
+) -> Vec<JellyfinItem> {
+    let later = |a: Option<i64>, b: Option<i64>| -> Option<i64> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (Some(x), None) => Some(x),
+            (None, y) => y,
+        }
+    };
+    let mut finished: HashMap<String, i64> = HashMap::new();
+    for p in recently_played {
+        if let Some(at) = p.user_data.last_played_date_ms {
+            let k = continue_key(p);
+            finished.insert(k.clone(), later(finished.get(&k).copied(), Some(at)).unwrap_or(at));
+        }
+    }
+    let mut resume_by: HashMap<String, JellyfinItem> = HashMap::new();
+    let mut next_by: HashMap<String, JellyfinItem> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for r in resume {
+        let k = continue_key(r);
+        let had = resume_by.get(&k);
+        if had.is_none() {
+            order.push(k.clone());
+        }
+        let at = r.user_data.last_played_date_ms;
+        let better = match had {
+            None => true,
+            Some(old) => at.is_some_and(|a| old.user_data.last_played_date_ms.is_none_or(|o| a > o)),
+        };
+        if better {
+            resume_by.insert(k, r.clone());
+        }
+    }
+    for n in next_up {
+        let k = continue_key(n);
+        if next_by.contains_key(&k) {
+            continue;
+        }
+        next_by.insert(k.clone(), n.clone());
+        if !resume_by.contains_key(&k) {
+            order.push(k);
+        }
+    }
+    let mut cards: Vec<(JellyfinItem, Option<i64>, usize)> = Vec::new();
+    for (i, k) in order.iter().enumerate() {
+        let r = resume_by.get(k);
+        let n = next_by.get(k);
+        let done = finished.get(k).copied();
+        let resumed_at = r.and_then(|x| x.user_data.last_played_date_ms);
+        let item = match (r, n) {
+            (Some(r), Some(_n)) => {
+                if resumed_at.is_some_and(|at| done.is_none_or(|d| at >= d)) { r.clone() } else { next_by[k].clone() }
+            }
+            (Some(r), None) => r.clone(),
+            (None, Some(n)) => n.clone(),
+            (None, None) => continue,
+        };
+        let at = later(resumed_at, done);
+        // Dismissed: hidden until played again after the dismissal
+        // (at == hiddenAt still hides). The series key covers series
+        // removals; the picked episode's id covers Next Up dismissals.
+        let series_hidden = dismissed.get(k).is_some_and(|h| at.is_none_or(|a| a <= *h));
+        let item_hidden = dismissed.get(&item.id).is_some_and(|h| at.is_none_or(|a| a <= *h));
+        if series_hidden || item_hidden {
+            continue;
+        }
+        cards.push((item, at, i));
+    }
+    cards.sort_by(|a, b| match (a.1, b.1) {
+        (None, None) => a.2.cmp(&b.2),
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(x), Some(y)) => y.cmp(&x).then(a.2.cmp(&b.2)),
+    });
+    cards.into_iter().map(|(item, _, _)| item).collect()
+}
+
+#[cfg(test)]
+fn merge_continue(
+    resume: &[JellyfinItem],
+    next_up: &[JellyfinItem],
+    recently_played: &[JellyfinItem],
+    dismissed: &HashMap<String, i64>,
+) -> Vec<JellyfinItem> {
+    continue_row(resume, next_up, recently_played, dismissed)
 }
 
 const RERELEASE_AGE_MS: i64 = 30 * 24 * 3600 * 1000;
@@ -4105,7 +4194,7 @@ impl State {
                 (Some(store), Some(server)) => lock_store(store).continue_dismissed(server),
                 _ => HashMap::new(),
             };
-            continue_row(&home.resume, &home.next_up, &dismissed)
+            continue_row(&home.resume, &home.next_up, &home.recently_played, &dismissed)
         })
     }
 
@@ -4307,6 +4396,7 @@ pub(crate) fn demo_fake_library() -> LibraryFake {
             views: vec![home_view, movies_view, view],
             resume: continue_videos,
             next_up: vec![],
+            recently_played: vec![ep.clone()],
             latest: vec![
                 ("view0".to_owned(), "Home Videos and Photos".to_owned(), home_videos),
                 ("view2".to_owned(), "Movies".to_owned(), movies),
@@ -4625,11 +4715,16 @@ mod continue_tests {
         s.apply_library_stop(crate::sync::session_sink::LibraryStop {
             server: "srv".into(), item: "new".into(), ticks: Some(123),
         });
-        let resume = s.continue_items();
-        assert!(s.home.as_ref().unwrap().next_up.is_empty());
-        assert_eq!(resume.len(), 40);
-        assert_eq!(resume[0].id, "new");
-        assert_eq!(resume[39].id, "38");
+        let home = s.home.as_ref().unwrap();
+        assert!(home.next_up.is_empty());
+        assert_eq!(home.resume.len(), 40);
+        assert_eq!(home.resume[0].id, "new");
+        assert_eq!(home.resume[39].id, "38");
+        // The merged row shows one card for the series: the stop.
+        assert_eq!(
+            s.continue_items().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["new"]
+        );
     }
 
     #[test]
@@ -4641,25 +4736,64 @@ mod continue_tests {
     }
 
     #[test]
-    fn continue_combines_both_sources_and_deduplicates_by_id() {
+    fn recently_played_picks_next_up_and_orders() {
+        // home_rows.dart: the resume point was the last thing played
+        // in the series → its card; a later finish → the next-up card.
+        let resume = ep("e1", "show1", 100);
+        let next = ep("e2", "show1", 0);
+        let finished = ep("e1", "show1", 200);
+        let out = merge_continue(&[resume.clone()], &[next.clone()], &[finished], &HashMap::new());
+        assert_eq!(out[0].id, "e2", "finished after the resume point → next up");
+
+        let out = merge_continue(&[resume], &[next], &[], &HashMap::new());
+        assert_eq!(out[0].id, "e1", "no later finish → the resume item");
+    }
+
+    #[test]
+    fn dismissed_hides_until_played_after() {
+        let resume = ep("e1", "show1", 100);
+        let mut dismissed = HashMap::new();
+        dismissed.insert("show1".to_owned(), 150);
+        let out = merge_continue(&[resume.clone()], &[], &[], &dismissed);
+        assert!(out.is_empty(), "played before the dismissal → hidden");
+        // at == dismissed still hides (Dart !isAfter).
+        dismissed.insert("show1".to_owned(), 100);
+        assert!(merge_continue(&[resume.clone()], &[], &[], &dismissed).is_empty());
+        // Played again after → shown.
+        dismissed.insert("show1".to_owned(), 50);
+        let out = merge_continue(&[resume], &[], &[], &dismissed);
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn continue_merges_one_card_per_series_without_age_cutoff() {
         let mut s = State::default();
         s.home = Some(HomeData {
-            resume: vec![ep("old", "a", 1), ep("recent", "a", NOW), ep("other", "b", 20)],
+            resume: vec![ep("old", "a", 1), ep("recent", "a", NOW), ep("other", "b", 20), ep("ancient", "d", 1)],
             next_up: vec![ep("old", "a", 0), ep("next", "a", 0), ep("first", "c", 0)],
             ..Default::default()
         }.into());
         let ids = |items: &[JellyfinItem]| items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
-        assert_eq!(ids(s.continue_items()), ["old", "recent", "other", "next", "first"]);
-        let home = s.home.as_ref().unwrap();
-        let dismissed = HashMap::from([("a".to_owned(), 1)]);
-        assert_eq!(ids(&continue_row(&home.resume, &home.next_up, &dismissed)), ["recent", "other", "first"]);
-        let item = home.resume[0].clone();
+        // Latest activity per series wins; ancient series stay (no cutoff).
+        assert_eq!(ids(s.continue_items()), ["recent", "other", "ancient", "first"]);
+        // Removing the picked episode clears its resume position and
+        // falls back to the series' remaining resume point.
+        let item = s.continue_items()[0].clone();
         s.remove_from_continue_item("srv", &item);
-        assert_eq!(ids(s.continue_items()), ["recent", "other", "next", "first"]);
-        let next = s.continue_items()[2].clone();
+        assert_eq!(ids(s.continue_items()), ["other", "old", "ancient", "first"]);
+        assert_eq!(s.jf_cleared_resume, ["recent"]);
+        // Dismissing a Next Up episode that is not the picked card
+        // clears no progress and hides nothing else.
+        let mut s = State::default();
+        s.home = Some(HomeData {
+            resume: vec![ep("recent", "a", NOW)],
+            next_up: vec![ep("next", "a", 0), ep("first", "c", 0)],
+            ..Default::default()
+        }.into());
+        let next = s.home.as_ref().unwrap().next_up[0].clone();
         s.remove_from_continue_item("srv", &next);
-        assert_eq!(ids(s.continue_items()), ["recent", "other", "first"]);
-        assert_eq!(s.jf_cleared_resume, ["old"]);
+        assert_eq!(ids(s.continue_items()), ["recent", "first"]);
+        assert!(s.jf_cleared_resume.is_empty(), "no progress cleared for an upcoming episode");
     }
 
     #[test]
@@ -4691,6 +4825,7 @@ mod continue_tests {
             views: vec![],
             resume: vec![resume_ep.clone()],
             next_up: vec![],
+            recently_played: vec![],
             latest: vec![],
             series_created: HashMap::new(),
             series_remaining: HashMap::new(),
@@ -5332,6 +5467,7 @@ mod image_pipeline_tests {
             views: vec![],
             resume: vec![],
             next_up: vec![],
+            recently_played: vec![],
             latest: vec![("lib1".to_owned(), "Movies".to_owned(), items)],
             series_created: HashMap::new(),
             series_remaining: HashMap::new(),

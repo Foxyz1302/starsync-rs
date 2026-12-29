@@ -584,7 +584,7 @@ fn jellyfin_body(s: &State, t: &tok::Theme, dark: bool, pane_w: f32) -> El {
                 row_viewport_w,
             );
             rows = rows
-                .child(row().h(lib_vis::ROW_HEADLINE_H).items_center().child(headline(t, "Continue Watching", "row-continue-title")))
+                .child(row().h(lib_vis::ROW_HEADLINE_H).items_center().child(headline(t, "Continue", "row-continue-title")))
                 .child(row_el)
                 .child(el().h(16.0).a11y_hidden());
         } else {

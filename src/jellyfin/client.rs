@@ -47,9 +47,7 @@ use std::time::Duration;
 use rune::Waker;
 use serde_json::{Map as JsonMap, Value};
 use starsync_core::jellyfin::links::{encode_query_component, normalize_server_url};
-use starsync_core::jellyfin::item_type;
-#[cfg(test)]
-use starsync_core::jellyfin::filter;
+use starsync_core::jellyfin::{filter, item_type, sort_by};
 use starsync_core::{
     AuthResult, ImageRef, ImageType, ItemPage, ItemQuery, JellyfinClientInfo, JellyfinItem, JellyfinUser,
     MediaSegment, MediaSource, PlaybackInfo, PlaybackReport, QuickConnectSession, ServerInfo, UserData,
@@ -413,21 +411,25 @@ impl JellyfinClient {
         if let Some(parent) = parent_id {
             query.push(("parentId".into(), parent.to_owned()));
         }
-        // Jellyfin Web desktop home defaults. Series details still request
-        // the resumable episode, even for shows outside the home window.
-        if series_id.is_none() && parent_id.is_none() {
-            let cutoff = chrono::Utc::now() - chrono::Duration::days(365);
-            query.extend([
-                ("nextUpDateCutoff".into(), cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-                ("disableFirstEpisode".into(), "false".into()),
-                ("enableRewatching".into(), "false".into()),
-                ("enableTotalRecordCount".into(), "false".into()),
-            ]);
-        }
         query.push(("enableResumable".into(), enable_resumable.to_string()));
         query.push(("fields".into(), LIST_FIELDS.into()));
         query.extend(IMAGE_PARAMS.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         Ok(self.page_items(&self.request_json("GET", "/Shows/NextUp", &query, None, true)?))
+    }
+
+    /// Episodes and movies the user finished, most recently played
+    /// first (client.dart:360-370).
+    pub fn recently_played(&self, limit: i64) -> JResult<Vec<JellyfinItem>> {
+        let query = ItemQuery {
+            include_item_types: vec![item_type::EPISODE.into(), item_type::MOVIE.into()],
+            recursive: true,
+            filters: vec![filter::IS_PLAYED.into()],
+            sort_by: vec![sort_by::DATE_PLAYED.into()],
+            descending: true,
+            limit: Some(limit),
+            ..ItemQuery::default()
+        };
+        Ok(self.items(&query)?.items)
     }
 
     /// Recently added in one library (client.dart:341-354).
@@ -1020,6 +1022,9 @@ pub struct HomeData {
     pub views: Vec<JellyfinItem>,
     pub resume: Vec<JellyfinItem>,
     pub next_up: Vec<JellyfinItem>,
+    /// Finished episodes/movies, most recently played first
+    /// (ordering input for the Continue merge; fetch failure → []).
+    pub recently_played: Vec<JellyfinItem>,
     /// (view id, view name, items) per video view, in view order.
     pub latest: Vec<(String, String, Vec<JellyfinItem>)>,
     /// Series id -> when the series entered the library (`DateCreated`,
@@ -1880,7 +1885,7 @@ fn run_home(account: &AccountSnap, memo: &Arc<Mutex<RequestMemo>>) -> Result<Hom
     let requests: [(&str, Load); 3] = [
         ("views", JellyfinClient::user_views),
         ("resume", |c| c.resume(HOME_PLAYBACK_LIMIT as i64, None)),
-        ("nextup", |c| c.next_up(HOME_PLAYBACK_LIMIT as i64, None, None, false)),
+        ("nextup", |c| c.next_up(HOME_PLAYBACK_LIMIT as i64, None, None, true)),
     ];
     let mut required = [Ok(Vec::new()), Ok(Vec::new()), Ok(Vec::new())];
     let mut missing = Vec::new();
@@ -1900,20 +1905,29 @@ fn run_home(account: &AccountSnap, memo: &Arc<Mutex<RequestMemo>>) -> Result<Hom
     let next_up = next_up?;
     // The remaining rows are independent and optional. Keep their output
     // slots in library order, even when requests complete out of order.
+    let mut recently_played = Vec::new();
     let mut latest: Vec<_> = views.iter()
         .map(|view| (view.id.clone(), view.name.clone(), Vec::new()))
         .collect();
+    let rows = std::iter::once(("played".to_owned(), None, &mut recently_played))
+        .chain(latest.iter_mut().map(|(id, _, items)| {
+            (format!("latest:{id}"), Some(id.as_str()), items)
+        }));
     let mut missing = Vec::new();
-    for (id, _, slot) in &mut latest {
-        let key = format!("latest:{id}");
+    for (key, parent, slot) in rows {
         if let Some(MemoValue::Items(items)) = ctx.get(&key) {
             *slot = items.as_ref().clone();
         } else {
-            missing.push((key, id.as_str(), slot));
+            missing.push((key, parent, slot));
         }
     }
-    load_home_rows(missing, |(key, id, slot)| {
-        *slot = ctx.items(&client, &key, |c| c.latest(id, 100, false)).unwrap_or_default();
+    load_home_rows(missing, |(key, parent, slot)| {
+        // A failed ordering request leaves the row as-is (home_page.dart:114-116).
+        // Failed rows stay empty and are retried on the next load.
+        *slot = ctx.items(&client, &key, |c| match parent {
+            Some(id) => c.latest(id, 100, false),
+            None => c.recently_played(150),
+        }).unwrap_or_default();
     });
     let mut series_ids: Vec<String> = Vec::new();
     for (_, _, items) in &latest {
@@ -1942,6 +1956,7 @@ fn run_home(account: &AccountSnap, memo: &Arc<Mutex<RequestMemo>>) -> Result<Hom
         views,
         resume,
         next_up,
+        recently_played,
         latest,
         series_created,
         series_remaining,
@@ -3378,13 +3393,15 @@ mod tests {
         let resume = heads.iter().find(|h| h.starts_with("GET /UserItems/Resume?")).unwrap();
         assert!(resume.contains("limit=40") && resume.contains("mediaTypes=Video") && resume.contains("recursive=true"));
         let next = heads.iter().find(|h| h.starts_with("GET /Shows/NextUp?")).unwrap();
-        assert!(next.contains("limit=40") && next.contains("enableResumable=false"));
-        assert!(next.contains("enableRewatching=false") && next.contains("disableFirstEpisode=false"));
-        let url = url::Url::parse(&format!("http://localhost{}", next.split_whitespace().nth(1).unwrap())).unwrap();
-        let cutoff = url.query_pairs().find(|(key, _)| key == "nextUpDateCutoff").unwrap().1;
-        let cutoff = chrono::DateTime::parse_from_rfc3339(&cutoff).unwrap();
-        assert!((chrono::Utc::now() - cutoff.to_utc() - chrono::Duration::days(365)).num_seconds().abs() < 60);
-        assert!(!heads.iter().any(|h| h.contains("filters=IsPlayed")));
+        assert!(next.contains("limit=40") && next.contains("enableResumable=true"));
+        assert!(
+            !next.contains("nextUpDateCutoff") && !next.contains("enableRewatching"),
+            "no date cutoff hides older titles: {next}"
+        );
+        assert!(
+            heads.iter().any(|h| h.contains("filters=IsPlayed")),
+            "recently-played ordering request present: {heads:?}"
+        );
         // Within the memo TTL the second home load issues no HTTP and
         // keeps the same series-created map.
         let again = run_home(&account, &memo).unwrap();
@@ -3448,7 +3465,7 @@ mod tests {
                 reply(stream, "200 OK", body);
             }
             // Withhold all replies until three independent requests are in flight.
-            let batch: Vec<_> = (0..3).map(|_| accept()).collect();
+            let mut batch: Vec<_> = (0..3).map(|_| accept()).collect();
             let respond = |(head, stream): (String, std::net::TcpStream)| {
                 if head.contains("parentId=a") {
                     reply(stream, "200 OK", r#"[{"Id":"first"}]"#);
@@ -3457,15 +3474,18 @@ mod tests {
                 } else if head.contains("parentId=c") {
                     reply(stream, "200 OK", r#"[{"Id":"last"}]"#);
                 } else {
-                    panic!("unexpected home request: {head}");
+                    reply(stream, "200 OK", r#"{"Items":[{"Id":"seen"}]}"#);
                 }
             };
+            respond(batch.pop().unwrap());
+            respond(accept());
             for request in batch.into_iter().rev() { respond(request); }
         });
         let data = run_home(&account, &Arc::new(Mutex::new(RequestMemo::default()))).unwrap();
         server.join().unwrap();
         assert_eq!(data.resume[0].id, "resume");
         assert_eq!(data.next_up[0].id, "next");
+        assert_eq!(data.recently_played[0].id, "seen");
         assert_eq!(data.latest[0].2[0].id, "first");
         assert!(data.latest[1].2.is_empty());
         assert_eq!(data.latest[2].2[0].id, "last");

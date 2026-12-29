@@ -1427,11 +1427,13 @@ fn scene_library_bright(s: &mut State) {
     let mut fake = state::library::demo_fake_library();
     for it in &mut fake.home.resume { tag(it); }
     for it in &mut fake.home.next_up { tag(it); }
+    for it in &mut fake.home.recently_played { tag(it); }
     for (_, _, items) in &mut fake.home.latest { for it in items { tag(it); } }
     for it in &mut fake.browse { tag(it); }
     let mut refs: Vec<(String, ImageRef)> = Vec::new();
     let items = fake.home.resume.iter()
         .chain(fake.home.next_up.iter())
+        .chain(fake.home.recently_played.iter())
         .chain(fake.home.latest.iter().flat_map(|(_, _, list)| list.iter()));
     for it in items {
         let Some(ref_) = it.image(ImageType::Primary) else { continue };
@@ -5634,6 +5636,7 @@ mod tests {
             views: vec![view],
             resume: vec![ep.clone()],
             next_up: vec![],
+            recently_played: vec![ep.clone()],
             latest: vec![("view1".to_owned(), "Shows".to_owned(), vec![ep.clone(), movie])],
             series_created: std::collections::HashMap::new(),
             series_remaining: Default::default(),

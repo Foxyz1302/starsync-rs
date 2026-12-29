@@ -164,11 +164,13 @@ impl State {
         );
     }
 
-    /// An episode can have a resume point alongside others from the same series.
+    /// In the Continue row: the item itself resumable, its own card
+    /// present, or (merged row) any episode of its series present.
     pub(crate) fn item_in_continue(&self, item: &JellyfinItem) -> bool {
         (is_playable(item) && item.user_data.is_resumable())
             || self.continue_items().iter().any(|i| i.id == item.id
-                || (item.kind() == ItemKind::Series && i.series_id.as_ref() == Some(&item.id)))
+                || (item.kind() == ItemKind::Series && i.series_id.as_ref() == Some(&item.id))
+                || (item.series_id.is_some() && i.series_id == item.series_id))
     }
 
     fn item_on_show_page(&self, server_id: &str, item: &JellyfinItem) -> bool {
